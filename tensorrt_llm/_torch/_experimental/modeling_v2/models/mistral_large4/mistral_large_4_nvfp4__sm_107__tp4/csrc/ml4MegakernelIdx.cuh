@@ -3,57 +3,54 @@
 
 #pragma once
 
-// Lean Leader Front-End Kernel (ml4LeaderFrontKernel: 176 CTAs = 44 clusters of 4, 132 KiB SMEM, 0 spills).
+// Lean Leader Front-End Kernel (ml4LeaderFrontKernel: 176 CTAs = 44 clusters of 4, 220 KiB SMEM, 0 spills).
 // Included inside namespace ml4 by ml4Megakernel.cu.
 //
 // Parallel T=0 front-end on Leader layers (43 layers, 100% SM co-resident on 212 SMs):
-//   - Clusters 0..31  (128 CTAs): TCGen05 MXFP8 IdxQ (32 heads x 4 K-splits, fused 2-pass LN using Cluster 43
-//     stats, cluster per-token st.async K-reduce, SSMax + RoPE/NoPE + exact 128-dim head amax + E4M3 -> idxArena;
+//   - Clusters 0..31  (128 CTAs): TCGen05 MXFP8 IdxQ (ring=11, 32 heads x 4 K-splits, fused 2-pass LN, cluster
+//     per-token st.async K-reduce, epilogue K-tile prefetch into aSmem, SSMax + RoPE/NoPE + E4M3 -> idxArena;
 //     skipped when L <= 2048).
-//   - Clusters 32..35 (16 CTAs):  TCGen05 MXFP8 Wq (4 heads x 4 K-splits, cluster st.async K-reduce + SSMax + RoPE)
-//     followed immediately by 2x Kb absorption -> kArFusedQ.
-//   - Clusters 36..41 (24 CTAs):  Double-buffered streaming WkvA (18 CTAs x 2 tiles) + IdxKw (5 CTAs x 2 tiles)
-//     + IdxK (1 CTA -> idxPool & kIArKNew).
-//   - Cluster 42      (4 CTAs):   KvAppend (CTA 0 -> kvPool & kArKv).
-//   - Cluster 43      (4 CTAs):   Dedicated 256-thread 2-pass LayerNorm stats (1 CTA per token -> kIArLnMean/Rstd).
+//   - Clusters 32..35 (16 CTAs):  TCGen05 MXFP8 Wq (ring=9, 4 heads x 4 K-splits, cluster st.async K-reduce + SSMax +
+//     RoPE) followed immediately by 2x Kb absorption -> kArFusedQ.
+//   - Clusters 36..43 (32 CTAs):  2-batch full-tile WkvA (18 CTAs x 2 tiles) + 1-tile IdxKw (10 CTAs) + IdxK (1 CTA)
+//     + KvAppend (1 CTA) + dedicated 2-CTA 2-pass LayerNorm stats (2 tokens/CTA -> kIArLnMean/Rstd).
 // Then for L > 2048:
-//   - IdxScore (up to 176 CTAs, prioritizing early-finishing Clusters 32..43): double-buffered TCGen05 mmaF8N128,
-//     writes FP32 logits -> idxLogits & accumulates Level-0 SMEM hist -> idxArena hist0.
-//     Clusters 4..43 EXIT immediately (freeing 160 SMs for PDL ml4LayerKernel).
-//   - IdxTopK (ONLY Clusters 0..3 = 16 CTAs, 1 cluster of 4 CTAs per token row):
-//     Coarse(64 groups = 4 KB) + Fine(32 bins = 1 KB) 16-rank MNNVL exchange + 1-level kModeCand boundary exchange
-//     & local SMEM resolveBoundary256 on CTA 3 (while CTAs 0..2 clear nextIdxCopy in parallel),
-//     with exact Level-1/Level-2 cluster-reduced fallback when binAll > 4096.
+//   - IdxScore (up to 176 CTAs, prioritizing Clusters 32..43): 4-slot K-ring TCGen05 mmaF8N128 with warp-aggregated
+//     direct L2 localHist0 updates (L <= 1.08M) and non-tail fresh-K sync skip. Clusters 36..43 exit immediately.
+//   - IdxTopK: Clusters 0..3 (16 CTAs, 4/row) run O(1) Coarse+Fine MNNVL histogram while Clusters 4..35 (128 CTAs,
+//     32/row) preload rowLogits into registers and emit directly from registers in 1 float4 pass (L <= 1M); CTA 3 of
+//     Clusters 0..3 immediately overlaps parallel-wave boundary polling & 4-pair/thread resolveBoundary256 while CTAs
+//     0..2 clear nextIdxCopy in parallel. Exact Level-1/Level-2 fallback handles binAll > 4096.
 
 // ----------------------------------------------------------------------------------------------------------------
-// Control SMEM offsets inside ml4LeaderFrontKernel (from kIdxSmemCtrl = 131,072, total 4,096 B)
+// Control SMEM offsets inside ml4LeaderFrontKernel (from kIdxSmemCtrl = 221,184, total 4,096 B)
 // ----------------------------------------------------------------------------------------------------------------
-constexpr int kIdxCtrlBars = 0;  // 24 barriers x 8 B = 192 B
-constexpr int kIdxBarRing0 = 0;  // 0..3: 4 TMA ring barriers
-constexpr int kIdxBarFree0 = 4;  // 4..7: 4 MMA-free ring barriers
-constexpr int kIdxBarMma = 8;    // 8: MMA final commit
-constexpr int kIdxBarAct = 9;    // 9: activation quant ready
-constexpr int kIdxBarRed = 10;   // 10: cluster st.async K-reduce barrier (IdxQ / Wq)
-constexpr int kIdxBarHist0 = 11; // 11..13: cluster st.async hist barriers (lvl 0..2)
-constexpr int kIdxBarCnt = 14;   // 14: cluster st.async (nAbove, nBnd) count barrier
-constexpr int kIdxBarK0 = 15;    // 15..18: IdxScore K0/K1 + Mma0/Mma1
-constexpr int kIdxBarK1 = 16;
-constexpr int kIdxBarMma0 = 17;
-constexpr int kIdxBarMma1 = 18;
-constexpr int kIdxBarKb = 19; // 19: Kb weight prefetch barrier
-constexpr int kIdxNumBars = 20;
+constexpr int kIdxCtrlBars = 0;  // 36 barriers x 8 B = 288 B
+constexpr int kIdxBarRing0 = 0;  // 0..10: 11 TMA ring barriers (IdxQ ring=11, Wq ring=9)
+constexpr int kIdxBarFree0 = 11; // 11..21: 11 MMA-free ring barriers
+constexpr int kIdxBarMma = 22;   // 22: MMA final commit
+constexpr int kIdxBarAct = 23;   // 23: activation quant ready
+constexpr int kIdxBarRed = 24;   // 24: cluster st.async K-reduce barrier (IdxQ / Wq)
+constexpr int kIdxBarKb = 25;    // 25: Kb weight prefetch barrier
+constexpr int kIdxBarK0 = 26;    // 26..29: IdxScore 4-slot K-ring barriers
+constexpr int kIdxBarMma0 = 30;  // 30..31: IdxScore alternating D-slot MMA barriers
+constexpr int kIdxBarMma1 = 31;
+constexpr int kIdxBarHist0 = 32; // 32..34: cluster st.async hist barriers (lvl 0..2)
+constexpr int kIdxBarCnt = 35;   // 35: cluster st.async (nAbove, nBnd) count barrier
+constexpr int kIdxNumBars = 36;
 
-constexpr int kIdxCtrlScalars = 256; // 64 floats = 256 B (tmem, rcp[4], lnMean[4], lnRstd[4], claimedCluster)
+constexpr int kIdxCtrlScalars = 384; // 64 floats = 256 B (tmem, rcp[4], lnMean[4], lnRstd[4], claimedCluster)
 constexpr int kIdxScTmem = 0;
 constexpr int kIdxScClaim = 1;
 constexpr int kIdxScRcp = 4;          // [4]
 constexpr int kIdxScLnMean = 8;       // [4]
 constexpr int kIdxScLnRstd = 12;      // [4]
-constexpr int kIdxCtrlParams = 512;   // 80 int64 = 640 B
-constexpr int kIdxCtrlCtx = 1152;     // 128 B
-constexpr int kIdxCtrlScratch = 1280; // 2816 B scratch (reductions, peer counts, cut)
+constexpr int kIdxCtrlParams = 640;   // 80 int64 = 640 B
+constexpr int kIdxCtrlCtx = 1280;     // 128 B
+constexpr int kIdxCtrlScratch = 1408; // 2688 B scratch (reductions, peer counts, cut)
+static_assert(kIdxNumBars * 8 <= kIdxCtrlScalars, "idx front bars fit");
 static_assert(kIdxCtrlParams + kPNumParams * 8 <= kIdxCtrlCtx, "idx front params fit");
-static_assert(kIdxCtrlScratch + 2816 <= kIdxSmemCtrlBytes, "idx front ctrl fits");
+static_assert(kIdxCtrlScratch + 2688 <= kIdxSmemCtrlBytes, "idx front ctrl fits");
 
 // Modes for IdxTopK (identical to glmDsaHistTopK).
 constexpr int kTopkModeFull = 0;
@@ -185,9 +182,9 @@ __device__ __noinline__ void resolveBoundary256(uint32_t const* sKeys, uint32_t 
     uint32_t const mask1 = (1u << w1) - 1u;
     int const nBins1 = 1 << w1;
 
-    for (int i = tid; i < nBins1; i += kThreads)
+    for (int i = tid; i < nBins1 / 4; i += kThreads)
     {
-        rh[i] = 0u;
+        *reinterpret_cast<uint4*>(rh + 4 * i) = make_uint4(0u, 0u, 0u, 0u);
     }
     if (tid == 0)
     {
@@ -303,17 +300,42 @@ __device__ __noinline__ void resolveBoundary256(uint32_t const* sKeys, uint32_t 
     }
 
     // Deterministic emit in pair order (strictly bit-identical across all 16 ranks!).
-    // Process in chunks of 256 pairs so each thread uses 1 bit per chunk with blockExclusiveScan256.
+    // Process 4 pairs/thread (1,024 pairs/iter -> 4x fewer scans than 1/thread!).
     int emitted = 0;
-    for (int off = 0; off < nb; off += kThreads)
+    for (int off = 0; off < nb; off += 4 * kThreads)
     {
-        int const idx = off + tid;
-        bool const win = idx < nb && (sKeys[idx] > tKey || (sKeys[idx] == tKey && sToks[idx] >= tTok));
-        uint32_t chunkTot = 0u;
-        uint32_t const pos = blockExclusiveScan256(win ? 1u : 0u, ws, chunkTot);
-        if (win)
+        int const base = off + 4 * tid;
+        uint32_t winMask = 0u;
+        uint32_t toks4[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
         {
-            st32(outTkUc + baseOut + emitted + static_cast<int>(pos), lamport(sToks[idx]));
+            int const idx = base + j;
+            if (idx < nb)
+            {
+                uint32_t const k = sKeys[idx];
+                uint32_t const tk = sToks[idx];
+                if (k > tKey || (k == tKey && tk >= tTok))
+                {
+                    winMask |= (1u << j);
+                    toks4[j] = tk;
+                }
+            }
+        }
+        uint32_t chunkTot = 0u;
+        uint32_t const pos = blockExclusiveScan256(static_cast<uint32_t>(__popc(winMask)), ws, chunkTot);
+        if (winMask != 0u)
+        {
+            int dst = baseOut + emitted + static_cast<int>(pos);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+            {
+                if ((winMask >> j) & 1u)
+                {
+                    st32(outTkUc + dst, lamport(toks4[j]));
+                    ++dst;
+                }
+            }
         }
         emitted += static_cast<int>(chunkTot);
     }
@@ -434,10 +456,11 @@ __device__ __noinline__ void frontStageWkvATwoTiles(Ctx const& ctx, int tile0, i
     int const tid = static_cast<int>(threadIdx.x);
     int const warp = tid >> 5;
     int const lane = tid & 31;
-    // Stream 96 BF16 chunks in 4 batches of 24 chunks (49,152 B/batch) in a 2-slot ring (98,304 B <= 128 KB).
-    constexpr int kBatchChunks = 24;
-    constexpr int kBatchBytes = kBatchChunks * kBf16Block;     // 49,152 B
-    constexpr int kBatches = kHiddenChunksBf16 / kBatchChunks; // 4
+    // Stream 96 BF16 chunks in 2 batches of 48 chunks (98,304 B/batch -> full 196,608 B tile issued at T=0!).
+    constexpr int kBatchChunks = 48;
+    constexpr int kBatchBytes = kBatchChunks * kBf16Block;     // 98,304 B
+    constexpr int kBatches = kHiddenChunksBf16 / kBatchChunks; // 2
+    static_assert(kBatches * kBatchBytes <= kIdxSmemMain, "WkvA full tile fits in kIdxSmemMain");
     uint32_t const bar0 = ctx.smemBase + kIdxSmemCtrl + kIdxCtrlBars + kIdxBarRing0 * 8;
     uint8_t const* wBase = ptr<uint8_t const>(ctx, kPWkvA);
     bool const evictFirst = (ctx.flags & kFlagEvictFirst) != 0;
@@ -492,29 +515,17 @@ __device__ __noinline__ void frontStageWkvATwoTiles(Ctx const& ctx, int tile0, i
         }
 
         float acc[4] = {0.f, 0.f, 0.f, 0.f};
-        for (int bi = 0; bi < kBatches; ++bi)
-        {
-            int const slot = bi & 1;
-            uint32_t const ph = static_cast<uint32_t>((bi >> 1) & 1);
-            waitBar(ctx, bar0 + 8 * slot, ph, 105);
-            // Warp w owns global chunks [12*w .. 12*w+11]. Batch bi covers [24*bi .. 24*bi+23] = warps 2*bi and 2*bi+1!
-            int const w0 = 2 * bi;
-            if (warp == w0 || warp == w0 + 1)
-            {
-                int const baseInBatch = (warp - w0) * kPer;
-                uint32_t const sSlot = ctx.smemBase + static_cast<uint32_t>(slot) * kBatchBytes;
+        // Warp w owns chunks [12*w .. 12*w+11]; batch 0 covers warps 0..3 (chunks 0..47), batch 1 warps 4..7 (48..95)!
+        int const bi = warp >> 2;
+        waitBar(ctx, bar0 + 8 * bi, 0u, 105);
+        int const baseInBatch = (warp - 4 * bi) * kPer;
+        uint32_t const sSlot = ctx.smemBase + static_cast<uint32_t>(bi) * kBatchBytes;
 #pragma unroll
-                for (int i = 0; i < kPer; ++i)
-                {
-                    mmaChunkBf16(acc, sSlot + (baseInBatch + i) * kBf16Block, b[i]);
-                }
-            }
-            __syncthreads();
-            if (tid == 0 && bi + 2 < kBatches)
-            {
-                issueBatch(bi + 2);
-            }
+        for (int i = 0; i < kPer; ++i)
+        {
+            mmaChunkBf16(acc, sSlot + (baseInBatch + i) * kBf16Block, b[i]);
         }
+        __syncthreads();
 
         // Reduce 8 warps via kIdxCtrlScratch (8*16*4 = 512 floats = 2,048 B).
         float* red = reinterpret_cast<float*>(ctx.smem + kIdxSmemCtrl + kIdxCtrlScratch);
@@ -547,11 +558,16 @@ __device__ __noinline__ void frontStageWkvATwoTiles(Ctx const& ctx, int tile0, i
     }
 }
 
+// Forward declaration so frontStageIdxQ can pre-issue IdxScore K-tiles during its 2.5 us epilogue!
+__device__ __noinline__ void frontIssueKTile(
+    Ctx const& ctx, uint32_t a0, int slot, int globalTile, int nPagesTotal, uint32_t bar);
+
 // ----------------------------------------------------------------------------------------------------------------
-// Front-End Helper: Cluster TCGen05 MXFP8 IdxQ (Clusters 0..15, 2 heads/cluster = 4 K-splits/head, fused 2-pass LN)
+// Front-End Helper: Cluster TCGen05 MXFP8 IdxQ (Clusters 0..31, 4 K-splits/head, fused 2-pass LN + K-tile prefetch)
 // ----------------------------------------------------------------------------------------------------------------
 __device__ __noinline__ void frontStageIdxQ(Ctx const& ctx, int cid, int crank, uint8_t* idxArena,
-    __nv_bfloat16 const* x, float const* sRcp, bool early, int const* positions)
+    __nv_bfloat16 const* x, float const* sRcp, bool early, int const* positions, int preKTile0, int preKCount,
+    int nPagesTotal)
 {
     int const tid = static_cast<int>(threadIdx.x);
     int const warp = tid >> 5;
@@ -622,12 +638,12 @@ __device__ __noinline__ void frontStageIdxQ(Ctx const& ctx, int cid, int crank, 
     __nv_bfloat16 const* qnW = ptr<__nv_bfloat16 const>(ctx, kPIdxQNormW);
     __nv_bfloat16 const* qnB = ptr<__nv_bfloat16 const>(ctx, kPIdxQNormB);
 
-    // SMEM layout in kIdxSmemMain (128 KB):
-    //   [0 .. 69,632): 4-slot 1024B-aligned MXFP8 TMA ring (4 x 17,408 B)
-    //   [69,632 .. 81,920): 12 x 1024 B smemB
-    //   [81,920 .. 83,456): 12 x 128 B smemSfb (utccp1Rows8)
-    //   [83,456 .. 85,504): 2,048 B cluster K-reduce mailbox (4 splits x 128 floats for token subRank!)
-    constexpr uint32_t kRing = 4;
+    // SMEM layout in kIdxSmemMain (216 KiB):
+    //   [0 .. 191,488): 11-slot 1024B-aligned MXFP8 TMA ring (11 x 17,408 B -> fires ki=0..10 at T=0 with ZERO stall!)
+    //   [191,488 .. 203,776): 12 x 1024 B smemB
+    //   [203,776 .. 205,312): 12 x 128 B smemSfb (utccp1Rows8)
+    //   [205,312 .. 207,360): 2,048 B cluster K-reduce mailbox (4 splits x 128 floats for token subRank!)
+    constexpr uint32_t kRing = 11;
     constexpr uint32_t kSmemBOff = kRing * kMxf8SlotStride;
     constexpr uint32_t kSmemSfbOff = kSmemBOff + 12u * 1024u;
     constexpr uint32_t kSmemMbOff = kSmemSfbOff + 12u * 128u;
@@ -645,15 +661,15 @@ __device__ __noinline__ void frontStageIdxQ(Ctx const& ctx, int cid, int crank, 
 
     if (warp == 0)
     {
-        // Stream all 12 weight+scale tiles into 1024B-aligned 4-slot TMA ring while warps 4..7 compute LN + quant!
+        // Stream ki=0..10 immediately at T=0 into 11-slot TMA ring while warps 4..7 compute LN + quant!
         if (lane == 0)
         {
             for (int ki = 0; ki < 12; ++ki)
             {
-                int const st = ki & 3;
-                if (ki >= 4)
+                int const st = (ki < static_cast<int>(kRing)) ? ki : (ki - static_cast<int>(kRing));
+                if (ki >= static_cast<int>(kRing))
                 {
-                    waitBar(ctx, barFree0 + 8 * st, static_cast<uint32_t>(((ki >> 2) - 1) & 1), 153);
+                    waitBar(ctx, barFree0 + 8 * st, 0u, 153);
                 }
                 uint32_t const dst = aSmem + static_cast<uint32_t>(st) * kMxf8SlotStride;
                 uint8_t const* src = wHead + static_cast<size_t>(kTile0 + ki) * kMxf8PieceBytes;
@@ -678,20 +694,21 @@ __device__ __noinline__ void frontStageIdxQ(Ctx const& ctx, int cid, int crank, 
         {
             for (int ki = 0; ki < 12; ++ki)
             {
-                utccp1Rows8(tmem + 48u + 4u * static_cast<uint32_t>(ki), sfbSmem + 128u * static_cast<uint32_t>(ki));
+                utccp1Rows8(tmem + 64u + 4u * static_cast<uint32_t>(ki), sfbSmem + 128u * static_cast<uint32_t>(ki));
             }
         }
         __syncwarp();
         for (int ki = 0; ki < 12; ++ki)
         {
-            int const st = ki & 3;
-            waitBar(ctx, barRing0 + 8 * st, static_cast<uint32_t>((ki >> 2) & 1), 153);
+            int const st = (ki < static_cast<int>(kRing)) ? ki : (ki - static_cast<int>(kRing));
+            uint32_t const ph = (ki < static_cast<int>(kRing)) ? 0u : 1u;
+            waitBar(ctx, barRing0 + 8 * st, ph, 153);
             tcFenceAfter();
             if (electOne())
             {
                 uint32_t const aSlot = aSmem + static_cast<uint32_t>(st) * kMxf8SlotStride;
                 uint32_t const sfaTmem = tmem + 16u + 4u * static_cast<uint32_t>(st);
-                uint32_t const sfbTmem = tmem + 48u + 4u * static_cast<uint32_t>(ki);
+                uint32_t const sfbTmem = tmem + 64u + 4u * static_cast<uint32_t>(ki);
                 utccp1(sfaTmem, aSlot + kMxf8WBytes);
                 uint32_t const bTile = bSmem + 1024u * static_cast<uint32_t>(ki);
 #pragma unroll
@@ -700,7 +717,7 @@ __device__ __noinline__ void frontStageIdxQ(Ctx const& ctx, int cid, int crank, 
                     mmaMxf8(tmem + 0u, aSlot + 32u * static_cast<uint32_t>(kb), bTile + 32u * static_cast<uint32_t>(kb),
                         sfaTmem, sfbTmem, static_cast<uint32_t>(kb), (ki > 0 || kb > 0) ? 1u : 0u);
                 }
-                if (ki + 4 < 12)
+                if (ki + static_cast<int>(kRing) < 12)
                 {
                     commit1(barFree0 + 8 * st);
                 }
@@ -748,6 +765,18 @@ __device__ __noinline__ void frontStageIdxQ(Ctx const& ctx, int cid, int crank, 
     waitBar(ctx, barMma, 0, 153);
     __syncthreads();
     tcFenceAfter();
+
+    // Pre-issue up to 4 IdxScore K-tiles into dead aSmem [0..65536) + Ks [81920..83968) right now (disjoint from
+    // sMailbox [205312..207360)!), hiding cold HBM K-tile fetch completely behind the 2.5 us IdxQ epilogue!
+    if (preKCount > 0)
+    {
+        uint32_t const barK0 = ctx.smemBase + kIdxSmemCtrl + kIdxCtrlBars + kIdxBarK0 * 8;
+        int const nPre = min(4, preKCount);
+        for (int s = 0; s < nPre; ++s)
+        {
+            frontIssueKTile(ctx, ctx.smemBase, s, preKTile0 + s, nPagesTotal, barK0 + 8 * s);
+        }
+    }
 
     // Cluster K-reduce: route token t's 128 dims to peer (half*4 + t) via st.async.shared::cluster!
     if (warp >= 4)
@@ -880,16 +909,17 @@ __device__ __noinline__ void frontStageWqAndKb(
     int const kbUnit0 = head * kKbUnitsPerHead + 2 * crank;
     int const kbBytes = (isNope ? 2 : 1) * 4 * kBf16Block; // 8,192 or 16,384 B per Kb unit
 
-    // SMEM layout (118.8 KB <= 131 KB):
-    //   [0 .. 69,632): 4-slot 1024B-aligned MXFP8 TMA ring
-    //   [69,632 .. 81,920): 12 x 1024 B smemB
-    //   [81,920 .. 83,456): 12 x 128 B smemSfb (utccp1Rows8)
-    //   [83,456 .. 85,504): 2,048 B cluster K-reduce mailbox (4 splits x 32 rows x 4 tok)
-    //   [86,016 .. 118,784): 2 contiguous Kb units (16 KB RoPE or 32 KB NoPE, prefetched RIGHT NOW at T=0!)
-    constexpr uint32_t kSmemBOff = 4u * kMxf8SlotStride;
+    // SMEM layout (205.8 KB <= 216 KiB):
+    //   [0 .. 156,672): 9-slot 1024B-aligned MXFP8 TMA ring (9 x 17,408 B -> fires ki=0..8 at T=0 with ZERO stall!)
+    //   [156,672 .. 168,960): 12 x 1024 B smemB
+    //   [168,960 .. 170,496): 12 x 128 B smemSfb (utccp1Rows8)
+    //   [170,496 .. 172,544): 2,048 B cluster K-reduce mailbox (4 splits x 32 rows x 4 tok)
+    //   [173,056 .. 205,824): 2 contiguous Kb units (16 KB RoPE or 32 KB NoPE, prefetched RIGHT NOW at T=0!)
+    constexpr uint32_t kWqRing = 9;
+    constexpr uint32_t kSmemBOff = kWqRing * kMxf8SlotStride;
     constexpr uint32_t kSmemSfbOff = kSmemBOff + 12u * 1024u;
     constexpr uint32_t kSmemMbOff = kSmemSfbOff + 12u * 128u;
-    constexpr uint32_t kSmemKbOff = 86016u;
+    constexpr uint32_t kSmemKbOff = 173056u;
     static_assert(kSmemMbOff + 2048u <= kSmemKbOff && kSmemKbOff + 32768u <= kIdxSmemMain, "Wq+2xKb SMEM fits");
 
     if (tid == 0)
@@ -916,10 +946,10 @@ __device__ __noinline__ void frontStageWqAndKb(
         {
             for (int ki = 0; ki < 12; ++ki)
             {
-                int const st = ki & 3;
-                if (ki >= 4)
+                int const st = (ki < static_cast<int>(kWqRing)) ? ki : (ki - static_cast<int>(kWqRing));
+                if (ki >= static_cast<int>(kWqRing))
                 {
-                    waitBar(ctx, barFree0 + 8 * st, static_cast<uint32_t>(((ki >> 2) - 1) & 1), 100);
+                    waitBar(ctx, barFree0 + 8 * st, 0u, 100);
                 }
                 uint32_t const dst = ctx.smemBase + static_cast<uint32_t>(st) * kMxf8SlotStride;
                 uint8_t const* src = wHead + static_cast<size_t>(kTile0 + ki) * kMxf8PieceBytes;
@@ -944,20 +974,21 @@ __device__ __noinline__ void frontStageWqAndKb(
         {
             for (int ki = 0; ki < 12; ++ki)
             {
-                utccp1Rows8(tmem + 48u + 4u * static_cast<uint32_t>(ki), ctx.smemBase + kSmemSfbOff + 128u * ki);
+                utccp1Rows8(tmem + 64u + 4u * static_cast<uint32_t>(ki), ctx.smemBase + kSmemSfbOff + 128u * ki);
             }
         }
         __syncwarp();
         for (int ki = 0; ki < 12; ++ki)
         {
-            int const st = ki & 3;
-            waitBar(ctx, barRing0 + 8 * st, static_cast<uint32_t>((ki >> 2) & 1), 100);
+            int const st = (ki < static_cast<int>(kWqRing)) ? ki : (ki - static_cast<int>(kWqRing));
+            uint32_t const ph = (ki < static_cast<int>(kWqRing)) ? 0u : 1u;
+            waitBar(ctx, barRing0 + 8 * st, ph, 100);
             tcFenceAfter();
             if (electOne())
             {
                 uint32_t const aSlot = ctx.smemBase + static_cast<uint32_t>(st) * kMxf8SlotStride;
                 uint32_t const sfaTmem = tmem + 16u + 4u * static_cast<uint32_t>(st);
-                uint32_t const sfbTmem = tmem + 48u + 4u * static_cast<uint32_t>(ki);
+                uint32_t const sfbTmem = tmem + 64u + 4u * static_cast<uint32_t>(ki);
                 utccp1(sfaTmem, aSlot + kMxf8WBytes);
                 uint32_t const bTile = ctx.smemBase + kSmemBOff + 1024u * ki;
 #pragma unroll
@@ -966,7 +997,7 @@ __device__ __noinline__ void frontStageWqAndKb(
                     mmaMxf8(tmem + 0u, aSlot + 32u * static_cast<uint32_t>(kb), bTile + 32u * static_cast<uint32_t>(kb),
                         sfaTmem, sfbTmem, static_cast<uint32_t>(kb), (ki > 0 || kb > 0) ? 1u : 0u);
                 }
-                if (ki + 4 < 12)
+                if (ki + static_cast<int>(kWqRing) < 12)
                 {
                     commit1(barFree0 + 8 * st);
                 }
@@ -1155,7 +1186,7 @@ __device__ __noinline__ void frontStageWqAndKb(
 }
 
 // ----------------------------------------------------------------------------------------------------------------
-// Front-End Helper: IdxScore (TCGen05 mmaF8N128, double-buffered K tiles -> idxLogits & Level-0 hist0)
+// Front-End Helper: IdxScore (TCGen05 mmaF8N128, 4-slot K-ring -> idxLogits & Level-0 hist0)
 // ----------------------------------------------------------------------------------------------------------------
 __device__ __noinline__ void frontIssueKTile(
     Ctx const& ctx, uint32_t a0, int slot, int globalTile, int nPagesTotal, uint32_t bar)
@@ -1177,50 +1208,74 @@ __device__ __noinline__ void frontIssueKTile(
             int const blk = __ldg(ptr<int const>(ctx, kPIdxBlocks) + p0 + l);
             int const y = static_cast<int>(static_cast<int64_t>(blk) * (stride / 128));
             uint8_t const* scales = ptr<uint8_t const>(ctx, kPIdxPool) + static_cast<size_t>(blk) * stride + pageBytesK;
-            tmaLoad2dHint(
-                a0 + (slot == 0 ? 0u : 16384u) + l * pageBytesK, ptr<void const>(ctx, kPIdxTmap), 0, y, bar, policy);
+            tmaLoad2dHint(a0 + static_cast<uint32_t>(slot) * 16384u + l * pageBytesK, ptr<void const>(ctx, kPIdxTmap),
+                0, y, bar, policy);
             bulkCopyHint(
-                a0 + 49152u + (slot * 128 + l * ctx.tpb) * 4, scales, static_cast<uint32_t>(pageBytesS), bar, policy);
+                a0 + 81920u + (slot * 128 + l * ctx.tpb) * 4, scales, static_cast<uint32_t>(pageBytesS), bar, policy);
         }
     }
 }
 
 __device__ __noinline__ void frontStageIdxScore(Ctx const& ctx, uint8_t* idxArena, float* idxLogits,
-    uint32_t* idxCounters, int tileStartRank, int myTileOff, int myTiles, int nPagesTotal, int L, int const* positions)
+    uint32_t* idxCounters, int tileStartRank, int myTileOff, int myTiles, int nPagesTotal, int L, int const* positions,
+    bool kPreIssued)
 {
     int const tid = static_cast<int>(threadIdx.x);
     int const warp = tid >> 5;
     int const lane = tid & 31;
-    // SMEM layout (83.5 KB <= 128 KB):
-    //   [0..16384) K0 | [16384..32768) K1 | [32768..49152) Q8 | [49152..50176) Ks | [50176..50688) W | [51200..83968)
-    //   sHist[4][2048]
-    constexpr uint32_t kOffQ8 = 32768u;
-    constexpr uint32_t kOffKs = 49152u;
-    constexpr uint32_t kOffW = 50176u;
-    constexpr uint32_t kOffHist = 51200u;
+    // SMEM layout (117.8 KB <= 216 KiB):
+    //   [0..65536) K[0..3] (4-slot K-ring!) | [65536..81920) Q8 | [81920..83968) Ks[4][128] | [83968..84480) W
+    //   [84992..117760) sHist[4][2048] (only used when myTiles > 3, i.e., L > 1.08M!)
+    constexpr uint32_t kOffQ8 = 65536u;
+    constexpr uint32_t kOffKs = 81920u;
+    constexpr uint32_t kOffW = 83968u;
+    constexpr uint32_t kOffHist = 84992u;
+    static_assert(kOffHist + kTok * kIdxHistBins * 4u <= kIdxSmemMain, "IdxScore 4-slot SMEM fits");
     uint8_t* s0 = ctx.smem;
     uint32_t const a0 = ctx.smemBase;
     float* sKs = reinterpret_cast<float*>(s0 + kOffKs);
     float* sW = reinterpret_cast<float*>(s0 + kOffW);
     uint32_t* sHist = reinterpret_cast<uint32_t*>(s0 + kOffHist);
+    uint32_t* localHist0 = reinterpret_cast<uint32_t*>(idxArena + kIArHist0);
 
     uint32_t const barK0 = ctx.smemBase + kIdxSmemCtrl + kIdxCtrlBars + kIdxBarK0 * 8;
-    uint32_t const barK1 = ctx.smemBase + kIdxSmemCtrl + kIdxCtrlBars + kIdxBarK1 * 8;
     uint32_t const barMma0 = ctx.smemBase + kIdxSmemCtrl + kIdxCtrlBars + kIdxBarMma0 * 8;
     uint32_t const barMma1 = ctx.smemBase + kIdxSmemCtrl + kIdxCtrlBars + kIdxBarMma1 * 8;
     uint32_t const tmem
         = *reinterpret_cast<uint32_t const*>(ctx.smem + kIdxSmemCtrl + kIdxCtrlScalars + 4 * kIdxScTmem);
 
-    for (int i = tid; i < kTok * kIdxHistBins / 4; i += kThreads)
+    // Issue up to 4 K-tiles immediately unless already pre-issued during frontStageIdxQ epilogue!
+    if (!kPreIssued)
     {
-        *reinterpret_cast<uint4*>(sHist + 4 * i) = make_uint4(0u, 0u, 0u, 0u);
+        int const nPre = min(4, myTiles);
+        for (int s = 0; s < nPre; ++s)
+        {
+            frontIssueKTile(ctx, a0, s, tileStartRank + myTileOff + s, nPagesTotal, barK0 + 8 * s);
+        }
     }
 
-    // Issue first 2 K-tiles immediately (overlaps with Q8/W poll!).
-    frontIssueKTile(ctx, a0, 0, tileStartRank + myTileOff, nPagesTotal, barK0);
-    if (myTiles > 1)
+    // Load fresh positions once into registers (skip fresh-K patch & extra CTA sync on >99% of tiles!).
+    int fposArr[kTok];
+    int minPos = 0x7fffffff;
+    int maxPos = -1;
+#pragma unroll
+    for (int ft = 0; ft < kTok; ++ft)
     {
-        frontIssueKTile(ctx, a0, 1, tileStartRank + myTileOff + 1, nPagesTotal, barK1);
+        int const fp = __ldg(positions + ft);
+        fposArr[ft] = fp;
+        minPos = min(minPos, fp);
+        maxPos = max(maxPos, fp);
+    }
+
+    // For myTiles <= 3 (all L <= 1.08M!), use warp-aggregated direct L2 localHist0 updates (skips 32 KB zero + 8192-bin
+    // flush loop -> -2.5 us/leader!).
+    bool const directHist = (myTiles <= 3);
+    if (!directHist)
+    {
+        for (int i = tid; i < kTok * kIdxHistBins / 4; i += kThreads)
+        {
+            *reinterpret_cast<uint4*>(sHist + 4 * i) = make_uint4(0u, 0u, 0u, 0u);
+        }
     }
 
     // Poll Q8 & W from idxArena.
@@ -1276,42 +1331,51 @@ __device__ __noinline__ void frontStageIdxScore(Ctx const& ctx, uint8_t* idxAren
 
     auto patchAndIssue = [&](int ti)
     {
-        int const sb = ti & 1;
-        uint32_t const barK = sb == 0 ? barK0 : barK1;
-        uint32_t const barMma = sb == 0 ? barMma0 : barMma1;
-        uint32_t const kPh = static_cast<uint32_t>((ti >> 1) & 1);
-        waitBar(ctx, barK, kPh, 162);
-
+        int const ksSlot = ti & 3;
+        int const dSlot = ti & 1;
+        uint32_t const barK = barK0 + 8 * ksSlot;
+        uint32_t const barMma = dSlot == 0 ? barMma0 : barMma1;
+        uint32_t const kPh = static_cast<uint32_t>((ti >> 2) & 1);
         int const gTile = tileStartRank + myTileOff + ti;
         int const keyBase = gTile * 128;
-        if (tid < kTok * 8)
+        bool const hasFresh = (minPos < keyBase + 128) && (maxPos >= keyBase);
+
+        if (hasFresh)
         {
-            int const ft = tid >> 3;
-            int const ch = tid & 7;
-            int const fpos = __ldg(positions + ft);
-            int const lk = fpos - keyBase;
-            if (lk >= 0 && lk < 128)
+            waitBar(ctx, barK, kPh, 162);
+            if (tid < kTok * 8)
             {
-                uint4 const kv = poll4(ctx, idxArena + kIArKNew + ft * kIdxDim + 16 * ch, 163);
-                *reinterpret_cast<uint4*>(s0 + (sb == 0 ? 0u : 16384u) + lk * 128 + 16 * (ch ^ (lk & 7))) = kv;
-                if (ch == 0)
+                int const ft = tid >> 3;
+                int const ch = tid & 7;
+                int const lk = fposArr[ft] - keyBase;
+                if (lk >= 0 && lk < 128)
                 {
-                    sKs[sb * 128 + lk] = __uint_as_float(poll1(ctx, idxArena + kIArKNewS + 4 * ft, 164));
+                    uint4 const kv = poll4(ctx, idxArena + kIArKNew + ft * kIdxDim + 16 * ch, 163);
+                    *reinterpret_cast<uint4*>(s0 + ksSlot * 16384u + lk * 128 + 16 * (ch ^ (lk & 7))) = kv;
+                    if (ch == 0)
+                    {
+                        sKs[ksSlot * 128 + lk] = __uint_as_float(poll1(ctx, idxArena + kIArKNewS + 4 * ft, 164));
+                    }
                 }
             }
+            fenceProxyAsyncSmem();
+            tcFenceBefore();
+            __syncthreads();
+            tcFenceAfter();
         }
-        fenceProxyAsyncSmem();
-        tcFenceBefore();
-        __syncthreads();
-        tcFenceAfter();
+        else if (warp == 1)
+        {
+            waitBar(ctx, barK, kPh, 162);
+            tcFenceAfter();
+        }
 
         if (warp == 1)
         {
             if (electOne())
             {
-                uint32_t const aK = a0 + (sb == 0 ? 0u : 16384u);
+                uint32_t const aK = a0 + static_cast<uint32_t>(ksSlot) * 16384u;
                 uint32_t const aQ = a0 + kOffQ8;
-                uint32_t const dBase = tmem + 128u * static_cast<uint32_t>(sb);
+                uint32_t const dBase = tmem + 128u * static_cast<uint32_t>(dSlot);
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks)
                 {
@@ -1326,8 +1390,9 @@ __device__ __noinline__ void frontStageIdxScore(Ctx const& ctx, uint8_t* idxAren
     patchAndIssue(0);
     for (int ti = 0; ti < myTiles; ++ti)
     {
-        int const sb = ti & 1;
-        uint32_t const barMma = sb == 0 ? barMma0 : barMma1;
+        int const ksSlot = ti & 3;
+        int const dSlot = ti & 1;
+        uint32_t const barMma = dSlot == 0 ? barMma0 : barMma1;
         uint32_t const mPh = static_cast<uint32_t>((ti >> 1) & 1);
         int const gTile = tileStartRank + myTileOff + ti;
         int const keyBase = gTile * 128;
@@ -1344,8 +1409,8 @@ __device__ __noinline__ void frontStageIdxScore(Ctx const& ctx, uint8_t* idxAren
         int const rowPair = warp >> 2;
         int const lk = 32 * q + lane;
         int const globalPos = keyBase + lk;
-        float const ks = sKs[sb * 128 + lk];
-        uint32_t const tBase = tmem + 128u * static_cast<uint32_t>(sb) + (static_cast<uint32_t>(32 * q) << 16);
+        float const ks = sKs[ksSlot * 128 + lk];
+        uint32_t const tBase = tmem + 128u * static_cast<uint32_t>(dSlot) + (static_cast<uint32_t>(32 * q) << 16);
 
 #pragma unroll
         for (int dr = 0; dr < 2; ++dr)
@@ -1355,7 +1420,9 @@ __device__ __noinline__ void frontStageIdxScore(Ctx const& ctx, uint8_t* idxAren
             tmemLd32(tBase + 32u * static_cast<uint32_t>(r), reg);
             int const rowLimit = L - (kTok - 1 - r);
             float lgt = -INFINITY;
-            if (globalPos < rowLimit)
+            bool const validPos = (globalPos < rowLimit);
+            uint32_t bin = 0xffffffffu;
+            if (validPos)
             {
                 float acc = 0.f;
 #pragma unroll
@@ -1364,28 +1431,47 @@ __device__ __noinline__ void frontStageIdxScore(Ctx const& ctx, uint8_t* idxAren
                     acc = fmaf(fmaxf(__uint_as_float(reg[h]), 0.f), sW[r * kIdxHeads + h], acc);
                 }
                 lgt = acc * ks;
-                redsAdd(a0 + kOffHist + (r * kIdxHistBins + (orderKey(lgt) >> 21)) * 4, 1u);
+                bin = orderKey(lgt) >> 21;
+                if (!directHist)
+                {
+                    redsAdd(a0 + kOffHist + (r * kIdxHistBins + bin) * 4, 1u);
+                }
+            }
+            if (directHist)
+            {
+                uint32_t const activeMask = __ballot_sync(0xffffffffu, validPos);
+                if (validPos)
+                {
+                    uint32_t const same = __match_any_sync(activeMask, bin);
+                    if (__ffs(same) - 1 == lane)
+                    {
+                        redRelaxedAdd(localHist0 + r * kIdxHistBins + bin, static_cast<uint32_t>(__popc(same)));
+                    }
+                }
             }
             idxLogits[static_cast<size_t>(r) * kIdxMaxShard + localBase + lk] = lgt;
         }
-        tcFenceBefore();
-        __syncthreads();
-        if (ti + 2 < myTiles)
+        if (ti + 4 < myTiles)
         {
-            frontIssueKTile(ctx, a0, sb, tileStartRank + myTileOff + ti + 2, nPagesTotal, sb == 0 ? barK0 : barK1);
+            tcFenceBefore();
+            __syncthreads();
+            frontIssueKTile(ctx, a0, ksSlot, tileStartRank + myTileOff + ti + 4, nPagesTotal, barK0 + 8 * ksSlot);
         }
     }
 
-    // Flush non-zero Level-0 histogram bins to rank-local idxArena hist0 and signal kCIdxScoreDone.
-    uint32_t* localHist0 = reinterpret_cast<uint32_t*>(idxArena + kIArHist0);
-    for (int t = 0; t < kTok; ++t)
+    if (!directHist)
     {
-        for (int b = tid; b < kIdxHistBins; b += kThreads)
+        tcFenceBefore();
+        __syncthreads();
+        for (int t = 0; t < kTok; ++t)
         {
-            uint32_t const cnt = sHist[t * kIdxHistBins + b];
-            if (cnt != 0u)
+            for (int b = tid; b < kIdxHistBins; b += kThreads)
             {
-                redRelaxedAdd(localHist0 + t * kIdxHistBins + b, cnt);
+                uint32_t const cnt = sHist[t * kIdxHistBins + b];
+                if (cnt != 0u)
+                {
+                    redRelaxedAdd(localHist0 + t * kIdxHistBins + b, cnt);
+                }
             }
         }
     }
@@ -1456,10 +1542,362 @@ __device__ __noinline__ void clearNextIdxCopyRow(
 }
 
 // ----------------------------------------------------------------------------------------------------------------
-// Front-End Helper: 1-Level Coarse+Fine MNNVL + kModeCand Global Top-2048 (Clusters 0..3: 1 cluster of 8 CTAs/row!)
+// Front-End Helper: 32-CTA/Row In-Register TopK Step C (Count + 32-Slice Prefix + Emit from Registers!)
+// Covers up to L = 1,048,576 in ONE single float4 pass (zero 2nd global read of rowLogits!).
+// ----------------------------------------------------------------------------------------------------------------
+constexpr int kIdxEmitSlices = 32;
+
+__device__ __noinline__ void frontStageIdxTopKEmitSlice(Ctx const& ctx, int row, int sIdx, uint8_t* idxArena,
+    float const* rowLogits, uint32_t* idxCounters, int nScoreCtas, int tileStartRank, int nTilesRank)
+{
+    int const tid = static_cast<int>(threadIdx.x);
+    int const warp = tid >> 5;
+    int const lane = tid & 31;
+
+    int const sKeyStart = (sIdx * nTilesRank / kIdxEmitSlices) * 128;
+    int const sKeyEnd = ((sIdx + 1) * nTilesRank / kIdxEmitSlices) * 128;
+    int const nSliceKeys = sKeyEnd - sKeyStart;
+    int const rankBasePos = tileStartRank * 128;
+
+    // Wait for IdxScore to finish writing rowLogits, then IMMEDIATELY preload ALL okReg[0..7] into registers
+    // OVERLAPPED 100% with Clusters 0..3's 5 us MNNVL histogram exchange (ZERO exposed global read after CutReady!).
+    if (nScoreCtas > 0)
+    {
+        waitCounterPtr(ctx, idxCounters + kCIdxScoreDone, static_cast<uint32_t>(nScoreCtas), 179);
+    }
+
+    bool const regCached = (nSliceKeys <= 2048);
+    uint32_t okReg[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    uint32_t validMask[2] = {0u, 0u};
+    if (regCached)
+    {
+#pragma unroll
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            int const k4 = sKeyStart + ch * (4 * kThreads) + 4 * tid;
+            if (k4 < sKeyEnd)
+            {
+                float4 const lv = *reinterpret_cast<float4 const*>(rowLogits + k4);
+                float const lf[4] = {lv.x, lv.y, lv.z, lv.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    if (lf[j] != -INFINITY)
+                    {
+                        okReg[ch * 4 + j] = orderKey(lf[j]);
+                        validMask[ch] |= (1u << j);
+                    }
+                }
+            }
+        }
+    }
+
+    // Wait for Phase 3A (Clusters 0..3) to publish exact global CutInfo for this row.
+    waitCounterPtr(ctx, idxCounters + kCIdxCutReady0 + row, 1u, 180);
+
+    uint32_t const* cutPtr = reinterpret_cast<uint32_t const*>(idxArena + kIArCut) + row * 16;
+    uint32_t const prefix = __ldg(cutPtr + 0);
+    int const mode = static_cast<int>(__ldg(cutPtr + 1));
+    int const shiftF = static_cast<int>(__ldg(cutPtr + 2));
+    uint32_t const lowTot = __ldg(cutPtr + 3);
+    uint32_t const bndRankOffFinal = __ldg(cutPtr + 4);
+    uint32_t const tiesOffFinal = __ldg(cutPtr + 5);
+    uint32_t const takeRankFinal = __ldg(cutPtr + 6);
+
+    uint32_t* sWs = reinterpret_cast<uint32_t*>(ctx.smem + 204800);
+    uint32_t* sSlAbove = sWs + 64; // [32]
+    uint32_t* sSlBnd = sWs + 96;   // [32]
+
+    uint32_t aboveMask[2] = {0u, 0u};
+    uint32_t bndMask[2] = {0u, 0u};
+    uint32_t cntAbove = 0u, cntBnd = 0u;
+
+    if (regCached)
+    {
+#pragma unroll
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            uint32_t const vm = validMask[ch];
+            if (vm != 0u)
+            {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    if ((vm >> j) & 1u)
+                    {
+                        uint32_t const s = okReg[ch * 4 + j] >> shiftF;
+                        if (s > prefix)
+                        {
+                            aboveMask[ch] |= (1u << j);
+                        }
+                        else if (s == prefix)
+                        {
+                            bndMask[ch] |= (1u << j);
+                        }
+                    }
+                }
+            }
+        }
+        cntAbove = static_cast<uint32_t>(__popc(aboveMask[0]) + __popc(aboveMask[1]));
+        cntBnd = static_cast<uint32_t>(__popc(bndMask[0]) + __popc(bndMask[1]));
+    }
+    else
+    {
+        for (int k = sKeyStart + 4 * tid; k < sKeyEnd; k += 4 * kThreads)
+        {
+            float4 const lv = *reinterpret_cast<float4 const*>(rowLogits + k);
+            float const lf[4] = {lv.x, lv.y, lv.z, lv.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+            {
+                if (lf[j] != -INFINITY)
+                {
+                    uint32_t const s = orderKey(lf[j]) >> shiftF;
+                    cntAbove += (s > prefix) ? 1u : 0u;
+                    cntBnd += (s == prefix) ? 1u : 0u;
+                }
+            }
+        }
+    }
+
+    // Fast block reduction of (cntAbove, cntBnd) using 1 __syncthreads()!
+    uint32_t const wA = __reduce_add_sync(0xffffffffu, cntAbove);
+    uint32_t const wB = __reduce_add_sync(0xffffffffu, cntBnd);
+    if (lane == 0)
+    {
+        sWs[warp] = wA;
+        sWs[8 + warp] = wB;
+    }
+    __syncthreads();
+    if (tid == 0)
+    {
+        uint32_t nAboveS = 0u, nBndS = 0u;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w)
+        {
+            nAboveS += sWs[w];
+            nBndS += sWs[8 + w];
+        }
+        uint2* sliceCnt = reinterpret_cast<uint2*>(idxArena + kIArSliceCnt) + row * kIdxEmitSlices;
+        st64(sliceCnt + sIdx, make_uint2(nAboveS, nBndS));
+        redReleaseAdd(idxCounters + kCIdxSliceDone0 + row, 1u);
+    }
+
+    // Wait for all 32 slices of this row to publish (nAbove, nBnd), then Warp 0 loads all 32 pairs in 1 coalesced read!
+    waitCounterPtr(ctx, idxCounters + kCIdxSliceDone0 + row, static_cast<uint32_t>(kIdxEmitSlices), 181);
+    if (warp == 0)
+    {
+        uint2 const* sliceCnt = reinterpret_cast<uint2 const*>(idxArena + kIArSliceCnt) + row * kIdxEmitSlices;
+        uint2 const sc = sliceCnt[lane];
+        sSlAbove[lane] = sc.x;
+        sSlBnd[lane] = sc.y;
+    }
+    __syncthreads();
+
+    uint32_t const nBndCta = sSlBnd[sIdx];
+    if (sSlAbove[sIdx] == 0u && nBndCta == 0u)
+    {
+        return;
+    }
+
+    uint32_t outOffS = lowTot;
+    uint32_t bndOffS = bndRankOffFinal;
+    uint32_t takeS = 0u;
+    if (mode == kTopkModeTies)
+    {
+        outOffS += tiesOffFinal;
+        int higherBnd = 0;
+        for (int q = sIdx + 1; q < kIdxEmitSlices; ++q)
+        {
+            higherBnd += static_cast<int>(sSlBnd[q]);
+        }
+        takeS = static_cast<uint32_t>(
+            max(0, min(static_cast<int>(takeRankFinal) - higherBnd, static_cast<int>(nBndCta))));
+        int suffixBnd = 0;
+        for (int q = kIdxEmitSlices - 1; q >= 0; --q)
+        {
+            uint32_t const bq = sSlBnd[q];
+            if (q < sIdx)
+            {
+                uint32_t const tq = static_cast<uint32_t>(
+                    max(0, min(static_cast<int>(takeRankFinal) - suffixBnd, static_cast<int>(bq))));
+                outOffS += sSlAbove[q] + tq;
+            }
+            suffixBnd += static_cast<int>(bq);
+        }
+    }
+    else
+    {
+        if (mode == kTopkModeFull)
+        {
+            outOffS += bndRankOffFinal;
+            takeS = nBndCta;
+        }
+        for (int q = 0; q < sIdx; ++q)
+        {
+            outOffS += sSlAbove[q] + (mode == kTopkModeFull ? sSlBnd[q] : 0u);
+            bndOffS += sSlBnd[q];
+        }
+    }
+
+    uint32_t* tkMc
+        = reinterpret_cast<uint32_t*>(ptr<uint8_t>(ctx, kPTkMc) + static_cast<size_t>(ctx.idxCopy) * kTkBytes)
+        + row * kTopK;
+    uint32_t* bndMc
+        = reinterpret_cast<uint32_t*>(ptr<uint8_t>(ctx, kPIdxBndMc) + static_cast<size_t>(ctx.idxCopy) * kIdxBndBytes)
+        + row * kIdxBndCap * 2;
+    uint32_t const firstTaken = (mode == kTopkModeTies) ? (nBndCta - takeS) : 0u;
+    uint32_t outCursor = outOffS;
+    uint32_t bndCursor = bndOffS;
+    uint32_t bndSeen = 0u;
+
+    if (regCached)
+    {
+        int const nChunks = (nSliceKeys > 1024) ? 2 : 1;
+        for (int ch = 0; ch < nChunks; ++ch)
+        {
+            int const k4 = sKeyStart + ch * (4 * kThreads) + 4 * tid;
+            uint32_t const bM = bndMask[ch];
+            uint32_t sM = aboveMask[ch] | ((mode == kTopkModeFull) ? bM : 0u);
+            uint32_t bndChunkTot = 0u, bndLocal = 0u;
+            if (mode != kTopkModeFull && nBndCta > 0u)
+            {
+                bndLocal = blockExclusiveScan256(static_cast<uint32_t>(__popc(bM)), sWs + 32, bndChunkTot);
+                if (mode == kTopkModeTies && bM != 0u)
+                {
+                    uint32_t bp = bndSeen + bndLocal;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        if ((bM >> j) & 1u)
+                        {
+                            if (bp >= firstTaken)
+                            {
+                                sM |= (1u << j);
+                            }
+                            ++bp;
+                        }
+                    }
+                }
+            }
+            uint32_t selChunkTot = 0u;
+            uint32_t const selLocal = blockExclusiveScan256(static_cast<uint32_t>(__popc(sM)), sWs, selChunkTot);
+            if (sM != 0u || (mode == kTopkModeCand && bM != 0u))
+            {
+                uint32_t sp = outCursor + selLocal;
+                uint32_t bp = bndCursor + bndLocal;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    uint32_t const gPos = static_cast<uint32_t>(rankBasePos + k4 + j);
+                    if ((sM >> j) & 1u)
+                    {
+                        st32(tkMc + sp, lamport(gPos));
+                        ++sp;
+                    }
+                    else if (mode == kTopkModeCand && ((bM >> j) & 1u))
+                    {
+                        st64(bndMc + 2 * bp, make_uint2(okReg[ch * 4 + j], gPos));
+                    }
+                    if ((bM >> j) & 1u)
+                    {
+                        ++bp;
+                    }
+                }
+            }
+            outCursor += selChunkTot;
+            bndCursor += bndChunkTot;
+            bndSeen += bndChunkTot;
+        }
+    }
+    else
+    {
+        for (int baseK = sKeyStart; baseK < sKeyEnd; baseK += 4 * kThreads)
+        {
+            int const k4 = baseK + 4 * tid;
+            uint32_t ok[4] = {0u, 0u, 0u, 0u};
+            uint32_t bM = 0u, sM = 0u;
+            if (k4 < sKeyEnd)
+            {
+                float4 const lv = *reinterpret_cast<float4 const*>(rowLogits + k4);
+                float const lf[4] = {lv.x, lv.y, lv.z, lv.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    if (lf[j] != -INFINITY)
+                    {
+                        ok[j] = orderKey(lf[j]);
+                        uint32_t const s = ok[j] >> shiftF;
+                        if (s == prefix)
+                        {
+                            bM |= (1u << j);
+                            if (mode == kTopkModeFull)
+                            {
+                                sM |= (1u << j);
+                            }
+                        }
+                        else if (s > prefix)
+                        {
+                            sM |= (1u << j);
+                        }
+                    }
+                }
+            }
+            uint32_t bndChunkTot = 0u;
+            uint32_t const bndLocal = blockExclusiveScan256(static_cast<uint32_t>(__popc(bM)), sWs + 32, bndChunkTot);
+            if (mode == kTopkModeTies && bM != 0u)
+            {
+                uint32_t bp = bndSeen + bndLocal;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    if ((bM >> j) & 1u)
+                    {
+                        if (bp >= firstTaken)
+                        {
+                            sM |= (1u << j);
+                        }
+                        ++bp;
+                    }
+                }
+            }
+            uint32_t selChunkTot = 0u;
+            uint32_t const selLocal = blockExclusiveScan256(static_cast<uint32_t>(__popc(sM)), sWs, selChunkTot);
+            if (sM != 0u || (mode == kTopkModeCand && bM != 0u))
+            {
+                uint32_t sp = outCursor + selLocal;
+                uint32_t bp = bndCursor + bndLocal;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    uint32_t const gPos = static_cast<uint32_t>(rankBasePos + k4 + j);
+                    if ((sM >> j) & 1u)
+                    {
+                        st32(tkMc + sp, lamport(gPos));
+                        ++sp;
+                    }
+                    else if (mode == kTopkModeCand && ((bM >> j) & 1u))
+                    {
+                        st64(bndMc + 2 * bp, make_uint2(ok[j], gPos));
+                    }
+                    if ((bM >> j) & 1u)
+                    {
+                        ++bp;
+                    }
+                }
+            }
+            outCursor += selChunkTot;
+            bndCursor += bndChunkTot;
+            bndSeen += bndChunkTot;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// Front-End Helper: 1-Level Coarse+Fine MNNVL + 32-CTA/Row In-Register Emit + kModeCand Global Top-2048
 // ----------------------------------------------------------------------------------------------------------------
 __device__ __noinline__ void frontStageIdxTopK(Ctx const& ctx, int row, int c, uint8_t* idxArena, uint8_t* nextIdxArena,
-    float const* rowLogits, uint32_t const* idxCounters, int nScoreCtas, int tileStartRank, int nTilesRank, int L)
+    float const* rowLogits, uint32_t* idxCounters, int nScoreCtas, int tileStartRank, int nTilesRank, int L)
 {
     int const tid = static_cast<int>(threadIdx.x);
     int const warp = tid >> 5;
@@ -1494,16 +1932,7 @@ __device__ __noinline__ void frontStageIdxTopK(Ctx const& ctx, int row, int c, u
         return;
     }
 
-    // SMEM layout inside kIdxSmemMain (128 KB):
-    //   [0      .. 8192)   sHist[2048]     (local hist for lvl 1/2 fallback OR resolveBoundary rh[2048])
-    //   [8192   .. 16384)  sSlots[8][256]  (cluster push slots for lvl 1/2 fallback)
-    //   [16384  .. 20480)  sCoarse[16][64] (4 KB coarse group totals)
-    //   [20480  .. 22528)  sFine[16][32]   (2 KB crossing group bins)
-    //   [22528  .. 23040)  sGsum[2][64]    (512 B group sums)
-    //   [23040  .. 23552)  sCut[32] + sPeerCnt[8][4] + sSmall[128]
-    //   [24576  .. 40960)  sBndKeys[4096]  (16 KB resolver keys)
-    //   [40960  .. 57344)  sBndToks[4096]  (16 KB resolver toks)
-    //   [57344  .. 65536)  sWs[2048]       (8 KB scan / staging scratch)
+    // SMEM layout inside kIdxSmemMain (216 KiB — [0..65536) hist/resolver, [204800..205312) emit ws):
     uint32_t* sHist = reinterpret_cast<uint32_t*>(ctx.smem + 0);
     uint32_t* sSlots = reinterpret_cast<uint32_t*>(ctx.smem + 8192);
     uint32_t* sCoarse = reinterpret_cast<uint32_t*>(ctx.smem + 16384);
@@ -1518,12 +1947,10 @@ __device__ __noinline__ void frontStageIdxTopK(Ctx const& ctx, int row, int c, u
     uint32_t* sWs = reinterpret_cast<uint32_t*>(ctx.smem + 57344);
 
     uint32_t const barHist0 = ctx.smemBase + kIdxSmemCtrl + kIdxCtrlBars + kIdxBarHist0 * 8;
-    uint32_t const barCnt = ctx.smemBase + kIdxSmemCtrl + kIdxCtrlBars + kIdxBarCnt * 8;
 
     int const nKeysRank = nTilesRank * 128;
     int const cKeyStart = (c * nTilesRank / kIdxClusterSize) * 128;
     int const cKeyEnd = ((c + 1) * nTilesRank / kIdxClusterSize) * 128;
-    int const rankBasePos = tileStartRank * 128;
 
     uint32_t need = static_cast<uint32_t>(kTopK);
     uint32_t aboveAllTot = 0u;
@@ -1543,8 +1970,8 @@ __device__ __noinline__ void frontStageIdxTopK(Ctx const& ctx, int row, int c, u
         int const shift = (lvl == 0) ? 21 : (lvl == 1) ? 10 : 0;
         int const prevShift = (lvl == 1) ? 21 : 10;
         uint32_t const binMask = static_cast<uint32_t>(nBins - 1);
-        int const perCta = nBins / kIdxClusterSize;      // 256 or 128
-        int const groupsPerCta = perCta / kIdxGroupBins; // 8 or 4
+        int const perCta = nBins / kIdxClusterSize;      // 512 or 256
+        int const groupsPerCta = perCta / kIdxGroupBins; // 16 or 8
 
         size_t const lvlOff
             = static_cast<size_t>(ctx.idxCopy) * kIdxHistBytes + static_cast<size_t>(lvl) * kIdxHistLevelBytes;
@@ -1557,21 +1984,26 @@ __device__ __noinline__ void frontStageIdxTopK(Ctx const& ctx, int row, int c, u
         // groups/CTA).
         if (lvl > 0)
         {
-            // Level 1/2 fallback (only when binAll > 4096): build local hist in SMEM and cluster-reduce via st.async!
-            for (int b = tid; b < nBins; b += kThreads)
+            // Level 1/2 fallback: vectorized float4 scan of rowLogits into SMEM hist + cluster st.async reduce!
+            for (int b = tid; b < nBins / 4; b += kThreads)
             {
-                sHist[b] = 0u;
+                *reinterpret_cast<uint4*>(sHist + 4 * b) = make_uint4(0u, 0u, 0u, 0u);
             }
             __syncthreads();
-            for (int k = cKeyStart + tid; k < cKeyEnd; k += kThreads)
+            for (int k = cKeyStart + 4 * tid; k < cKeyEnd; k += 4 * kThreads)
             {
-                float const lgt = rowLogits[k];
-                if (lgt != -INFINITY)
+                float4 const lv = *reinterpret_cast<float4 const*>(rowLogits + k);
+                float const lf[4] = {lv.x, lv.y, lv.z, lv.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
                 {
-                    uint32_t const ok = orderKey(lgt);
-                    if ((ok >> prevShift) == prefix)
+                    if (lf[j] != -INFINITY)
                     {
-                        redsAdd(smemU32(sHist + ((ok >> shift) & binMask)), 1u);
+                        uint32_t const ok = orderKey(lf[j]);
+                        if ((ok >> prevShift) == prefix)
+                        {
+                            redsAdd(smemU32(sHist + ((ok >> shift) & binMask)), 1u);
+                        }
                     }
                 }
             }
@@ -1630,13 +2062,9 @@ __device__ __noinline__ void frontStageIdxTopK(Ctx const& ctx, int row, int c, u
             st128(histMc + kIdxFineWords + c * groupsPerCta + 4 * tid, *reinterpret_cast<uint4 const*>(sWs + 4 * tid));
         }
 
-        // Step B: Coarse (4 KB) + Fine (1 KB) MNNVL Poll & Exact Global Cut (IDENTICAL on all 8 CTAs of row!).
+        // Step B: Coarse (4 KB) + Fine (1 KB) MNNVL Poll & Exact Global Cut (ZERO SMEM atomics, PURE O(1)!).
         int const nGroups = nBins / kIdxGroupBins; // 64 or 32
         int const vecsPerRank = nGroups / 4;       // 16 or 8
-        if (tid < 2 * kIdxMaxGroups)
-        {
-            sGsum[tid] = 0u;
-        }
         if (tid == 0)
         {
             sCut[0] = kEmptyHist;
@@ -1644,24 +2072,30 @@ __device__ __noinline__ void frontStageIdxTopK(Ctx const& ctx, int row, int c, u
         }
         __syncthreads();
 
-        // 1. Poll 4 KB coarse group totals across all 16 ranks (1 single ldPoll128 per thread!).
+        // 1. Poll 4 KB coarse group totals across all 16 ranks (1 single ldPoll128 per thread -> sCoarse!).
         if (tid < kRanks * vecsPerRank)
         {
             int const r = tid / vecsPerRank;
             int const vi = tid % vecsPerRank;
             uint4 const v
                 = poll4Hist(ctx, histUc + static_cast<size_t>(r) * kIdxHistWords + kIdxFineWords + 4 * vi, 174 + lvl);
-            uint32_t const vv[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-            for (int j = 0; j < 4; ++j)
-            {
-                atomicAdd(&sGsum[4 * vi + j], vv[j]);
-                if (r < ctx.rank)
-                {
-                    atomicAdd(&sGsum[kIdxMaxGroups + 4 * vi + j], vv[j]);
-                }
-            }
             *reinterpret_cast<uint4*>(sCoarse + r * kIdxMaxGroups + 4 * vi) = v;
+        }
+        __syncthreads();
+
+        // Zero-atomic 16-rank group reduction (1 thread per group -> 64 threads, 0 bank-conflict atomics!).
+        if (tid < nGroups)
+        {
+            uint32_t gAll = 0u, gLow = 0u;
+#pragma unroll
+            for (int r = 0; r < kRanks; ++r)
+            {
+                uint32_t const xv = sCoarse[r * kIdxMaxGroups + tid];
+                gAll += xv;
+                gLow += (r < ctx.rank) ? xv : 0u;
+            }
+            sGsum[tid] = gAll;
+            sGsum[kIdxMaxGroups + tid] = gLow;
         }
         __syncthreads();
 
@@ -1863,131 +2297,22 @@ __device__ __noinline__ void frontStageIdxTopK(Ctx const& ctx, int row, int c, u
     int const levelsUsed = lvl + 1;
     int const shiftF = (lvl == 0) ? 21 : (lvl == 1) ? 10 : 0;
 
-    // Step C: Count this CTA's (nAboveCta, nBndCta) over its 1/8 slice of rowLogits, exchange across 8-CTA cluster!
-    uint32_t cntAbove = 0u, cntBnd = 0u;
-    for (int k = cKeyStart + tid; k < cKeyEnd; k += kThreads)
+    // Publish exact global CutInfo to idxArena + kIArCut and wake all 32 preloaded emit CTAs (Clusters 4..35)!
+    if (c == 0 && tid == 0)
     {
-        float const lgt = rowLogits[k];
-        if (lgt != -INFINITY)
-        {
-            uint32_t const s = orderKey(lgt) >> shiftF;
-            cntAbove += (s > prefix) ? 1u : 0u;
-            cntBnd += (s == prefix) ? 1u : 0u;
-        }
-    }
-    uint32_t nAboveCta = 0u, nBndCta = 0u;
-    (void) blockExclusiveScan256(cntAbove, sWs, nAboveCta);
-    (void) blockExclusiveScan256(cntBnd, sWs + 32, nBndCta);
-
-    if (tid == 0)
-    {
-        uint4 const cPack = make_uint4(nAboveCta, nBndCta, 0u, 0u);
-        *reinterpret_cast<uint4*>(sPeerCnt + 4 * c) = cPack;
-#pragma unroll
-        for (int q = 0; q < kIdxClusterSize; ++q)
-        {
-            if (q != c)
-            {
-                pushClusterV4(peerAddr(smemU32(sPeerCnt + 4 * c), q), cPack, peerAddr(barCnt, q));
-            }
-        }
-    }
-    mbarWaitSpin(barCnt, 0);
-    __syncthreads();
-
-    // Compute exact deterministic (outOffC, bndOffC, takeC) across the 8 CTAs in this cluster.
-    uint32_t outOffC = lowTot;
-    uint32_t bndOffC = bndRankOffFinal;
-    uint32_t takeC = 0u;
-    if (mode == kTopkModeTies)
-    {
-        outOffC += tiesOffFinal;
-        // Higher CTAs (larger tokens) take ties first!
-        int higherBnd = 0;
-        for (int q = c + 1; q < kIdxClusterSize; ++q)
-        {
-            higherBnd += static_cast<int>(sPeerCnt[4 * q + 1]);
-        }
-        takeC = static_cast<uint32_t>(
-            max(0, min(static_cast<int>(takeRankFinal) - higherBnd, static_cast<int>(nBndCta))));
-        for (int q = 0; q < c; ++q)
-        {
-            int hq = 0;
-            for (int r = q + 1; r < kIdxClusterSize; ++r)
-            {
-                hq += static_cast<int>(sPeerCnt[4 * r + 1]);
-            }
-            uint32_t const tq = static_cast<uint32_t>(
-                max(0, min(static_cast<int>(takeRankFinal) - hq, static_cast<int>(sPeerCnt[4 * q + 1]))));
-            outOffC += sPeerCnt[4 * q + 0] + tq;
-        }
-    }
-    else
-    {
-        if (mode == kTopkModeFull)
-        {
-            outOffC += bndRankOffFinal;
-            takeC = nBndCta;
-        }
-        for (int q = 0; q < c; ++q)
-        {
-            outOffC += sPeerCnt[4 * q + 0] + (mode == kTopkModeFull ? sPeerCnt[4 * q + 1] : 0u);
-            bndOffC += sPeerCnt[4 * q + 1];
-        }
+        uint32_t* cutOut = reinterpret_cast<uint32_t*>(idxArena + kIArCut) + row * 16;
+        cutOut[0] = prefix;
+        cutOut[1] = static_cast<uint32_t>(mode);
+        cutOut[2] = static_cast<uint32_t>(shiftF);
+        cutOut[3] = lowTot;
+        cutOut[4] = bndRankOffFinal;
+        cutOut[5] = tiesOffFinal;
+        cutOut[6] = takeRankFinal;
+        redReleaseAdd(idxCounters + kCIdxCutReady0 + row, 1u);
     }
 
-    // Emit selected tokens to idxTkMc & (if kModeCand) boundary (key, pos) pairs to idxBndMc!
-    uint32_t* tkMc
-        = reinterpret_cast<uint32_t*>(ptr<uint8_t>(ctx, kPTkMc) + static_cast<size_t>(ctx.idxCopy) * kTkBytes)
-        + row * kTopK;
-    uint32_t* bndMc
-        = reinterpret_cast<uint32_t*>(ptr<uint8_t>(ctx, kPIdxBndMc) + static_cast<size_t>(ctx.idxCopy) * kIdxBndBytes)
-        + row * kIdxBndCap * 2;
-    uint32_t const firstTaken = (mode == kTopkModeTies) ? (nBndCta - takeC) : 0u;
-    uint32_t outCursor = outOffC;
-    uint32_t bndCursor = bndOffC;
-    uint32_t bndSeen = 0u;
-
-    for (int baseK = cKeyStart; baseK < cKeyEnd; baseK += kThreads)
-    {
-        int const k = baseK + tid;
-        bool isSel = false;
-        bool isBnd = false;
-        uint32_t ok = 0u;
-        if (k < cKeyEnd)
-        {
-            float const lgt = rowLogits[k];
-            if (lgt != -INFINITY)
-            {
-                ok = orderKey(lgt);
-                uint32_t const s = ok >> shiftF;
-                isSel = (s > prefix) || (mode == kTopkModeFull && s == prefix);
-                isBnd = (s == prefix);
-            }
-        }
-        uint32_t bndChunkTot = 0u;
-        uint32_t const bndLocal = blockExclusiveScan256(isBnd ? 1u : 0u, sWs + 32, bndChunkTot);
-        if (mode == kTopkModeTies && isBnd && (bndSeen + bndLocal >= firstTaken))
-        {
-            isSel = true;
-        }
-        uint32_t selChunkTot = 0u;
-        uint32_t const selLocal = blockExclusiveScan256(isSel ? 1u : 0u, sWs, selChunkTot);
-        uint32_t const gPos = static_cast<uint32_t>(rankBasePos + k);
-        if (isSel)
-        {
-            st32(tkMc + outCursor + selLocal, lamport(gPos));
-        }
-        else if (mode == kTopkModeCand && isBnd)
-        {
-            st64(bndMc + 2 * (bndCursor + bndLocal), make_uint2(ok, gPos));
-        }
-        outCursor += selChunkTot;
-        bndCursor += bndChunkTot;
-        bndSeen += bndChunkTot;
-    }
-
-    // Step D: Resolver CTA (c == 7 in kModeCand) resolves boundary pairs locally while CTAs 0..6 clear nextIdxCopy!
+    // Step D: Resolver CTA (c == 3 in kModeCand) IMMEDIATELY polls boundary pairs IN PARALLEL with Clusters 4..35's
+    // ~1.0 us preloaded register emit while CTAs 0..2 clear nextIdxCopy!
     bool const isResolver = (mode == kTopkModeCand) && (c == kIdxClusterSize - 1);
     if (isResolver)
     {
@@ -1996,16 +2321,65 @@ __device__ __noinline__ void frontStageIdxTopK(Ctx const& ctx, int row, int c, u
                                     + static_cast<size_t>(ctx.idxCopy) * kIdxBndBytes)
             + row * kIdxBndCap * 2;
         int const vecs = (2 * nb + 3) / 4;
-        for (int vi = tid; vi < vecs; vi += kThreads)
+        // Issue up to 4 parallel ldPoll128 per thread per wave (= 2048 pairs in 1 single L2/MNNVL round-trip!).
+        for (int baseV = 0; baseV < vecs; baseV += 4 * kThreads)
         {
-            int const valid = min(4, 2 * nb - 4 * vi);
-            uint4 const v = poll4HistValid(ctx, bndUc + 4 * vi, valid, 182);
-            sBndKeys[2 * vi] = v.x;
-            sBndToks[2 * vi] = v.y;
-            if (valid > 2)
+            uint4 bv[4];
+            int bval[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
             {
-                sBndKeys[2 * vi + 1] = v.z;
-                sBndToks[2 * vi + 1] = v.w;
+                int const vi = baseV + w * kThreads + tid;
+                bval[w] = vi < vecs ? min(4, 2 * nb - 4 * vi) : 0;
+                bv[w] = bval[w] > 0 ? ldPoll128(bndUc + 4 * vi) : make_uint4(0u, 0u, 0u, 0u);
+            }
+            uint64_t t0 = 0;
+            while (true)
+            {
+                bool ok = true;
+#pragma unroll
+                for (int w = 0; w < 4; ++w)
+                {
+                    if (bval[w] > 0)
+                    {
+                        ok &= (bv[w].x != kEmptyHist) && (bval[w] <= 1 || bv[w].y != kEmptyHist)
+                            && (bval[w] <= 2 || bv[w].z != kEmptyHist) && (bval[w] <= 3 || bv[w].w != kEmptyHist);
+                    }
+                }
+                if (warpAll(ok))
+                {
+                    break;
+                }
+                spinCheck(ctx, t0, 182, baseV, tid);
+#pragma unroll
+                for (int w = 0; w < 4; ++w)
+                {
+                    if (bval[w] > 0)
+                    {
+                        bool const done = (bv[w].x != kEmptyHist) && (bval[w] <= 1 || bv[w].y != kEmptyHist)
+                            && (bval[w] <= 2 || bv[w].z != kEmptyHist) && (bval[w] <= 3 || bv[w].w != kEmptyHist);
+                        if (!done)
+                        {
+                            int const vi = baseV + w * kThreads + tid;
+                            bv[w] = ldPoll128(bndUc + 4 * vi);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+            {
+                if (bval[w] > 0)
+                {
+                    int const vi = baseV + w * kThreads + tid;
+                    sBndKeys[2 * vi] = bv[w].x;
+                    sBndToks[2 * vi] = bv[w].y;
+                    if (bval[w] > 2)
+                    {
+                        sBndKeys[2 * vi + 1] = bv[w].z;
+                        sBndToks[2 * vi + 1] = bv[w].w;
+                    }
+                }
             }
         }
         __syncthreads();
@@ -2029,7 +2403,7 @@ __device__ __noinline__ void frontStageIdxTopK(Ctx const& ctx, int row, int c, u
 }
 
 // ----------------------------------------------------------------------------------------------------------------
-// Leader Front-End Kernel (176 CTAs = 44 clusters of 4, 256 threads, 132 KiB SMEM)
+// Leader Front-End Kernel (176 CTAs = 44 clusters of 4, 256 threads, 220 KiB SMEM)
 // ----------------------------------------------------------------------------------------------------------------
 __global__ void __launch_bounds__(kThreads, 1)
     ml4LeaderFrontKernel(int64_t const* __restrict__ params, __nv_bfloat16 const* __restrict__ x,
@@ -2075,41 +2449,38 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
     __syncthreads();
 
-    // Initialize ALL cluster & TMA barriers and allocate 256 TMEM cols before cluster sync!
+    // Initialize ALL 36 cluster & TMA barriers and allocate 256 TMEM cols before cluster sync!
     uint32_t const barBase = ctx.smemBase + kIdxSmemCtrl + kIdxCtrlBars;
-    if (tid < 32)
+    if (tid < kIdxNumBars)
     {
-        if (tid < kIdxNumBars)
-        {
-            mbarInit(barBase + 8 * tid, 1);
-        }
-        __syncwarp();
-        if (tid == 0)
-        {
-            // Expect-tx for cluster st.async barriers initialized ONCE before clusterWait (cluster=(4,1,1) -> 3 peers)!
-            if (cid < 32)
-            {
-                // IdxQ: 3 remote splits push 128 floats = 512 B each -> 1,536 B!
-                mbarExpectTx(barBase + 8 * kIdxBarRed, 3u * 128u * 4u);
-            }
-            else if (cid < 36)
-            {
-                // Wq: 3 remote splits push 32 rows x 4 tok = 512 B each -> 1,536 B!
-                mbarExpectTx(barBase + 8 * kIdxBarRed, 3u * 32u * kTok * 4u);
-            }
-            if (cid < 4)
-            {
-                // IdxTopK: lvl 1 (2048/4=512 u32), lvl 2 (1024/4=256 u32) x 3 peers, and count exchange (3 x 16 B)!
-                mbarExpectTx(barBase + 8 * (kIdxBarHist0 + 1), 3u * 512u * 4u);
-                mbarExpectTx(barBase + 8 * (kIdxBarHist0 + 2), 3u * 256u * 4u);
-                mbarExpectTx(barBase + 8 * kIdxBarCnt, 3u * 16u);
-            }
-            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-        }
+        mbarInit(barBase + 8 * tid, 1);
     }
-    else if (tid >= 32 && tid < 64)
+    else if (tid >= 64 && tid < 96)
     {
         tmemAlloc(smemU32(smemRaw + kIdxSmemCtrl + kIdxCtrlScalars + 4 * kIdxScTmem), kIdxTmemCols);
+    }
+    __syncthreads();
+    if (tid == 0)
+    {
+        // Expect-tx for cluster st.async barriers initialized ONCE before clusterWait (cluster=(4,1,1) -> 3 peers)!
+        if (cid < 32)
+        {
+            // IdxQ: 3 remote splits push 128 floats = 512 B each -> 1,536 B!
+            mbarExpectTx(barBase + 8 * kIdxBarRed, 3u * 128u * 4u);
+        }
+        else if (cid < 36)
+        {
+            // Wq: 3 remote splits push 32 rows x 4 tok = 512 B each -> 1,536 B!
+            mbarExpectTx(barBase + 8 * kIdxBarRed, 3u * 32u * kTok * 4u);
+        }
+        if (cid < 4)
+        {
+            // IdxTopK: lvl 1 (2048/4=512 u32), lvl 2 (1024/4=256 u32) x 3 peers, and count exchange (3 x 16 B)!
+            mbarExpectTx(barBase + 8 * (kIdxBarHist0 + 1), 3u * 512u * 4u);
+            mbarExpectTx(barBase + 8 * (kIdxBarHist0 + 2), 3u * 256u * 4u);
+            mbarExpectTx(barBase + 8 * kIdxBarCnt, 3u * 16u);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
 
     // Zero nextIdxCopy's idxCounters (64 words = 256 B).
@@ -2142,9 +2513,10 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
     else
     {
-        // Only CTAs that read kArX need waitPrevCopyClear & pollXRcp (Clusters 0..41 & 43 when L>2048, 32..41 when
-        // L<=2048).
-        bool const needsX = (cid >= 32 && cid < 42) || ((cid < 32 || cid == 43) && L > kTopK);
+        // Only CTAs that read kArX need waitPrevCopyClear & pollXRcp.
+        int const u36 = (cid - 36) * kIdxClusterSize + crank;
+        bool const isWkvOrKwOrLn = (cid >= 36) && (u36 < 28 || (u36 >= 30 && L > kTopK));
+        bool const needsX = (cid >= 32 && cid < 36) || isWkvOrKwOrLn || (cid < 32 && L > kTopK);
         if (needsX)
         {
             waitPrevCopyClear(ctx);
@@ -2152,12 +2524,25 @@ __global__ void __launch_bounds__(kThreads, 1)
         }
     }
 
-    // --- Phase 1: T=0 Parallel Front-End across 44 clusters of 4 (176 CTAs, 100% co-resident on 212 SMs!) ---
+    // Precompute IdxScore assignment for L > kTopK so frontStageIdxQ can pre-issue K-tiles during its epilogue!
+    int const nPagesTotal = (L + ctx.tpb - 1) >> ctx.tpbShift;
+    int const nTilesTotal = (L + 127) >> 7;
+    int const tileStartRank = (nTilesTotal * ctx.rank) / kRanks;
+    int const tileEndRank = (nTilesTotal * (ctx.rank + 1)) / kRanks;
+    int const nTilesRank = tileEndRank - tileStartRank;
+    int const nScoreCtas = min(nTilesRank, kIdxFrontCtas);
+    int const scoreOrd = (cid >= 32) ? ((cid - 32) * kIdxClusterSize + crank) : (48 + cid * kIdxClusterSize + crank);
+    int const myScoreStart = (scoreOrd < nScoreCtas) ? ((scoreOrd * nTilesRank) / nScoreCtas) : 0;
+    int const myScoreTiles
+        = (scoreOrd < nScoreCtas) ? ((((scoreOrd + 1) * nTilesRank) / nScoreCtas) - myScoreStart) : 0;
+
+    // --- Phase 1: T=0 Parallel Front-End across 44 clusters of 4 (176 CTAs, 100% co-resident on VR200!) ---
     if (cid < 32)
     {
         if (L > kTopK)
         {
-            frontStageIdxQ(ctx, cid, crank, idxArenaCur, x, sRcp, early, positions);
+            frontStageIdxQ(ctx, cid, crank, idxArenaCur, x, sRcp, early, positions, tileStartRank + myScoreStart,
+                myScoreTiles, nPagesTotal);
         }
         else if (cid < kTok)
         {
@@ -2177,120 +2562,117 @@ __global__ void __launch_bounds__(kThreads, 1)
     {
         frontStageWqAndKb(ctx, cid - 32, crank, x, sRcp, early, positions);
     }
-    else if (cid < 42)
+    else
     {
-        int const u = (cid - 36) * kIdxClusterSize + crank; // 0..23
+        // Clusters 36..43 (32 CTAs):
+        //   u=0..17  (18 CTAs): 2-tile WkvA (18 RoPE, 16 NoPE, 0 Sharer)
+        //   u=18..27 (10 CTAs): 1-tile IdxKw (~5.5 us -> ZERO IdxQ epilogue stall!)
+        //   u=28     (1 CTA):   frontStageIdxK
+        //   u=29     (1 CTA):   stageKvAppend (if kvOwner)
+        //   u=30..31 (2 CTAs):  dedicated 2-pass LayerNorm stats (2 tokens/CTA -> ~0.9 us!)
+        int const u = (cid - 36) * kIdxClusterSize + crank; // 0..31
         int const kvTiles = kvOwner ? (isNope ? kWkvATilesNope : kWkvATilesRope) : 0;
         int const kvCtas = kvTiles / 2;                     // 18 RoPE, 16 NoPE, 0 Sharer
         if (u < kvCtas)
         {
             frontStageWkvATwoTiles(ctx, 2 * u, 2, arena<uint8_t>(ctx, kArKvRaw), kLatDim, 2 * u, x, sRcp, early);
         }
-        else if (u >= 18 && u < 23)
+        else if (u >= 18 && u < 28)
         {
-            int const kwIdx = u - 18; // 0..4 -> 2 tiles each = 10 tiles (160 cols)
-            frontStageWkvATwoTiles(
-                ctx, kvTiles + 2 * kwIdx, 2, idxArenaCur + kIArKw, kIdxKwCols, 2 * kwIdx, x, sRcp, early);
+            int const kwTile = u - 18; // 0..9 -> 1 tile each (~5.5 us!)
+            frontStageWkvATwoTiles(ctx, kvTiles + kwTile, 1, idxArenaCur + kIArKw, kIdxKwCols, kwTile, x, sRcp, early);
         }
-        else if (u == 23)
+        else if (u == 28)
         {
             frontStageIdxK(ctx, idxArenaCur, positions);
+            __syncthreads();
         }
-    }
-    else if (cid == 42)
-    {
-        if (crank == 0 && kvOwner)
+        else if (u == 29 && kvOwner)
         {
             stageKvAppend(ctx, blockTable, positions);
+            __syncthreads();
         }
-    }
-    else if (cid == 43 && L > kTopK)
-    {
-        // Dedicated 4-CTA (1 CTA/token, 256 threads = 24 BF16 elems/thread!) 2-pass LayerNorm stats (~0.7 us!).
-        int const tok = crank;
-        float const rcpT = early ? sRcp[tok] : 1.f;
-        uint8_t const* rowBase = (early ? arena<uint8_t const>(ctx, kArX) : reinterpret_cast<uint8_t const*>(x))
-            + static_cast<size_t>(tok) * kHidden * 2;
-        uint4 rv[3];
-        if (early)
+        else if (u >= 30 && L > kTopK)
         {
-            pollStrided<3>(ctx, rv, rowBase + 16 * tid, 16 * kThreads, 151);
-        }
-        else
-        {
-#pragma unroll
-            for (int r = 0; r < 3; ++r)
+            // Dedicated 2-CTA (2 tokens/CTA, 128 threads/token = 48 BF16/thread!) 2-pass LayerNorm stats (~0.9 us!).
+            int const half = tid >> 7;   // 0 or 1
+            int const ltid = tid & 127;  // 0..127
+            int const lwarp = ltid >> 5; // 0..3
+            int const tok = (u - 30) * 2 + half;
+            float const rcpT = early ? sRcp[tok] : 1.f;
+            uint8_t const* rowBase = (early ? arena<uint8_t const>(ctx, kArX) : reinterpret_cast<uint8_t const*>(x))
+                + static_cast<size_t>(tok) * kHidden * 2;
+            uint4 rv[6];
+            if (early)
             {
-                rv[r] = ldcg128(rowBase + (r * kThreads + tid) * 16);
+                pollStrided<6>(ctx, rv, rowBase + 16 * ltid, 16 * 128, 151);
             }
-        }
-        float vals[24];
-        float sum = 0.f;
-#pragma unroll
-        for (int r = 0; r < 3; ++r)
-        {
-            uint32_t const ww[4] = {rv[r].x, rv[r].y, rv[r].z, rv[r].w};
-#pragma unroll
-            for (int j = 0; j < 4; ++j)
+            else
             {
-                float v0 = bf16Lo(ww[j]);
-                float v1 = bf16Hi(ww[j]);
-                if (early)
+#pragma unroll
+                for (int r = 0; r < 6; ++r)
                 {
-                    v0 = bf16Round(v0 * rcpT);
-                    v1 = bf16Round(v1 * rcpT);
+                    rv[r] = ldcg128(rowBase + (r * 128 + ltid) * 16);
                 }
-                vals[r * 8 + 2 * j] = v0;
-                vals[r * 8 + 2 * j + 1] = v1;
-                sum += v0 + v1;
             }
-        }
+            float vals[48];
+            float sum = 0.f;
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-        {
-            sum += __shfl_xor_sync(0xffffffffu, sum, off);
-        }
-        float* sRed = reinterpret_cast<float*>(smemRaw + kIdxSmemCtrl + kIdxCtrlScratch);
-        if ((tid & 31) == 0)
-        {
-            sRed[tid >> 5] = sum;
-        }
-        __syncthreads();
-        float totSum = 0.f;
-#pragma unroll
-        for (int w = 0; w < kWarps; ++w)
-        {
-            totSum += sRed[w];
-        }
-        float const mean = totSum / static_cast<float>(kHidden);
-        float var = 0.f;
-#pragma unroll
-        for (int i = 0; i < 24; ++i)
-        {
-            float const d = vals[i] - mean;
-            var = fmaf(d, d, var);
-        }
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-        {
-            var += __shfl_xor_sync(0xffffffffu, var, off);
-        }
-        if ((tid & 31) == 0)
-        {
-            sRed[tid >> 5] = var;
-        }
-        __syncthreads();
-        if (tid == 0)
-        {
-            float totVar = 0.f;
-#pragma unroll
-            for (int w = 0; w < kWarps; ++w)
+            for (int r = 0; r < 6; ++r)
             {
-                totVar += sRed[w];
+                uint32_t const ww[4] = {rv[r].x, rv[r].y, rv[r].z, rv[r].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                {
+                    float v0 = bf16Lo(ww[j]);
+                    float v1 = bf16Hi(ww[j]);
+                    if (early)
+                    {
+                        v0 = bf16Round(v0 * rcpT);
+                        v1 = bf16Round(v1 * rcpT);
+                    }
+                    vals[r * 8 + 2 * j] = v0;
+                    vals[r * 8 + 2 * j + 1] = v1;
+                    sum += v0 + v1;
+                }
             }
-            float const rstd = rsqrtf(totVar / static_cast<float>(kHidden) + ctx.idxEps);
-            st32(idxArenaCur + kIArLnMean + 4 * tok, lamport(__float_as_uint(mean)));
-            st32(idxArenaCur + kIArLnRstd + 4 * tok, lamport(__float_as_uint(rstd)));
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+            {
+                sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            }
+            float* sRed = reinterpret_cast<float*>(smemRaw + kIdxSmemCtrl + kIdxCtrlScratch) + half * 8;
+            if ((ltid & 31) == 0)
+            {
+                sRed[lwarp] = sum;
+            }
+            __syncthreads();
+            float const totSum = (sRed[0] + sRed[1]) + (sRed[2] + sRed[3]);
+            float const mean = totSum / static_cast<float>(kHidden);
+            float var = 0.f;
+#pragma unroll
+            for (int i = 0; i < 48; ++i)
+            {
+                float const d = vals[i] - mean;
+                var = fmaf(d, d, var);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+            {
+                var += __shfl_xor_sync(0xffffffffu, var, off);
+            }
+            if ((ltid & 31) == 0)
+            {
+                sRed[lwarp] = var;
+            }
+            __syncthreads();
+            if (ltid == 0)
+            {
+                float const totVar = (sRed[0] + sRed[1]) + (sRed[2] + sRed[3]);
+                float const rstd = rsqrtf(totVar / static_cast<float>(kHidden) + ctx.idxEps);
+                st32(idxArenaCur + kIArLnMean + 4 * tok, lamport(__float_as_uint(mean)));
+                st32(idxArenaCur + kIArLnRstd + 4 * tok, lamport(__float_as_uint(rstd)));
+            }
         }
     }
 
@@ -2299,25 +2681,13 @@ __global__ void __launch_bounds__(kThreads, 1)
         asm volatile("griddepcontrol.wait;" ::: "memory");
     }
 
-    // --- Phase 2 & 3 (L > 2048): IdxScore -> Early Exit for 160 CTAs -> IdxTopK on 16 CTAs (Clusters 0..3) ---
+    // --- Phase 2 & 3 (L > 2048): 176-CTA 4-slot IdxScore -> 16-CTA Hist/Resolve + 128-CTA Preloaded Emit ---
     if (L > kTopK)
     {
-        int const nPagesTotal = (L + ctx.tpb - 1) >> ctx.tpbShift;
-        int const nTilesTotal = (L + 127) >> 7;
-        int const tileStartRank = (nTilesTotal * ctx.rank) / kRanks;
-        int const tileEndRank = (nTilesTotal * (ctx.rank + 1)) / kRanks;
-        int const nTilesRank = tileEndRank - tileStartRank;
-        int const nScoreCtas = min(nTilesRank, kIdxFrontCtas);
-
-        // Prioritize early-finishing Clusters 32..43 (scoreOrd 0..47) before Clusters 0..31 (scoreOrd 48..175)!
-        int const scoreOrd
-            = (cid >= 32) ? ((cid - 32) * kIdxClusterSize + crank) : (48 + cid * kIdxClusterSize + crank);
-        if (scoreOrd < nScoreCtas)
+        if (myScoreTiles > 0)
         {
-            int const myStart = (scoreOrd * nTilesRank) / nScoreCtas;
-            int const myEnd = ((scoreOrd + 1) * nTilesRank) / nScoreCtas;
-            frontStageIdxScore(ctx, idxArenaCur, idxLogitsCur, idxCountersCur, tileStartRank, myStart, myEnd - myStart,
-                nPagesTotal, L, positions);
+            frontStageIdxScore(ctx, idxArenaCur, idxLogitsCur, idxCountersCur, tileStartRank, myScoreStart,
+                myScoreTiles, nPagesTotal, L, positions, cid < 32);
         }
 
         // Release TMEM before launching dependents / running IdxTopK (IdxTopK uses zero TMEM!).
@@ -2331,7 +2701,8 @@ __global__ void __launch_bounds__(kThreads, 1)
             tmemDealloc(tmem, kIdxTmemCols);
         }
 
-        // Trigger PDL for ml4LayerKernel right after IdxScore! Clusters 4..23 exit immediately (160 SMs freed!).
+        // Trigger PDL for ml4LayerKernel right after IdxScore! Clusters 36..43 exit immediately (32 SMs freed!),
+        // Clusters 4..35 preload okReg during Clusters 0..3's MNNVL hist, emit in ~1.0 us, and free 128 SMs!
         asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
         if (cid < kTok)
@@ -2339,6 +2710,17 @@ __global__ void __launch_bounds__(kThreads, 1)
             frontStageIdxTopK(ctx, cid, crank, idxArenaCur, idxArenaNext,
                 idxLogitsCur + static_cast<size_t>(cid) * kIdxMaxShard, idxCountersCur, nScoreCtas, tileStartRank,
                 nTilesRank, L);
+        }
+        else if (cid < 36)
+        {
+            int const row = (cid - 4) & 3;
+            if (L - (kTok - 1 - row) > kTopK)
+            {
+                int const sIdx = ((cid - 4) >> 2) * kIdxClusterSize + crank; // 0..31 bijectively per row!
+                frontStageIdxTopKEmitSlice(ctx, row, sIdx, idxArenaCur,
+                    idxLogitsCur + static_cast<size_t>(row) * kIdxMaxShard, idxCountersCur, nScoreCtas, tileStartRank,
+                    nTilesRank);
+            }
         }
     }
     else

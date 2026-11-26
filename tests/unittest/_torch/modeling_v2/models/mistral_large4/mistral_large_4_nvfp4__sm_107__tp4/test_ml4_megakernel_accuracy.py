@@ -753,6 +753,10 @@ def test_sm107_indexer_tmap_encoding(tpb: int):
         ("leader_nope_sharer_L128K_cand_die", True, True, False, 32, 8192 * 16, True, False),
         ("leader_rope_owner_L128K_ties_fallback", True, False, True, 32, 8192 * 16, True, True),
         ("leader_rope_owner_L370K_cand_die", True, False, True, 32, 23680 * 16, True, False),
+        ("leader_rope_owner_L384K_cand_die", True, False, True, 32, 24576 * 16, True, False),
+        ("leader_nope_sharer_L384K_cand_die", True, True, False, 32, 24576 * 16, True, False),
+        ("leader_rope_owner_L575K_cand_die", True, False, True, 32, 36864 * 16, True, False),
+        ("leader_rope_owner_L575K_ties_fallback", True, False, True, 32, 36864 * 16, True, True),
     ],
 )
 def test_sm107_single_gpu_full_layer_accuracy(

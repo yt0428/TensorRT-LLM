@@ -107,7 +107,7 @@ def test_cpp_python_abi_contract_parity():
         ("kClearUnits == 37", "_CLEAR_UNITS = (_ARENA_CLEAR_BYTES + _CLEAR_UNIT_BYTES - 1)"),
         ("kSmemMain == 200704", "_SMEM_MAIN = 200704"),
         ("kSmemBytes == 223232", "_SMEM_BYTES = _SMEM_MAIN + _SMEM_FIXED"),
-        ("kIdxSmemBytes == 135168", "_IDX_SMEM_BYTES = 135168"),
+        ("kIdxSmemBytes == 225280", "_IDX_SMEM_BYTES = 225280"),
         ("kMagic = 0x4d4c345f4d4b3035LL", "_MAGIC = 0x4D4C345F4D4B3035"),
         ("kNumCounters = 64", "_NUM_COUNTERS = 64"),
     ):
