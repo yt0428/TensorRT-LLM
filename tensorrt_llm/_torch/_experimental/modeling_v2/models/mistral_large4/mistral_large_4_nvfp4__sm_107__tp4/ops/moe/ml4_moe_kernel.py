@@ -48,6 +48,7 @@ __all__ = [
     "Ml4MoeState",
     "ar_push_desc",
     "ar_push_desc_from_lamport",
+    "build_claim_map_host",
     "expand_fp8_128x128_scale_to_ue8m0_r128c4",
     "fine_ranges",
     "interleave_expert_slots_by_die",
@@ -61,6 +62,7 @@ __all__ = [
     "ml4_shared_expert_reference",
     "ml4_swiglu_quant_reference",
     "pretile_shared",
+    "simulate_moe_cta_claim",
     "unswizzle_sf",
 ]
 
@@ -213,6 +215,69 @@ def fine_ranges(weights: Sequence[float], total: int, *, stages: int = _S1) -> l
     if s != total:
         raise RuntimeError(f"fine_ranges sum mismatch: {s} != {total}")
     return items
+
+
+def build_claim_map_host(lmap: Sequence[int], active_ctas: int) -> list[int]:
+    """Convert a host ``smid -> logical_cta_id`` table (with ``-1`` idle entries) into a full
+    bijection onto ``[0, len(lmap))`` for lock-free per-slot claiming.
+
+    Active entries ``0 <= v < active_ctas`` are preserved verbatim so an uncontended GPU retains
+    the exact die-local SM assignment; ``-1`` idle entries receive distinct indices
+    ``[active_ctas, len(lmap))`` that early-exit after claiming.
+    """
+    grid_ctas = len(lmap)
+    if not (0 < active_ctas <= grid_ctas):
+        raise ValueError(f"ml4_moe: active_ctas={active_ctas} out of range (0, {grid_ctas}]")
+    out: list[int] = []
+    next_idle = active_ctas
+    for v in lmap:
+        if v < 0:
+            out.append(next_idle)
+            next_idle += 1
+        else:
+            out.append(int(v))
+    if sorted(out) != list(range(grid_ctas)):
+        raise ValueError(
+            f"ml4_moe: claim map is not a bijection onto [0, {grid_ctas}) "
+            f"(active_ctas={active_ctas})"
+        )
+    return out
+
+
+def simulate_moe_cta_claim(
+    claim_map: Sequence[int], sm_schedule: Sequence[int], active_ctas: int
+) -> list[int]:
+    """Exact host model of ``_ml4_moe_dsl.py``'s bijective CTA claim (preferred ``claim_map[sm]``
+    fast path + single-pass wrap-around fallback).
+
+    Returns the list of assigned logical CTA ids (``-1`` for idle slots ``>= active_ctas``) for
+    arbitrary SM scheduling orders, including repeated SMs under concurrent-stream contention.
+    """
+    grid_ctas = len(claim_map)
+    if len(sm_schedule) != grid_ctas:
+        raise ValueError(f"ml4_moe: sm_schedule length {len(sm_schedule)} != grid_ctas {grid_ctas}")
+    claimed = [0] * grid_ctas
+    out: list[int] = []
+    for sm in sm_schedule:
+        pref = claim_map[sm]
+        if claimed[pref] == 0:
+            claimed[pref] = 1
+            slot_id = pref
+        else:
+            slot_id = -1
+            cand = pref
+            for _ in range(grid_ctas - 1):
+                cand += 1
+                if cand >= grid_ctas:
+                    cand = 0
+                if claimed[cand] == 0:
+                    claimed[cand] = 1
+                    slot_id = cand
+                    break
+            if slot_id < 0:
+                raise RuntimeError("ml4_moe: bijective CTA claim exhausted all slots")
+        out.append(slot_id if slot_id < active_ctas else -1)
+    return out
 
 
 def interleave_expert_slots_by_die(expert_ids: Sequence[int], half_e: int = 64) -> list[int]:
@@ -885,7 +950,8 @@ class Ml4MoeState:
                 extra=nsh,
                 allow_idle=(self.num_ctas + nsh < sms_all),
             )
-            self.lmap = lmap
+            claim_map = build_claim_map_host(lmap.tolist(), self.num_ctas + nsh)
+            self.lmap = torch.tensor(claim_map, dtype=torch.int32, device=self.device)
         else:
             self.lmap = torch.zeros(1, dtype=torch.int32, device=self.device)
 
@@ -964,6 +1030,9 @@ class Ml4MoeState:
         self.cnt = torch.zeros(mod.NG_CAP * 8 + 8, dtype=torch.int32, **kw)
         self.hx = torch.zeros(max(1, num_tokens * self.shared_inter), dtype=torch.int32, **kw)
         self.dnx = torch.zeros(max(1, num_tokens * HIDDEN), dtype=torch.int32, **kw)
+        self.loc_state = torch.zeros(
+            mod.LOC_STATE_WORDS if resolved_mode != "none" else 4, dtype=torch.int32, **kw
+        )
         self._fn = None
 
     def layer(
@@ -1053,6 +1122,7 @@ class Ml4MoeState:
             self.img32,
             self.cnt,
             self.lmap,
+            self.loc_state,
         )
 
     def _ensure_compiled(self, args: tuple, cute) -> None:
@@ -1087,6 +1157,7 @@ class Ml4MoeState:
             16,
             16,
             4,
+            16,
         )
         sig = [_view(t, a) for t, a in zip(args, aligns)]
         key = tuple(sorted(self.config.items()))
