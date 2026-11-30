@@ -3,10 +3,10 @@
 
 // Mistral Large 4 (SM107 / VR200) TP16 B1 M=4 persistent megakernel.
 // Two lean specialized kernels chained via PDL on Leader layers (43 layers) and single-kernel on Plain layers (28):
-//   1. ml4LeaderFrontKernel (176 CTAs, cluster=(4,1,1), 132 KiB SMEM): TCGen05 MXFP8 IdxQ (fused 2-pass LN + cluster
-//      per-token K-reduce + SSMax + RoPE + E4M3) & Wq+Kb (cluster K-reduce), double-buffered WkvA/IdxKw +
-//      IdxK/KvAppend, TCGen05 FP8 IdxScore, and 1-level Coarse+Fine MNNVL + kModeCand Global Top-2048 (with exact
-//      multi-level fallback).
+//   1. ml4LeaderFrontKernel (176 CTAs, cluster=(4,1,1), 220 KiB SMEM): TCGen05 MXFP8 IdxQ (ring=11, fused 2-pass LN +
+//      cluster per-token K-reduce + epilogue K-tile prefetch + SSMax + RoPE + E4M3) & Wq+Kb (ring=9), 2-batch WkvA &
+//      1-tile IdxKw + IdxK/KvAppend, 4-slot TCGen05 FP8 IdxScore with warp-aggregated L2 hist0, and 1-level Coarse+Fine
+//      MNNVL + 32-CTA/row preloaded in-register emit + overlapped kModeCand Global Top-2048 (with exact fallback).
 //   2. ml4LayerKernel (212 CTAs, 223 KiB SMEM, zero indexer code): TCGen05 MXFP8 Wq (64 CTAs on Plain), exact 656B
 //      fp8_ds_mla sparse MLA, 37-unit Clear, 0-spill 16-rank MNNVL AR+RMSNorm+NVFP4 H1/H2, 24-CTA dedicated TCGen05
 //      MXFP8 Shared+Owner parallel with 188-CTA zero-stall overlapped TMA+TCGen05 NVFP4 Routed MoE (inline fused
@@ -48,7 +48,7 @@ constexpr int kThreads = 256;
 constexpr int kWarps = 8;
 constexpr int kCtas = 212;
 constexpr int kDefaultNDie0 = 106;
-constexpr int kIdxFrontCtas = 176; // 44 clusters of 4 CTAs (100% co-resident on 212-SM VR200)
+constexpr int kIdxFrontCtas = 176; // 44 clusters of 4 CTAs (100% co-resident on VR200)
 constexpr int kIdxClusterSize = 4;
 constexpr int kTok = 4;
 constexpr int kHidden = 6144;
@@ -167,7 +167,9 @@ constexpr int kIArLnRstd = kIArKNewS + 32;               // FP32 [4] = 16 B (pro
 constexpr int kIArQ8 = kIArKNewS + 128;                  // E4M3 [4][32][128] = 16,384 B
 constexpr int kIArW = kIArQ8 + 16384;                    // FP32 [4][32] = 512 B
 constexpr int kIArHist0 = kIArW + 512;                   // u32 [4][2048] = 32,768 B (zeroed)
-constexpr int kIdxArenaBytes = kIArHist0 + 32768;        // 51,584 B (~50 KiB!)
+constexpr int kIArCut = kIArHist0 + 32768;               // u32 [4][16] = 256 B (guarded by kCIdxCutReady0..3)
+constexpr int kIArSliceCnt = kIArCut + 256;              // u32 [4][32][2] = 1,024 B (guarded by kCIdxSliceDone0..3)
+constexpr int kIdxArenaBytes = kIArSliceCnt + 1024;      // 52,864 B (~51.6 KiB!)
 constexpr int kIdxLogitsBytes = kTok * kIdxMaxShard * 4; // 2,097,152 B (2 MiB/copy, never cleared)
 
 static_assert((kIArHist0 & 127) == 0 && (kIdxArenaBytes & 127) == 0, "128B idx arena alignment");
@@ -228,17 +230,17 @@ constexpr int kSmemBytes = kSmemSmall + kSmemSmallBytes; // 223,232 B
 constexpr int kAttnOff = 131072;
 constexpr int kAttnSmemBytes = kAttnKeys * kKvSmemRowBytes + 8 * kQSmemRowBytes + 4 * 8 * kPRowBytes + 1024 + 1024;
 
-// ml4LeaderFrontKernel SMEM budget: 128 KiB main + 4 KiB control = 135,168 B (132 KiB).
-constexpr int kIdxSmemMain = 131072;
+// ml4LeaderFrontKernel SMEM budget: 216 KiB main + 4 KiB control = 225,280 B (220 KiB <= 232,448 B opt-in max).
+constexpr int kIdxSmemMain = 221184;
 constexpr int kIdxSmemCtrl = kIdxSmemMain;
 constexpr int kIdxSmemCtrlBytes = 4096;
-constexpr int kIdxSmemBytes = kIdxSmemCtrl + kIdxSmemCtrlBytes; // 135,168 B
+constexpr int kIdxSmemBytes = kIdxSmemCtrl + kIdxSmemCtrlBytes; // 225,280 B
 
 static_assert(kSmemMain == 200704 && kSmemBytes == 223232 && kSmemBytes <= 232448, "main SMEM contract");
 static_assert(kAttnOff + kAttnSmemBytes <= kSmemMain, "stageAttn fits above 128 KiB");
 static_assert(kMoeSmemBytes <= kSmemMain, "stageMoe fits inside kSmemMain");
 static_assert(kHiddenChunksBf16 * kBf16Block <= kSmemMain, "WkvA tile fits inside kSmemMain");
-static_assert(kIdxSmemBytes == 135168 && kIdxSmemBytes <= 232448, "idx front SMEM contract");
+static_assert(kIdxSmemBytes == 225280 && kIdxSmemBytes <= 232448, "idx front SMEM contract");
 
 // Small control area offsets in ml4LayerKernel (from kSmemSmall).
 constexpr int kSmallBars = 0;                           // 32 barriers x 8 B = 256 B
@@ -304,11 +306,13 @@ enum Stage : int
 // ----------------------------------------------------------------------------------------------------------------
 enum Counter : int
 {
-    kCClear = 0,        // completed main Arena clear units (37)
-    kCMoeDone = 1,      // CTAs finished with stageMoe / stageOwner (212 for HoldExit)
-    kCIdxScoreDone = 2, // ml4LeaderFrontKernel: active scoring CTAs finished
-    kCFc2Ready0 = 16,   // 16..31: per-slot FC1->SwiGLU+NVFP4 ready count (target = 6 tiles)
-    kNumCounters = 64,  // 256-byte aligned per copy
+    kCClear = 0,          // completed main Arena clear units (37)
+    kCMoeDone = 1,        // CTAs finished with stageMoe / stageOwner (212 for HoldExit)
+    kCIdxScoreDone = 2,   // ml4LeaderFrontKernel: active scoring CTAs finished
+    kCIdxCutReady0 = 8,   // 8..11: per-row CutInfo ready (target = 1)
+    kCIdxSliceDone0 = 12, // 12..15: per-row 32-CTA slice count ready (target = 32)
+    kCFc2Ready0 = 16,     // 16..31: per-slot FC1->SwiGLU+NVFP4 ready count (target = 6 tiles)
+    kNumCounters = 64,    // 256-byte aligned per copy
 };
 
 // ----------------------------------------------------------------------------------------------------------------
