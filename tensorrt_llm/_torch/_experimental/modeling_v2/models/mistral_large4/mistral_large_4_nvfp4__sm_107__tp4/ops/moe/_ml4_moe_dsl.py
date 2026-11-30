@@ -11,9 +11,10 @@ Single persistent kernel fusing:
 5. NVFP4 FC2 + routing-weighted top-4 finalize,
 6. Optional fused shared expert on 24 dedicated CTAs (ML4 ``FP8_PB_WO`` weights expanded to UE8M0
    R128c4 + exact 1x128 activation quantization + standard SwiGLU),
-7. Optional Paradigm-B single-kernel die-aware Rubin uGPU placement via ``%smid -> lmap`` in both
-   ``n_split`` (mode 1: FC1 post-interleave half + FC2 output-H half, works at TP4/TP8/TP16) and
-   ``expert_half`` (mode 2: 64+64 experts in-place with interleaved die-pair group ordering),
+7. Optional Paradigm-B single-kernel die-aware Rubin uGPU placement via ``%smid -> lmap`` preferred
+   slot with lock-free 4-slot bijective claim in both ``n_split`` (mode 1: FC1 post-interleave half
+   + FC2 output-H half, works at TP4/TP8/TP16) and ``expert_half`` (mode 2: 64+64 experts in-place
+   with interleaved die-pair group ordering),
 8. Optional direct multicast all-reduce push (``ar_push_desc``: mode 0 two-slot exchange and mode 1
    three-slot ``LamportWorkspace`` buffer, parameterized ``world_size`` in ``{4, 8, 16}``).
 
@@ -81,6 +82,17 @@ SHARED = bool(_cfg("shared", 1))
 NSH = 24 if SHARED else 0
 GRID_CTAS = _cfg("grid_ctas", NCTA + NSH)
 assert GRID_CTAS >= NCTA + NSH, (GRID_CTAS, NCTA, NSH)
+
+# 4-slot lock-free bijective CTA claim workspace layout for LOCALITY_MODE > 0:
+#   [0, 4 * LOC_CLAIM_STRIDE)              : per-slot claimed[GRID_CTAS] flags (0 = free, 1 = taken)
+#   [LOC_ENTER_OFF, LOC_EP_OFF)            : per-slot entered counters (128B cache-line padded)
+#   [LOC_EP_OFF, LOC_EP_OFF + GRID_CTAS)   : per-raw_bx monotonic launch epoch (mod 4 -> ring slot)
+LOC_CLAIM_STRIDE = ((GRID_CTAS + 31) // 32) * 32
+LOC_ENTER_STRIDE = 32
+LOC_ENTER_OFF = 4 * LOC_CLAIM_STRIDE
+LOC_EP_OFF = LOC_ENTER_OFF + 4 * LOC_ENTER_STRIDE
+LOC_STATE_WORDS = LOC_EP_OFF + GRID_CTAS
+CLAIM_TID = THREADS - 1
 
 LATE_TRIGGER = bool(_cfg("late_trigger", 1))
 TAIL_TRIGGER = bool(_cfg("tail_trigger", 1)) and I_TP >= 768
@@ -808,6 +820,101 @@ def _ld_acquire_u32(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _atom_exch_relaxed_u32(addr, val, *, loc=None, ip=None):
+    return cutlass.Int32(
+        _asm(
+            _T.i32(),
+            [cutlass.Int64(addr), cutlass.Int32(val)],
+            "atom.relaxed.gpu.global.exch.b32 $0, [$1], $2;",
+            "=r,l,r",
+            True,
+            loc,
+            ip,
+        )
+    )
+
+
+@cute.jit
+def _pdl_launch_dependents(loc_state: cutlass.Array, loc_slot, tidx):
+    """Release PDL dependents from thread 0 only once all ``GRID_CTAS`` CTAs have entered."""
+    if cutlass.const_expr(LOCALITY_MODE > 0):
+        if tidx == cutlass.Int32(0):
+            ent = _ld_acquire_u32(
+                loc_state.subview(
+                    cutlass.Int32(LOC_ENTER_OFF) + loc_slot * cutlass.Int32(LOC_ENTER_STRIDE)
+                )
+                .data_ptr()
+                .toint()
+            )
+            if ent == cutlass.Int32(GRID_CTAS):
+                cute.arch.griddepcontrol_launch_dependents()
+    else:
+        cute.arch.griddepcontrol_launch_dependents()
+
+
+@cute.jit
+def _claim_cta_slot(raw_bx, pref, loc_state: cutlass.Array, s_loc: cutlass.Array):
+    """Claim a unique logical CTA slot in the active 4-slot ring; fast path hits ``pref``."""
+    ep_addr = loc_state.subview(cutlass.Int32(LOC_EP_OFF) + raw_bx).data_ptr().toint()
+    my_launch = _ld_relaxed_u32(ep_addr)
+    slot = my_launch & cutlass.Int32(3)
+    slot_off = slot * cutlass.Int32(LOC_CLAIM_STRIDE)
+    claimed_bx = pref
+    if _atom_exch_relaxed_u32(
+        loc_state.subview(slot_off + pref).data_ptr().toint(), cutlass.Int32(1)
+    ) != cutlass.Int32(0):
+        found = cutlass.Int32(0)
+        cand = pref
+        rem_steps = cutlass.Int32(GRID_CTAS - 1)
+        while (found == cutlass.Int32(0)) & (rem_steps > cutlass.Int32(0)):
+            cand = cand + cutlass.Int32(1)
+            if cand >= cutlass.Int32(GRID_CTAS):
+                cand = cutlass.Int32(0)
+            rem_steps = rem_steps - cutlass.Int32(1)
+            caddr = loc_state.subview(slot_off + cand).data_ptr().toint()
+            if _ld_relaxed_u32(caddr) == cutlass.Int32(0):
+                if _atom_exch_relaxed_u32(caddr, cutlass.Int32(1)) == cutlass.Int32(0):
+                    claimed_bx = cand
+                    found = cutlass.Int32(1)
+    if cutlass.const_expr(GRID_CTAS > NCTA + NSH):
+        claimed_bx = cutlass.select_(
+            claimed_bx < cutlass.Int32(NCTA + NSH), claimed_bx, cutlass.Int32(-1)
+        )
+    s_loc.store(claimed_bx, idx=0)
+    s_loc.store(slot, idx=1)
+    s_loc.store(my_launch + cutlass.Int32(1), idx=2)
+
+
+@cute.jit
+def _publish_cta_entry(raw_bx, loc_slot, next_launch, loc_state: cutlass.Array):
+    """Advance ``launch_ep[raw_bx]``, clear quiescent slot ``(loc_slot + 2) & 3``, and signal arrival."""
+    clr_slot = (loc_slot + cutlass.Int32(2)) & cutlass.Int32(3)
+    _st_relaxed_u32(
+        loc_state.subview(cutlass.Int32(LOC_EP_OFF) + raw_bx).data_ptr().toint(),
+        next_launch,
+    )
+    _st_relaxed_u32(
+        loc_state.subview(clr_slot * cutlass.Int32(LOC_CLAIM_STRIDE) + raw_bx).data_ptr().toint(),
+        cutlass.Int32(0),
+    )
+    if raw_bx == cutlass.Int32(0):
+        _st_relaxed_u32(
+            loc_state.subview(
+                cutlass.Int32(LOC_ENTER_OFF) + clr_slot * cutlass.Int32(LOC_ENTER_STRIDE)
+            )
+            .data_ptr()
+            .toint(),
+            cutlass.Int32(0),
+        )
+    _red_release_add(
+        loc_state.subview(cutlass.Int32(LOC_ENTER_OFF) + loc_slot * cutlass.Int32(LOC_ENTER_STRIDE))
+        .data_ptr()
+        .toint(),
+        cutlass.Int32(1),
+    )
+
+
+@dsl_user_op
 def _fence_proxy_async_global(*, loc=None, ip=None):
     _asm(None, [], "fence.proxy.async.global;", "", True, loc, ip)
 
@@ -1232,6 +1339,8 @@ def _shared_cta(
     dnx: cutlass.Array,
     arp: cutlass.Array,
     tmem_ptr_i32: cutlass.Array,
+    loc_state: cutlass.Array,
+    loc_slot,
 ):
     """ML4 shared expert CTA (24 dedicated CTAs): FP8_PB_WO (replicated K128 -> K32 UE8M0) + exact
     1x128 activation quantization + standard SwiGLU (``silu(gate) * up``)."""
@@ -1284,7 +1393,11 @@ def _shared_cta(
     cute.arch.griddepcontrol_wait()
     if cutlass.const_expr(not LATE_TRIGGER):
         if arp.load(idx=0) == cutlass.Int64(0):
-            cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(LOCALITY_MODE > 0):
+                if sid == cutlass.Int32(0):
+                    _pdl_launch_dependents(loc_state, loc_slot, tidx)
+            else:
+                cute.arch.griddepcontrol_launch_dependents()
     if tidx == 0:
         _stamp(tdbg, bx, 1)
     ep = epochs.load(idx=bx)
@@ -1744,6 +1857,11 @@ def _shared_cta(
         prims.tcgen05_dealloc(cutlass.inttoptr(tmem_raw, 6, cutlass.Float32), SH_TMEM)
     if tidx == 0:
         epochs.store(ep + cutlass.Int32(1), idx=bx)
+    if cutlass.const_expr(
+        LOCALITY_MODE > 0 and ((not LATE_TRIGGER) or (TAIL_TRIGGER and NHEAVY > 0))
+    ):
+        if (sid == cutlass.Int32(0)) & (arp.load(idx=0) == cutlass.Int64(0)):
+            _pdl_launch_dependents(loc_state, loc_slot, tidx)
 
 
 @cute.kernel
@@ -1777,201 +1895,241 @@ def ml4_moe_kernel(
     s2w_d1: cutlass.Array,  # int32 words of fc2_s die-1 half (n_split / expert_half)
     img32: cutlass.Array,  # B2IMG: int32 [NG_CAP * IMG_BYTES // 4]
     b2cnt: cutlass.Array,  # B2IMG: int32 [NG_CAP * 8 + 8]
-    lmap: cutlass.Array,  # LOCALITY_MODE > 0: int32 [GRID_CTAS] smid -> logical CTA id (-1 = idle)
+    lmap: cutlass.Array,  # LOCALITY_MODE > 0: int32 [GRID_CTAS] smid -> preferred slot [0, GRID_CTAS)
+    loc_state: cutlass.Array,  # LOCALITY_MODE > 0: int32 [LOC_STATE_WORDS] 4-slot claim ring
 ):
     tidx, _, _ = cute.arch.thread_idx()
     raw_bx, _, _ = cute.arch.block_idx()
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     lane = tidx % 32
+
+    s_big = cutlass.Array(cutlass.Int8, BIG, space=cutlass.AddressSpace.smem, alignment=1024)
+    sA = cutlass.Array(
+        s_big.data_ptr(0), shape=(NUM_BYTES_A * STAGES,), dtype=cutlass.Int8, alignment=1024
+    )
+    sSFA = cutlass.Array(
+        s_big.data_ptr(_OFF_SFA),
+        shape=(NUM_WORDS_SFA * STAGES,),
+        dtype=cutlass.Int32,
+        alignment=1024,
+    )
+    sB1 = cutlass.Array(
+        s_big.data_ptr(_OFF_B1), shape=(NUM_BYTES_B1 * S1,), dtype=cutlass.Int8, alignment=1024
+    )
+    sB2 = cutlass.Array(
+        s_big.data_ptr(_OFF_B2),
+        shape=(2 * KT2 * NUM_BYTES_B2,),
+        dtype=cutlass.Int8,
+        alignment=1024,
+    )
+    sSFB2 = cutlass.Array(
+        s_big.data_ptr(_OFF_SFB2),
+        shape=(2 * KT2 * NUM_KB * 128,),
+        dtype=cutlass.Int32,
+        alignment=1024,
+    )
+    ys = cutlass.Array(
+        cutlass.Float32,
+        NB2_CAP * M_MAX * TOP_K * R2,
+        space=cutlass.AddressSpace.smem,
+        alignment=16,
+    )
+    s_part = cutlass.Array(
+        cutlass.Float32, 2 * M_MAX * C1 * R1, space=cutlass.AddressSpace.smem, alignment=16
+    )
+    s_red = cutlass.Array(cutlass.Float32, 9 * M_MAX, space=cutlass.AddressSpace.smem, alignment=16)
+    s_xsf = cutlass.Array(
+        cutlass.Int32,
+        M_MAX * (H // 64) if FUSED_ROUTER else 4,
+        space=cutlass.AddressSpace.smem,
+        alignment=16,
+    )
+    ab_full = cutlass.Array(cutlass.Int64, STAGES, space=cutlass.AddressSpace.smem, alignment=8)
+    ab_empty = cutlass.Array(cutlass.Int64, STAGES, space=cutlass.AddressSpace.smem, alignment=8)
+    acc_full = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
+    acc_empty = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
+    acc2_full = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
+    acc2_empty = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
+    b2_ready = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
+    b2_free = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
+    fc1_done = cutlass.Array(cutlass.Int64, 4, space=cutlass.AddressSpace.smem, alignment=8)
+    b1_ready = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8)
+    x_bar = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
+    img_bar = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
+    tmem_ptr_i32 = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem)
+    s_el = cutlass.Array(cutlass.Int32, G_CAP + 1, space=cutlass.AddressSpace.smem, alignment=16)
+    s_kpos = cutlass.Array(
+        cutlass.Int32, G_CAP * M_MAX, space=cutlass.AddressSpace.smem, alignment=16
+    )
+    s_w = cutlass.Array(
+        cutlass.Float32, M_MAX * TOP_K, space=cutlass.AddressSpace.smem, alignment=16
+    )
+    s_ids = cutlass.Array(
+        cutlass.Int32, M_MAX * TOP_K, space=cutlass.AddressSpace.smem, alignment=16
+    )
+    s_plan = cutlass.Array(cutlass.Int32, NG_CAP + 1, space=cutlass.AddressSpace.smem, alignment=16)
+    s_misc = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.smem, alignment=16)
+    s_plan_all = cutlass.Array(
+        cutlass.Int32, (G_CAP + 1) * (NG_CAP + 1), space=cutlass.AddressSpace.smem, alignment=16
+    )
+    s_esc = cutlass.Array(cutlass.Float32, 4 * G_CAP, space=cutlass.AddressSpace.smem, alignment=16)
+    if cutlass.const_expr(SHARED):
+        sh_bar = cutlass.Array(cutlass.Int64, 32, space=cutlass.AddressSpace.smem, alignment=8)
+
     if cutlass.const_expr(LOCALITY_MODE > 0):
-        bx = cute.arch.make_warp_uniform(lmap.load(idx=_smid()))
+        s_loc = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.smem, alignment=16)
+        pref = cute.arch.make_warp_uniform(lmap.load(idx=_smid()))
+        need_claim = pref < cutlass.Int32(NCTA)
+        bx = pref
+        loc_slot = cutlass.Int32(0)
+        if not need_claim:
+            if tidx == cutlass.Int32(CLAIM_TID):
+                _claim_cta_slot(raw_bx, pref, loc_state, s_loc)
+            prims.barrier_cta_sync(0)
+            bx = cute.arch.make_warp_uniform(s_loc.load(idx=0))
+            loc_slot = cute.arch.make_warp_uniform(s_loc.load(idx=1))
+            if tidx == cutlass.Int32(CLAIM_TID):
+                _publish_cta_entry(raw_bx, loc_slot, s_loc.load(idx=2), loc_state)
+        is_routed = (bx >= cutlass.Int32(0)) & (bx < cutlass.Int32(NCTA))
     else:
+        pref = raw_bx
+        need_claim = cutlass.Boolean(False)
         bx = raw_bx
-
-    # Early exit for idle SMs when GRID_CTAS > NCTA + NSH (e.g. shared=False on 212 SMs).
-    if bx >= cutlass.Int32(0):
-        s_big = cutlass.Array(cutlass.Int8, BIG, space=cutlass.AddressSpace.smem, alignment=1024)
-        sA = cutlass.Array(
-            s_big.data_ptr(0), shape=(NUM_BYTES_A * STAGES,), dtype=cutlass.Int8, alignment=1024
-        )
-        sSFA = cutlass.Array(
-            s_big.data_ptr(_OFF_SFA),
-            shape=(NUM_WORDS_SFA * STAGES,),
-            dtype=cutlass.Int32,
-            alignment=1024,
-        )
-        sB1 = cutlass.Array(
-            s_big.data_ptr(_OFF_B1), shape=(NUM_BYTES_B1 * S1,), dtype=cutlass.Int8, alignment=1024
-        )
-        sB2 = cutlass.Array(
-            s_big.data_ptr(_OFF_B2),
-            shape=(2 * KT2 * NUM_BYTES_B2,),
-            dtype=cutlass.Int8,
-            alignment=1024,
-        )
-        sSFB2 = cutlass.Array(
-            s_big.data_ptr(_OFF_SFB2),
-            shape=(2 * KT2 * NUM_KB * 128,),
-            dtype=cutlass.Int32,
-            alignment=1024,
-        )
-        ys = cutlass.Array(
-            cutlass.Float32,
-            NB2_CAP * M_MAX * TOP_K * R2,
-            space=cutlass.AddressSpace.smem,
-            alignment=16,
-        )
-        s_part = cutlass.Array(
-            cutlass.Float32, 2 * M_MAX * C1 * R1, space=cutlass.AddressSpace.smem, alignment=16
-        )
-        s_red = cutlass.Array(
-            cutlass.Float32, 9 * M_MAX, space=cutlass.AddressSpace.smem, alignment=16
-        )
-        s_xsf = cutlass.Array(
-            cutlass.Int32,
-            M_MAX * (H // 64) if FUSED_ROUTER else 4,
-            space=cutlass.AddressSpace.smem,
-            alignment=16,
-        )
-        ab_full = cutlass.Array(cutlass.Int64, STAGES, space=cutlass.AddressSpace.smem, alignment=8)
-        ab_empty = cutlass.Array(
-            cutlass.Int64, STAGES, space=cutlass.AddressSpace.smem, alignment=8
-        )
-        acc_full = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
-        acc_empty = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
-        acc2_full = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
-        acc2_empty = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
-        b2_ready = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
-        b2_free = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
-        fc1_done = cutlass.Array(cutlass.Int64, 4, space=cutlass.AddressSpace.smem, alignment=8)
-        b1_ready = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8)
-        x_bar = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
-        img_bar = cutlass.Array(cutlass.Int64, 2, space=cutlass.AddressSpace.smem, alignment=8)
-        tmem_ptr_i32 = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem)
-        s_el = cutlass.Array(
-            cutlass.Int32, G_CAP + 1, space=cutlass.AddressSpace.smem, alignment=16
-        )
-        s_kpos = cutlass.Array(
-            cutlass.Int32, G_CAP * M_MAX, space=cutlass.AddressSpace.smem, alignment=16
-        )
-        s_w = cutlass.Array(
-            cutlass.Float32, M_MAX * TOP_K, space=cutlass.AddressSpace.smem, alignment=16
-        )
-        s_ids = cutlass.Array(
-            cutlass.Int32, M_MAX * TOP_K, space=cutlass.AddressSpace.smem, alignment=16
-        )
-        s_plan = cutlass.Array(
-            cutlass.Int32, NG_CAP + 1, space=cutlass.AddressSpace.smem, alignment=16
-        )
-        s_misc = cutlass.Array(cutlass.Int32, 4, space=cutlass.AddressSpace.smem, alignment=16)
-        s_plan_all = cutlass.Array(
-            cutlass.Int32, (G_CAP + 1) * (NG_CAP + 1), space=cutlass.AddressSpace.smem, alignment=16
-        )
-        s_esc = cutlass.Array(
-            cutlass.Float32, 4 * G_CAP, space=cutlass.AddressSpace.smem, alignment=16
+        loc_slot = cutlass.Int32(0)
+        is_routed = (
+            bx < cutlass.Int32(NCTA) if cutlass.const_expr(SHARED) else cutlass.Boolean(True)
         )
 
-        is_routed = cutlass.Boolean(True)
-        if cutlass.const_expr(SHARED):
-            sh_bar = cutlass.Array(cutlass.Int64, 32, space=cutlass.AddressSpace.smem, alignment=8)
-            is_routed = bx < cutlass.Int32(NCTA)
-            if bx >= cutlass.Int32(NCTA):
-                _shared_cta(
-                    tidx,
-                    warp,
-                    lane,
-                    bx - cutlass.Int32(NCTA),
-                    s_big,
-                    sh_bar,
-                    epochs,
-                    tdbg,
-                    bx,
-                    xb32,
-                    sh_pretiled,
-                    hx,
-                    dnx,
-                    arp,
-                    tmem_ptr_i32,
-                )
+    if is_routed:
+        # Routed SMs (pref < NCTA) overlap atomic slot claim on CLAIM_TID with mbarrier/TMEM/rwv init.
+        if cutlass.const_expr(LOCALITY_MODE > 0):
+            if need_claim & (tidx == cutlass.Int32(CLAIM_TID)):
+                _claim_cta_slot(raw_bx, pref, loc_state, s_loc)
+        is_d1 = bx >= cutlass.Int32(HALF_NCTA)
+        die_i = cutlass.select_(is_d1, cutlass.Int32(1), cutlass.Int32(0))
+        u1_local = HALF_U1 if LOCALITY_MODE == 1 else U1
+        sf1_rb_local = SF1_RB_HALF if LOCALITY_MODE == 1 else SF1_RB
 
-        if is_routed:
-            is_d1 = bx >= cutlass.Int32(HALF_NCTA)
-            die_i = cutlass.select_(is_d1, cutlass.Int32(1), cutlass.Int32(0))
-            u1_local = HALF_U1 if LOCALITY_MODE == 1 else U1
-            sf1_rb_local = SF1_RB_HALF if LOCALITY_MODE == 1 else SF1_RB
-
-            if warp == 0:
-                if tidx < STAGES:
-                    prims.mbarrier_init(ab_full.subview(tidx), 33)
-                    prims.mbarrier_init(ab_empty.subview(tidx), 1)
-                if tidx < 2:
-                    prims.mbarrier_init(acc_full.subview(tidx), 1)
-                    prims.mbarrier_init(acc_empty.subview(tidx), EPI_THREADS)
-                    prims.mbarrier_init(acc2_full.subview(tidx), 1)
-                    prims.mbarrier_init(acc2_empty.subview(tidx), EPI_THREADS)
-                    prims.mbarrier_init(b2_ready.subview(tidx), 1)
-                    prims.mbarrier_init(b2_free.subview(tidx), EPI_THREADS)
-                    if cutlass.const_expr(B2IMG):
-                        prims.mbarrier_init(img_bar.subview(tidx), 1)
-                if tidx < 4:
-                    prims.mbarrier_init(fc1_done.subview(tidx), EPI_THREADS)
-                if tidx == 0:
-                    prims.mbarrier_init(b1_ready.subview(0), EPI_THREADS)
-                    if cutlass.const_expr(XSTAGE):
-                        prims.mbarrier_init(x_bar.subview(0), 1)
-                        prims.mbarrier_init(x_bar.subview(1), EPI_THREADS)
-            if warp == MMA_WARP:
-                prims.tcgen05_alloc(tmem_ptr_i32, TMEM_COLS)
-                prims.tcgen05_relinquish_alloc_permit()
-            if warp == W_WARP:
-                if cutlass.const_expr(LOCALITY_MODE == 1):
-                    if is_d1:
-                        prims.prefetch_tensormap(tma_a1_d1.get_ptr())
-                        prims.prefetch_tensormap(tma_a2_d1.get_ptr())
-                    else:
-                        prims.prefetch_tensormap(tma_a1_d0.get_ptr())
-                        prims.prefetch_tensormap(tma_a2_d0.get_ptr())
+        if warp == 0:
+            if tidx < STAGES:
+                prims.mbarrier_init(ab_full.subview(tidx), 33)
+                prims.mbarrier_init(ab_empty.subview(tidx), 1)
+            if tidx < 2:
+                prims.mbarrier_init(acc_full.subview(tidx), 1)
+                prims.mbarrier_init(acc_empty.subview(tidx), EPI_THREADS)
+                prims.mbarrier_init(acc2_full.subview(tidx), 1)
+                prims.mbarrier_init(acc2_empty.subview(tidx), EPI_THREADS)
+                prims.mbarrier_init(b2_ready.subview(tidx), 1)
+                prims.mbarrier_init(b2_free.subview(tidx), EPI_THREADS)
+                if cutlass.const_expr(B2IMG):
+                    prims.mbarrier_init(img_bar.subview(tidx), 1)
+            if tidx < 4:
+                prims.mbarrier_init(fc1_done.subview(tidx), EPI_THREADS)
+            if tidx == 0:
+                prims.mbarrier_init(b1_ready.subview(0), EPI_THREADS)
+                if cutlass.const_expr(XSTAGE):
+                    prims.mbarrier_init(x_bar.subview(0), 1)
+                    prims.mbarrier_init(x_bar.subview(1), EPI_THREADS)
+        if warp == MMA_WARP:
+            prims.tcgen05_alloc(tmem_ptr_i32, TMEM_COLS)
+            prims.tcgen05_relinquish_alloc_permit()
+        if warp == W_WARP:
+            if cutlass.const_expr(LOCALITY_MODE == 1):
+                if is_d1:
+                    prims.prefetch_tensormap(tma_a1_d1.get_ptr())
+                    prims.prefetch_tensormap(tma_a2_d1.get_ptr())
                 else:
                     prims.prefetch_tensormap(tma_a1_d0.get_ptr())
                     prims.prefetch_tensormap(tma_a2_d0.get_ptr())
-                for i in cutlass.range_constexpr(((G_CAP + 1) * (NG_CAP + 1) + 31) // 32):
-                    q = lane + cutlass.Int32(32 * i)
-                    if q < cutlass.Int32((G_CAP + 1) * (NG_CAP + 1)):
-                        gq = q // cutlass.Int32(NG_CAP + 1)
-                        s_plan_all.store(
-                            plan.load(
-                                idx=(gq * cutlass.Int32(NCTA) + bx) * cutlass.Int32(NG_CAP + 1)
-                                + q
-                                - gq * cutlass.Int32(NG_CAP + 1)
-                            ),
-                            idx=q,
-                        )
-
-            # Preload BF16 router weight pairs before PDL wait (2x less bandwidth than FP32).
-            rwv = []
-            if cutlass.const_expr(FUSED_ROUTER):
-                tg = cutlass.select_(tidx < cutlass.Int32(GEMV_THREADS), tidx, cutlass.Int32(0))
-                for rg in cutlass.range_constexpr(NGEMV):
-                    eg = bx + cutlass.Int32(rg * NCTA)
-                    rbx = cutlass.select_(eg < cutlass.Int32(NROUTE), eg, cutlass.Int32(0))
-                    rwv.append(
-                        [
-                            rw32.load(
-                                idx=rbx * cutlass.Int32(H // 2)
-                                + tg * cutlass.Int32(2)
-                                + cutlass.Int32(512 * j),
-                                vector_size=2,
-                                alignment=8,
-                            )
-                            for j in range(H // 1024)
-                        ]
+            else:
+                prims.prefetch_tensormap(tma_a1_d0.get_ptr())
+                prims.prefetch_tensormap(tma_a2_d0.get_ptr())
+            for i in cutlass.range_constexpr(((G_CAP + 1) * (NG_CAP + 1) + 31) // 32):
+                q = lane + cutlass.Int32(32 * i)
+                if q < cutlass.Int32((G_CAP + 1) * (NG_CAP + 1)):
+                    gq = q // cutlass.Int32(NG_CAP + 1)
+                    s_plan_all.store(
+                        plan.load(
+                            idx=(gq * cutlass.Int32(NCTA) + bx) * cutlass.Int32(NG_CAP + 1)
+                            + q
+                            - gq * cutlass.Int32(NG_CAP + 1)
+                        ),
+                        idx=q,
                     )
 
-            prims.fence_mbarrier_init()
-            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
-            cute.arch.sync_warp()
-            prims.barrier_cta_sync(0)
-            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+        # Preload BF16 router weight pairs before PDL wait (2x less bandwidth than FP32).
+        rwv = []
+        if cutlass.const_expr(FUSED_ROUTER):
+            tg = cutlass.select_(tidx < cutlass.Int32(GEMV_THREADS), tidx, cutlass.Int32(0))
+            for rg in cutlass.range_constexpr(NGEMV):
+                eg = bx + cutlass.Int32(rg * NCTA)
+                rbx = cutlass.select_(eg < cutlass.Int32(NROUTE), eg, cutlass.Int32(0))
+                rwv.append(
+                    [
+                        rw32.load(
+                            idx=rbx * cutlass.Int32(H // 2)
+                            + tg * cutlass.Int32(2)
+                            + cutlass.Int32(512 * j),
+                            vector_size=2,
+                            alignment=8,
+                        )
+                        for j in range(H // 1024)
+                    ]
+                )
+
+        prims.fence_mbarrier_init()
+        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+        cute.arch.sync_warp()
+        prims.barrier_cta_sync(0)
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+
+        run_routed = cutlass.Boolean(True)
+        rwv_valid = cutlass.Boolean(True)
+        if cutlass.const_expr(LOCALITY_MODE > 0):
+            if need_claim:
+                bx = cute.arch.make_warp_uniform(s_loc.load(idx=0))
+                loc_slot = cute.arch.make_warp_uniform(s_loc.load(idx=1))
+                if tidx == cutlass.Int32(CLAIM_TID):
+                    _publish_cta_entry(raw_bx, loc_slot, s_loc.load(idx=2), loc_state)
+                if bx != pref:
+                    if (bx >= cutlass.Int32(0)) & (bx < cutlass.Int32(NCTA)):
+                        rwv_valid = cutlass.Boolean(False)
+                        is_d1 = bx >= cutlass.Int32(HALF_NCTA)
+                        die_i = cutlass.select_(is_d1, cutlass.Int32(1), cutlass.Int32(0))
+                        if warp == W_WARP:
+                            if cutlass.const_expr(LOCALITY_MODE == 1):
+                                if is_d1:
+                                    prims.prefetch_tensormap(tma_a1_d1.get_ptr())
+                                    prims.prefetch_tensormap(tma_a2_d1.get_ptr())
+                                else:
+                                    prims.prefetch_tensormap(tma_a1_d0.get_ptr())
+                                    prims.prefetch_tensormap(tma_a2_d0.get_ptr())
+                            for i in cutlass.range_constexpr(
+                                ((G_CAP + 1) * (NG_CAP + 1) + 31) // 32
+                            ):
+                                q = lane + cutlass.Int32(32 * i)
+                                if q < cutlass.Int32((G_CAP + 1) * (NG_CAP + 1)):
+                                    gq = q // cutlass.Int32(NG_CAP + 1)
+                                    s_plan_all.store(
+                                        plan.load(
+                                            idx=(gq * cutlass.Int32(NCTA) + bx)
+                                            * cutlass.Int32(NG_CAP + 1)
+                                            + q
+                                            - gq * cutlass.Int32(NG_CAP + 1)
+                                        ),
+                                        idx=q,
+                                    )
+                        prims.barrier_cta_sync(0)
+                    else:
+                        if warp == MMA_WARP:
+                            prims.tcgen05_dealloc(
+                                cutlass.inttoptr(tmem_ptr_i32.load(), 6, cutlass.Float32),
+                                TMEM_COLS,
+                            )
+                        prims.barrier_cta_sync(0)
+                        run_routed = cutlass.Boolean(False)
+
+        if run_routed:
             tmem_raw = tmem_ptr_i32.load()
             base_col = tmem_raw & 0xFFFF
             base_row = tmem_raw >> 16
@@ -1993,13 +2151,21 @@ def ml4_moe_kernel(
             ar_off = arp.load(idx=0) == cutlass.Int64(0)
             if cutlass.const_expr(not LATE_TRIGGER):
                 if ar_off:
-                    cute.arch.griddepcontrol_launch_dependents()
+                    if cutlass.const_expr(LOCALITY_MODE > 0):
+                        if bx < cutlass.Int32(4):
+                            _pdl_launch_dependents(loc_state, loc_slot, tidx)
+                    else:
+                        cute.arch.griddepcontrol_launch_dependents()
             if cutlass.const_expr(LATE_TRIGGER and TAIL_TRIGGER and NHEAVY > 0):
                 if ar_off & (bx < cutlass.Int32(NHEAVY)):
-                    cute.arch.griddepcontrol_launch_dependents()
+                    _pdl_launch_dependents(loc_state, loc_slot, tidx)
             if cutlass.const_expr(EARLY_AR):
                 if ar_on:
-                    cute.arch.griddepcontrol_launch_dependents()
+                    if cutlass.const_expr(LOCALITY_MODE > 0):
+                        if bx < cutlass.Int32(4):
+                            _pdl_launch_dependents(loc_state, loc_slot, tidx)
+                    else:
+                        cute.arch.griddepcontrol_launch_dependents()
 
             ep = epochs.load(idx=bx)
             tagv = ((ep & cutlass.Int32(0x7F)) | cutlass.Int32(0x80)) << cutlass.Int32(24)
@@ -2024,6 +2190,17 @@ def ml4_moe_kernel(
                         for j in cutlass.range_constexpr(H // 1024):
                             r0 = cutlass.Int32(rwv[rg][j][0])
                             r1 = cutlass.Int32(rwv[rg][j][1])
+                            if cutlass.const_expr(LOCALITY_MODE > 0):
+                                if not rwv_valid:
+                                    rw_c = rw32.load(
+                                        idx=eg * cutlass.Int32(H // 2)
+                                        + tidx * cutlass.Int32(2)
+                                        + cutlass.Int32(512 * j),
+                                        vector_size=2,
+                                        alignment=8,
+                                    )
+                                    r0 = cutlass.Int32(rw_c[0])
+                                    r1 = cutlass.Int32(rw_c[1])
                             w0 = (r0 << cutlass.Int32(16)).bitcast(cutlass.Float32)
                             w1 = (r0 & cutlass.Int32(-65536)).bitcast(cutlass.Float32)
                             w2 = (r1 << cutlass.Int32(16)).bitcast(cutlass.Float32)
@@ -3417,13 +3594,39 @@ def ml4_moe_kernel(
             prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             cute.arch.sync_warp()
             prims.barrier_cta_sync(0)
-            if ar_on | cutlass.Boolean(LATE_TRIGGER):
-                cute.arch.griddepcontrol_launch_dependents()
+            if ar_on | cutlass.Boolean(LATE_TRIGGER) | cutlass.Boolean(LOCALITY_MODE > 0):
+                if cutlass.const_expr(LOCALITY_MODE > 0):
+                    if (bx & cutlass.Int32(15)) == cutlass.Int32(0):
+                        _pdl_launch_dependents(loc_state, loc_slot, tidx)
+                else:
+                    cute.arch.griddepcontrol_launch_dependents()
             if warp == MMA_WARP:
                 prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 prims.tcgen05_dealloc(
                     cutlass.inttoptr(tmem_ptr_i32.load(), 6, cutlass.Float32), TMEM_COLS
                 )
+
+    if cutlass.const_expr(SHARED):
+        if bx >= cutlass.Int32(NCTA):
+            _shared_cta(
+                tidx,
+                warp,
+                lane,
+                bx - cutlass.Int32(NCTA),
+                s_big,
+                sh_bar,
+                epochs,
+                tdbg,
+                bx,
+                xb32,
+                sh_pretiled,
+                hx,
+                dnx,
+                arp,
+                tmem_ptr_i32,
+                loc_state,
+                loc_slot,
+            )
 
 
 @cute.jit
@@ -3458,6 +3661,7 @@ def ml4_moe(
     img32: cute.Tensor,
     b2cnt: cute.Tensor,
     lmap: cute.Tensor,
+    loc_state: cute.Tensor,
     stream: cuda_driver.CUstream,
 ):
     a1_rows = I_TP if LOCALITY_MODE == 1 else TWO_I
@@ -3533,6 +3737,7 @@ def ml4_moe(
         img32,
         b2cnt,
         lmap,
+        loc_state,
     ).launch(
         grid=(GRID_CTAS if LOCALITY_MODE > 0 else NCTA + NSH, 1, 1),
         block=(THREADS, 1, 1),

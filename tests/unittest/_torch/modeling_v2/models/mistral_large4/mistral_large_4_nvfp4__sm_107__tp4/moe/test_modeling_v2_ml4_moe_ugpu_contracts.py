@@ -114,6 +114,59 @@ class TestLocalityMapContracts(unittest.TestCase):
         self.assertEqual(lmap_ns.count(-1), 20)
         self.assertEqual(sorted(x for x in lmap_ns if x >= 0), list(range(192)))
 
+    def test_moe_bijective_cta_claim_under_sm_contention(self) -> None:
+        # Shared=True (188 routed + 24 shared = 212 active) and Shared=False (192 routed, 20 idle).
+        cases = [
+            (94, 24, False),
+            (96, 0, True),
+            (64, 24, True),
+        ]
+        for per_domain, extra, allow_idle in cases:
+            active = 2 * per_domain + extra
+            lmap, _ = _LOCALITY.build_logical_map_host(
+                [self.d0, self.d1],
+                self.rem,
+                self.num_sms,
+                per_domain=per_domain,
+                extra=extra,
+                allow_idle=allow_idle,
+            )
+            claim_map = _MOE.build_claim_map_host(lmap, active)
+            self.assertEqual(sorted(claim_map), list(range(self.num_sms)))
+
+            # Idle GPU (1 CTA per SM): exact preservation of original die-local lmap[sm].
+            idle_sched = list(range(self.num_sms))
+            idle_out = _MOE.simulate_moe_cta_claim(claim_map, idle_sched, active)
+            self.assertEqual(idle_out, lmap)
+
+            # Contended GPU schedules:
+            # 1. KVCM2-like 1 routed SM busy -> queued CTA lands on a vacated shared/idle SM.
+            routed_sm = next(sm for sm, v in enumerate(lmap) if 0 <= v < 2 * per_domain)
+            vacated_sm = next(sm for sm, v in enumerate(lmap) if v < 0 or v >= 2 * per_domain)
+            sched_1_busy = [sm for sm in range(self.num_sms) if sm != routed_sm] + [vacated_sm]
+            # 2. 24 SMs busy (all on die 0) -> 24 queued CTAs reuse shared/die-1 SMs.
+            busy_24 = set(self.d0[:24])
+            free_sms = [sm for sm in range(self.num_sms) if sm not in busy_24]
+            sched_24_busy = free_sms + free_sms[:24]
+            # 3. Extreme single-SM contention (all 212 CTAs serialized on SM 0).
+            sched_single_sm = [0] * self.num_sms
+            # 4. All CTAs landing on remainder SMs only.
+            sched_rem_only = [self.rem[i % len(self.rem)] for i in range(self.num_sms)]
+            # 5. Reversed SM launch order with 12 random-like duplicates.
+            sched_dup = list(reversed(range(self.num_sms - 12))) + [self.d1[i] for i in range(12)]
+
+            for sched in (
+                sched_1_busy,
+                sched_24_busy,
+                sched_single_sm,
+                sched_rem_only,
+                sched_dup,
+            ):
+                out = _MOE.simulate_moe_cta_claim(claim_map, sched, active)
+                self.assertEqual(len(out), self.num_sms)
+                self.assertEqual(out.count(-1), self.num_sms - active)
+                self.assertEqual(sorted(v for v in out if v >= 0), list(range(active)))
+
     def test_moe_vmm_granule_math_tp8_and_tp16(self) -> None:
         # TP8 (I=768): ALL 4 routed tensors hit exact 2 MiB boundaries in both n_split & expert_half.
         for shape in ((128, 1536, 3072), (128, 1536, 384), (128, 6144, 384), (128, 6144, 48)):
