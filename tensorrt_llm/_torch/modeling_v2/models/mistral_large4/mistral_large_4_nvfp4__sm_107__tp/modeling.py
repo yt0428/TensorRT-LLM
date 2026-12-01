@@ -1291,8 +1291,9 @@ class PrefillTarget:
         ctx_cache_batch_idx,
         ctx_kv_cache=None,
         ctx_page_table=None,
+        block_placement=None,
     ):
-        del ctx_k_cache, ctx_v_cache
+        del ctx_k_cache, ctx_v_cache, block_placement
         return _dspark_block(
             self.core,
             draft,
@@ -1706,8 +1707,9 @@ class DecodeTarget:
         ctx_cache_batch_idx,
         ctx_kv_cache=None,
         ctx_page_table=None,
+        block_placement=None,
     ):
-        del ctx_k_cache, ctx_v_cache
+        del ctx_k_cache, ctx_v_cache, block_placement
         return _dspark_block(
             self.core,
             draft,
@@ -1807,8 +1809,9 @@ class MegakernelDecodeTarget:
         ctx_cache_batch_idx,
         ctx_kv_cache=None,
         ctx_page_table=None,
+        block_placement=None,
     ):
-        del ctx_k_cache, ctx_v_cache
+        del ctx_k_cache, ctx_v_cache, block_placement
         return _dspark_block(
             self.core,
             draft,

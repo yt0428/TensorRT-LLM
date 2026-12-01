@@ -390,6 +390,7 @@ def test_block_attention_matches_explicit_kv_and_obeys_window(modeling, monkeypa
         slots,
         pools,
         table,
+        block_placement=None,
     ).reshape(2, 3, 4)
     reference = []
     for b, length in enumerate(lengths.tolist()):
