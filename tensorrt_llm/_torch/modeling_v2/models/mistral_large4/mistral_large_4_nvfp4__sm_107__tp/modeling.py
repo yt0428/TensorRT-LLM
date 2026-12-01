@@ -239,11 +239,11 @@ def _run_parallel_in_capture(
     if not torch.cuda.is_current_stream_capturing():
         return fn0(), fn1()
     fork_ev.record()
+    r0 = fn0()
     with torch.cuda.stream(side):
         fork_ev.wait()
         r1 = fn1()
         join_ev.record()
-    r0 = fn0()
     join_ev.wait()
     return r0, r1
 
