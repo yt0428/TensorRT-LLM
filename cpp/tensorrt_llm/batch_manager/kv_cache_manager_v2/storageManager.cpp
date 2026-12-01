@@ -1602,7 +1602,7 @@ void StorageManager::releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot)
 void StorageManager::releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot, std::shared_ptr<DiskIoTicket> ticket)
 {
     PoolGroupIndex const pg = getPoolGroupIndex(level, lc);
-    if (ticket && ticket->query() == DiskReadStatus::kPending)
+    if (mLevels.at(level).cacheTier != CacheTier::GPU_MEM && ticket && ticket->query() == DiskReadStatus::kPending)
     {
         mDeferredReleases.push_back(DeferredRelease{level, pg, std::move(slot), std::move(ticket)});
         return;

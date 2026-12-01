@@ -12814,6 +12814,8 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
             tokens_per_block=self.TOKENS_PER_BLOCK,
             kv_buf_size=4096,
         )
+        # Drain process-wide DiskIoPool counters accumulated by earlier tests.
+        self.manager.get_and_reset_disk_io_stats()
 
     def _commit(self, stream: CudaStream, tokens: list[TokenIdExt]) -> None:
         kv_cache = self.manager.create_kv_cache()

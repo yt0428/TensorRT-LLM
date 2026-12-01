@@ -110,7 +110,6 @@ def _manager(
     manager.conversation_manager = None
     manager.kv_connector_manager = None
     manager.is_draft = False
-    manager.num_locality_domains = 1
     manager.kv_cache_map = {}
     manager.index_mapper = Mock()
     manager._context_onboards = {}
