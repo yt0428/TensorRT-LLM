@@ -29,8 +29,17 @@ class DraftModel(nn.Module):
     _uses_worker_attention_backend = False
     _paged_ctx_cache = True
     _kv_factor = 1
+    shift_label = True
     _dspark_shift_label = True
     has_markov_head = True
+    has_candidate_selector = False
+    _uses_lilicorr = False
+    reads_helix_sharded_ctx_pages = False
+
+    def reads_managed_ctx_pages(self, tokens_per_block: int) -> bool:
+        """This drafter uses its own worker-owned paged context pool, not target KV pages."""
+        del tokens_per_block
+        return False
 
     def __init__(self, shell, draft_config, *, cublas_op=None):
         super().__init__()
