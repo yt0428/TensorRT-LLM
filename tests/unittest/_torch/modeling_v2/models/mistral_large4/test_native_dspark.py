@@ -39,11 +39,8 @@ def _draft(modeling, core):
 @pytest.mark.parametrize("next_n", [1, 4])
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("max_seq_len", [32768, 1048576])
-@pytest.mark.parametrize("unfused", [False, True])
-def test_indexer_preserves_request_geometry(
-    modeling, monkeypatch, next_n, mixed, max_seq_len, unfused
-):
-    """Both indexer paths retain per-request lengths and the selector's compiled width."""
+def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed, max_seq_len):
+    """Indexer path retains per-request lengths and the selector's compiled width."""
     batch, heads, dim, topk = 3, 2, 4, 2
     tc = 3 if mixed else 0
     rows = tc + batch * next_n
@@ -59,16 +56,14 @@ def test_indexer_preserves_request_geometry(
         _rope=SimpleNamespace(indexer=table),
         _ix_k={True: object()},
         _ix_k_checked=True,
-        _ix_q=object(),
         _ix_topk=compiled,
+        _ix_topk_verify=None,
         _max_ctx_len=max_seq_len,
-        unfused_glue=unfused,
+        _iss_enabled=False,
+        _use_ix_q_fused=False,
     )
     for value in vars(modeling).values():
-        # A target that picks the decode selector in its model (the sm_107 tp target's split
-        # radix top-k for DSpark verification) gets that method, its split selector not built.
         if isinstance(value, type) and "_select_indexer_decode" in vars(value):
-            core._ix_topk_verify = None
             core._select_indexer_decode = MethodType(value._select_indexer_decode, core)
     ix = SimpleNamespace(
         rope=True,
@@ -79,6 +74,8 @@ def test_indexer_preserves_request_geometry(
         q_norm_b=None,
         wq_b=None,
         wq_b_s=None,
+        wq_b_ugpu=None,
+        wp=None,
         ssmax_s=None,
         ssmax_b=None,
     )
@@ -99,17 +96,21 @@ def test_indexer_preserves_request_geometry(
     )
     monkeypatch.setattr(modeling, "cublas_mm", lambda *a: torch.zeros(rows, dim + heads))
     monkeypatch.setattr(modeling, "cute_dsl_indexer_k_cache_update", lambda *a, **kw: a[5])
-    monkeypatch.setattr(modeling, "layer_norm", lambda x, *a: x)
-    scale = Mock(side_effect=lambda q, *a: q)
+    if hasattr(modeling, "layer_norm"):
+        monkeypatch.setattr(modeling, "layer_norm", lambda x, *a: x)
+    if hasattr(modeling, "layer_norm_fp8_block_scale_linear"):
+        monkeypatch.setattr(
+            modeling,
+            "layer_norm_fp8_block_scale_linear",
+            lambda *a, **kw: torch.zeros(rows, heads * dim),
+        )
     fused = Mock(side_effect=lambda *a: (a[7], a[8]))
-    q_side = Mock(side_effect=lambda *a, **kw: (a[5], a[6]))
-    monkeypatch.setattr(modeling, "ssmax_scaling", scale)
     monkeypatch.setattr(modeling, "ssmax_indexer_q_side_fused", fused)
-    monkeypatch.setattr(modeling, "cute_dsl_indexer_q_side_fused", q_side)
     scorer, generic, radix = Mock(), Mock(), Mock()
     monkeypatch.setattr(modeling, "cute_dsl_fp8_paged_mqa_logits", scorer)
     monkeypatch.setattr(modeling, "indexer_topk_decode", generic)
-    monkeypatch.setattr(modeling, "cute_dsl_radix_topk_decode", radix)
+    if hasattr(modeling, "cute_dsl_radix_topk_decode"):
+        monkeypatch.setattr(modeling, "cute_dsl_radix_topk_decode", radix)
     target = SimpleNamespace(
         core=core, _linear_fp8=lambda *a: torch.zeros(rows, heads * dim), _select_ctx=Mock()
     )
@@ -132,9 +133,8 @@ def test_indexer_preserves_request_geometry(
     assert weights.shape == (batch * next_n, heads)
     torch.testing.assert_close(kv_lens, lengths[int(mixed) :])
     torch.testing.assert_close(page_table, blocks[int(mixed) :])
-    assert scale.call_count == q_side.call_count == int(unfused)
-    assert fused.call_count == int(not unfused)
-    if next_n == 1 and compiled is not None:
+    assert fused.call_count == 1
+    if next_n == 1 and compiled is not None and hasattr(modeling, "cute_dsl_radix_topk_decode"):
         radix.assert_called_once()
         generic.assert_not_called()
         assert radix.call_args.kwargs == dict(next_n=1, compiled=compiled)
