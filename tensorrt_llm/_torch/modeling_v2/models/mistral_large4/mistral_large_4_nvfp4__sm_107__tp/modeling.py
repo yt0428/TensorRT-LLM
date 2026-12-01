@@ -1849,7 +1849,11 @@ class DraftModel(_BaseDraftModel):
             self._kv_join = torch.cuda.Event()
 
     def logits_processor(self, hidden, lm_head, attn_metadata, gather):
-        if gather and lm_head is self._shell.lm_head and hasattr(self._shell, "capped_logits"):
+        if (
+            gather
+            and lm_head is getattr(self._shell, "lm_head", None)
+            and hasattr(self._shell, "capped_logits")
+        ):
             return self._shell.capped_logits(hidden, attn_metadata, _DRAFT_LOGITS_SLOT)
         logits = self._shell.logits_processor(hidden, lm_head, attn_metadata, gather)
         return tanh_softcap(logits, self._shell.softcap)
@@ -1996,11 +2000,11 @@ class DraftModel(_BaseDraftModel):
         tp_exchange=None,
     ):
         if not base_logits.is_cuda:
+            del argmax_fn, tp_exchange
+            assert vocab_slice is None, vocab_slice
             return super().apply_markov_chain_logits(
                 base_logits,
                 first_prev_tokens,
-                argmax_fn=argmax_fn,
-                vocab_slice=vocab_slice,
                 hidden_states=hidden_states,
             )
         w = self.core.w

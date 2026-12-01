@@ -1484,7 +1484,7 @@ class DraftModel(_BaseDraftModel):
     """SM107 DEP BF16 DSpark backbone and fused recurrent Markov head."""
 
     def logits_processor(self, hidden, lm_head, attn_metadata, gather):
-        if gather and lm_head is self._shell.lm_head and callable(lm_head):
+        if gather and lm_head is getattr(self._shell, "lm_head", None) and callable(lm_head):
             return _capped_logits(self._shell, hidden)
         logits = self._shell.logits_processor(hidden, lm_head, attn_metadata, gather)
         return tanh_softcap(logits, self._shell.softcap)
@@ -1553,11 +1553,11 @@ class DraftModel(_BaseDraftModel):
         hidden_states,
     ):
         if not base_logits.is_cuda:
+            del argmax_fn
+            assert vocab_slice is None, vocab_slice
             return super().apply_markov_chain_logits(
                 base_logits,
                 first_prev_tokens,
-                argmax_fn=argmax_fn,
-                vocab_slice=vocab_slice,
                 hidden_states=hidden_states,
             )
         del argmax_fn

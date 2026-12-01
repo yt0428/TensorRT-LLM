@@ -2694,42 +2694,52 @@ class TestDefaultADPRouterGraphBucketGuard:
 
     def test_avoids_avoidable_graph_bucket_crossing_over_token_load(self):
         """A rank that stays inside bucket 16 wins over a lower-token rank that would cross to 24."""
-        dist = _mock_dist(tp_size=2)
+        dist = _mock_dist(tp_size=3)
         router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[1, 2, 4, 8, 16, 24, 32])
+        # expected_num_active_requests = ceil((16 + 15 + 17 + 1) / 3) = 17, so both rank 0 and
+        # rank 1 are eligible; rank 1 stays in bucket 16 while rank 0 would cross into bucket 24.
         states = [
             RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
             RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=17, num_active_tokens=100000),
         ]
         req = _gen_item(1, 2000)
         assignment, _ = router.route_requests(states, [req], max_num_active_requests=32)
         assert [item.id for item in assignment[0]] == []
         assert [item.id for item in assignment[1]] == [1]
+        assert [item.id for item in assignment[2]] == []
 
     def test_disabled_bucket_guard_keeps_token_first_placement(self):
         """Without cuda_graph_batch_sizes, routing preserves token-first placement."""
-        dist = _mock_dist(tp_size=2)
+        dist = _mock_dist(tp_size=3)
         router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=None)
         states = [
             RankState(rank=0, num_active_requests=16, num_active_tokens=1000),
             RankState(rank=1, num_active_requests=15, num_active_tokens=50000),
+            RankState(rank=2, num_active_requests=17, num_active_tokens=100000),
         ]
         req = _gen_item(1, 2000)
         assignment, _ = router.route_requests(states, [req], max_num_active_requests=32)
         assert [item.id for item in assignment[0]] == [1]
         assert [item.id for item in assignment[1]] == []
+        assert [item.id for item in assignment[2]] == []
 
     def test_same_bucket_tie_breaks_by_tokens_then_requests(self):
         """Ranks whose next request lands in the same bucket still pick the lower-token rank."""
-        dist = _mock_dist(tp_size=2)
+        dist = _mock_dist(tp_size=3)
         router = DefaultADPRouter(dist=dist, cuda_graph_batch_sizes=[8, 16, 32])
+        # expected_num_active_requests = ceil((12 + 10 + 14 + 1) / 3) = 13, so rank 0 and rank 1
+        # are both eligible and both stay inside bucket 16.
         states = [
             RankState(rank=0, num_active_requests=12, num_active_tokens=4000),
             RankState(rank=1, num_active_requests=10, num_active_tokens=9000),
+            RankState(rank=2, num_active_requests=14, num_active_tokens=20000),
         ]
         req = _gen_item(7, 1000)
         assignment, _ = router.route_requests(states, [req], max_num_active_requests=32)
         assert [item.id for item in assignment[0]] == [7]
         assert [item.id for item in assignment[1]] == []
+        assert [item.id for item in assignment[2]] == []
 
     def test_multiple_new_requests_recompute_bucket_after_each_assignment(self):
         """After rank 1 reaches bucket 16, the next request spills to the lower-token rank."""

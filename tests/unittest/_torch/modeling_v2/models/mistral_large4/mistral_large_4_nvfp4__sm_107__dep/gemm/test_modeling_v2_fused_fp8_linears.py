@@ -26,6 +26,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
     mla_v_up_fp8_block_scale_linear as vup_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.cute_dsl_fp8_block_scale_linear import (  # noqa: E501
+    cute_dsl_fp8_block_scale_linear,
     prepare_weight_scale,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.norm.layer_norm import layer_norm
@@ -106,15 +107,20 @@ def test_layer_norm_fp8_linear_cells(cell, certifying) -> None:  # noqa: F811
         args = _ln_inputs(spec, rows, seed + rows)
         x, nw, nb, eps, w, ws = args
         codes, scale = layer_norm_fp8_quantize(x, nw, nb, eps)
+        normed = layer_norm(x, nw, nb, eps)
         ref_codes, ref_scale = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(
-            layer_norm(x, nw, nb, eps), use_r128c4_layout=True
+            normed, use_r128c4_layout=True
         )
         assert torch.equal(codes.view(torch.uint8), ref_codes.view(torch.uint8))
         ours = _logical_scale(scale, rows, x.shape[1])
         theirs = _logical_scale(ref_scale, rows, x.shape[1])
         assert torch.equal(ours[:rows], theirs[:rows])
         assert not bool(ours[rows:].any()), "padding rows hold a non-zero scale"
-        assert_within_ulp(ln_op(*args), ln_op.reference(*args), 4, 2)
+        out = ln_op(*args)
+        assert_within_ulp(out, cute_dsl_fp8_block_scale_linear.reference(normed, w, ws), 4, 2)
+        # End-to-end against fp64 layer_norm.reference: an occasional 1-bf16-ULP difference in
+        # fp32 vs fp64 LayerNorm can straddle an FP8 quantization rounding boundary on one row.
+        assert_within_ulp(out, ln_op.reference(*args), 8, 2)
 
     if spec.get("graph_rows"):
         rows = spec["graph_rows"][-1]

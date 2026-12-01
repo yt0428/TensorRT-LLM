@@ -405,7 +405,7 @@ def test_indices_past_kv_are_skipped_not_read() -> None:
 @pytest.mark.parametrize(
     "spec",
     [
-        dict(rows=512, kv_len=[4096], h_q=64, h_out=64, topk=2048),
+        dict(rows=512, kv_len=[4096], new=[512], h_q=64, h_out=64, topk=2048),
         dict(rows=512, kv_len=[300, 3076, 5186], new=[100, 411, 1], h_q=64, h_out=16, topk=2048),
     ],
     ids=["dep_64_heads", "three_requests_16_of_64"],
