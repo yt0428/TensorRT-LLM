@@ -30,15 +30,10 @@ set_property(
   SOURCE "${ml4_mega_cu}" APPEND
   PROPERTY COMPILE_OPTIONS --maxrregcount=200 --ftz=false --prec-div=true
            --prec-sqrt=true)
-if(107 IN_LIST CMAKE_CUDA_ARCHITECTURES_ORIG)
-  set_property(
-    SOURCE "${ml4_mega_cu}" APPEND
-    PROPERTY COMPILE_OPTIONS --generate-code=arch=compute_107a,code=sm_107a)
-endif()
 
 add_modeling_v2_target(
   mistral_large4 mistral_large_4_nvfp4__sm_107__tp
-  ARCHS 100f
+  ARCHS 107a
   SOURCES *.cu *.cpp
   DEPS cuda_driver
   REQUIRES MULTI_DEVICE)
