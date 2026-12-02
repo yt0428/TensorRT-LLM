@@ -74,12 +74,13 @@ def test_local_sample_softcap_cells(cell, certifying) -> None:  # noqa: F811
     got = local_sample_softcap(
         local, col_base, layout, temps, seeds, offsets, 1e-6, softcap=spec["softcap"]
     )
+    ref = local_sample_softcap.reference(
+        local, col_base, layout, temps, seeds, offsets, 1e-6, softcap=spec["softcap"]
+    )
     if spec["temperature"] <= 1e-6:
-        ref = local_sample_softcap.reference(
-            local, col_base, layout, temps, seeds, offsets, 1e-6, softcap=spec["softcap"]
-        )
         assert torch.equal(got, ref)
     else:
+        assert got.shape == ref.shape and got.dtype == ref.dtype
         for split in range(layout.splits):
             slot = layout.slot0 + split
             vals = got[:, slot * 2]
