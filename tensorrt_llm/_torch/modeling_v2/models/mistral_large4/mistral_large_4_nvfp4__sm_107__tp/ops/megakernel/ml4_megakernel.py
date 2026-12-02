@@ -657,7 +657,7 @@ class _SplitDieMemory:
             checked(
                 cuda.cuMemGetAllocationGranularity(
                     prop0,
-                    cuda.CUmemAllocationGranularity_flags.CU_MEM_ALLOCATION_GRANULARITY_MINIMUM,
+                    cuda.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM,
                 ),
                 "cuMemGetAllocationGranularity",
             )
