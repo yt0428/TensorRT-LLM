@@ -128,7 +128,7 @@ def _iteration_coverage(llm: LLM, path: Path, coverage: dict):
     """One stats consumer for raw evidence, rank coverage and this workload's AL."""
     stop = threading.Event()
     errors, spec_stats = [], []
-    llm.get_stats(timeout=0.1)
+    llm.get_stats(timeout=5.0)
 
     def drain(stream):
         for item in llm.get_stats(timeout=0.1):
