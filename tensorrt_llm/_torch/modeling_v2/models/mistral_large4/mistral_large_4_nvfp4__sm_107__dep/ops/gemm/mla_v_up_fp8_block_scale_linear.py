@@ -8,9 +8,6 @@ quantized where it is computed."""
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
-from triton.language.extra.cuda import gdc_wait
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
@@ -18,67 +15,14 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.cute_dsl_fp8
     cute_dsl_fp8_block_scale_linear,
 )
 
-from ._mxfp8_quant_triton import (
-    SF_TILE_ROWS,
-    quantize_k128_ue8m0,
-    r128c4_scale_word_index,
-    round_bf16,
-)
+from ...kernels.gemm._mxfp8_quant_triton import SF_TILE_ROWS
+from ...kernels.gemm._v_up_fp8_quantize_kernel import v_up_fp8_quantize_kernel
 
 #: Mistral Large 4 at dep: 64 heads, the 512-wide latent, v_head_dim 128, wo [6144, 8192].
 HEADS = 64
 KV_LORA = 512
 V_DIM = 128
 HIDDEN = 6144
-
-
-@triton.jit
-def _v_up_fp8_quantize_kernel(
-    lat_ptr,  # bf16 [rows, heads, KV], unit stride over KV
-    lat_st_m,
-    lat_st_h,
-    v_ptr,  # bf16 [heads, KV, V], any strides
-    v_st_h,
-    v_st_k,
-    v_st_n,
-    codes_ptr,  # e4m3 [rows, heads * V], contiguous
-    scale_ptr,  # int32 words of the uint8 R128c4 scale, [ceil(rows / 128) * 128 * heads]
-    rows,
-    heads,
-    KV: tl.constexpr,
-    V: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    USE_PDL: tl.constexpr,
-):
-    h = tl.program_id(0)
-    m = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    n = tl.arange(0, V)
-    live = m < rows
-    word = r128c4_scale_word_index(m, h, heads)
-    if USE_PDL:
-        gdc_wait()
-    if tl.program_id(1) * BLOCK_M < rows:
-        acc = tl.zeros([BLOCK_M, V], dtype=tl.float32)
-        for k0 in range(0, KV, BLOCK_K):
-            k = k0 + tl.arange(0, BLOCK_K)
-            a = tl.load(
-                lat_ptr + m[:, None].to(tl.int64) * lat_st_m + h * lat_st_h + k[None, :],
-                mask=live[:, None],
-                other=0.0,
-            )
-            b = tl.load(v_ptr + h * v_st_h + k[:, None] * v_st_k + n[None, :] * v_st_n)
-            acc = tl.dot(a, b, acc)
-        y = round_bf16(acc)
-        codes, scale_word = quantize_k128_ue8m0(y, BLOCK_M)
-        tl.store(
-            codes_ptr + m[:, None].to(tl.int64) * (heads * V) + h * V + n[None, :],
-            codes,
-            mask=live[:, None],
-        )
-        tl.store(scale_ptr + word, tl.where(live, scale_word, 0))
-    else:
-        tl.store(scale_ptr + word, tl.zeros([BLOCK_M], tl.int32))
 
 
 def _launch_config(rows: int) -> tuple[int, int, int, int]:
@@ -107,7 +51,7 @@ def v_up_fp8_quantize(lat: torch.Tensor, v_b_t: torch.Tensor) -> tuple[torch.Ten
     scale = torch.empty((padded * heads * v // 32,), dtype=torch.uint8, device=lat.device)
     if rows:
         block_m, block_k, warps, stages = _launch_config(rows)
-        _v_up_fp8_quantize_kernel[(heads, padded // block_m)](
+        v_up_fp8_quantize_kernel[(heads, padded // block_m)](
             lat,
             lat.stride(0),
             lat.stride(1),

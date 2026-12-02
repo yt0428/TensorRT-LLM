@@ -18,6 +18,9 @@ import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
+    flashinfer_silu_and_mul as _silu_and_mul,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.cute_dsl_fp8_block_scale_linear import (  # noqa: E501
     cute_dsl_fp8_block_scale_linear as _baseline,
 )
@@ -289,7 +292,7 @@ def _run(
     import cuda.bindings.driver as cuda_driver
     import cutlass.cute as cute
 
-    from . import _ml4_mx_gemv_dsl as dsl
+    from ...kernels.gemm import _ml4_mx_gemv_dsl as dsl
 
     if x.dtype != torch.bfloat16 or x.dim() != 2 or not x.is_contiguous() or x.data_ptr() % 16 != 0:
         return None
@@ -460,7 +463,11 @@ def precompile(
 
 
 class Ml4MxGemv(OpWrapper):
-    """ML4 low-M FP8 GEMV (1x128 quant + tcgen05 cluster split-K + optional Paradigm-B uGPU)."""
+    """ML4 low-M FP8 GEMV (1x128 quant + tcgen05 cluster split-K + optional Paradigm-B uGPU).
+
+    Dispatches by shape: uses the CuTe DSL cluster split-K GEMV when ``serves(...)`` holds, and
+    falls back to :data:`cute_dsl_fp8_block_scale_linear` for unplaced shapes past ``MAX_TOKENS``.
+    """
 
     ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
@@ -470,6 +477,10 @@ class Ml4MxGemv(OpWrapper):
         Cell(
             why="ML4 SM107 TP4 dense0_gu (12288x6144), M=4 (split=2)",
             spec=dict(m=4, n=12288, k=6144),
+        ),
+        Cell(
+            why="ML4 SM107 TP8 wq (1024x6144), M=64 (>MAX_TOKENS fallback to MXFP8 GEMM)",
+            spec=dict(m=64, n=1024, k=6144),
         ),
     )
 
@@ -484,17 +495,29 @@ class Ml4MxGemv(OpWrapper):
         cfg: Optional[tuple] = None,
         use_pdl: Optional[bool] = None,
         ar: Optional[tuple] = None,
-    ) -> Optional[torch.Tensor]:
-        return _run(
-            input,
-            weight,
-            weight_scale,
-            placed=placed,
-            trigger_early=trigger_early,
-            cfg=cfg,
-            use_pdl=use_pdl,
-            ar=ar,
-        )
+    ) -> torch.Tensor:
+        n = placed.n if placed is not None else weight.shape[0]
+        k = placed.k if placed is not None else weight.shape[1]
+        m = input.shape[0]
+        if serves(n, k, m, x_bf16=True, x_swiglu=False, ugpu=(placed is not None), cfg=cfg):
+            out = _run(
+                input,
+                weight,
+                weight_scale,
+                placed=placed,
+                trigger_early=trigger_early,
+                cfg=cfg,
+                use_pdl=use_pdl,
+                ar=ar,
+            )
+            if out is None:
+                raise RuntimeError(f"ml4_mx_gemv rejected served shape ({m}, {n}, {k})")
+            return out
+        if placed is not None or cfg is not None or ar is not None:
+            raise ValueError(
+                f"ml4_mx_gemv: unsupported shape (m={m}, n={n}, k={k}, ugpu={placed is not None})"
+            )
+        return _baseline(input, weight, weight_scale)
 
     def reference(
         self,
@@ -517,7 +540,7 @@ class Ml4MxGemv(OpWrapper):
         use_pdl: Optional[bool] = None,
         ar: Optional[tuple] = None,
     ) -> None:
-        del trigger_early, use_pdl, ar
+        del trigger_early, use_pdl
         assert input.dtype == torch.bfloat16 and input.dim() == 2 and input.is_contiguous(), (
             f"ml4_mx_gemv: input must be contiguous 2-D bf16, got {input.dtype} {tuple(input.shape)}"
         )
@@ -526,14 +549,16 @@ class Ml4MxGemv(OpWrapper):
         n = placed.n if placed is not None else weight.shape[0]
         w_k = placed.k if placed is not None else weight.shape[1]
         assert w_k == k, f"ml4_mx_gemv: weight K {w_k} != input K {k}"
-        assert serves(n, k, m, x_bf16=True, x_swiglu=False, ugpu=(placed is not None), cfg=cfg), (
-            f"ml4_mx_gemv: unsupported shape (m={m}, n={n}, k={k}, ugpu={placed is not None})"
-        )
+        if placed is not None or cfg is not None or ar is not None:
+            assert serves(
+                n, k, m, x_bf16=True, x_swiglu=False, ugpu=(placed is not None), cfg=cfg
+            ), f"ml4_mx_gemv: unsupported shape (m={m}, n={n}, k={k}, ugpu={placed is not None})"
 
 
 class Ml4MxGemvSwiglu(OpWrapper):
     """Single-launch ``ml4_mx_gemv(silu_and_mul(gate_up), weight, weight_scale)`` (standard
-    SwiGLU fused into the 1x128 FP8 quant + tcgen05 cluster split-K GEMV prologue)."""
+    SwiGLU fused into the 1x128 FP8 quant + tcgen05 cluster split-K GEMV prologue), with
+    shape-boundary fallback to :data:`flashinfer_silu_and_mul` + :data:`ml4_mx_gemv`."""
 
     ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
@@ -549,6 +574,10 @@ class Ml4MxGemvSwiglu(OpWrapper):
             why="ML4 SM107 TP8 dense0_dn (6144x3072) fused SwiGLU, M=8 (split=2)",
             spec=dict(m=8, n=6144, k=3072),
         ),
+        Cell(
+            why="ML4 SM107 TP8 shared_dn (6144x768) M=64 (>MAX_TOKENS fallback to silu_and_mul+GEMM)",
+            spec=dict(m=64, n=6144, k=768),
+        ),
     )
 
     def __call__(
@@ -562,18 +591,33 @@ class Ml4MxGemvSwiglu(OpWrapper):
         cfg: Optional[tuple] = None,
         use_pdl: Optional[bool] = None,
         ar: Optional[tuple] = None,
-    ) -> Optional[torch.Tensor]:
-        return _run(
-            gate_up,
-            weight,
-            weight_scale,
-            placed=placed,
-            x_swiglu=True,
-            trigger_early=trigger_early,
-            cfg=cfg,
-            use_pdl=use_pdl,
-            ar=ar,
-        )
+    ) -> torch.Tensor:
+        m, k_in = gate_up.shape
+        k = k_in // 2
+        n = placed.n if placed is not None else weight.shape[0]
+        if serves(n, k, m, x_bf16=True, x_swiglu=True, ugpu=(placed is not None), cfg=cfg):
+            out = _run(
+                gate_up,
+                weight,
+                weight_scale,
+                placed=placed,
+                x_swiglu=True,
+                trigger_early=trigger_early,
+                cfg=cfg,
+                use_pdl=use_pdl,
+                ar=ar,
+            )
+            if out is None:
+                raise RuntimeError(f"ml4_mx_gemv_swiglu rejected served shape ({m}, {n}, {k})")
+            return out
+        if placed is not None or cfg is not None or ar is not None:
+            raise ValueError(
+                f"ml4_mx_gemv_swiglu: unsupported shape (m={m}, n={n}, k={k}, ugpu={placed is not None})"
+            )
+        # MV2-EXCEPTION(op): shape-boundary fallback past MAX_TOKENS (or unconfigured shape)
+        # executes flashinfer_silu_and_mul followed by ml4_mx_gemv in sequence.
+        act = _silu_and_mul(gate_up)
+        return ml4_mx_gemv(act, weight, weight_scale)
 
     def reference(
         self,
@@ -600,7 +644,7 @@ class Ml4MxGemvSwiglu(OpWrapper):
         use_pdl: Optional[bool] = None,
         ar: Optional[tuple] = None,
     ) -> None:
-        del trigger_early, use_pdl, ar
+        del trigger_early, use_pdl
         assert gate_up.dtype == torch.bfloat16 and gate_up.dim() == 2 and gate_up.is_contiguous(), (
             f"ml4_mx_gemv_swiglu: gate_up must be contiguous 2-D bf16, "
             f"got {gate_up.dtype} {tuple(gate_up.shape)}"
@@ -612,9 +656,12 @@ class Ml4MxGemvSwiglu(OpWrapper):
         n = placed.n if placed is not None else weight.shape[0]
         w_k = placed.k if placed is not None else weight.shape[1]
         assert w_k == k, f"ml4_mx_gemv_swiglu: weight K {w_k} != gate_up K/2 {k}"
-        assert serves(n, k, m, x_bf16=True, x_swiglu=True, ugpu=(placed is not None), cfg=cfg), (
-            f"ml4_mx_gemv_swiglu: unsupported shape (m={m}, n={n}, k={k}, ugpu={placed is not None})"
-        )
+        if placed is not None or cfg is not None or ar is not None:
+            assert serves(
+                n, k, m, x_bf16=True, x_swiglu=True, ugpu=(placed is not None), cfg=cfg
+            ), (
+                f"ml4_mx_gemv_swiglu: unsupported shape (m={m}, n={n}, k={k}, ugpu={placed is not None})"
+            )
 
 
 ml4_mx_gemv = Ml4MxGemv()

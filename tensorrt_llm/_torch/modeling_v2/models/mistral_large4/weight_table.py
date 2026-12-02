@@ -204,7 +204,8 @@ def _assert_ue8m0(s: torch.Tensor) -> None:
     exp = (bits >> 23) & 0xFF
     exact = ((bits & 0x807FFFFF) == 0) & (exp > 0) & (exp < 255)
     # MV2-EXCEPTION(routing): FP8 block scale values are known only after reading the checkpoint
-    # tensors; fail with an explicit ValueError instead of an assertion.
+    # tensors; V2 requires exact UE8M0 power-of-two scales (unlike V1 resmoothing), so decline here
+    # with an explicit ValueError.
     if not bool(exact.all()):
         raise ValueError(
             f"weight_scale: {int((~exact).sum())} of {s.numel()} block scales are not a positive "
@@ -229,8 +230,6 @@ def _deepgemm_sf(s: torch.Tensor, core) -> torch.Tensor:
 def block_sf(s: torch.Tensor, core) -> torch.Tensor:
     """An FP8 linear's block scales as stored, fp32 `[N/128, 1, K/128, 1]`: squeezed to the
     `[N/128, K/128]` grid, then in DeepGEMM's packed UE8M0 operand."""
-    # MV2-EXCEPTION(routing): checkpoint scale tensor rank/shape is known only when the tensor
-    # is read; fail with an explicit ValueError instead of an assertion.
     if not (s.dim() == 4 and s.shape[1] == 1 and s.shape[3] == 1):
         raise ValueError(f"FP8 block scale stored as {tuple(s.shape)}, not [N/128, 1, K/128, 1]")
     return _deepgemm_sf(s.reshape(s.shape[0], s.shape[2]), core)
@@ -242,8 +241,6 @@ def shared_scalar(t: tuple[torch.Tensor, ...], core) -> torch.Tensor:
     first = t[0]
     if not first.is_meta:
         values = torch.stack(t)
-        # MV2-EXCEPTION(routing): per-expert scalar agreement is known only after reading the
-        # checkpoint weights; fail with an explicit ValueError instead of an assertion.
         if not bool((values == first).all()):
             raise ValueError(
                 f"{int((values != first).sum())} of {len(t)} copies of one shared scale differ "
@@ -509,17 +506,16 @@ def _check_expert_scalars(scalars: dict[str, torch.Tensor], d) -> None:
         }
         for (proj, s), t in v.items():
             bad = (~(torch.isfinite(t) & (t > 0))).nonzero().flatten()
-            # MV2-EXCEPTION(routing): per-expert scalar values are known only after reading the
-            # checkpoint weights; fail with an explicit ValueError instead of an assertion.
             if bad.numel() != 0:
                 raise ValueError(
                     f"layers.{i}: {proj}.{s} of expert {int(bad[0])} is {t[bad[0]].item()!r}, "
                     "not a positive finite scale"
                 )
+        # MV2-EXCEPTION(routing): w1/w3 scalar equality and layer-wide input_scale uniformity
+        # required by the fused NVFP4 MoE runner are known only after reading the checkpoint
+        # scalars; decline an incompatible checkpoint here with an explicit ValueError.
         for s in EXPERT_SCALARS:
             bad = (v["w1", s] != v["w3", s]).nonzero().flatten()
-            # MV2-EXCEPTION(routing): w1/w3 scalar equality is known only after reading the
-            # checkpoint weights; fail with an explicit ValueError instead of an assertion.
             if bad.numel() != 0:
                 raise ValueError(
                     f"layers.{i}: w1 and w3 {s} differ on {bad.numel()} of {len(experts)} experts, "
@@ -529,8 +525,6 @@ def _check_expert_scalars(scalars: dict[str, torch.Tensor], d) -> None:
         for proj in ("w1", "w2"):
             isc = v[proj, "input_scale"]
             bad = (isc != isc[0]).nonzero().flatten()
-            # MV2-EXCEPTION(routing): layer-wide input_scale uniformity is known only after
-            # reading checkpoint weights; fail with an explicit ValueError instead of an assertion.
             if bad.numel() != 0:
                 raise ValueError(
                     f"layers.{i}: {proj}.input_scale is not one value over the experts: expert "
@@ -847,8 +841,6 @@ class MistralLarge4Weights(ABC):
                 if transform is not None:
                     # A column shard is a strided view: make it dense before a transform reads it.
                     src = transform(src.to(dst.device, non_blocking=True).contiguous(), core)
-            # MV2-EXCEPTION(routing): loaded checkpoint tensor shape and dtype are known only when
-            # the tensor is read; fail with an explicit ValueError instead of an assertion.
             if tuple(dst.shape) != tuple(src.shape):
                 raise ValueError(
                     f"checkpoint tensor {ckpt!r} has shape {tuple(src.shape)}, "
@@ -873,8 +865,6 @@ class MistralLarge4Weights(ABC):
         ]
         plan.append((model.lm_head.weight, "output.weight", None, None, self.lm_head_shard(d)))
         scalar_keys = _expert_scalar_keys(d)
-        # MV2-EXCEPTION(routing): checkpoint key completeness is known only when the checkpoint
-        # index/weights are inspected; fail with an explicit ValueError instead of an assertion.
         for key in (*(k for row in plan for k in _keys(row[1])), *scalar_keys):
             if key not in weights:
                 raise ValueError(f"checkpoint key missing: {key}")
@@ -923,8 +913,6 @@ class MistralLarge4Weights(ABC):
             torch.cuda.synchronize()
         leftover = set(weights.keys()) - consumed
         expected = self.expected_unconsumed(core, weights)
-        # MV2-EXCEPTION(routing): checkpoint tensor coverage is known only after reading the
-        # checkpoint keys; fail with an explicit ValueError instead of an assertion.
         if leftover != set(expected):
             raise ValueError(
                 "checkpoint coverage: unexpected "

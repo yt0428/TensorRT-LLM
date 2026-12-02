@@ -923,8 +923,6 @@ class ClusterRadixTopkDecode(OpWrapper):
         )  # fmt: skip
         if logits.shape[0]:
             if not runs:
-                # MV2-EXCEPTION(op): fallback to native indexer_topk_decode when native partition
-                # count differs from 10 or logits rows are unaligned for 32-byte vector loads
                 return indexer_topk_decode(
                     logits, seq_lens, indices, selected.next_n, TOP_K, 1, aux_indices, aux_logits
                 )

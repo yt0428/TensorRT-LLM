@@ -38,7 +38,7 @@ def ordered_keys(logits: torch.Tensor) -> torch.Tensor:
     return keys.clamp(max=0xFFFFFFFE)
 
 
-class GlmHistTopk(OpWrapper):
+class Ml4HistTopk(OpWrapper):
     """Each verify row's exact top-2048 over the TP group's key shards; every rank gets the same
     rows.
 
@@ -113,7 +113,7 @@ class GlmHistTopk(OpWrapper):
         next_n: int,
         group_size: int,
     ) -> torch.Tensor:
-        load_dsa_native_ops().glm_dsa_hist_topk(
+        load_dsa_native_ops().ml4_dsa_hist_topk(
             logits, kv_lens, out, comm_buffer, state, next_n, group_size
         )
         return out
@@ -167,4 +167,4 @@ class GlmHistTopk(OpWrapper):
         )
 
 
-hist_topk = GlmHistTopk()
+hist_topk = Ml4HistTopk()

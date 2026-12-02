@@ -48,7 +48,11 @@ from tensorrt_llm._torch.speculative.vocab_parallel import (
 )
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 
-from .ctx_kernels import compute_gen_ctx_positions, prepare_next_new_tokens, scatter_context_latents
+from ..ops.dspark.ctx_ops import (
+    compute_gen_ctx_positions,
+    prepare_next_new_tokens,
+    scatter_context_latents,
+)
 from .vp_markov import SoftcapVocabParallelHead
 
 __all__ = ["MistralLarge4DSparkWorker"]

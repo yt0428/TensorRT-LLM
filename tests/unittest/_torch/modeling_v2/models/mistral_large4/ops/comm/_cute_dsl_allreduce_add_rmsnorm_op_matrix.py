@@ -799,8 +799,12 @@ def check_nvfp4_and_add2_cells() -> None:
             ref_norm, ref_codes, ref_scales, ref_res = nvfp4_op.reference(
                 partials, res_in, weight, gscale, ws
             )
-            assert torch.equal(residual, ref_res), f"{cell.why}: residual mismatch"
-            _gate_norm_one_shot(norm, ref_norm, cell.why)
+            if rows <= TWOSHOT_ABOVE:
+                assert torch.equal(residual, ref_res), f"{cell.why}: residual mismatch"
+                _gate_norm_one_shot(norm, ref_norm, cell.why)
+            else:
+                assert_within_ulp(residual, ref_res, element_ulp=4.0, rms_ulp=2.0)
+                assert_within_ulp(norm, ref_norm, element_ulp=8.0, rms_ulp=2.0)
             assert codes.shape == ref_codes.shape and scales.shape == ref_scales.shape
         _assert_same_on_every_rank(norm, cell.why)
         _assert_same_on_every_rank(codes, cell.why)
@@ -843,8 +847,12 @@ def check_nvfp4_and_add2_cells() -> None:
             assert got is out
             mirror.check(cell.why)
             ref_norm, ref_res = add2_op.reference(p1, p2, res_in, weight, out, ws)
-            assert torch.equal(residual, ref_res), f"{cell.why}: residual mismatch"
-            _gate_norm_one_shot(out, ref_norm, cell.why)
+            if rows <= TWOSHOT_ABOVE:
+                assert torch.equal(residual, ref_res), f"{cell.why}: residual mismatch"
+                _gate_norm_one_shot(out, ref_norm, cell.why)
+            else:
+                assert_within_ulp(residual, ref_res, element_ulp=4.0, rms_ulp=2.0)
+                assert_within_ulp(out, ref_norm, element_ulp=8.0, rms_ulp=2.0)
         _assert_same_on_every_rank(out, cell.why)
         if spec.get("graph"):
             p1_buf, p2_buf, r_buf = p1[RANK].clone(), p2[RANK].clone(), res_in.clone()

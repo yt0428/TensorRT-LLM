@@ -11,11 +11,13 @@ Targets:
 - ``PrefillTarget``: context and mixed steps using ``cute_dsl_fp8_mqa_logits``,
   ``ds_mla_dequant_gather_tiled``, ``cute_dsl_gvr_topk_prefill``, direct-index
   ``cute_dsl_ds_mla_sparse_decode`` for mixed generation tails, and Lamport all-reduce.
-- ``DecodeTarget``: CUDA-graph-captured generation steps (TP4/TP8/TP16) using
+- ``LowMDecodeTarget``: CUDA-graph-captured low-row (1..8 tokens) generation steps using the
+  persistent CuTe DSL ``ml4_moe_engine`` (with Paradigm-B Rubin uGPU VMM placement).
+- ``DecodeTarget``: CUDA-graph-captured generation steps (>8 tokens, TP4/TP8/TP16) using
   ``ml4_mx_gemv`` / ``ml4_mx_gemv_swiglu``, single-launch ``ml4_ix_q_fused``,
-  ISS-8/16 ``hist_shard_meta`` + ``hist_topk``, ``cluster_radix_topk_decode``,
+  ISS-8/16 ``hist_shard_meta`` + ``hist_topk``, ``dsa_indexer_topk_decode``,
   fused ``cute_dsl_ds_mla_sparse_decode_vup`` (with load-time contiguous ``v_b``),
-  persistent CuTe DSL ``ml4_moe_engine`` (with Paradigm-B Rubin uGPU VMM placement),
+  ``fp4_block_scale_moe_runner`` overlapped with shared MLP,
   and fused Lamport all-reduce + RMSNorm (+ NVFP4 quant / two-input add).
 - ``MegakernelDecodeTarget``: opt-in (``TRTLLM_ML4_MEGAKERNEL=1``) persistent whole-layer
   TP16 B1 M=4 decode path via ``ml4_megakernel_layer``, isolated from ``DecodeTarget``.
@@ -59,16 +61,12 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.worker import 
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.activation.tanh_softcap import (
     tanh_softcap,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.convert_req_index_to_global import (  # noqa: E501
-    convert_req_index_to_global,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
     build as build_ds_mla_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
     cute_dsl_ds_mla_sparse_decode,
     cute_dsl_ds_mla_sparse_decode_vup,
-    supports_fused_vup,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_fp8_mqa_logits import (  # noqa: E501
     build as build_ix_logits,
@@ -90,35 +88,15 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_ds
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_k_cache_update import (  # noqa: E501
     cute_dsl_indexer_k_cache_update,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_radix_topk_decode import (  # noqa: E501
-    DEFAULT_VERIFY_CLUSTERS,
-    cluster_radix_topk_decode,
-    cute_dsl_radix_topk_decode,
-    reachable_cluster_sizes,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_radix_topk_decode import (  # noqa: E501
-    build as build_ix_topk_decode,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_radix_topk_decode import (  # noqa: E501
-    build_cluster_variants as build_ix_topk_verify,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_dequant_gather_tiled import (  # noqa: E501
-    ds_mla_dequant_gather_tiled,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_rope_append import (
     ds_mla_rope_append,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_decode import (  # noqa: E501
-    flash_mla_sparse_decode,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_prefill import (  # noqa: E501
-    flash_mla_sparse_prefill,
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.dsa_indexer_topk_decode import (  # noqa: E501
+    build_decode_topk_selector,
+    dsa_indexer_topk_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.indexer_k_cache_gather_op import (  # noqa: E501
     indexer_k_cache_gather_op,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.indexer_topk_decode import (
-    indexer_topk_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_indexer_q_side_fused import (  # noqa: E501
     ssmax_indexer_q_side_fused,
@@ -130,7 +108,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manag
     MistralLarge4CacheManager,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.cute_dsl_allreduce_add_rmsnorm import (  # noqa: E501
-    ONE_SHOT_ROWS,
     allreduce_add2_rmsnorm,
     allreduce_add_rmsnorm_nvfp4,
     cute_dsl_allreduce_add_rmsnorm,
@@ -173,7 +150,6 @@ from ..common import (
     _MOE_ROUTING_METHOD,
     _NVFP4_SF_LINEAR,
     _NVFP4_SF_VEC,
-    _TOPK_DECODE_COLUMNS,
     _ctx_host_offsets,
     _ctx_kv_offsets,
     _ctx_workspace_rows,
@@ -188,7 +164,7 @@ from ..draft import DraftModel as _BaseDraftModel
 from ..runtime_hooks import build_tp_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
-from ._megakernel import Ml4Megakernel, ml4_megakernel_layer, read_megakernel_enabled
+from .ops.attention.flash_mla_sparse_ctx import flash_mla_sparse_ctx
 from .ops.comm.symm_logits_gather import build_workspace as build_logits_gather
 from .ops.comm.symm_logits_gather import symm_logits_gather_softcap
 from .ops.dsa._hist_topk import (
@@ -206,10 +182,13 @@ from .ops.dsa.hist_shard_meta import hist_shard_meta
 from .ops.dsa.hist_topk import hist_topk
 from .ops.gemm.ml4_ix_q_fused import ml4_ix_q_fused
 from .ops.gemm.ml4_ix_q_fused import precompile as precompile_ml4_ix_q_fused
-from .ops.gemm.ml4_ix_q_fused import serves as ml4_ix_q_fused_serves
 from .ops.gemm.ml4_mx_gemv import ml4_mx_gemv, ml4_mx_gemv_swiglu
 from .ops.gemm.ml4_mx_gemv import precompile as precompile_ml4_gemv
-from .ops.gemm.ml4_mx_gemv import serves as ml4_mx_gemv_serves
+from .ops.megakernel.ml4_megakernel import (
+    Ml4Megakernel,
+    ml4_megakernel_layer,
+    read_megakernel_enabled,
+)
 from .ops.moe.ml4_moe_kernel import SUPPORTED_INTER as _ML4_MOE_SUPPORTED_INTER
 from .ops.moe.ml4_moe_kernel import Ml4MoeHandle, Ml4MoeState, ml4_moe_engine
 
@@ -468,8 +447,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
         self.tp_pg = None
         self.prefill_logits_budget = 0
         self.ctx_workspace_rows = 0
-        self._ix_topk = None
-        self._ix_topk_verify = None
+        self._ix_topk_selector = None
         self._ix_logits = None
         self._hist_workspace = None
         self._hist_buffers = None
@@ -478,6 +456,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
         self._iss_logged_eager_hit = False
         self._prefill: PrefillTarget | None = None
         self._decode: DecodeTarget | None = None
+        self._decode_low_m: LowMDecodeTarget | None = None
         self._megakernel_decode: MegakernelDecodeTarget | None = None
 
     def initialize_dummy_state(self, low: float, high: float, seed: int) -> None:
@@ -537,6 +516,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
                 atexit.register(_log_iss_exit)
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
+        self._decode_low_m = LowMDecodeTarget(self, self._decode)
         self._megakernel_decode = (
             MegakernelDecodeTarget(self, self._decode) if self._megakernel_enabled else None
         )
@@ -594,21 +574,14 @@ class MistralLarge4TpModelingV2(DecoderModel):
             f"modeling_v2 Mistral Large 4 NVFP4: sized from the engine: prefill logits budget "
             f"{self.prefill_logits_budget}, context workspace {self.ctx_workspace_rows} rows"
         )
-        lo, hi = _TOPK_DECODE_COLUMNS
-        self._ix_topk = (
-            build_ix_topk_decode(dev, next_n=1) if lo <= self._max_ctx_len <= hi else None
+        self._ix_topk_selector = build_decode_topk_selector(
+            dev,
+            self._max_ctx_len,
+            self.idx_topk,
+            use_pdl=self._use_pdl,
+            verify_columns=_TOPK_VERIFY_COLUMNS,
+            verify_rows=_TOPK_VERIFY_ROWS,
         )
-        v_lo, v_hi = _TOPK_VERIFY_COLUMNS
-        if v_lo <= self._max_ctx_len <= v_hi and self.idx_topk == 2048:
-            sm_count = torch.cuda.get_device_properties(dev).multi_processor_count
-            clusters = reachable_cluster_sizes(
-                _TOPK_VERIFY_ROWS, self._max_ctx_len, sm_count, DEFAULT_VERIFY_CLUSTERS
-            )
-            self._ix_topk_verify = build_ix_topk_verify(
-                dev, next_n=4, clusters=clusters, use_pdl=self._use_pdl
-            )
-        else:
-            self._ix_topk_verify = None
         if self._ix_logits is None:
             self._ix_logits = build_ix_logits(dev)
         if self._ix_k is None:
@@ -712,37 +685,9 @@ class MistralLarge4TpModelingV2(DecoderModel):
         )
         return buffers
 
-    def _select_indexer_decode(
-        self,
-        logits: torch.Tensor,
-        kv_lens: torch.Tensor,
-        indices: torch.Tensor,
-        next_n: int,
-        aux_indices: torch.Tensor,
-        aux_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        v_lo, v_hi = _TOPK_VERIFY_COLUMNS
-        if (
-            self._ix_topk_verify is not None
-            and next_n == 4
-            and logits.shape[0] in _TOPK_VERIFY_ROWS
-            and v_lo <= logits.shape[1] <= v_hi
-            and logits.dtype == torch.float32
-        ):
-            return cluster_radix_topk_decode(
-                logits, kv_lens, indices, aux_indices, aux_logits, compiled=self._ix_topk_verify
-            )
-        if next_n != 1 or self._ix_topk is None:
-            return indexer_topk_decode(
-                logits, kv_lens, indices, next_n, self.idx_topk, 1, aux_indices, aux_logits
-            )
-        return cute_dsl_radix_topk_decode(
-            logits, kv_lens, indices, next_n=1, compiled=self._ix_topk
-        )
-
     def _select_target(
         self, attn_metadata
-    ) -> "PrefillTarget | DecodeTarget | MegakernelDecodeTarget":
+    ) -> "PrefillTarget | LowMDecodeTarget | DecodeTarget | MegakernelDecodeTarget":
         if attn_metadata.num_contexts != 0:
             return self._prefill
         if (
@@ -751,6 +696,8 @@ class MistralLarge4TpModelingV2(DecoderModel):
             and attn_metadata.num_tokens == _MEGAKERNEL_TOKENS
         ):
             return self._megakernel_decode
+        if attn_metadata.num_tokens in self._decode._moe_layers:
+            return self._decode_low_m
         return self._decode
 
     def forward(
@@ -1022,9 +969,10 @@ class PrefillTarget:
                 step["scheduler_metadata_buffer"],
                 core._max_ctx_len,
             )
-            core._select_indexer_decode(
+            dsa_indexer_topk_decode(
                 logits, kv_lens, topk_buf[tc:], next_n,
                 step["radix_aux_indices"], step["radix_aux_logits"],
+                selector=core._ix_topk_selector,
             )  # fmt: skip
 
     def _ix_plan(self, step) -> list[SimpleNamespace]:
@@ -1093,30 +1041,23 @@ class PrefillTarget:
         core = self.core
         tc = fused_q.shape[0]
         src = L.kv_source
-        if ctx.ws_buf is None:
-            slots = convert_req_index_to_global(
-                req_idx[:tc], step["block_table"], topk_buf[:tc], step["tokens_per_block"],
-                core.idx_topk, core._stride_factor, core._pool_row[src],
-            )  # fmt: skip
-            for lo, hi in ctx.sub_batches:
-                assert hi - lo <= _CTX_DECODE_ROWS, (lo, hi)
-                flash_mla_sparse_decode(
-                    fused_q[lo:hi], step["latent_kv"], slots[lo:hi], ctx.sched[hi - lo],
-                    core.softmax_scale, lat_out[lo:hi],
-                )  # fmt: skip
-            return
-        ws = ctx.ws.get(src)
-        if ws is None:
-            keep = core.shared_source[src] and ctx.kept is not None
-            ws = ds_mla_dequant_gather_tiled(
-                step["latent_pool"], core._pool_row[src], ctx.kv_req, ctx.kv_pos,
-                step["block_table"], ctx.kept if keep else ctx.ws_buf,
-            )  # fmt: skip
-            if keep:
-                ctx.ws[src] = ws
-        sel = topk_buf[:tc]
-        idx = torch.where(sel >= 0, sel + ctx.ws_off[req_idx[:tc]][:, None], sel)
-        flash_mla_sparse_prefill(fused_q, ws, idx.to(torch.int32), core.softmax_scale, lat_out)
+        flash_mla_sparse_ctx(
+            fused_q,
+            step["latent_pool"],
+            step["latent_kv"],
+            step["block_table"],
+            req_idx[:tc],
+            topk_buf[:tc],
+            core.softmax_scale,
+            lat_out,
+            ctx=ctx,
+            kv_source=src,
+            shared_source=core.shared_source[src],
+            pool_row=core._pool_row[src],
+            tokens_per_block=step["tokens_per_block"],
+            stride_factor=core._stride_factor,
+            idx_topk=core.idx_topk,
+        )
 
     def _mlp(self, o, L):
         core = self.core
@@ -1360,16 +1301,6 @@ class DecodeTarget:
         step.update(num_contexts=0, num_ctx_tokens=0)
         return step
 
-    def _linear_fp8(self, x, w, w_s, placed=None):
-        if ml4_mx_gemv_serves(w.shape[0], x.shape[1], x.shape[0], ugpu=(placed is not None)):
-            out = ml4_mx_gemv(x, w, w_s, placed=placed)
-            if out is None:
-                raise RuntimeError(
-                    f"ml4_mx_gemv rejected served shape ({x.shape[0]}, {w.shape[0]}, {x.shape[1]})"
-                )
-            return out
-        return cute_dsl_fp8_block_scale_linear(x, w, w_s)
-
     def _latent(self, x, L, nope_lat):
         core = self.core
         kv = cublas_mm(x, L.wkv_a)
@@ -1419,39 +1350,31 @@ class DecodeTarget:
             [rows, core.idx_heads, core.idx_dim], dtype=torch.float8_e4m3fn, device=x.device
         )
         weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
-        if x.is_cuda and ml4_ix_q_fused_serves(rows):
-            ok = ml4_ix_q_fused(
-                x,
-                ix.q_norm_w,
-                ix.q_norm_b,
-                core.idx_eps,
-                ix.wq_b,
-                ix.wq_b_s,
-                pos,
-                ix.ssmax_s,
-                ix.ssmax_b,
-                table,
-                core.idx_weight_scale,
-                q_fp8,
-                weights,
-                wp=ix.wp,
-            )
-            if not ok:
-                raise RuntimeError(f"ml4_ix_q_fused rejected served row count {rows}")
-            if keys_ready is not None:
-                keys_ready.wait()
-        else:
-            qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
-            q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
-            if keys_ready is not None:
-                keys_ready.wait()
-            q_fp8, weights = ssmax_indexer_q_side_fused(
-                q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
-                core.idx_weight_scale, q_fp8, weights,
-            )  # fmt: skip
+        ml4_ix_q_fused(
+            x,
+            ix.q_norm_w,
+            ix.q_norm_b,
+            core.idx_eps,
+            ix.wq_b,
+            ix.wq_b_s,
+            pos,
+            ix.ssmax_s,
+            ix.ssmax_b,
+            table,
+            core.idx_weight_scale,
+            q_fp8,
+            weights,
+            wp=ix.wp,
+            kw_w=kw[:, core.idx_dim :],
+            keys_ready=keys_ready,
+        )
         num_gens = step["num_seqs"]
         next_n = rows // num_gens
         kv_lens = step["kv_lens_cuda"][:num_gens]
+        # MV2-EXCEPTION(target): ISS selects between two distinct two-op indexer protocols
+        # (key-sharded MQA + MNNVL hist_topk vs replicated MQA + local dsa_indexer_topk_decode)
+        # using the load-fixed context-length threshold; merging both multi-op protocols into one
+        # op would violate Layer 4 ("orchestration is not an op").
         if iss is not None:
             logits = cute_dsl_fp8_paged_mqa_logits(
                 torch.reshape(q_fp8, [1, next_n, core.idx_heads, core.idx_dim]),
@@ -1481,39 +1404,22 @@ class DecodeTarget:
             step["scheduler_metadata_buffer"],
             core._max_ctx_len,
         )
-        core._select_indexer_decode(
+        dsa_indexer_topk_decode(
             logits, kv_lens, topk_buf, next_n,
             step["radix_aux_indices"], step["radix_aux_logits"],
+            selector=core._ix_topk_selector,
         )  # fmt: skip
 
     def _shared_mlp(self, o, L):
-        gu = self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s)
-        if ml4_mx_gemv_serves(L.mlp_dn.shape[0], L.mlp_dn.shape[1], gu.shape[0], x_swiglu=True):
-            dn = ml4_mx_gemv_swiglu(gu, L.mlp_dn, L.mlp_dn_s)
-            if dn is None:
-                raise RuntimeError(
-                    f"ml4_mx_gemv_swiglu rejected served shape ({gu.shape[0]}, {L.mlp_dn.shape})"
-                )
-            return dn
-        act = flashinfer_silu_and_mul(gu)
-        return self._linear_fp8(act, L.mlp_dn, L.mlp_dn_s)
+        gu = ml4_mx_gemv(o, L.mlp_gu, L.mlp_gu_s)
+        return ml4_mx_gemv_swiglu(gu, L.mlp_dn, L.mlp_dn_s)
 
-    def _mlp(self, o, L, quantized=None):
+    def _routed_and_shared_mlp(self, o, L, xq, xs):
         core = self.core
         m = L.moe
-        if m is None:
-            return None, self._shared_mlp(o, L)
-        rows = o.shape[0]
-        if rows in self._moe_layers:
-            return None, ml4_moe_engine(o, self._moe_layers[rows][L.index])
 
         def routed():
             logits = cublas_mm(o, m.router, None, torch.float32)
-            if quantized is None:
-                xq, xs = fp4_quantize(o, m.gscale, _NVFP4_SF_VEC, False, _NVFP4_SF_LINEAR)
-                xs = xs.view(torch.float8_e4m3fn)
-            else:
-                xq, xs = quantized
             return fp4_block_scale_moe_runner(
                 logits, None, xq, xs, m.fc1_w, m.fc1_s, None, None, None, None, m.fc2_w, m.fc2_s,
                 None, m.out1, m.out1_gate, m.out2, core.num_experts, core.topk, None, None,
@@ -1571,7 +1477,7 @@ class DecodeTarget:
                 self._latent_ready.record()
 
         def query():
-            q = self._linear_fp8(x, L.wq, L.wq_s)
+            q = ml4_mx_gemv(x, L.wq, L.wq_s)
             q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
             ssmax_scaling_fused_q(
                 q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
@@ -1592,39 +1498,21 @@ class DecodeTarget:
                 )  # fmt: skip
 
         _run_parallel_in_capture(select, query, self._latent_fork, self._latent_join, side)
-        if supports_fused_vup(rows, core._mla_decode):
-            cute_dsl_ds_mla_sparse_decode_vup(
-                s.fused_q,
-                step["latent_kv"],
-                topk_buf,
-                L.v_b,
-                core.softmax_scale,
-                torch.reshape(s.attn_out, [rows, core.heads, core.v_dim]),
-                compiled=core._mla_decode,
-                req_id=req_idx,
-                block_table=step["block_table"],
-                block_size=step["tokens_per_block"],
-                stride_factor=core._stride_factor,
-                layer_id=core._pool_row[L.kv_source],
-            )
-            return s.attn_out
-        cute_dsl_ds_mla_sparse_decode(
+        cute_dsl_ds_mla_sparse_decode_vup(
             s.fused_q,
             step["latent_kv"],
             topk_buf,
+            L.v_b,
             core.softmax_scale,
-            s.lat_out,
+            torch.reshape(s.attn_out, [rows, core.heads, core.v_dim]),
             compiled=core._mla_decode,
             req_id=req_idx,
             block_table=step["block_table"],
             block_size=step["tokens_per_block"],
             stride_factor=core._stride_factor,
             layer_id=core._pool_row[L.kv_source],
-        )
-        bmm_out(
-            torch.transpose(s.lat_out, 0, 1),
-            L.v_b_t,
-            torch.transpose(torch.reshape(s.attn_out, [rows, core.heads, core.v_dim]), 0, 1),
+            lat_out=s.lat_out,
+            v_b_t=L.v_b_t,
         )
         return s.attn_out
 
@@ -1662,8 +1550,6 @@ class DecodeTarget:
         )
         scratch = self._scratch(rows, h.dtype, dev)
         iss = core._prepare_iss_step(step, rows, skip_gen)
-        one_shot = rows <= ONE_SHOT_ROWS
-        use_moe_engine = rows in self._moe_layers
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
         residual = h
@@ -1672,26 +1558,117 @@ class DecodeTarget:
             attn_out = self._attention(
                 step, L, x, pos, req_idx, topk_buf, scratch, skip_gen, iss=iss
             )
-            partial = self._linear_fp8(attn_out, L.wo, L.wo_s)
-            quantized = None
-            if one_shot and L.moe is not None and not use_moe_engine:
-                o, *quantized = allreduce_add_rmsnorm_nvfp4(
-                    partial, residual, L.ffn_norm, L.moe.gscale, core._lamport
-                )
-            else:
+            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s)
+            if L.moe is None:
                 o = cute_dsl_allreduce_add_rmsnorm(
                     partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
                 )
-            routed, shared = self._mlp(o, L, quantized)
-            if routed is not None and one_shot:
-                x = allreduce_add2_rmsnorm(
-                    routed, shared, residual, L.next_norm, torch.empty_like(shared), core._lamport
-                )
-            else:
-                mlp = shared if routed is None else torch.add(routed, shared)
+                mlp = self._shared_mlp(o, L)
                 x = cute_dsl_allreduce_add_rmsnorm(
                     mlp, residual, L.next_norm, torch.empty_like(mlp), core._lamport
                 )
+            else:
+                o, xq, xs = allreduce_add_rmsnorm_nvfp4(
+                    partial, residual, L.ffn_norm, L.moe.gscale, core._lamport
+                )
+                routed, shared = self._routed_and_shared_mlp(o, L, xq, xs)
+                x = allreduce_add2_rmsnorm(
+                    routed, shared, residual, L.next_norm, torch.empty_like(shared), core._lamport
+                )
+            if spec_metadata is not None:
+                spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
+        return x
+
+    def dspark_forward(
+        self,
+        draft,
+        noise_embedding,
+        query_positions,
+        num_ctx_per_req,
+        ctx_k_cache,
+        ctx_v_cache,
+        ctx_cache_batch_idx,
+        ctx_kv_cache=None,
+        ctx_page_table=None,
+        block_placement=None,
+    ):
+        del ctx_k_cache, ctx_v_cache, block_placement
+        return _dspark_block(
+            self.core,
+            draft,
+            noise_embedding,
+            query_positions,
+            num_ctx_per_req,
+            ctx_cache_batch_idx,
+            ctx_kv_cache,
+            ctx_page_table,
+        )
+
+
+class LowMDecodeTarget:
+    """Dedicated low-row (1..8 tokens) decode Target using persistent ``ml4_moe_engine``."""
+
+    def __init__(self, core: MistralLarge4TpModelingV2, decode: DecodeTarget) -> None:
+        self.core = core
+        self._decode = decode
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: torch.IntTensor | None = None,
+        position_ids: torch.IntTensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        lora_params: dict | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        del lora_params
+        core = self.core
+        decode = self._decode
+        decode._check_step_contract(attn_metadata)
+        step = decode.step_args(attn_metadata)
+        h = (
+            nn.functional.embedding(input_ids, decode._embed)
+            if inputs_embeds is None
+            else inputs_embeds
+        )
+        rows = h.shape[0]
+        dev = h.device
+        assert rows == step["num_tokens"] and rows % step["num_seqs"] == 0, (
+            rows,
+            step["num_tokens"],
+            step["num_seqs"],
+        )
+        skip_gen = step["skip_gen"]
+        pos = torch.reshape(position_ids, [-1])
+        req_idx = step["req_idx_per_token"][:rows]
+        topk_buf = (
+            step["topk_indices_buffer"][:rows]
+            if skip_gen
+            else torch.empty([rows, core.idx_topk], dtype=torch.int32, device=dev)
+        )
+        scratch = decode._scratch(rows, h.dtype, dev)
+        iss = core._prepare_iss_step(step, rows, skip_gen)
+        moe_handles = decode._moe_layers[rows]
+
+        x = flashinfer_rmsnorm(h, decode._norm0, core.eps)
+        residual = h
+        spec_metadata = kwargs.get("spec_metadata")
+        for layer_idx, L in enumerate(decode._layers):
+            attn_out = decode._attention(
+                step, L, x, pos, req_idx, topk_buf, scratch, skip_gen, iss=iss
+            )
+            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s)
+            o = cute_dsl_allreduce_add_rmsnorm(
+                partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
+            )
+            mlp = (
+                decode._shared_mlp(o, L)
+                if L.moe is None
+                else ml4_moe_engine(o, moe_handles[L.index])
+            )
+            x = cute_dsl_allreduce_add_rmsnorm(
+                mlp, residual, L.next_norm, torch.empty_like(mlp), core._lamport
+            )
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
@@ -1782,7 +1759,7 @@ class MegakernelDecodeTarget:
             attn_out = decode._attention(
                 step, L, x, pos, req_idx, topk_buf, scratch, skip_gen, iss=iss
             )
-            partial = decode._linear_fp8(attn_out, L.wo, L.wo_s)
+            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s)
             o = cute_dsl_allreduce_add_rmsnorm(
                 partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
             )

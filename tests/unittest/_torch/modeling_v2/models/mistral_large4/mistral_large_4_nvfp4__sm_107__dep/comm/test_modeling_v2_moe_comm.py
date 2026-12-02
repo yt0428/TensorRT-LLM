@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm._moe_lamport_kernel import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.kernels.comm._moe_lamport_kernel import (  # noqa: E501
     COMBINE_POLL_WAVE_SIZE,
     resolve_combine_wave_size,
 )

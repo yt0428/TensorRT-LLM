@@ -17,7 +17,7 @@
 // FORKED_FROM:
 // tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency/csrc/glmDsaHistTopK.cu@9d50cf3c65
 
-#include "mistral_large4/mistral_large_4_nvfp4__sm_107__tp/csrc/glmDsaHistTopK.h"
+#include "mistral_large4/mistral_large_4_nvfp4__sm_107__tp/csrc/ml4DsaHistTopK.h"
 #include "tensorrt_llm/modeling_v2/common/namespace.h"
 
 #include "tensorrt_llm/common/envUtils.h"
@@ -30,7 +30,7 @@
 
 TRTLLM_MV2_NAMESPACE_BEGIN
 
-namespace kernels::glm_moe_dsa::hist_topk
+namespace kernels::mistral_large4::hist_topk
 {
 namespace
 {
@@ -390,7 +390,7 @@ __device__ __noinline__ void abortKernel(WaitCtx const& w, int32_t what)
 {
     if (atomicExch(&w.state[kStateError], what) == 0)
     {
-        printf("[glm_dsa_hist_topk] rank %d, row %d: %s (%d); aborting the kernel\n", w.rank,
+        printf("[ml4_dsa_hist_topk] rank %d, row %d: %s (%d); aborting the kernel\n", w.rank,
             static_cast<int32_t>(blockIdx.y), what < 200 ? "a wait for a peer exceeded the timeout" : "bad input",
             what);
     }
@@ -1900,7 +1900,7 @@ void invokeDsaHistTopK(HistTopKParams const& inParams, cudaStream_t stream)
         || params.logitsStride % 4 != 0 || reinterpret_cast<uintptr_t>(params.logits) % 16 != 0
         || reinterpret_cast<uintptr_t>(params.state) % 8 != 0)
     {
-        throw std::invalid_argument("glm_dsa_hist_topk: unsupported rows, group, shard capacity or alignment");
+        throw std::invalid_argument("ml4_dsa_hist_topk: unsupported rows, group, shard capacity or alignment");
     }
     if (params.timeoutNs == 0)
     {
@@ -1916,7 +1916,7 @@ void invokeDsaHistTopK(HistTopKParams const& inParams, cudaStream_t stream)
             dsaHistTopKKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes));
         if (err != cudaSuccess)
         {
-            throw std::runtime_error(std::string("glm_dsa_hist_topk: smem attribute: ") + cudaGetErrorString(err));
+            throw std::runtime_error(std::string("ml4_dsa_hist_topk: smem attribute: ") + cudaGetErrorString(err));
         }
         if (device < 64)
         {
@@ -1944,7 +1944,7 @@ void invokeDsaHistTopK(HistTopKParams const& inParams, cudaStream_t stream)
     }
     if (err != cudaSuccess)
     {
-        throw std::runtime_error(std::string("glm_dsa_hist_topk: launch: ") + cudaGetErrorString(err));
+        throw std::runtime_error(std::string("ml4_dsa_hist_topk: launch: ") + cudaGetErrorString(err));
     }
 }
 
@@ -1955,17 +1955,17 @@ void invokeDsaHistShardMeta(int32_t const* kvLens, int32_t const* blockTable, in
     if (worldSize <= 0 || worldSize > kMaxRanks || rank < 0 || rank >= worldSize || tokensPerBlock <= 0
         || kShardAlign % tokensPerBlock != 0)
     {
-        throw std::invalid_argument("glm_dsa_hist_shard_meta: unsupported group or page size");
+        throw std::invalid_argument("ml4_dsa_hist_shard_meta: unsupported group or page size");
     }
     dsaHistShardMetaKernel<<<1, 256, 0, stream>>>(kvLens, blockTable, blockTableWidth, worldSize, rank, tokensPerBlock,
         shardCtx, shardBlockTable, shardBlockTableWidth);
     cudaError_t const err = cudaGetLastError();
     if (err != cudaSuccess)
     {
-        throw std::runtime_error(std::string("glm_dsa_hist_shard_meta: launch: ") + cudaGetErrorString(err));
+        throw std::runtime_error(std::string("ml4_dsa_hist_shard_meta: launch: ") + cudaGetErrorString(err));
     }
 }
 
-} // namespace kernels::glm_moe_dsa::hist_topk
+} // namespace kernels::mistral_large4::hist_topk
 
 TRTLLM_MV2_NAMESPACE_END

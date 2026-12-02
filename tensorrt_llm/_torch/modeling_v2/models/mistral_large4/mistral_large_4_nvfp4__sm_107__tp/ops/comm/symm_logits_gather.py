@@ -23,7 +23,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport impo
     ensure_process_group,
 )
 
-from . import _symm_logits_gather_kernel
+from ...kernels.comm import _symm_logits_gather_kernel
 
 #: Vocabulary columns per CTA of the scatter and of the soft-capped read.
 _BLOCK_V = 4096

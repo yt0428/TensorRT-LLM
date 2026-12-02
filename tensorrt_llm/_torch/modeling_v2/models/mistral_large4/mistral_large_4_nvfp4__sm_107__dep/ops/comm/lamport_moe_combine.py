@@ -13,7 +13,7 @@ import triton
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from . import _moe_lamport_kernel as _k
+from ...kernels.comm import _moe_lamport_kernel as _k
 from ._moe_workspace import MoeCommWorkspace
 
 #: The most ranks the kernel's row counts address.

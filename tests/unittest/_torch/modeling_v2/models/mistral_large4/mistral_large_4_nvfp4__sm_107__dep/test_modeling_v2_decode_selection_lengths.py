@@ -1,18 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """CPU formula test and SM107 GPU selector-contract test for the sm_107 dep target's
-per-row decode selection lengths (`_selection_lengths`, `_select_indexer_decode`)."""
+per-row decode selection lengths (`_selection_lengths`, `dsa_indexer_topk_decode`)."""
 
 from __future__ import annotations
 
 import os
-from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep import (  # noqa: E501
     modeling as M,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.dsa_indexer_topk_decode import (  # noqa: E501
+    CompiledDecodeTopkSelector,
+    build_decode_topk_selector,
+    dsa_indexer_topk_decode,
 )
 from tensorrt_llm._utils import get_sm_version
 
@@ -39,23 +43,15 @@ def _kv_lens(next_n: int, batch: int, width: int) -> list[int]:
     return (base * 2)[:batch]
 
 
-def _selector(width: int, dev: int) -> SimpleNamespace:
-    lo, hi = M._TOPK_DECODE_COLUMNS
-    ix_topk = M.build_ix_topk_decode(dev, next_n=1) if lo <= width <= hi else None
-    v_lo, v_hi = M._TOPK_VERIFY_COLUMNS
-    ix_verify = None
-    if v_lo <= width <= v_hi:
-        sm_count = torch.cuda.get_device_properties(dev).multi_processor_count
-        clusters = M.reachable_cluster_sizes(
-            M._TOPK_VERIFY_ROWS, width, sm_count, M.DEFAULT_VERIFY_CLUSTERS
-        )
-        ix_verify = M.build_ix_topk_verify(
-            dev,
-            next_n=4,
-            clusters=clusters,
-            use_pdl=os.environ.get("TRTLLM_ENABLE_PDL") != "0",
-        )
-    return SimpleNamespace(_ix_topk=ix_topk, _ix_topk_verify=ix_verify, idx_topk=TOPK)
+def _selector(width: int, dev: int) -> CompiledDecodeTopkSelector:
+    return build_decode_topk_selector(
+        dev,
+        width,
+        TOPK,
+        use_pdl=os.environ.get("TRTLLM_ENABLE_PDL") != "0",
+        verify_columns=M._TOPK_VERIFY_COLUMNS,
+        verify_rows=M._TOPK_VERIFY_ROWS,
+    )
 
 
 @pytest.mark.cpu_only
@@ -98,9 +94,7 @@ def test_decode_selector_contract(next_n: int, batch: int, width: int) -> None:
         idx = torch.full((rows, TOPK), -7, dtype=torch.int32, device="cuda")
         aux_i = torch.empty((rows, AUX_BLOCKS, TOPK), dtype=torch.int32, device="cuda")
         aux_l = torch.empty((rows, AUX_BLOCKS, TOPK), dtype=torch.float32, device="cuda")
-        M.MistralLarge4DepModelingV2._select_indexer_decode(
-            sel, logits, kv, idx, next_n, aux_i, aux_l
-        )
+        dsa_indexer_topk_decode(logits, kv, idx, next_n, aux_i, aux_l, selector=sel)
         valid = idx >= 0
         what = f"{draw}, next_n={next_n}, batch={batch}, width={width}"
         assert torch.equal(valid.sum(1).int(), length), f"C1 count: {what}"

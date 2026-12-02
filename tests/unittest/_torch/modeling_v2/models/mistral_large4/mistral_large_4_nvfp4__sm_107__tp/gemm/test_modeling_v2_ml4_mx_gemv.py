@@ -83,7 +83,7 @@ def test_ml4_mx_gemv_cells(cell, certifying) -> None:  # noqa: F811
     assert_within_ulp(out, ml4_mx_gemv.reference(x, w, ws), element_ulp=4.0, rms_ulp=2.0)
 
     ok, _ = LocalityMap.is_available(torch.cuda.current_device())
-    if ok and (n // 2) % 128 == 0:
+    if ok and (n // 2) % 128 == 0 and serves(n, k, m, ugpu=True):
         placed = prepare_ugpu_gemv_weight(w, ws, LocalityMap.get(w.device))
         y_ugpu = ml4_mx_gemv(x, w, ws, placed=placed)
         assert y_ugpu is not None

@@ -332,7 +332,8 @@ enum Counter : int
 };
 
 // ----------------------------------------------------------------------------------------------------------------
-// Parameter block (int64 words, filled by host in _megakernel.py; must fit <= 80 words in kSmallParams)
+// Parameter block (int64 words, filled by host in ops/megakernel/ml4_megakernel.py; must fit <= 80 words in
+// kSmallParams)
 // ----------------------------------------------------------------------------------------------------------------
 enum Param : int
 {

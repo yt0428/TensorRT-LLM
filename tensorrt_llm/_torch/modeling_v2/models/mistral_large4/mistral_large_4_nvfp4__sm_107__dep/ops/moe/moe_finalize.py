@@ -7,40 +7,14 @@ finalize kernel, launched as a Triton kernel that reads each row's indices and w
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
-from triton.language.extra.cuda import gdc_wait
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+from ...kernels.moe._moe_finalize_kernel import moe_finalize_kernel
 
 #: Mistral Large 4: hidden 6144, top-4.
 HIDDEN = 6144
 TOPK = 4
-
-
-@triton.jit
-def _moe_finalize_kernel(
-    perm_ptr,  # bf16 [permuted rows, >= H], unit stride over H
-    perm_st,
-    idx_ptr,  # int32 [rows, TOPK]: permuted row of each (token, k), -1 when not this rank's
-    wts_ptr,  # bf16 [rows, TOPK]
-    out_ptr,  # bf16 [rows, H], unit stride over H
-    out_st,
-    TOPK: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-    USE_PDL: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-    if USE_PDL:
-        gdc_wait()
-    acc = tl.zeros([BLOCK_H], dtype=tl.float32)
-    for k in tl.static_range(TOPK):
-        p = tl.load(idx_ptr + row * TOPK + k)
-        w = tl.load(wts_ptr + row * TOPK + k).to(tl.float32)
-        x = tl.load(perm_ptr + tl.maximum(p, 0).to(tl.int64) * perm_st + h, mask=p >= 0, other=0.0)
-        acc = tl.where(p >= 0, acc + w * x.to(tl.float32), acc)
-    tl.store(out_ptr + row * out_st + h, acc.to(tl.bfloat16))
 
 
 def _launch_config(rows: int) -> tuple[int, int]:
@@ -96,7 +70,7 @@ class MoeFinalize(OpWrapper):
         hidden = out.shape[1]
         if rows:
             block_h, warps = _launch_config(rows)
-            _moe_finalize_kernel[(rows, hidden // block_h)](
+            moe_finalize_kernel[(rows, hidden // block_h)](
                 permuted,
                 permuted.stride(0),
                 idx,

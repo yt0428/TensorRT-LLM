@@ -26,7 +26,7 @@ from tensorrt_llm.bindings import internal as _tllm_internal
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.math_utils import pad_up
 
-from . import _moe_lamport_kernel as _k
+from ...kernels.comm import _moe_lamport_kernel as _k
 
 _SLOTS = int(_k.SLOTS.value)
 #: Bitwise bf16 -0.0, the in-band "not arrived" word, as an int16 fill value.
@@ -387,4 +387,58 @@ def build_moe_alltoall(
         hidden_size=hidden,
         dtype=torch.bfloat16,
         payload_in_workspace=True,
+    )
+
+
+@dataclass(frozen=True)
+class MoeCommHandle:
+    """Load-time MoE communication bundle for ``moe_dispatch`` and ``moe_combine``.
+
+    Holds the one-shot Lamport workspace (``max(counts) <= one_shot_max_rows``) alongside the
+    large-step backend fixed at load: MNNVL one-sided AlltoAll (``a2a is not None``) or NCCL
+    ``allgather_list`` / ``reducescatter`` (``dp_group``, ``dp_pg``).
+    """
+
+    lamport: MoeCommWorkspace
+    a2a: Optional[MoeAlltoAllWorkspace]
+    dp_group: list[int]
+    dp_pg: Optional[object]
+    hidden: int
+    one_shot_max_rows: int
+
+
+def build_moe_comm_handle(
+    mapping: Mapping,
+    hidden: int,
+    num_experts: int,
+    top_k: int,
+    max_num_tokens: int,
+    one_shot_max_rows: int,
+    a2a_world: int,
+    dp_pg: Optional[object],
+) -> MoeCommHandle:
+    """Build the rank's load-time MoE communication workspaces and select the large-step backend."""
+    dp_group = list(mapping.tp_group)
+    lamport = build_moe_comm_workspace(hidden, one_shot_max_rows, mapping.tp_rank, len(dp_group))
+    a2a = (
+        build_moe_alltoall(mapping, num_experts, top_k, max_num_tokens, hidden)
+        if max_num_tokens > one_shot_max_rows and len(dp_group) == a2a_world
+        else None
+    )
+    return MoeCommHandle(
+        lamport=lamport,
+        a2a=a2a,
+        dp_group=dp_group,
+        dp_pg=dp_pg,
+        hidden=hidden,
+        one_shot_max_rows=one_shot_max_rows,
+    )
+
+
+def moe_combine_payload(counts: Sequence[int], comm: MoeCommHandle) -> Optional[torch.Tensor]:
+    """Return the in-workspace combine payload when this step uses MNNVL AlltoAll, else None."""
+    if max(counts) <= comm.one_shot_max_rows or comm.a2a is None:
+        return None
+    return comm.a2a.get_combine_payload_tensor_in_workspace(
+        max(counts), comm.hidden, torch.bfloat16
     )

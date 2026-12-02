@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Behavioral tests for Mistral Large 4 DSpark vocab-parallel soft-cap/RNN-Markov and
-context-scatter/tail kernels (`dspark/vp_markov.py`, `dspark/ctx_kernels.py`)."""
+"""Behavioral tests for Mistral Large 4 DSpark vocab-parallel soft-cap/RNN-Markov orchestration
+(`dspark/vp_markov.py`)."""
 
 from __future__ import annotations
 
@@ -12,8 +12,11 @@ import torch
 import torch.nn.functional as F
 import triton
 
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark import ctx_kernels, vp_markov
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark import draft_ops
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark import vp_markov
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark import (
+    draft_ops,
+    vp_markov_ops,
+)
 from tensorrt_llm._torch.speculative import vocab_parallel as vp
 
 _IS_SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
@@ -100,32 +103,13 @@ def test_vp_softcap_argmax_and_rnn_markov_gpu(tp_size: int) -> None:
     full[0, 123] = 300.0
     full[0, VOCAB - 123] = 400.0
 
-    has_sc, inv_cap, cap = vp_markov._softcap_params(SOFTCAP)
     bufs = []
     n_slots = 0
     for r in range(tp_size):
         ex = vp._PairExchange(None, tp_size, r)
         layout = ex.layout(rows, shard, full.device)
         local = full[:, r * shard : (r + 1) * shard].contiguous()
-        vp_markov._local_argmax_softcap_kernel[(rows, layout.splits)](
-            local,
-            local.stride(0),
-            shard,
-            r * shard,
-            layout.chunk,
-            inv_cap,
-            cap,
-            layout.buffer,
-            layout.buffer.stride(0),
-            layout.slot0,
-            layout.zero_lo,
-            layout.zero_hi,
-            HAS_SOFTCAP=has_sc,
-            ZERO_WIDTH=layout.zero_width,
-            BLOCK_V=vp._LOCAL_BLOCK_V,
-            num_warps=8,
-            enable_fp_fusion=False,
-        )
+        vp_markov_ops.local_argmax_softcap(local, r * shard, layout, softcap=SOFTCAP)
         bufs.append(layout.buffer)
         n_slots = tp_size * layout.splits
     summed = torch.stack(bufs, dim=0).sum(dim=0)
@@ -186,29 +170,18 @@ def test_vp_softcap_argmax_and_rnn_markov_gpu(tp_size: int) -> None:
         step_hid = hidden[:, step] if build_input else hidden[:, 0]
         round_bufs = []
         for r in range(tp_size):
-            vp_markov._rnn_markov_reduce_input_kernel[(bsz,)](
+            vp_markov_ops.rnn_markov_reduce_input(
                 pairs,
-                pairs.stride(0) if step > 0 else 0,
                 n_slots,
                 anchors,
                 emb_w,
-                VOCAB,
-                rank_states[r] if rank_states[r] is not None else rank_joint_in[r],
+                rank_states[r],
                 step_hid,
-                step_hid.stride(0),
                 rank_joint_in[r],
                 rank_tokens[r],
-                rank_tokens[r].stride(0),
                 step,
-                RANK=MARKOV_RANK,
-                HIDDEN=HIDDEN,
-                HID_BLOCK=2048,
-                FROM_ANCHOR=step == 0,
-                HAS_STATE=rank_states[r] is not None,
-                BUILD_INPUT=build_input,
-                BLOCK_SLOTS=triton.next_power_of_2(n_slots),
-                BLOCK_R=MARKOV_RANK,
-                num_warps=4,
+                from_anchor=step == 0,
+                build_input=build_input,
             )
             if not build_input:
                 continue
@@ -217,29 +190,8 @@ def test_vp_softcap_argmax_and_rnn_markov_gpu(tp_size: int) -> None:
             local_bias = F.linear(emitted, out_w[r * shard : (r + 1) * shard].contiguous())
             step_logits = raw_block[:, step, r * shard : (r + 1) * shard].contiguous()
             layout = rank_layouts[r]
-            vp_markov._rnn_markov_add_local_argmax_kernel[(bsz, layout.splits)](
-                step_logits,
-                step_logits.stride(0),
-                shard,
-                r * shard,
-                layout.chunk,
-                local_bias,
-                local_bias.stride(0),
-                step_logits,
-                step_logits.stride(0),
-                inv_cap,
-                cap,
-                layout.buffer,
-                layout.buffer.stride(0),
-                layout.slot0,
-                layout.zero_lo,
-                layout.zero_hi,
-                HAS_SOFTCAP=has_sc,
-                STORE_BIASED=False,
-                ZERO_WIDTH=layout.zero_width,
-                BLOCK_V=vp._LOCAL_BLOCK_V,
-                num_warps=8,
-                enable_fp_fusion=False,
+            vp_markov_ops.rnn_markov_add_local_argmax(
+                step_logits, local_bias, r * shard, layout, softcap=SOFTCAP
             )
             round_bufs.append(layout.buffer)
         if build_input:
@@ -247,51 +199,3 @@ def test_vp_softcap_argmax_and_rnn_markov_gpu(tp_size: int) -> None:
             n_slots = tp_size * rank_layouts[0].splits
     for r in range(tp_size):
         assert torch.equal(rank_tokens[r], ref_tokens)
-
-
-@_requires_sm107
-def test_ctx_scatter_and_tail_kernels_gpu() -> None:
-    """`scatter_context_latents`, `compute_gen_ctx_positions` and `prepare_next_new_tokens`
-    match plain PyTorch bitwise, including CUDA-graph replay."""
-    n_tok, n_layers, dim, page_size = 12, 3, 576, 64
-    gen = torch.Generator(device="cuda").manual_seed(77)
-    latent = torch.randn(n_tok, n_layers, dim, device="cuda", generator=gen).to(torch.bfloat16)
-    pools = [
-        torch.full((8, 1, 1, page_size, dim), float("nan"), dtype=torch.bfloat16, device="cuda")
-        for _ in range(n_layers)
-    ]
-    ref_pools = [p.clone() for p in pools]
-    pool_ptrs = torch.tensor([p.data_ptr() for p in pools], dtype=torch.int64, device="cuda")
-    table = torch.tensor([[2, 5, 1, 0], [6, 3, 7, 4]], dtype=torch.int32, device="cuda")
-    rows = torch.tensor([0] * 6 + [1] * 6, dtype=torch.int64, device="cuda")
-    positions = torch.tensor(
-        [0, 63, 64, 127, 128, 130, 5, 63, 64, 120, 128, 191], dtype=torch.int64, device="cuda"
-    )
-    ctx_kernels.scatter_context_latents(latent, pools, pool_ptrs, rows, positions, table, page_size)
-    for t in range(n_tok):
-        page = int(table[int(rows[t]), int(positions[t]) // page_size])
-        off = int(positions[t]) % page_size
-        for layer in range(n_layers):
-            ref_pools[layer][page, 0, 0, off] = latent[t, layer]
-    for got, want in zip(pools, ref_pools):
-        torch.testing.assert_close(got, want, rtol=0.0, atol=0.0, equal_nan=True)
-
-    slots = torch.tensor([2, 0, 3], dtype=torch.int64, device="cuda")
-    ctx_len = torch.tensor([10, 20, 30, 40], dtype=torch.int64, device="cuda")
-    got_pos = ctx_kernels.compute_gen_ctx_positions(slots, ctx_len, 4)
-    want_pos = (ctx_len[slots, None] + torch.arange(4, device="cuda")).reshape(-1)
-    assert torch.equal(got_pos, want_pos)
-
-    accepted = torch.tensor([[10, 11, 12, 13], [20, 21, 22, 23]], dtype=torch.int32, device="cuda")
-    next_draft = torch.tensor([[100, 101, 102], [200, 201, 202]], dtype=torch.int32, device="cuda")
-    num_acc = torch.tensor([1, 4], dtype=torch.int32, device="cuda")
-    ctx_kernels.prepare_next_new_tokens(accepted, next_draft, num_acc, 2)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        nxt = ctx_kernels.prepare_next_new_tokens(accepted, next_draft, num_acc, 2)
-    num_acc.copy_(torch.tensor([3, 2], dtype=torch.int32))
-    graph.replay()
-    expected_nxt = torch.tensor(
-        [[12, 100, 101, 102], [21, 200, 201, 202]], dtype=torch.int32, device="cuda"
-    )
-    assert torch.equal(nxt, expected_nxt)

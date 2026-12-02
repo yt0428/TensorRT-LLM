@@ -122,7 +122,7 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
         w_out,
     )
     ref_q, ref_w = ml4_ix_q_fused.reference(*args, wp=inp["wp"])
-    assert ml4_ix_q_fused(*args, wp=inp["wp"])
+    assert ml4_ix_q_fused(*args, wp=inp["wp"], kw_w=inp["kw_w"])
     _assert_parity(q_out, w_out, ref_q, ref_w)
 
 

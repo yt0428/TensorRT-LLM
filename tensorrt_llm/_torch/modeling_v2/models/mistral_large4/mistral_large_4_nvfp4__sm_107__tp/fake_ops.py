@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fake implementations for all native C++ Torch operators of the Mistral Large 4 SM107 TP target.
 
-Covers both the key-sharded DSA histogram top-k ops (``glm_dsa_hist_topk``,
-``glm_dsa_hist_shard_meta``) and the persistent whole-layer megakernel ops
+Covers both the key-sharded DSA histogram top-k ops (``ml4_dsa_hist_topk``,
+``ml4_dsa_hist_shard_meta``) and the persistent whole-layer megakernel ops
 (``ml4_megakernel_*``) compiled into ``libth_modeling_v2_mistral_large4.so``.
 """
 
@@ -28,8 +28,8 @@ def _host_query(qualname: str):
 def register_fakes(namespace: str = _NS) -> None:
     """Register Torch fake kernels for all SM107 TP native ops in ``namespace``."""
 
-    @torch.library.register_fake(f"{namespace}::glm_dsa_hist_topk")
-    def _glm_dsa_hist_topk(
+    @torch.library.register_fake(f"{namespace}::ml4_dsa_hist_topk")
+    def _ml4_dsa_hist_topk(
         logits: torch.Tensor,
         kv_lens: torch.Tensor,
         out: torch.Tensor,
@@ -40,8 +40,8 @@ def register_fakes(namespace: str = _NS) -> None:
     ) -> None:
         return None
 
-    @torch.library.register_fake(f"{namespace}::glm_dsa_hist_shard_meta")
-    def _glm_dsa_hist_shard_meta(
+    @torch.library.register_fake(f"{namespace}::ml4_dsa_hist_shard_meta")
+    def _ml4_dsa_hist_shard_meta(
         kv_lens: torch.Tensor,
         block_table: torch.Tensor,
         shard_ctx: torch.Tensor,

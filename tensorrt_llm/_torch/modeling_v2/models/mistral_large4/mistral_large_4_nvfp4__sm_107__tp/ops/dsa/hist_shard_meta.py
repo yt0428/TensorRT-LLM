@@ -27,7 +27,7 @@ def _spec(base: dict, kv_len: int, rank: int, **overrides) -> dict:
     return spec
 
 
-class GlmHistShardMeta(OpWrapper):
+class Ml4HistShardMeta(OpWrapper):
     """``shard_ctx[0]`` and ``shard_block_table[0, :]`` of rank ``rank`` for one request.
 
     With ``S = shard_size(kv_lens[0], group_size)`` (ceil(kv_len / group_size) rounded up to 128),
@@ -81,7 +81,7 @@ class GlmHistShardMeta(OpWrapper):
         rank: int,
         tokens_per_block: int,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        load_dsa_native_ops().glm_dsa_hist_shard_meta(
+        load_dsa_native_ops().ml4_dsa_hist_shard_meta(
             kv_lens, block_table, shard_ctx, shard_block_table, group_size, rank, tokens_per_block
         )
         return shard_ctx, shard_block_table
@@ -137,4 +137,4 @@ class GlmHistShardMeta(OpWrapper):
             )
 
 
-hist_shard_meta = GlmHistShardMeta()
+hist_shard_meta = Ml4HistShardMeta()

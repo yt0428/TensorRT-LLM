@@ -6,10 +6,10 @@
 The decode indexer is replicated over the tensor-parallel group: without sharding every rank
 computes the same FP8 MQA logits over the whole context and the same top-2048. For long contexts
 (``kv_len > L_thresh``), rank ``r`` scores only its contiguous shard of the request's indexer keys
-(``glm_dsa_hist_shard_meta`` builds the shard's context length and block table), and
-``glm_dsa_hist_topk`` finds every row's exact global top-2048 over all shards by exchanging
+(``ml4_dsa_hist_shard_meta`` builds the shard's context length and block table), and
+``ml4_dsa_hist_topk`` finds every row's exact global top-2048 over all shards by exchanging
 3-level radix histograms through a private MNNVL multicast workspace; every rank ends with
-bit-identical rows. See ``csrc/glmDsaHistTopK.h``.
+bit-identical rows. See ``csrc/ml4DsaHistTopK.h``.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ _TARGET_PACKAGE = (
     "tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp"
 )
 
-# Constants matching csrc/glmDsaHistTopK.h.
+# Constants matching csrc/ml4DsaHistTopK.h.
 MAX_RANKS = 16
 SHARD_ALIGN = 128
 MAX_SHARD = 98304
@@ -116,7 +116,7 @@ def should_use_iss(
 
 @dataclass
 class HistTopkWorkspace:
-    """The exchange workspace and device state of ``glm_dsa_hist_topk`` for one TP group.
+    """The exchange workspace and device state of ``ml4_dsa_hist_topk`` for one TP group.
 
     ``comm_buffer`` is this rank's unicast view of ``WORKSPACE_WORDS`` int32 words of a
     McastGPUBuffer, all -1 at creation; ``state`` is ``STATE_WORDS`` int32 words, zero at
@@ -144,8 +144,8 @@ def hist_topk_supported(mapping: "Mapping") -> bool:
     except NoTarget:
         return False
     return (
-        hasattr(native_ops, "glm_dsa_hist_topk")
-        and hasattr(native_ops, "glm_dsa_hist_shard_meta")
+        hasattr(native_ops, "ml4_dsa_hist_topk")
+        and hasattr(native_ops, "ml4_dsa_hist_shard_meta")
         and 2 <= mapping.tp_size <= MAX_RANKS
         and mapping.world_size == mapping.tp_size
         and not mapping.has_cp()

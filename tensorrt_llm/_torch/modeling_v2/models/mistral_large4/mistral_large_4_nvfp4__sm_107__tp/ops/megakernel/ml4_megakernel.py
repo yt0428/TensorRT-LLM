@@ -22,7 +22,7 @@ from tensorrt_llm._torch.modeling_v2._native import load_target_ops
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 if TYPE_CHECKING:
-    from .modeling import DecodeTarget
+    from ...modeling import DecodeTarget
 
 _TARGET_PACKAGE = (
     "tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp"
@@ -1432,14 +1432,17 @@ class Ml4MegakernelLayer(OpWrapper):
         topk_buf = fallback_topk.clone()
         scratch = decode._scratch(rows, hidden_states.dtype, dev)
         iss = core._prepare_iss_step(step, rows, skip_gen)
+        from ..gemm.ml4_mx_gemv import ml4_mx_gemv
+        from ..moe.ml4_moe_kernel import ml4_moe_engine
+
         attn_out = decode._attention(
             step, L, hidden_states, pos, req_idx, topk_buf, scratch, skip_gen, iss=iss
         )
+        partial_attn = ml4_mx_gemv(attn_out, L.wo, L.wo_s)
         res_mid = residual.clone()
         norm_mid = torch.empty_like(hidden_states)
-        norm_mid = core._allreduce_add_rmsnorm(attn_out, res_mid, L.ffn_norm, norm_mid)
-        routed, shared = decode._mlp(norm_mid, L)
-        partial = shared if routed is None else (routed + shared)
+        norm_mid = core._allreduce_add_rmsnorm(partial_attn, res_mid, L.ffn_norm, norm_mid)
+        partial = ml4_moe_engine(norm_mid, decode._moe_layers[rows][L.index])
         x_out = torch.empty_like(hidden_states)
         x_out = core._allreduce_add_rmsnorm(partial, res_mid, L.next_norm, x_out)
         return x_out, res_mid

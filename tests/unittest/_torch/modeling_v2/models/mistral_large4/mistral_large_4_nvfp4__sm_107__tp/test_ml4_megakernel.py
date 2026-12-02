@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU behavioral tests for the SM107 TP16 persistent megakernel (`_megakernel.py`)."""
+"""CPU behavioral tests for the SM107 TP16 persistent megakernel (`ops/megakernel/ml4_megakernel.py`)."""
 
 from __future__ import annotations
 
@@ -10,10 +10,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (
-    _megakernel as mk,
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.megakernel import (  # noqa: E501
+    ml4_megakernel as mk,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp._megakernel import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.megakernel.ml4_megakernel import (  # noqa: E501
     ml4_megakernel_layer,
     select_megakernel_layers,
     simulate_megakernel_cta_claim,

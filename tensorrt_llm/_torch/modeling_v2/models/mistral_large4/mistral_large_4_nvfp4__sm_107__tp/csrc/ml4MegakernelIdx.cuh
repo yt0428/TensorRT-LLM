@@ -52,7 +52,7 @@ static_assert(kIdxNumBars * 8 <= kIdxCtrlScalars, "idx front bars fit");
 static_assert(kIdxCtrlParams + kPNumParams * 8 <= kIdxCtrlCtx, "idx front params fit");
 static_assert(kIdxCtrlScratch + 2688 <= kIdxSmemCtrlBytes, "idx front ctrl fits");
 
-// Modes for IdxTopK (identical to glmDsaHistTopK).
+// Modes for IdxTopK (identical to ml4DsaHistTopK).
 constexpr int kTopkModeFull = 0;
 constexpr int kTopkModeTies = 1;
 constexpr int kTopkModeCand = 2;
@@ -170,7 +170,7 @@ __device__ __forceinline__ void findLocalCut256(
 
 // ----------------------------------------------------------------------------------------------------------------
 // Local Exact Boundary Resolver on 256 Threads (kModeCand: nb <= 4096 pairs in SMEM -> exact top-need tokens)
-// Tie-breaks identically to glmDsaHistTopK: larger (orderKey, globalPos) first; emits in deterministic pair order.
+// Tie-breaks identically to ml4DsaHistTopK: larger (orderKey, globalPos) first; emits in deterministic pair order.
 // ----------------------------------------------------------------------------------------------------------------
 __device__ __noinline__ void resolveBoundary256(uint32_t const* sKeys, uint32_t const* sToks, int nb, uint32_t need,
     int shift, uint32_t keyTop, uint32_t* rh, uint32_t* ws, uint32_t* cut, uint32_t* small, uint32_t* smallCount,
@@ -2228,7 +2228,7 @@ __device__ __noinline__ void frontStageIdxTopK(Ctx const& ctx, int row, int c, u
                 uint32_t const lAboveW = __shfl_sync(0xffffffffu, lAbove, w);
                 uint32_t const bc = tid < kRanks ? sFine[tid * kIdxGroupBins + w] : 0u;
                 uint32_t const bndRankOff = __reduce_add_sync(0xffffffffu, tid < ctx.rank ? bc : 0u);
-                // Ties broken by higher rank / larger token (matching glmDsaHistTopK).
+                // Ties broken by higher rank / larger token (matching ml4DsaHistTopK).
                 uint32_t const needBin = needInGroup - aAboveW;
                 uint32_t xs = bc;
 #pragma unroll

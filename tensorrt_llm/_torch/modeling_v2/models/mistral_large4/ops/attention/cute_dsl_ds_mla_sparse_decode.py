@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _ds_mla_sparse_decode_kernel as _kernel,
 )
@@ -836,6 +837,7 @@ class CuteDslDsMlaSparseDecode(OpWrapper):
         stride_factor: int = 0,
         layer_id: int = 0,
     ) -> torch.Tensor:
+        # MV2-EXCEPTION(op): companion split-K partial and combine kernels for SM107 low-row decode
         direct = req_id is not None and block_table is not None
         rows = q.shape[0]
         if direct:
@@ -845,7 +847,6 @@ class CuteDslDsMlaSparseDecode(OpWrapper):
                 and compiled.global_direct_fns is not None
                 and low_ns in compiled.global_direct_fns
             ):
-                # MV2-EXCEPTION(op): companion split-K partial and combine kernels for SM107 low-row decode
                 workspace = _acquire_workspace(rows, low_ns, compiled, q.device)
                 return _kernel.launch_global_direct(
                     compiled.global_direct_fns[low_ns],
@@ -880,7 +881,6 @@ class CuteDslDsMlaSparseDecode(OpWrapper):
                 layer_id=layer_id,
             )
         if _runs_global(rows, compiled):
-            # MV2-EXCEPTION(op): companion split-K partial and combine kernels for SM107 low-row decode
             workspace = _acquire_workspace(rows, GLOBAL_SPLITS[0], compiled, q.device)
             return _kernel._launch_global(
                 compiled.global_fns, q, kv_cache, indices, out, softmax_scale, workspace
@@ -1029,12 +1029,28 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
                 holes=True,
             ),
         ),
+        Cell(
+            why="SM107 tp8 batch 16 (8 heads, >GLOBAL_MAX_ROWS fallback to decode + bmm_out)",
+            spec=dict(
+                rows=16,
+                heads=8,
+                h_q=8,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=614,
+                layers=1,
+                direct=True,
+                captured=True,
+            ),
+        ),
     )
 
     note = """
-    SM107 low-row (1..8 rows) SparseMLA decode with fused combine+V-up epilogue. Split from
-    `CuteDslDsMlaSparseDecode` so each op has a single output contract (`[rows, heads, 128]`)
-    and `v_b` is prepared once at load as contiguous `[heads, 128, 512]` with no hot-path copy.
+    SM107 SparseMLA decode with fused combine+V-up epilogue for low rows (1..8) and automatic
+    shape-boundary fallback to `cute_dsl_ds_mla_sparse_decode` + `bmm_out` above `GLOBAL_MAX_ROWS`.
+    `v_b` is prepared once at load as contiguous `[heads, 128, 512]` with no hot-path copy.
     """
 
     def __call__(
@@ -1052,14 +1068,33 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
         block_size: int = 0,
         stride_factor: int = 0,
         layer_id: int = 0,
+        lat_out: torch.Tensor | None = None,
+        v_b_t: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # MV2-EXCEPTION(op): companion split-K partial and fused combine+V-up kernels for SM107 low-row decode
+        # MV2-EXCEPTION(op): companion split-K partial + fused combine+V-up kernels for rows <= 8,
+        # and shape-boundary fallback to cute_dsl_ds_mla_sparse_decode + bmm_out for rows > 8.
         direct = req_id is not None and block_table is not None
         rows = q.shape[0]
         if not supports_fused_vup(rows, compiled):
-            raise ValueError(
-                f"fused combine+V-up unsupported for rows={rows}, heads={compiled.num_heads}"
+            lat = (
+                lat_out if lat_out is not None else q.new_empty((rows, compiled.num_heads, D_NOPE))
             )
+            cute_dsl_ds_mla_sparse_decode(
+                q,
+                kv_cache,
+                indices,
+                softmax_scale,
+                lat,
+                compiled=compiled,
+                req_id=req_id,
+                block_table=block_table,
+                block_size=block_size,
+                stride_factor=stride_factor,
+                layer_id=layer_id,
+            )
+            vb_t = v_b_t if v_b_t is not None else torch.transpose(v_b, 1, 2)
+            bmm_out(torch.transpose(lat, 0, 1), vb_t, torch.transpose(out, 0, 1))
+            return out
         if not v_b.is_contiguous():
             raise ValueError("v_b must be pre-prepared contiguous bf16 [heads, 128, 512]")
         v_b_2d = v_b.view(compiled.num_heads * 128, D_NOPE)
@@ -1149,7 +1184,10 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
         block_size: int = 0,
         stride_factor: int = 0,
         layer_id: int = 0,
+        lat_out: torch.Tensor | None = None,
+        v_b_t: torch.Tensor | None = None,
     ) -> None:
+        del lat_out, v_b_t
         heads = _validate_common_decode_inputs(
             q,
             kv_cache,
@@ -1163,17 +1201,15 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
             stride_factor=stride_factor,
             layer_id=layer_id,
         )
-        if not supports_fused_vup(q.shape[0], compiled):
-            raise ValueError(
-                f"fused combine+V-up unsupported for rows={q.shape[0]}, heads={compiled.num_heads}"
-            )
         if (
             v_b.dim() != 3
             or tuple(v_b.shape) != (heads, 128, D_NOPE)
             or v_b.dtype != torch.bfloat16
         ):
             raise ValueError(f"v_b must be bf16 [{heads}, 128, {D_NOPE}]")
-        if not v_b.is_contiguous() or v_b.data_ptr() % 16:
+        if supports_fused_vup(q.shape[0], compiled) and (
+            not v_b.is_contiguous() or v_b.data_ptr() % 16
+        ):
             raise ValueError("v_b must be contiguous and 16-byte aligned")
         if v_b.device.index != compiled.device_index:
             raise ValueError("v_b is not on the compiled device")

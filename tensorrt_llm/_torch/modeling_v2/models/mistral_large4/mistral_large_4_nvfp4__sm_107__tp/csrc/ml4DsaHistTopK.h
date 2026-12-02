@@ -27,7 +27,7 @@
 
 TRTLLM_MV2_NAMESPACE_BEGIN
 
-namespace kernels::glm_moe_dsa::hist_topk
+namespace kernels::mistral_large4::hist_topk
 {
 
 // Key-sharded DSA indexer top-k of one generation request, exact, by histogram exchange.
@@ -140,6 +140,6 @@ void invokeDsaHistShardMeta(int32_t const* kvLens, int32_t const* blockTable, in
     int32_t worldSize, int32_t rank, int32_t tokensPerBlock, int32_t* shardCtx, int32_t* shardBlockTable,
     int32_t shardBlockTableWidth, cudaStream_t stream);
 
-} // namespace kernels::glm_moe_dsa::hist_topk
+} // namespace kernels::mistral_large4::hist_topk
 
 TRTLLM_MV2_NAMESPACE_END

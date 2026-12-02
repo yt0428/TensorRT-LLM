@@ -102,7 +102,9 @@ _TP16_STAGES_BY_M = (0, 0, 0, 0, 0, 0, 0, 6)
 _TP16_HB_REPL_BY_M = (32, 32, 8, 8, 1, 1, 1, 1)
 _TP16_LG_REPL_MAX_TOKENS = 4
 
-_DSL_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "_ml4_moe_dsl.py"))
+_DSL_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "kernels", "moe", "_ml4_moe_dsl.py")
+)
 
 
 # =============================================================================

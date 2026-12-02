@@ -17,12 +17,13 @@ Context path:
 Decode path:
 - `flashinfer_fused_add_rmsnorm` fusing attention residual add into `ffn_norm`;
 - In-place strided `cute_dsl_indexer_k_cache_update`, fused `layer_norm_fp8_block_scale_linear`,
-  `mla_v_up_fp8_block_scale_linear` (64 heads), `cluster_radix_topk_decode` for DSpark
-  verification, `flash_mla_sparse_decode(..., topk_length=...)`, and `moe_finalize`;
+  `mla_v_up_fp8_block_scale_linear` (64 heads), `dsa_indexer_topk_decode` (cluster radix for
+  DSpark verification, radix for single-token, native fallback), `flash_mla_sparse_decode(...,
+  topk_length=...)`, and `moe_finalize`;
 - Side-stream overlap of indexer keys, query/latent path, NVFP4 quant, and shared expert;
-- Load-time MoE communication selection: one-shot `lamport_moe_{dispatch,combine}` (<=512
-  rows/rank), MNNVL `a2a_moe_{dispatch,combine}` (>512 rows/rank, world==4), or
-  `allgather_list` + `reducescatter` (>512 rows/rank, world==8).
+- Op-level MoE communication dispatch (`moe_dispatch` / `moe_combine`) over load-fixed workspaces:
+  one-shot `lamport_moe_{dispatch,combine}` (<=512 rows/rank), MNNVL `a2a_moe_{dispatch,combine}`
+  (>512 rows/rank, world==4), or `allgather_list` + `reducescatter` (>512 rows/rank, world==8).
 """
 
 from __future__ import annotations
@@ -44,7 +45,6 @@ from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
     flashinfer_silu_and_mul,
 )
-from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
@@ -84,35 +84,18 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_ds
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_k_cache_update import (  # noqa: E501
     cute_dsl_indexer_k_cache_update,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_radix_topk_decode import (  # noqa: E501
-    DEFAULT_VERIFY_CLUSTERS,
-    cluster_radix_topk_decode,
-    cute_dsl_radix_topk_decode,
-    reachable_cluster_sizes,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_radix_topk_decode import (  # noqa: E501
-    build as build_ix_topk_decode,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_radix_topk_decode import (  # noqa: E501
-    build_cluster_variants as build_ix_topk_verify,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_dequant_gather_tiled import (  # noqa: E501
-    ds_mla_dequant_gather_tiled,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_rope_append import (
     ds_mla_rope_append,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.dsa_indexer_topk_decode import (  # noqa: E501
+    build_decode_topk_selector,
+    dsa_indexer_topk_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_decode import (  # noqa: E501
     flash_mla_sparse_decode,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_prefill import (  # noqa: E501
-    flash_mla_sparse_prefill,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.indexer_k_cache_gather_op import (  # noqa: E501
     indexer_k_cache_gather_op,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.indexer_topk_decode import (
-    indexer_topk_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_indexer_q_side_fused import (  # noqa: E501
     ssmax_indexer_q_side_fused,
@@ -156,7 +139,6 @@ from ..common import (
     _MOE_ROUTING_METHOD,
     _NVFP4_SF_LINEAR,
     _NVFP4_SF_VEC,
-    _TOPK_DECODE_COLUMNS,
     _ctx_host_offsets,
     _ctx_kv_offsets,
     _moe_scalars,
@@ -172,12 +154,9 @@ from ..runtime_hooks import build_dep_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
 from .ops.activation.triton_widen_softcap import triton_widen_softcap
-from .ops.attention.convert_req_index_to_workspace import convert_req_index_to_workspace
-from .ops.comm.a2a_moe_combine import a2a_moe_combine, a2a_moe_combine_payload
-from .ops.comm.a2a_moe_dispatch import a2a_moe_dispatch, build_moe_alltoall
-from .ops.comm.allgather_list import allgather_list
-from .ops.comm.lamport_moe_combine import lamport_moe_combine
-from .ops.comm.lamport_moe_dispatch import build_moe_comm_workspace, lamport_moe_dispatch
+from .ops.attention.flash_mla_sparse_ctx import flash_mla_sparse_ctx
+from .ops.comm.moe_combine import moe_combine
+from .ops.comm.moe_dispatch import build_moe_comm_handle, moe_combine_payload, moe_dispatch
 from .ops.gemm.layer_norm_fp8_block_scale_linear import layer_norm_fp8_block_scale_linear
 from .ops.gemm.mla_v_up_fp8_block_scale_linear import mla_v_up_fp8_block_scale_linear
 from .ops.moe.moe_finalize import moe_finalize
@@ -422,16 +401,11 @@ class MistralLarge4DepModelingV2(DecoderModel):
         self.ctx_workspace_rows = 0
         self.expert_call_tokens = 0
         self.expert_tune_tokens = 0
-        self._ix_topk = None
-        self._ix_topk_verify = None
+        self._ix_topk_selector = None
         self._ix_logits = None
         self._side_stream: torch.cuda.Stream | None = None
         self.dp_pg = None
         self.moe_comm = None
-        self.moe_a2a = None
-        self._dispatch_large = self._dispatch_nccl
-        self._partial_out_large = self._partial_out_none
-        self._combine_large = self._combine_nccl
         self._prefill = self._decode = None
 
     def initialize_dummy_state(self, low: float, high: float, seed: int) -> None:
@@ -440,60 +414,23 @@ class MistralLarge4DepModelingV2(DecoderModel):
             if param.dtype == torch.int32:
                 param.data.fill_(0x7F7F7F7F)
 
-    def _dispatch_a2a(self, inputs: tuple, counts: tuple[int, ...]):
-        codes, scales, ids, weights = inputs
-        codes, scales, ids, weights = a2a_moe_dispatch(
-            codes, scales.view(codes.shape[0], -1), ids, weights, counts, self.moe_a2a
-        )
-        return codes, scales.view(-1), ids, weights
-
-    def _dispatch_nccl(self, inputs: tuple, counts: tuple[int, ...]):
-        codes, scales, ids, weights = inputs
-        sizes = None if len(set(counts)) == 1 else list(counts)
-        codes, scales, ids, weights = allgather_list(
-            [codes, scales.view(codes.shape[0], -1), ids, weights], sizes, self.dp_group, self.dp_pg
-        )
-        return codes, scales.view(-1), ids, weights
-
-    def _partial_out_a2a(self, counts: tuple[int, ...]):
-        return a2a_moe_combine_payload(counts, self.hidden, self.moe_a2a)
-
-    @staticmethod
-    def _partial_out_none(counts: tuple[int, ...]):
-        del counts
-        return None
-
-    def _combine_a2a(self, routed_all, counts: tuple[int, ...]):
-        del counts
-        return a2a_moe_combine(routed_all, self.moe_a2a)
-
-    def _combine_nccl(self, routed_all, counts: tuple[int, ...]):
-        sizes = None if len(set(counts)) == 1 else list(counts)
-        return reducescatter(routed_all, sizes, self.dp_group, self.dp_pg)
-
     def post_load_weights(self) -> None:
-        """Build kernels, side stream, MoE communication workspaces, and Targets once at load."""
+        """Build kernels, side stream, MoE communication handle, and Targets once at load."""
         dev = torch.cuda.current_device()
         self.build_kernels(dev)
         self._side_stream = torch.cuda.Stream(device=dev)
         mapping = self.model_config.mapping
         self.dp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
-        self.moe_comm = build_moe_comm_workspace(
-            self.hidden, _ONE_SHOT_ROWS, self.dp_rank, len(self.dp_group)
+        self.moe_comm = build_moe_comm_handle(
+            mapping,
+            self.hidden,
+            self.num_experts,
+            self.topk,
+            self.model_config.max_num_tokens,
+            _ONE_SHOT_ROWS,
+            _A2A_WORLD,
+            self.dp_pg,
         )
-        tokens = self.model_config.max_num_tokens
-        if tokens > _ONE_SHOT_ROWS and len(self.dp_group) == _A2A_WORLD:
-            self.moe_a2a = build_moe_alltoall(
-                mapping, self.num_experts, self.topk, tokens, self.hidden
-            )
-            self._dispatch_large = self._dispatch_a2a
-            self._partial_out_large = self._partial_out_a2a
-            self._combine_large = self._combine_a2a
-        else:
-            self.moe_a2a = None
-            self._dispatch_large = self._dispatch_nccl
-            self._partial_out_large = self._partial_out_none
-            self._combine_large = self._combine_nccl
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
 
@@ -561,20 +498,15 @@ class MistralLarge4DepModelingV2(DecoderModel):
             f"{self.prefill_logits_budget}, context workspace {self.ctx_workspace_rows} rows, "
             f"expert calls of {self.expert_call_tokens} rows"
         )
-        lo, hi = _TOPK_DECODE_COLUMNS
-        self._ix_topk = (
-            build_ix_topk_decode(dev, next_n=1) if lo <= self._max_ctx_len <= hi else None
+        self._ix_topk_selector = build_decode_topk_selector(
+            dev,
+            self._max_ctx_len,
+            self.idx_topk,
+            sm_count=sm_count,
+            use_pdl=self._use_pdl,
+            verify_columns=_TOPK_VERIFY_COLUMNS,
+            verify_rows=_TOPK_VERIFY_ROWS,
         )
-        v_lo, v_hi = _TOPK_VERIFY_COLUMNS
-        if v_lo <= self._max_ctx_len <= v_hi and self.idx_topk == 2048:
-            clusters = reachable_cluster_sizes(
-                _TOPK_VERIFY_ROWS, self._max_ctx_len, sm_count, DEFAULT_VERIFY_CLUSTERS
-            )
-            self._ix_topk_verify = build_ix_topk_verify(
-                dev, next_n=4, clusters=clusters, use_pdl=self._use_pdl
-            )
-        else:
-            self._ix_topk_verify = None
         if self._ix_logits is None:
             self._ix_logits = build_ix_logits(dev)
         if self._ix_k is None:
@@ -583,35 +515,6 @@ class MistralLarge4DepModelingV2(DecoderModel):
                 for contiguous in (False, True)
             }
         self._derived_for = md.kv_cache_manager
-
-    def _select_indexer_decode(
-        self,
-        logits: torch.Tensor,
-        kv_lens: torch.Tensor,
-        indices: torch.Tensor,
-        next_n: int,
-        aux_indices: torch.Tensor,
-        aux_logits: torch.Tensor,
-    ) -> torch.Tensor:
-        """Select generation rows with the compiled selector for their static shape."""
-        v_lo, v_hi = _TOPK_VERIFY_COLUMNS
-        if (
-            self._ix_topk_verify is not None
-            and next_n == 4
-            and logits.shape[0] in _TOPK_VERIFY_ROWS
-            and v_lo <= logits.shape[1] <= v_hi
-            and logits.dtype == torch.float32
-        ):
-            return cluster_radix_topk_decode(
-                logits, kv_lens, indices, aux_indices, aux_logits, compiled=self._ix_topk_verify
-            )
-        if next_n != 1 or self._ix_topk is None:
-            return indexer_topk_decode(
-                logits, kv_lens, indices, next_n, self.idx_topk, 1, aux_indices, aux_logits
-            )
-        return cute_dsl_radix_topk_decode(
-            logits, kv_lens, indices, next_n=1, compiled=self._ix_topk
-        )
 
     def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
         return self._decode if attn_metadata.num_contexts == 0 else self._prefill
@@ -867,9 +770,10 @@ class PrefillTarget:
                 step["scheduler_metadata_buffer"],
                 core._max_ctx_len,
             )
-            core._select_indexer_decode(
+            dsa_indexer_topk_decode(
                 logits, kv_lens, topk_buf[tc:], next_n,
                 step["radix_aux_indices"], step["radix_aux_logits"],
+                selector=core._ix_topk_selector,
             )  # fmt: skip
 
     def _ix_plan(self, step, tc: int) -> list[SimpleNamespace]:
@@ -956,38 +860,26 @@ class PrefillTarget:
 
     def _attn_ctx(self, step, L, fused_q, attn_out, req_idx, topk_buf, ctx, ws_rows):
         core = self.core
-        src = L.kv_source
         selects = L.indexer is not None and not step["skip_ctx"]
         for g in ctx.groups:
             q0, q1 = g.rows
-            sel = topk_buf[q0:q1]
-            if g.n_kv is None:
-                slots = convert_req_index_to_global(
-                    req_idx[q0:q1], step["block_table"], sel, step["tokens_per_block"],
-                    core.idx_topk, core._stride_factor, core._pool_row[src],
-                )  # fmt: skip
-                lat = torch.empty(
-                    [q1 - q0, core.heads, core.kv_lora], dtype=torch.bfloat16, device=fused_q.device
-                )
-                for lo, hi in g.sub_batches:
-                    assert hi - lo <= _CTX_DECODE_ROWS, (lo, hi)
-                    flash_mla_sparse_decode(
-                        fused_q[q0 + lo : q0 + hi], step["latent_kv"], slots[lo:hi],
-                        ctx.sched[hi - lo], core.softmax_scale, lat[lo:hi],
-                    )  # fmt: skip
-            else:
-                ws = ds_mla_dequant_gather_tiled(
-                    step["latent_pool"], core._pool_row[src], g.kv_req, g.kv_pos,
-                    step["block_table"], ws_rows[: g.n_kv],
-                )  # fmt: skip
-                if g.ws_off is None:
-                    g.idx = sel
-                elif g.idx is None or selects:
-                    g.idx = convert_req_index_to_workspace(
-                        req_idx[q0:q1], sel, g.ws_off,
-                        torch.empty_like(sel) if g.idx is None else g.idx,
-                    )  # fmt: skip
-                lat = flash_mla_sparse_prefill(fused_q[q0:q1], ws, g.idx, core.softmax_scale, None)
+            lat = flash_mla_sparse_ctx(
+                fused_q[q0:q1],
+                step["latent_pool"],
+                step["latent_kv"],
+                step["block_table"],
+                req_idx[q0:q1],
+                topk_buf[q0:q1],
+                core.softmax_scale,
+                group=g,
+                ws_rows=ws_rows,
+                sched=ctx.sched,
+                pool_row=core._pool_row[L.kv_source],
+                tokens_per_block=step["tokens_per_block"],
+                stride_factor=core._stride_factor,
+                idx_topk=core.idx_topk,
+                recompute_idx=selects,
+            )
             self._v_up(L, lat, attn_out[q0:q1])
 
     def _v_up(self, L, lat, out):
@@ -1011,18 +903,10 @@ class PrefillTarget:
         with torch.cuda.stream(side):
             shared = self._dense(o, L)
         own = _own_expert_inputs(core, m, o)
-        if max(counts) <= core.moe_comm.max_rows:
-            gathered = lamport_moe_dispatch(*own, counts, core.moe_comm)
-            routed_all = _routed_experts(core, m, gathered)
-            main.wait_stream(side)
-            return lamport_moe_combine(
-                routed_all, shared, None, None, core.eps, counts, core.moe_comm
-            )
-        gathered = core._dispatch_large(own, counts)
-        routed_all = _routed_experts(core, m, gathered, core._partial_out_large(counts))
-        routed = core._combine_large(routed_all, counts)
+        gathered = moe_dispatch(*own, counts, core.moe_comm)
+        routed_all = _routed_experts(core, m, gathered, moe_combine_payload(counts, core.moe_comm))
         main.wait_stream(side)
-        return torch.add(routed, shared)
+        return moe_combine(routed_all, shared, None, None, core.eps, counts, core.moe_comm)
 
     def _topk_buf(self, step, rows: int, tc: int, skip_ctx: bool, skip_gen: bool):
         if skip_ctx and skip_gen:
@@ -1289,16 +1173,17 @@ class DecodeTarget:
             step["scheduler_metadata_buffer"],
             core._max_ctx_len,
         )
-        core._select_indexer_decode(
+        dsa_indexer_topk_decode(
             logits, kv_lens, topk_buf, next_n,
             step["radix_aux_indices"], step["radix_aux_logits"],
+            selector=core._ix_topk_selector,
         )  # fmt: skip
 
     def _dense(self, o, L):
         act = flashinfer_silu_and_mul(cute_dsl_fp8_block_scale_linear(o, L.mlp_gu, L.mlp_gu_s))
         return cute_dsl_fp8_block_scale_linear(act, L.mlp_dn, L.mlp_dn_s)
 
-    def _moe(self, o, L, residual, counts: tuple[int, ...], one_shot: bool):
+    def _moe(self, o, L, residual, counts: tuple[int, ...]):
         core = self.core
         m = L.moe
         side = core._side_stream
@@ -1312,22 +1197,13 @@ class DecodeTarget:
         with torch.cuda.stream(side):
             shared = self._dense(o, L)
         self._codes_ready.wait()
-        if one_shot:
-            gathered = lamport_moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
-            routed_all = _routed_experts(core, m, gathered, finalize=True)
-            main.wait_stream(side)
-            x = lamport_moe_combine(
-                routed_all, shared, residual, L.next_norm, core.eps, counts, core.moe_comm
-            )
-            return x, residual
-        gathered = core._dispatch_large((codes, scales, ids, weights), counts)
+        gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
         routed_all = _routed_experts(
-            core, m, gathered, core._partial_out_large(counts), finalize=True
+            core, m, gathered, moe_combine_payload(counts, core.moe_comm), finalize=True
         )
-        routed = core._combine_large(routed_all, counts)
         main.wait_stream(side)
-        residual = torch.add(residual, torch.add(routed, shared))
-        return flashinfer_rmsnorm(residual, L.next_norm, core.eps), residual
+        x = moe_combine(routed_all, shared, residual, L.next_norm, core.eps, counts, core.moe_comm)
+        return x, residual
 
     def _attention(self, step, L, x, pos, req_idx, topk_buf, s, skip_gen: bool, capturing: bool):
         core = self.core
@@ -1417,7 +1293,6 @@ class DecodeTarget:
             num_seqs,
         )
         counts = _rank_counts(core, step, rows)
-        one_shot = max(counts) <= core.moe_comm.max_rows
         skip_gen = step["skip_gen"]
         capturing = torch.cuda.is_current_stream_capturing()
         pos = torch.reshape(position_ids, [-1])
@@ -1451,7 +1326,7 @@ class DecodeTarget:
                     self._dense(o, L), residual, L.next_norm, core.eps
                 )
             else:
-                x, residual = self._moe(o, L, residual, counts, one_shot)
+                x, residual = self._moe(o, L, residual, counts)
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x

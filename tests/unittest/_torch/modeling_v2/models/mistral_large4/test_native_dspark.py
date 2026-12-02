@@ -41,11 +41,18 @@ def _draft(modeling, core):
 @pytest.mark.parametrize("max_seq_len", [32768, 1048576])
 def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed, max_seq_len):
     """Indexer path retains per-request lengths and the selector's compiled width."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention import (
+        dsa_indexer_topk_decode as dsa_topk_mod,
+    )
+
     batch, heads, dim, topk = 3, 2, 4, 2
     tc = 3 if mixed else 0
     rows = tc + batch * next_n
     table = torch.zeros(16, 4)
     compiled = object() if max_seq_len == 32768 else None
+    selector = dsa_topk_mod.CompiledDecodeTopkSelector(
+        top_k=topk, single_compiled=compiled, verify_compiled=None
+    )
     core = SimpleNamespace(
         idx_dim=dim,
         idx_heads=heads,
@@ -57,14 +64,11 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
         _ix_k={True: object()},
         _ix_k_checked=True,
         _ix_topk=compiled,
-        _ix_topk_verify=None,
+        _ix_topk_selector=selector,
         _max_ctx_len=max_seq_len,
         _iss_enabled=False,
         _use_ix_q_fused=False,
     )
-    for value in vars(modeling).values():
-        if isinstance(value, type) and "_select_indexer_decode" in vars(value):
-            core._select_indexer_decode = MethodType(value._select_indexer_decode, core)
     ix = SimpleNamespace(
         rope=True,
         wk_wp=None,
@@ -106,11 +110,20 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
         )
     fused = Mock(side_effect=lambda *a: (a[7], a[8]))
     monkeypatch.setattr(modeling, "ssmax_indexer_q_side_fused", fused)
+    if hasattr(modeling, "ml4_ix_q_fused"):
+        monkeypatch.setattr(
+            modeling,
+            "ml4_ix_q_fused",
+            lambda *a, **kw: (fused(*((None,) * 7), a[11], a[12]), True)[1],
+        )
     scorer, generic, radix = Mock(), Mock(), Mock()
     monkeypatch.setattr(modeling, "cute_dsl_fp8_paged_mqa_logits", scorer)
-    monkeypatch.setattr(modeling, "indexer_topk_decode", generic)
+    if hasattr(modeling, "indexer_topk_decode"):
+        monkeypatch.setattr(modeling, "indexer_topk_decode", generic)
     if hasattr(modeling, "cute_dsl_radix_topk_decode"):
         monkeypatch.setattr(modeling, "cute_dsl_radix_topk_decode", radix)
+    monkeypatch.setattr(dsa_topk_mod, "indexer_topk_decode", generic)
+    monkeypatch.setattr(dsa_topk_mod, "cute_dsl_radix_topk_decode", radix)
     target = SimpleNamespace(
         core=core, _linear_fp8=lambda *a: torch.zeros(rows, heads * dim), _select_ctx=Mock()
     )
@@ -134,7 +147,8 @@ def test_indexer_preserves_request_geometry(modeling, monkeypatch, next_n, mixed
     torch.testing.assert_close(kv_lens, lengths[int(mixed) :])
     torch.testing.assert_close(page_table, blocks[int(mixed) :])
     assert fused.call_count == 1
-    if next_n == 1 and compiled is not None and hasattr(modeling, "cute_dsl_radix_topk_decode"):
+    uses_radix = next_n == 1 and compiled is not None
+    if uses_radix:
         radix.assert_called_once()
         generic.assert_not_called()
         assert radix.call_args.kwargs == dict(next_n=1, compiled=compiled)

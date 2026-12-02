@@ -37,14 +37,15 @@ from typing import Callable, List, Optional, Sequence
 
 import numpy as np
 import torch
-import triton
-import triton.language as tl
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manager import (
     MistralLarge4CacheManager,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark.ctx_ops import (
+    fused_spec_offsets_op,
 )
 from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
 from tensorrt_llm._torch.pyexecutor.numa_pinned import (
@@ -347,80 +348,6 @@ class Ml4ExecutorEvents:
         if self._gc_was_enabled:
             gc.enable()
             self._gc_was_enabled = False
-
-
-@triton.jit(do_not_specialize=["n_pos", "n_kv"])
-def _fused_spec_offsets_kernel(
-    positions_ptr,
-    pos_offsets_ptr,
-    kv_lens_ptr,
-    kv_offsets_ptr,
-    n_pos,
-    n_kv,
-    BLOCK: tl.constexpr,
-):
-    """Apply overlap-scheduler position and KV-length offsets in a single kernel launch."""
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    pos_mask = offs < n_pos
-    pos = tl.load(positions_ptr + offs, mask=pos_mask, other=0)
-    pos_off = tl.load(pos_offsets_ptr + offs, mask=pos_mask, other=0)
-    tl.store(positions_ptr + offs, pos + pos_off, mask=pos_mask)
-
-    kv_mask = offs < n_kv
-    kv = tl.load(kv_lens_ptr + offs, mask=kv_mask, other=0)
-    kv_off = tl.load(kv_offsets_ptr + offs, mask=kv_mask, other=0)
-    tl.store(kv_lens_ptr + offs, kv + kv_off, mask=kv_mask)
-
-
-def fused_spec_offsets_op(
-    positions: torch.Tensor,
-    position_offsets: torch.Tensor,
-    kv_lens: torch.Tensor,
-    kv_lens_offsets: torch.Tensor,
-) -> bool:
-    """In-place ``positions += position_offsets`` and ``kv_lens += kv_lens_offsets`` in one launch.
-
-    Returns ``False`` without writing anything if shapes, devices, contiguity, or dtypes
-    do not match the fused fast path, so the caller falls back to the two stock adds.
-    """
-    if not (
-        positions.is_cuda
-        and position_offsets.is_cuda
-        and kv_lens.is_cuda
-        and kv_lens_offsets.is_cuda
-        and positions.ndim == 1
-        and position_offsets.ndim == 1
-        and kv_lens.ndim == 1
-        and kv_lens_offsets.ndim == 1
-        and positions.is_contiguous()
-        and position_offsets.is_contiguous()
-        and kv_lens.is_contiguous()
-        and kv_lens_offsets.is_contiguous()
-        and positions.dtype == position_offsets.dtype
-        and kv_lens.dtype == kv_lens_offsets.dtype
-        and positions.dtype in (torch.int32, torch.int64)
-        and kv_lens.dtype in (torch.int32, torch.int64)
-        and positions.numel() == position_offsets.numel()
-        and kv_lens.numel() == kv_lens_offsets.numel()
-    ):
-        return False
-    n_pos = positions.numel()
-    n_kv = kv_lens.numel()
-    n_max = max(n_pos, n_kv)
-    if n_max == 0:
-        return True
-    block = 256
-    _fused_spec_offsets_kernel[(triton.cdiv(n_max, block),)](
-        positions,
-        position_offsets,
-        kv_lens,
-        kv_lens_offsets,
-        n_pos,
-        n_kv,
-        BLOCK=block,
-        num_warps=4,
-    )
-    return True
 
 
 class _IncrementalBlockOffsetPatcher:

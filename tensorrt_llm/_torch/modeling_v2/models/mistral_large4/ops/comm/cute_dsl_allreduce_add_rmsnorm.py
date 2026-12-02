@@ -427,12 +427,16 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
             why="world=8 decode batch 16 (captured): parallel-wave peer polling with NVFP4 output",
             spec=dict(_ML4_32_TEP8, rows=16, graph=True),
         ),
+        Cell(
+            why="world=4 >ONE_SHOT_ROWS (4096 rows): two-shot AR+RMSNorm + fp4_quantize fallback",
+            spec=dict(_ML4_32, rows=4096),
+        ),
     )
 
     note = """
     Fused post-attention all-reduce + residual add + RMSNorm + linear-scale NVFP4 quantization
-    (`workspace.fused_quant`) feeding the routed MoE runner directly. One-shot only (rows <=
-    `ONE_SHOT_ROWS`).
+    (`workspace.fused_quant`) feeding the routed MoE runner directly for `rows <= ONE_SHOT_ROWS`,
+    with shape-boundary fallback to `cute_dsl_allreduce_add_rmsnorm` + `fp4_quantize` above it.
     """
 
     def __call__(
@@ -445,18 +449,23 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
-        assert rows <= ONE_SHOT_ROWS, f"{rows} rows exceed the one-shot kernels' {ONE_SHOT_ROWS}"
-        hidden = partial.shape[1]
         norm = torch.empty_like(partial)
-        codes = torch.empty(
-            (rows, hidden // _E2M1_PER_BYTE), dtype=torch.int8, device=partial.device
-        )
-        scales = torch.empty((rows, hidden // _SF_VEC), dtype=torch.int8, device=partial.device)
-        workspace.fused_quant(
-            partial, residual, weight, global_scale, norm, codes, scales, residual,
-            *tail(workspace, fused=True),
-        )  # fmt: skip
-        return norm, codes.view(torch.uint8), scales.view(torch.float8_e4m3fn).view(-1)
+        if rows <= ONE_SHOT_ROWS:
+            hidden = partial.shape[1]
+            codes = torch.empty(
+                (rows, hidden // _E2M1_PER_BYTE), dtype=torch.int8, device=partial.device
+            )
+            scales = torch.empty((rows, hidden // _SF_VEC), dtype=torch.int8, device=partial.device)
+            workspace.fused_quant(
+                partial, residual, weight, global_scale, norm, codes, scales, residual,
+                *tail(workspace, fused=True),
+            )  # fmt: skip
+            return norm, codes.view(torch.uint8), scales.view(torch.float8_e4m3fn).view(-1)
+        # MV2-EXCEPTION(op): shape-boundary fallback past ONE_SHOT_ROWS uses two-shot
+        # cute_dsl_allreduce_add_rmsnorm followed by fp4_quantize.
+        cute_dsl_allreduce_add_rmsnorm(partial, residual, weight, norm, workspace)
+        codes, scales = fp4_quantize(norm, global_scale, _SF_VEC, False, False)
+        return norm, codes, scales.view(torch.float8_e4m3fn).view(-1)
 
     def reference(
         self,
@@ -492,7 +501,6 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
     ) -> None:
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
-        assert rows <= ONE_SHOT_ROWS, f"{rows} rows exceed the one-shot kernels' {ONE_SHOT_ROWS}"
         assert global_scale.numel() == 1 and global_scale.dtype == torch.float32, (
             "global_scale must be a 1-element fp32 tensor"
         )
@@ -502,11 +510,11 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
 
 
 class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
-    """Post-MoE one-shot Lamport all-reduce over two partials + residual add + RMSNorm.
+    """Post-MoE Lamport all-reduce over two partials + residual add + RMSNorm.
 
     Computes `residual += sum over ranks of bf16(partial + partial2)` in place and writes
-    `out = rmsnorm(residual) * weight`, returning `out`. Requires a `LamportWorkspace` built
-    with `add_second_input=True`. One-shot only (`rows <= ONE_SHOT_ROWS`).
+    `out = rmsnorm(residual) * weight`, returning `out`. Uses single-launch `workspace.fused_add2`
+    for `rows <= ONE_SHOT_ROWS` and `torch.add` + two-shot `cute_dsl_allreduce_add_rmsnorm` above.
     """
 
     ARCHS = frozenset({Arch.SM_107})
@@ -524,12 +532,16 @@ class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
             why="world=8 decode batch 16 (captured): parallel-wave peer polling over two inputs",
             spec=dict(_ML4_32_TEP8, rows=16, graph=True),
         ),
+        Cell(
+            why="world=4 >ONE_SHOT_ROWS (4096 rows): add + two-shot AR+RMSNorm fallback",
+            spec=dict(_ML4_32, rows=4096),
+        ),
     )
 
     note = """
     Fused post-MoE all-reduce over `bf16(partial + partial2)` (routed + shared expert partials)
-    with residual add and RMSNorm (`workspace.fused_add2`). One-shot only (rows <=
-    `ONE_SHOT_ROWS`).
+    with residual add and RMSNorm (`workspace.fused_add2`) for `rows <= ONE_SHOT_ROWS`, with
+    shape-boundary fallback to `torch.add` + `cute_dsl_allreduce_add_rmsnorm` above it.
     """
 
     def __call__(
@@ -543,12 +555,19 @@ class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
     ) -> torch.Tensor:
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
-        assert rows <= ONE_SHOT_ROWS, f"{rows} rows exceed the one-shot kernels' {ONE_SHOT_ROWS}"
-        assert workspace.fused_add2 is not None, "the workspace was built without add_second_input"
-        workspace.fused_add2(
-            partial, partial2, residual, weight, out, residual, *tail(workspace, fused=True)
+        if rows <= ONE_SHOT_ROWS:
+            assert workspace.fused_add2 is not None, (
+                "the workspace was built without add_second_input"
+            )
+            workspace.fused_add2(
+                partial, partial2, residual, weight, out, residual, *tail(workspace, fused=True)
+            )
+            return out
+        # MV2-EXCEPTION(op): shape-boundary fallback past ONE_SHOT_ROWS sums partials then runs
+        # two-shot cute_dsl_allreduce_add_rmsnorm.
+        return cute_dsl_allreduce_add_rmsnorm(
+            torch.add(partial, partial2), residual, weight, out, workspace
         )
-        return out
 
     def reference(
         self,
@@ -581,8 +600,10 @@ class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
     ) -> None:
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
-        assert rows <= ONE_SHOT_ROWS, f"{rows} rows exceed the one-shot kernels' {ONE_SHOT_ROWS}"
-        assert workspace.fused_add2 is not None, "the workspace was built without add_second_input"
+        if rows <= ONE_SHOT_ROWS:
+            assert workspace.fused_add2 is not None, (
+                "the workspace was built without add_second_input"
+            )
         assert partial.shape == partial2.shape == residual.shape == out.shape, (
             "partial, partial2, residual and out must have matching shapes"
         )

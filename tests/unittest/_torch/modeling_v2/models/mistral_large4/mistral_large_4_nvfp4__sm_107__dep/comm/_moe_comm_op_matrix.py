@@ -44,6 +44,10 @@ A2A: Any = None
 a2a_dispatch: Any = None
 a2a_combine: Any = None
 a2a_payload: Any = None
+unified_dispatch: Any = None
+unified_combine: Any = None
+unified_payload: Any = None
+COMM_HANDLE_CLS: Any = None
 DRIVEN: Dict[str, int] = {}
 
 
@@ -278,11 +282,81 @@ def check_a2a_cells() -> None:
         DRIVEN[c_cells[(counts, routing)].why] = 1
 
 
+def check_unified_moe_comm_cells() -> None:
+    d_cells = {(c.spec["counts"], c.spec["backend"]): c for c in _cells(unified_dispatch)}
+    c_cells = {(c.spec["counts"], c.spec["backend"]): c for c in _cells(unified_combine)}
+    assert d_cells.keys() == c_cells.keys()
+    per = EXPERTS // WORLD
+    for (counts, backend), d_cell in d_cells.items():
+        c_cell = c_cells[(counts, backend)]
+        seed = d_cell.seed_base()
+        a2a_obj = A2A if backend == "a2a" else None
+        comm = COMM_HANDLE_CLS(
+            lamport=WS,
+            a2a=a2a_obj,
+            dp_group=GROUP,
+            dp_pg=None,
+            hidden=HIDDEN,
+            one_shot_max_rows=d_cell.spec["one_shot_max_rows"],
+        )
+        if backend == "a2a":
+            mine_2d = _a2a_inputs(counts[RANK], seed, RANK, "uniform")
+            mine = (mine_2d[0], mine_2d[1].reshape(-1), mine_2d[2], mine_2d[3])
+            got = unified_dispatch(*mine, counts, comm)
+            payload = unified_payload(counts, comm)
+            assert payload is not None
+            rmax = max(counts)
+            blocks = [t.view(WORLD, rmax, -1) for t in got]
+            rows_of_block = payload.view(WORLD, rmax, HIDDEN)
+            rows_of_block.zero_()
+            for r in range(WORLD):
+                valid = (blocks[2][r] >= 0).any(dim=1)
+                slot = valid.nonzero().squeeze(1)
+                rows = _row_of(blocks[0][r, slot])
+                rows_of_block[r, slot] = _int_partial(rows, r, RANK)
+            shared = _combine_inputs(counts, seed, RANK)[1]
+            out = unified_combine(payload, shared, None, None, 1e-5, counts, comm)
+            own = torch.arange(counts[RANK], device="cuda")
+            partials = [_int_partial(own, RANK, p) for p in range(WORLD)]
+            hits = [
+                ((mine[2] >= p * per) & (mine[2] < (p + 1) * per)).any(dim=1) for p in range(WORLD)
+            ]
+            ref, _ = unified_combine.reference(
+                partials, shared, None, None, 1e-5, counts, comm, hits=hits
+            )
+            _bitwise(out, ref, f"moe_combine a2a {counts}")
+        else:
+            mine = _dispatch_inputs(counts[RANK], seed, RANK)
+            got = unified_dispatch(*mine, counts, comm)
+            every = [_dispatch_inputs(counts[r], seed, r) for r in range(WORLD)]
+            for o, r in zip(got, unified_dispatch.reference(every, counts, comm)):
+                _bitwise(o, r, f"moe_dispatch {backend} {counts}")
+            partial, shared, residual = _combine_inputs(counts, seed, RANK)
+            norm = c_cell.spec["norm"]
+            w = _norm_weight(seed) if norm else None
+            res_in = residual.clone() if norm else None
+            out = unified_combine(
+                partial, shared, residual if norm else None, w, 1e-5, counts, comm
+            )
+            partials = [_combine_inputs(counts, seed, r)[0] for r in range(WORLD)]
+            ref, ref_res = unified_combine.reference(
+                partials, shared, res_in, w, 1e-5, counts, comm
+            )
+            if norm:
+                _within_one_ulp(residual, ref_res, f"moe_combine {backend} {counts} residual")
+                _within_one_ulp(out, ref, f"moe_combine {backend} {counts} norm")
+            else:
+                _within_one_ulp(out, ref, f"moe_combine {backend} {counts}")
+        DRIVEN[d_cell.why] = 1
+        DRIVEN[c_cell.why] = 1
+
+
 MPI_CHECKS: List[Callable[[], None]] = [
     check_allgather_list_cells,
     check_one_shot_eager_cells,
     check_one_shot_graph_cells,
     check_a2a_cells,
+    check_unified_moe_comm_cells,
 ]
 
 
@@ -300,6 +374,7 @@ def _validating(entry_obj) -> None:
 def _run_one_mpi_rank() -> int:
     global RANK, WORLD, NODES, GROUP, MPI_COMM, WS, dispatch, combine, gather_list
     global A2A, a2a_dispatch, a2a_combine, a2a_payload
+    global unified_dispatch, unified_combine, unified_payload, COMM_HANDLE_CLS
     faulthandler.dump_traceback_later(MPI_DEADLINE_S, exit=True)
     RANK = int(os.environ["OMPI_COMM_WORLD_RANK"])
     WORLD = int(os.environ["OMPI_COMM_WORLD_SIZE"])
@@ -307,6 +382,10 @@ def _run_one_mpi_rank() -> int:
 
     from mpi4py import MPI
 
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm._moe_workspace import (  # noqa: E501
+        MoeCommHandle,
+        moe_combine_payload,
+    )
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm.a2a_moe_combine import (  # noqa: E501
         a2a_moe_combine,
         a2a_moe_combine_payload,
@@ -325,6 +404,12 @@ def _run_one_mpi_rank() -> int:
         build_moe_comm_workspace,
         lamport_moe_dispatch,
     )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm.moe_combine import (  # noqa: E501
+        moe_combine,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm.moe_dispatch import (  # noqa: E501
+        moe_dispatch,
+    )
     from tensorrt_llm._utils import mpi_comm
     from tensorrt_llm.mapping import Mapping
 
@@ -337,7 +422,21 @@ def _run_one_mpi_rank() -> int:
         a2a_moe_combine,
         a2a_moe_combine_payload,
     )
-    for e in (dispatch, combine, gather_list, a2a_dispatch, a2a_combine):
+    unified_dispatch, unified_combine, unified_payload = (
+        moe_dispatch,
+        moe_combine,
+        moe_combine_payload,
+    )
+    COMM_HANDLE_CLS = MoeCommHandle
+    for e in (
+        dispatch,
+        combine,
+        gather_list,
+        a2a_dispatch,
+        a2a_combine,
+        unified_dispatch,
+        unified_combine,
+    ):
         _validating(e)
     WS = build_moe_comm_workspace(HIDDEN, 512, RANK, WORLD)
     if WORLD == 4:
@@ -368,6 +467,8 @@ def _run_one_mpi_rank() -> int:
             allgather_list.CELLS,
             a2a_moe_dispatch.CELLS,
             a2a_moe_combine.CELLS,
+            moe_dispatch.CELLS,
+            moe_combine.CELLS,
         )
         for c in cells
         if c.spec["world_size"] == WORLD

@@ -7,31 +7,13 @@ from __future__ import annotations
 
 import torch
 import triton
-import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ...kernels.attention._convert_req_index_to_workspace_kernel import offset_kernel
+
 #: Selections per program: half a row of 2048, 8 int32 a thread over 4 warps.
 _BLOCK = 1024
-
-
-@triton.jit
-def _offset_kernel(
-    req_ptr,  # int32 [rows]
-    sel_ptr,  # int32 [rows, topk] (row stride sel_stride)
-    sel_stride,
-    off_ptr,  # int32 [requests]
-    out_ptr,  # int32 [rows, topk] (row stride out_stride)
-    out_stride,
-    topk,
-    BLOCK: tl.constexpr,
-):
-    r = tl.program_id(0).to(tl.int64)
-    c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    live = c < topk
-    off = tl.load(off_ptr + tl.load(req_ptr + r))
-    sel = tl.load(sel_ptr + r * sel_stride + c, mask=live, other=-1)
-    tl.store(out_ptr + r * out_stride + c, tl.where(sel >= 0, sel + off, sel), mask=live)
 
 
 class ConvertReqIndexToWorkspace(OpWrapper):
@@ -88,7 +70,7 @@ class ConvertReqIndexToWorkspace(OpWrapper):
     ) -> torch.Tensor:
         rows, topk = sel.shape
         if rows:
-            _offset_kernel[(rows, triton.cdiv(topk, _BLOCK))](
+            offset_kernel[(rows, triton.cdiv(topk, _BLOCK))](
                 req_id,
                 sel,
                 sel.stride(0),
