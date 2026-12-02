@@ -239,7 +239,7 @@ l0_cpu:
   # planning and megakernel role/CTA-claim regressions). Run with -m cpu_only, this entry
   # collects only the marked files; multi-rank sm_107 collective suites are ignored because
   # they are registered in _NO_CI_STAGE pending multi-GPU GR100 stages.
-  - unittest/_torch/modeling_v2/models/mistral_large4 --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/dsa/test_modeling_v2_hist_topk_op_matrix.py
+  - unittest/_torch/modeling_v2/models/mistral_large4 --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/dsa/test_modeling_v2_hist_topk_op_matrix.py
   - unittest/_torch/models/test_minimax_m3.py
   # MiniMax-M3.1-Flash sm_107 tp8 target: its device-free (cpu_only) tests; the stage's -m cpu_only collects
   # only them. The comm tests run 2 to 8 ranks.

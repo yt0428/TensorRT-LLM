@@ -176,7 +176,7 @@ def _run_one_rank() -> int:
     )
     from tensorrt_llm.mapping import Mapping
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
     from _validating import validating as _validating_cm
 
     op = entry.hist_topk

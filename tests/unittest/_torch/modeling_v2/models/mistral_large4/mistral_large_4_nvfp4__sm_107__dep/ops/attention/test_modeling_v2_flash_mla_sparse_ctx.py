@@ -16,7 +16,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
     flash_mla_sparse_ctx as op,
 )
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(

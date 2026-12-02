@@ -20,7 +20,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
     simulate_ugpu_tile_claim,
 )
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../../../.."]
 from _validating import assert_within_ulp, certifying  # noqa: E402,F401
 
 _IS_SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)

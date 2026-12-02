@@ -32,7 +32,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.cute_dsl_fp8
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.norm.layer_norm import layer_norm
 from tensorrt_llm.quantization.utils.fp8_utils import get_col_major_tma_aligned_packed_tensor
 
-__extra_import_path__ = ["../../../.."]
+__extra_import_path__ = ["../../../../.."]
 from _validating import assert_within_ulp, certifying  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(

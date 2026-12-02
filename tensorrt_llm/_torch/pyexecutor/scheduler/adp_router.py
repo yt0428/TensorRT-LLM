@@ -57,6 +57,9 @@ if TYPE_CHECKING:
     from ..executor_request_queue import RequestQueueItem
     from .waiting_queue import WaitingQueue
 
+# Primary key ``graph_bucket`` keeps synchronized attention-DP ranks from crossing
+# into a larger captured CUDA graph batch-size bucket (and padding extra rows across
+# all ranks) when another rank can absorb the request within its current bucket.
 HeapVal = namedtuple(
     "HeapVal", ["graph_bucket", "num_tokens", "num_requests", "rank", "request_list"]
 )

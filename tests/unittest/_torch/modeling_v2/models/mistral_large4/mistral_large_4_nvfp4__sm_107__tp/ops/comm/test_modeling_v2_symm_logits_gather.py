@@ -30,7 +30,7 @@ _DROPPED_PREFIXES = ("PMIX_", "PMI_", "OMPI_", "SLURM_", "PRTE_")
 
 
 def _env() -> dict:
-    repo_root = _HERE.parents[7]
+    repo_root = _HERE.parents[8]
     assert (repo_root / "tensorrt_llm").is_dir(), f"expected repo root at {repo_root}"
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(repo_root), env.get("PYTHONPATH", "")) if p)

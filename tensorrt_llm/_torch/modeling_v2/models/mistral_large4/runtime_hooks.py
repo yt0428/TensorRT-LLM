@@ -22,6 +22,13 @@ ModelCores without cross-ModelCore imports or model-specific boolean fields on
   inside ``on_update_kv_lens``;
 - Single-launch Triton :func:`fused_spec_offsets_op` plugged into
   ``RuntimeHooks.spec_offsets_op``.
+
+Invocation lifecycle: each SM107 ModelCore assigns ``self.runtime_hooks`` in
+``__init__``; ``PyExecutor`` / ``ModelEngine`` read it via ``runtime_hooks_of(model)``
+at KV-cache & attention-backend creation (``pyexecutor/_util.py``, ``engine/model_setup.py``),
+decoder runner init (``engine/runners/decoder/{runner,inputs,metadata}.py``), executor
+lifecycle boundaries (``py_executor.py``: ``after_warmup``, ``before_overlap_loop``,
+``at_shutdown``), and per-step decode input preparation (``inputs.py``: ``spec_offsets_op``).
 """
 
 from __future__ import annotations

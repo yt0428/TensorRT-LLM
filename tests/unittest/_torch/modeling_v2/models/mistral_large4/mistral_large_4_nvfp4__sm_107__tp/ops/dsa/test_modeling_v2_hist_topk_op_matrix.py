@@ -38,7 +38,7 @@ def test_hist_topk_op_matrix() -> None:
     )
     if len(devices) < _WORLD_SIZE:
         pytest.skip(f"requires {_WORLD_SIZE} visible devices; found {len(devices)}")
-    repo_root = _HERE.parents[7]
+    repo_root = _HERE.parents[8]
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(devices[:_WORLD_SIZE]))
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(repo_root), env.get("PYTHONPATH", "")) if p)
     spec = importlib.util.spec_from_file_location(_MATRIX.stem, _MATRIX)
