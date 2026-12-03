@@ -780,3 +780,21 @@ def test_v2_scheduler_schedule_loop_also_skips_onboarding_context():
     _, scheduled_ctx, _, _, _, _, _ = sched._schedule_loop([onboarding_req, ready_req], set())
     assert [r.py_request_id for r in scheduled_ctx] == [2]
     mgr.prepare_context.assert_called_once_with(ready_req)
+
+
+def test_disk_host_reserve_fraction_policy():
+    """Enable 10% host reserve only when async disk I/O is active without write-through."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        _DEFAULT_DISK_HOST_RESERVE_FRACTION,
+        _disk_host_reserve_fraction,
+    )
+
+    cfg = SimpleNamespace(disk_io_threads=8, disk_write_through=False)
+    assert _disk_host_reserve_fraction(cfg, 1 << 30) == _DEFAULT_DISK_HOST_RESERVE_FRACTION
+    assert _disk_host_reserve_fraction(cfg, 0) == 0.0
+
+    cfg_wt = SimpleNamespace(disk_io_threads=8, disk_write_through=True)
+    assert _disk_host_reserve_fraction(cfg_wt, 1 << 30) == 0.0
+
+    cfg_sync = SimpleNamespace(disk_io_threads=0, disk_write_through=False)
+    assert _disk_host_reserve_fraction(cfg_sync, 1 << 30) == 0.0

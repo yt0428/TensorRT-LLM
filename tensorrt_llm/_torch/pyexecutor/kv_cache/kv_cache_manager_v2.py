@@ -995,6 +995,20 @@ def _raise_on_every_rank(error: Optional[Exception], mapping: Mapping, what: str
         raise RuntimeError(f"{what} failed on another rank; see the other ranks' logs.")
 
 
+_DEFAULT_DISK_HOST_RESERVE_FRACTION = 0.1
+
+
+def _disk_host_reserve_fraction(kv_cache_config: KvCacheConfig, host_quota: int) -> float:
+    """Keep a 10% background host-reserve buffer when async disk I/O runs without write-through."""
+    if (
+        host_quota > 0
+        and kv_cache_config.disk_io_threads > 0
+        and not kv_cache_config.disk_write_through
+    ):
+        return _DEFAULT_DISK_HOST_RESERVE_FRACTION
+    return 0.0
+
+
 def _check_disk_tier_space(path: str, quota: int, mapping: Mapping) -> None:
     """Fail on every rank together when the disk tier cannot be preallocated.
 
@@ -3395,6 +3409,7 @@ class KVCacheManagerV2(BaseResourceManager):
             disk_cache_path = kv_cache_config.disk_cache_path
             assert disk_cache_path is not None
             _check_disk_tier_space(disk_cache_path, int(disk_cache_size), mapping)
+            host_reserve_fraction = _disk_host_reserve_fraction(kv_cache_config, int(host_quota))
             cache_tiers.append(
                 DiskCacheTierConfig(
                     quota=int(disk_cache_size),
@@ -3404,6 +3419,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     write_through=kv_cache_config.disk_write_through,
                     protected_copy_fraction=kv_cache_config.disk_protected_copy_fraction,
                     direct_io=True,
+                    host_reserve_fraction=host_reserve_fraction,
                 )
             )
             logger.info(
@@ -3411,7 +3427,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"at {disk_cache_path} (io_threads={kv_cache_config.disk_io_threads}, "
                 f"keep_copy_after_restore={kv_cache_config.disk_keep_copy_after_restore}, "
                 f"write_through={kv_cache_config.disk_write_through}, "
-                f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction})"
+                f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction}, "
+                f"host_reserve_fraction={host_reserve_fraction})"
             )
         if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
             try:
