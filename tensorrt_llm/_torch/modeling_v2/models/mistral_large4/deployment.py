@@ -14,7 +14,6 @@ import it without CUDA or target native libraries.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
@@ -31,11 +30,6 @@ _SM107 = (10, 7)
 
 #: FlashMLA's fixed query-head count for attention-DP (DEP) targets.
 _DEP_HEADS = 64
-#: Opt-in environment switch name for the SM107 TP16 B1 M=4 persistent megakernel.
-_MEGAKERNEL_ENV = "TRTLLM_ML4_MEGAKERNEL"
-_MEGAKERNEL_WORLD_SIZE = 16
-_MEGAKERNEL_TPB = (32, 64)
-_MEGAKERNEL_MAX_KEYS = 2 << 20
 #: Checkpoint vocabulary size for Mistral-Large-4-1T-A52B-NVFP4.
 _VOCAB_SIZE = 204800
 
@@ -47,7 +41,6 @@ class CoreChecks:
     sm: Tuple[int, int]
     layout: str  # "tep", "dep", or "tp"
     world_sizes: Tuple[int, ...]
-    supports_megakernel: bool = False
 
 
 CORE_CHECKS: dict[str, CoreChecks] = {
@@ -56,9 +49,7 @@ CORE_CHECKS: dict[str, CoreChecks] = {
     "mistral_large_4_nvfp4__sm_103__tp": CoreChecks(_SM103, "tp", (4, 8)),
     "mistral_large_4_nvfp4__sm_107__tep": CoreChecks(_SM107, "tep", (4, 8)),
     "mistral_large_4_nvfp4__sm_107__dep": CoreChecks(_SM107, "dep", (4, 8)),
-    "mistral_large_4_nvfp4__sm_107__tp": CoreChecks(
-        _SM107, "tp", (4, 8, 16), supports_megakernel=True
-    ),
+    "mistral_large_4_nvfp4__sm_107__tp": CoreChecks(_SM107, "tp", (4, 8, 16)),
 }
 
 
@@ -87,16 +78,6 @@ def native_dspark(spec: Any) -> bool:
         and head.get("head_type") == "rnn"
         and head.get("markov_rank") == 512
     )
-
-
-def _read_megakernel_env() -> Tuple[bool, Optional[str]]:
-    """Parse ``TRTLLM_ML4_MEGAKERNEL`` without importing target modules."""
-    raw = os.environ.get(_MEGAKERNEL_ENV, "").strip().lower()
-    if raw in ("", "0", "false", "off", "no"):
-        return False, None
-    if raw in ("1", "true", "on", "yes"):
-        return True, None
-    return False, f"{_MEGAKERNEL_ENV} must be 0 or 1, got {raw!r}"
 
 
 def _check_parallel(want: CoreChecks, cfg: Any, mapping: Any) -> list[str]:
@@ -210,55 +191,11 @@ def _check_kv_cache(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs])
     return reasons
 
 
-def _check_megakernel(
-    want: CoreChecks,
-    mapping: Any,
-    llm_args: Optional[TorchLlmArgs],
-    megakernel_enabled: Optional[bool],
-) -> list[str]:
-    if megakernel_enabled is None:
-        enabled, bad_env = _read_megakernel_env()
-        if bad_env is not None:
-            return [bad_env]
-    else:
-        enabled = bool(megakernel_enabled)
-    if not enabled:
-        return []
-    reasons: list[str] = []
-    if not want.supports_megakernel:
-        reasons.append(
-            f"{_MEGAKERNEL_ENV}=1 is supported only on mistral_large_4_nvfp4__sm_107__tp"
-        )
-    if mapping.world_size != _MEGAKERNEL_WORLD_SIZE or mapping.tp_size != _MEGAKERNEL_WORLD_SIZE:
-        reasons.append(
-            f"{_MEGAKERNEL_ENV}=1 requires TP{_MEGAKERNEL_WORLD_SIZE} "
-            f"(world_size={_MEGAKERNEL_WORLD_SIZE}, tp_size={_MEGAKERNEL_WORLD_SIZE}); "
-            f"got world_size={mapping.world_size}, tp_size={mapping.tp_size}"
-        )
-    if llm_args is not None:
-        kv_cfg = getattr(llm_args, "kv_cache_config", None)
-        tpb = getattr(kv_cfg, "tokens_per_block", None) if kv_cfg is not None else None
-        if tpb is not None and tpb not in _MEGAKERNEL_TPB:
-            reasons.append(
-                f"{_MEGAKERNEL_ENV}=1 requires kv_cache_config.tokens_per_block in "
-                f"{_MEGAKERNEL_TPB}, got {tpb}"
-            )
-        max_seq_len = getattr(llm_args, "max_seq_len", None)
-        if max_seq_len is not None and max_seq_len > _MEGAKERNEL_MAX_KEYS:
-            reasons.append(
-                f"{_MEGAKERNEL_ENV}=1 requires max_seq_len <= {_MEGAKERNEL_MAX_KEYS}, "
-                f"got {max_seq_len}"
-            )
-    return reasons
-
-
 def check_deployment(
     target_name: str,
     model_config: ModelConfig,
     llm_args: Optional[TorchLlmArgs],
     compute_capability: Tuple[int, int],
-    *,
-    megakernel_enabled: Optional[bool] = None,
 ) -> None:
     """Validate every deployment precondition for ``target_name`` before any weight loads.
 
@@ -286,7 +223,6 @@ def check_deployment(
             f"speculative decoding {name}; Mistral Large 4 requires speculative decoding off or "
             "native DSpark (block/depth 3, layers 1,18,36,54,71, rank-512 RNN)"
         )
-    reasons.extend(_check_megakernel(want, mapping, llm_args, megakernel_enabled))
 
     if reasons:
         raise NoTarget(f"{target_name}: {'; '.join(reasons)}")

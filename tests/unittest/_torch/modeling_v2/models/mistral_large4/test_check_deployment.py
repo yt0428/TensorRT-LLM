@@ -94,43 +94,33 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
 
 
 @pytest.mark.parametrize(
-    "core_key, sm, mapping_spec, llm_kw, spec_cfg, env, match",
+    "core_key, sm, mapping_spec, llm_kw, spec_cfg, match",
     [
-        # Accepted deployments across all 6 ModelCores (including SM107 TP16 & megakernel).
-        ("sm103_tep", (10, 3), ("tep", 4, {}), {}, None, {}, None),
-        ("sm103_tep", (10, 3), ("tep", 8, {}), {}, None, {}, None),
-        ("sm103_dep", (10, 3), ("dep", 4, {}), {}, None, {}, None),
-        ("sm103_dep", (10, 3), ("dep", 8, {}), {}, None, {}, None),
-        ("sm103_tp", (10, 3), ("tp", 4, {}), {}, None, {}, None),
-        ("sm103_tp", (10, 3), ("tp", 8, {}), {}, None, {}, None),
-        ("sm107_tep", (10, 7), ("tep", 4, {}), {}, None, {}, None),
-        ("sm107_tep", (10, 7), ("tep", 8, {}), {}, None, {}, None),
-        ("sm107_dep", (10, 7), ("dep", 4, {}), {}, None, {}, None),
-        ("sm107_dep", (10, 7), ("dep", 8, {}), {}, None, {}, None),
-        ("sm107_tp", (10, 7), ("tp", 4, {}), {}, None, {}, None),
-        ("sm107_tp", (10, 7), ("tp", 8, {}), {}, None, {}, None),
-        ("sm107_tp", (10, 7), ("tp", 16, {}), {}, None, {}, None),
-        (
-            "sm107_tp",
-            (10, 7),
-            ("tp", 16, {}),
-            {"tpb": 64},
-            None,
-            {"TRTLLM_ML4_MEGAKERNEL": "1"},
-            None,
-        ),
-        # Rejected deployments: SM mismatch, unsupported world/layout, KV cache, spec, megakernel.
-        ("sm107_tp", (10, 3), ("tp", 4, {}), {}, None, {}, "sm_107"),
-        ("sm103_tp", (10, 3), ("tp", 16, {}), {}, None, {}, r"world_size=16"),
-        ("sm107_dep", (10, 7), ("dep", 16, {}), {}, None, {}, r"world_size=16"),
-        ("sm107_tep", (10, 7), ("tep", 16, {}), {}, None, {}, r"world_size=16"),
+        # Accepted deployments across all 6 ModelCores (including SM107 TP16).
+        ("sm103_tep", (10, 3), ("tep", 4, {}), {}, None, None),
+        ("sm103_tep", (10, 3), ("tep", 8, {}), {}, None, None),
+        ("sm103_dep", (10, 3), ("dep", 4, {}), {}, None, None),
+        ("sm103_dep", (10, 3), ("dep", 8, {}), {}, None, None),
+        ("sm103_tp", (10, 3), ("tp", 4, {}), {}, None, None),
+        ("sm103_tp", (10, 3), ("tp", 8, {}), {}, None, None),
+        ("sm107_tep", (10, 7), ("tep", 4, {}), {}, None, None),
+        ("sm107_tep", (10, 7), ("tep", 8, {}), {}, None, None),
+        ("sm107_dep", (10, 7), ("dep", 4, {}), {}, None, None),
+        ("sm107_dep", (10, 7), ("dep", 8, {}), {}, None, None),
+        ("sm107_tp", (10, 7), ("tp", 4, {}), {}, None, None),
+        ("sm107_tp", (10, 7), ("tp", 8, {}), {}, None, None),
+        ("sm107_tp", (10, 7), ("tp", 16, {}), {}, None, None),
+        # Rejected deployments: SM mismatch, unsupported world/layout, KV cache, spec.
+        ("sm107_tp", (10, 3), ("tp", 4, {}), {}, None, "sm_107"),
+        ("sm103_tp", (10, 3), ("tp", 16, {}), {}, None, r"world_size=16"),
+        ("sm107_dep", (10, 7), ("dep", 16, {}), {}, None, r"world_size=16"),
+        ("sm107_tep", (10, 7), ("tep", 16, {}), {}, None, r"world_size=16"),
         (
             "sm107_dep",
             (10, 7),
             ("dep", 4, {"enable_lm_head_tp_in_adp": True}),
             {},
             None,
-            {},
             "lm_head_tp_in_adp",
         ),
         (
@@ -139,7 +129,6 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
             ("tp", 4, {"pp_size": 2, "world_size": 8, "tp_size": 4, "moe_tp_size": 4}),
             {},
             None,
-            {},
             "pp=2",
         ),
         (
@@ -148,64 +137,21 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
             ("dep", 4, {}),
             {"use_v2_kv": False},
             None,
-            {},
             "use_kv_cache_manager_v2",
         ),
-        ("sm107_tp", (10, 7), ("tp", 4, {}), {"kv_dtype": "bfloat16"}, None, {}, "fp8_ds_mla"),
+        ("sm107_tp", (10, 7), ("tp", 4, {}), {"kv_dtype": "bfloat16"}, None, "fp8_ds_mla"),
         (
             "sm107_tp",
             (10, 7),
             ("tp", 4, {}),
             {},
             MTPDecodingConfig(max_draft_len=1),
-            {},
             "speculative decoding MTP",
-        ),
-        (
-            "sm107_dep",
-            (10, 7),
-            ("dep", 4, {}),
-            {},
-            None,
-            {"TRTLLM_ML4_MEGAKERNEL": "1"},
-            "TRTLLM_ML4_MEGAKERNEL=1",
-        ),
-        (
-            "sm107_tp",
-            (10, 7),
-            ("tp", 8, {}),
-            {},
-            None,
-            {"TRTLLM_ML4_MEGAKERNEL": "1"},
-            "requires TP16",
-        ),
-        (
-            "sm107_tp",
-            (10, 7),
-            ("tp", 16, {}),
-            {"tpb": 128},
-            None,
-            {"TRTLLM_ML4_MEGAKERNEL": "1"},
-            "tokens_per_block",
-        ),
-        (
-            "sm107_tp",
-            (10, 7),
-            ("tp", 16, {}),
-            {},
-            None,
-            {"TRTLLM_ML4_MEGAKERNEL": "maybe"},
-            "must be 0 or 1",
         ),
     ],
 )
-def test_check_deployment_matrix(
-    monkeypatch, core_key, sm, mapping_spec, llm_kw, spec_cfg, env, match
-) -> None:
+def test_check_deployment_matrix(core_key, sm, mapping_spec, llm_kw, spec_cfg, match) -> None:
     """Every ModelCore's `check_deployment` accepts its supported matrix and refuses near-misses."""
-    monkeypatch.delenv("TRTLLM_ML4_MEGAKERNEL", raising=False)
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
     cls = _core_cls(core_key)
     layout, world, extra = mapping_spec
     m = _mapping(layout, world, **extra)

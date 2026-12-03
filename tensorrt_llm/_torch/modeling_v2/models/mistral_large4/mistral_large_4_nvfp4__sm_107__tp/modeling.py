@@ -19,8 +19,6 @@ Targets:
   fused ``cute_dsl_ds_mla_sparse_decode_vup`` (with load-time contiguous ``v_b``),
   ``fp4_block_scale_moe_runner`` overlapped with shared MLP,
   and fused Lamport all-reduce + RMSNorm (+ NVFP4 quant / two-input add).
-- ``MegakernelDecodeTarget``: opt-in (``TRTLLM_ML4_MEGAKERNEL=1``) persistent whole-layer
-  TP16 B1 M=4 decode path via ``ml4_megakernel_layer``, isolated from ``DecodeTarget``.
 """
 
 from __future__ import annotations
@@ -40,7 +38,7 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 from tensorrt_llm._torch.distributed import allgather as tp_allgather
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, step_contract_enabled
+from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
     flashinfer_silu_and_mul,
 )
@@ -184,11 +182,6 @@ from .ops.gemm.ml4_ix_q_fused import ml4_ix_q_fused
 from .ops.gemm.ml4_ix_q_fused import precompile as precompile_ml4_ix_q_fused
 from .ops.gemm.ml4_mx_gemv import ml4_mx_gemv, ml4_mx_gemv_swiglu
 from .ops.gemm.ml4_mx_gemv import precompile as precompile_ml4_gemv
-from .ops.megakernel.ml4_megakernel import (
-    Ml4Megakernel,
-    ml4_megakernel_layer,
-    read_megakernel_enabled,
-)
 from .ops.moe.ml4_moe_kernel import SUPPORTED_INTER as _ML4_MOE_SUPPORTED_INTER
 from .ops.moe.ml4_moe_kernel import Ml4MoeHandle, Ml4MoeState, ml4_moe_engine
 
@@ -201,8 +194,6 @@ _TARGET_LOGITS_SLOT = 0
 _DRAFT_LOGITS_SLOT = 1
 # Maximum decode tokens per step served by the persistent CuTe DSL MoE engine.
 _ML4_MOE_ENGINE_MAX_TOKENS = 8
-# Megakernel fixed B1 M=4 verification step token count.
-_MEGAKERNEL_TOKENS = 4
 
 
 def _cublas_linear(
@@ -394,8 +385,6 @@ class MistralLarge4TpModelingV2(DecoderModel):
         self.tp_rank = mapping.tp_rank
         self.tp_size = mapping.tp_size
         self.tp_group = list(mapping.tp_group)
-        # Opt-in switch read once at construction; never re-read during forward.
-        self._megakernel_enabled = read_megakernel_enabled()
         self._use_pdl = get_env_enable_pdl()
 
         self.num_layers = cfg.num_hidden_layers
@@ -457,7 +446,6 @@ class MistralLarge4TpModelingV2(DecoderModel):
         self._prefill: PrefillTarget | None = None
         self._decode: DecodeTarget | None = None
         self._decode_low_m: LowMDecodeTarget | None = None
-        self._megakernel_decode: MegakernelDecodeTarget | None = None
 
     def initialize_dummy_state(self, low: float, high: float, seed: int) -> None:
         """Fill packed UE8M0 FP8 weight scales (`int32`) skipped by `initialize_dummy_weights`."""
@@ -517,9 +505,6 @@ class MistralLarge4TpModelingV2(DecoderModel):
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
         self._decode_low_m = LowMDecodeTarget(self, self._decode)
-        self._megakernel_decode = (
-            MegakernelDecodeTarget(self, self._decode) if self._megakernel_enabled else None
-        )
 
     def build_kernels(self, dev: int) -> None:
         """Compile rank-local RoPE tables, SparseMLA decode, prefill scorer, and K-cache ops."""
@@ -685,17 +670,9 @@ class MistralLarge4TpModelingV2(DecoderModel):
         )
         return buffers
 
-    def _select_target(
-        self, attn_metadata
-    ) -> "PrefillTarget | LowMDecodeTarget | DecodeTarget | MegakernelDecodeTarget":
+    def _select_target(self, attn_metadata) -> "PrefillTarget | LowMDecodeTarget | DecodeTarget":
         if attn_metadata.num_contexts != 0:
             return self._prefill
-        if (
-            self._megakernel_decode is not None
-            and attn_metadata.num_seqs == 1
-            and attn_metadata.num_tokens == _MEGAKERNEL_TOKENS
-        ):
-            return self._megakernel_decode
         if attn_metadata.num_tokens in self._decode._moe_layers:
             return self._decode_low_m
         return self._decode
@@ -1699,108 +1676,6 @@ class LowMDecodeTarget:
         )
 
 
-class MegakernelDecodeTarget:
-    """Dedicated TP16 B1 M=4 persistent megakernel Target (opt-in via TRTLLM_ML4_MEGAKERNEL=1).
-
-    Runs dense layer 0 through ``DecodeTarget``'s ops, then executes every MoE layer (1..71)
-    straight through :data:`ml4_megakernel_layer` with no megakernel branching in ``DecodeTarget``.
-    """
-
-    def __init__(self, core: MistralLarge4TpModelingV2, decode: DecodeTarget) -> None:
-        self.core = core
-        self._decode = decode
-        self._megakernel = Ml4Megakernel.create(decode, enabled=True)
-        if self._megakernel is None:
-            raise RuntimeError("ML4 megakernel enabled but Ml4Megakernel.create returned None")
-        self._dense_layers = [L for L in decode._layers if L.index not in self._megakernel.layers]
-        self._mk_layers = [self._megakernel.layers[idx] for idx in sorted(self._megakernel.layers)]
-
-    def forward(
-        self,
-        attn_metadata: AttentionMetadata,
-        input_ids: torch.IntTensor | None = None,
-        position_ids: torch.IntTensor | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
-        lora_params: dict | None = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        del lora_params
-        core = self.core
-        decode = self._decode
-        decode._check_step_contract(attn_metadata)
-        step = decode.step_args(attn_metadata)
-        h = (
-            nn.functional.embedding(input_ids, decode._embed)
-            if inputs_embeds is None
-            else inputs_embeds
-        )
-        rows = h.shape[0]
-        dev = h.device
-        skip_gen = step["skip_gen"]
-        pos = torch.reshape(position_ids, [-1])
-        req_idx = step["req_idx_per_token"][:rows]
-        topk_buf = (
-            step["topk_indices_buffer"][:rows]
-            if skip_gen
-            else torch.empty([rows, core.idx_topk], dtype=torch.int32, device=dev)
-        )
-        scratch = decode._scratch(rows, h.dtype, dev)
-        iss = core._prepare_iss_step(step, rows, skip_gen)
-
-        x = flashinfer_rmsnorm(h, decode._norm0, core.eps)
-        residual = h
-        if not self._megakernel.begin(x, attn_metadata, step):
-            raise RuntimeError(
-                f"MegakernelDecodeTarget received unsupported step shape {tuple(x.shape)} "
-                f"(num_seqs={step['num_seqs']}, num_tokens={step['num_tokens']})"
-            )
-        spec_metadata = kwargs.get("spec_metadata")
-        for L in self._dense_layers:
-            attn_out = decode._attention(
-                step, L, x, pos, req_idx, topk_buf, scratch, skip_gen, iss=iss
-            )
-            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s)
-            o = cute_dsl_allreduce_add_rmsnorm(
-                partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
-            )
-            mlp = decode._shared_mlp(o, L)
-            x = cute_dsl_allreduce_add_rmsnorm(
-                mlp, residual, L.next_norm, torch.empty_like(mlp), core._lamport
-            )
-            if spec_metadata is not None:
-                spec_metadata.maybe_capture_hidden_states(L.index, residual)
-        for mk_layer in self._mk_layers:
-            x, residual = ml4_megakernel_layer(
-                x, residual, pos, mk_layer, step, attn_metadata, topk_buf, spec_metadata
-            )
-        return x
-
-    def dspark_forward(
-        self,
-        draft,
-        noise_embedding,
-        query_positions,
-        num_ctx_per_req,
-        ctx_k_cache,
-        ctx_v_cache,
-        ctx_cache_batch_idx,
-        ctx_kv_cache=None,
-        ctx_page_table=None,
-        block_placement=None,
-    ):
-        del ctx_k_cache, ctx_v_cache, block_placement
-        return _dspark_block(
-            self.core,
-            draft,
-            noise_embedding,
-            query_positions,
-            num_ctx_per_req,
-            ctx_cache_batch_idx,
-            ctx_kv_cache,
-            ctx_page_table,
-        )
-
-
 class DraftModel(_BaseDraftModel):
     """SM107 TP4/TP8/TP16 BF16 DSpark backbone and vocab-parallel RNN-Markov head."""
 
@@ -2044,16 +1919,8 @@ class ModelingV2MistralLarge4Nvfp4Sm107Tp(
 
     @classmethod
     def check_deployment(cls, model_config, llm_args, compute_capability) -> None:
-        try:
-            mk_enabled = read_megakernel_enabled()
-        except ValueError as exc:
-            raise NoTarget(f"mistral_large_4_nvfp4__sm_107__tp: {exc}") from exc
         _check_deployment(
-            "mistral_large_4_nvfp4__sm_107__tp",
-            model_config,
-            llm_args,
-            compute_capability,
-            megakernel_enabled=mk_enabled,
+            "mistral_large_4_nvfp4__sm_107__tp", model_config, llm_args, compute_capability
         )
 
     def __init__(self, model_config: ModelConfig):

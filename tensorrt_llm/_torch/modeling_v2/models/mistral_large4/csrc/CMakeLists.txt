@@ -19,18 +19,6 @@
 # cpp/tensorrt_llm/modeling_v2/README.md.
 add_modeling_v2_family(mistral_large4)
 
-set(ml4_mega_cu
-    "${CMAKE_CURRENT_SOURCE_DIR}/../mistral_large_4_nvfp4__sm_107__tp/csrc/ml4Megakernel.cu"
-)
-set_property(
-  SOURCE "${ml4_mega_cu}"
-  APPEND
-  PROPERTY COMPILE_DEFINITIONS ML4_SMEM_MAIN=200704 ML4_SETUP_MODE=1 ML4_LEAN=1)
-set_property(
-  SOURCE "${ml4_mega_cu}" APPEND
-  PROPERTY COMPILE_OPTIONS --maxrregcount=200 --ftz=false --prec-div=true
-           --prec-sqrt=true)
-
 add_modeling_v2_target(
   mistral_large4 mistral_large_4_nvfp4__sm_107__tp
   ARCHS 107a
