@@ -12894,15 +12894,33 @@ class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
                 self.assertEqual(reader.num_committed_tokens, num_reused)
             finally:
                 reader.close()
-        s.take_finish_event()
+        s.take_finish_event().synchronize()
         stats = self.manager.get_and_reset_disk_io_stats()
         self.assertIsInstance(stats, DiskIoStats)
-        self.assertGreater(stats.write_bytes, 0)
-        self.assertGreater(stats.read_bytes, 0)
-        self.assertGreater(stats.read_ops, 0)
-        self.assertGreater(stats.write_ops, 0)
-        self.assertEqual(stats.read_errors + stats.write_errors, 0)
-        self.assertEqual(stats.failed_pages, 0)
+        total_write_bytes = stats.write_bytes
+        total_read_bytes = stats.read_bytes
+        total_read_ops = stats.read_ops
+        total_write_ops = stats.write_ops
+        total_errors = stats.read_errors + stats.write_errors
+        total_failed_pages = stats.failed_pages
+        deadline = time.monotonic() + 10.0
+        while (stats.pending_write_bytes > 0 or stats.queue_depth > 0) and (
+            time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+            stats = self.manager.get_and_reset_disk_io_stats()
+            total_write_bytes += stats.write_bytes
+            total_read_bytes += stats.read_bytes
+            total_read_ops += stats.read_ops
+            total_write_ops += stats.write_ops
+            total_errors += stats.read_errors + stats.write_errors
+            total_failed_pages += stats.failed_pages
+        self.assertGreater(total_write_bytes, 0)
+        self.assertGreater(total_read_bytes, 0)
+        self.assertGreater(total_read_ops, 0)
+        self.assertGreater(total_write_ops, 0)
+        self.assertEqual(total_errors, 0)
+        self.assertEqual(total_failed_pages, 0)
         drained = self.manager.get_and_reset_disk_io_stats()
         self.assertEqual(drained.read_bytes, 0)
         self.assertEqual(drained.write_bytes, 0)
