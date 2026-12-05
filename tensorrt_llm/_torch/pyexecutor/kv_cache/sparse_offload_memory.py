@@ -577,29 +577,28 @@ def sparse_batch_shape(
 # ---------------------------------------------------------------------------
 
 
-def sparse_cache_cells(cache_factor: float, num_selected_units: int, units_per_cell: int) -> int:
+def sparse_cache_cells(
+    cache_factor: float,
+    num_selected_units: int,
+    units_per_cell: int,
+    max_in_flight_units: int = 1,
+) -> int:
     """Return the cells one sparse buffer gets in each request's device cache.
 
-    The cache holds ``cache_factor`` selections plus the unit being written,
-    rounded up to whole cells. A request has at most one unit in flight, so that
-    unit adds one whatever the factor. A factor of 1 is the smallest cache the
-    native manager accepts.
-
-    Args:
-        cache_factor: Selections the cache holds; at least 1.
-        num_selected_units: Units one step selects.
-        units_per_cell: Units in one cell, i.e. in one page.
+    The cache holds ``cache_factor`` selections plus ``max_in_flight_units``
+    (1 for standard decode; K + 1 for DSpark K-draft speculative verify),
+    rounded up to whole cells.
     """
     if cache_factor < 1:
         raise ValueError(f"cache_factor must be at least 1, got {cache_factor}")
-    if num_selected_units <= 0 or units_per_cell <= 0:
+    if num_selected_units <= 0 or units_per_cell <= 0 or max_in_flight_units <= 0:
         raise ValueError(
-            "num_selected_units and units_per_cell must be positive, got "
-            f"{num_selected_units} and {units_per_cell}"
+            "num_selected_units, units_per_cell and max_in_flight_units must be positive, got "
+            f"{num_selected_units}, {units_per_cell}, {max_in_flight_units}"
         )
     # Round before taking the ceiling so float error cannot add a unit.
     selected_units = math.ceil(round(cache_factor * num_selected_units, 6))
-    return ceil_div(selected_units + 1, units_per_cell)
+    return ceil_div(selected_units + max_in_flight_units, units_per_cell)
 
 
 def sparse_cache_config(
@@ -610,44 +609,36 @@ def sparse_cache_config(
     gpu_cache_factor: float,
     selection_id: int | None = None,
     include_partial_units: bool = False,
+    max_input_tokens: int = 1,
 ) -> SparseCacheConfig:
     """Return a layer's sparse fetch path whose cache holds ``gpu_cache_factor`` selections.
 
     A selection unit is what one selection names: a token, a compressed row or
     pool of tokens, or a whole page. Each request caches selected units in GPU
     cells of one page each. The cache holds ``gpu_cache_factor`` selections plus
-    the unit being written, rounded up to whole cells.
-
-    Args:
-        num_selected_units: Units one decode step selects for one request. When
-            heads select separately, this is the size of their union.
-        unit_tokens: Tokens one unit covers, or None when a unit is a whole page.
-            Must divide ``tokens_per_block``.
-        tokens_per_block: Tokens per page.
-        gpu_cache_factor: Selections the cache holds; at least 1.
-        selection_id: Names the selection this layer resolves, where several layers
-            are handed one. Layers naming the same id share a resident set and
-            resolve once between them, so the id must be shared by exactly the
-            layers an indexer selects for, and those layers must agree on every
-            other argument here. None, the default, means the layer selects for
-            itself; a layer that names nothing never shares.
-        include_partial_units: Restore a growing block's prefix on reservation and
-            write it back after each token, rather than waiting for a complete unit.
+    the in-flight units for ``max_input_tokens`` tokens, rounded up to whole cells.
     """
     if unit_tokens is not None and (unit_tokens <= 0 or tokens_per_block % unit_tokens):
         raise ValueError(
             f"unit_tokens ({unit_tokens}) must divide tokens_per_block ({tokens_per_block})"
         )
+    if max_input_tokens <= 0:
+        raise ValueError(f"max_input_tokens must be positive, got {max_input_tokens}")
     units_per_page = sparse_units_per_page(unit_tokens, tokens_per_block)
-    cells = sparse_cache_cells(gpu_cache_factor, num_selected_units, units_per_page)
+    resolved_unit_tokens = tokens_per_block // units_per_page
+    max_in_flight = ceil_div(max_input_tokens, resolved_unit_tokens) + (
+        1 if resolved_unit_tokens > 1 else 0
+    )
+    cells = sparse_cache_cells(
+        gpu_cache_factor, num_selected_units, units_per_page, max_in_flight_units=max_in_flight
+    )
     return SparseCacheConfig(
         num_selected_blocks=num_selected_units,
         max_cached_units=cells * units_per_page,
-        # Resolved rather than passed through: the config names a unit size, and a whole
-        # page is one of them. None is this helper's convenience, not the config's.
-        unit_tokens=tokens_per_block // units_per_page,
+        unit_tokens=resolved_unit_tokens,
         selection_id=selection_id,
         include_partial_units=include_partial_units,
+        max_input_tokens=max_input_tokens,
     )
 
 

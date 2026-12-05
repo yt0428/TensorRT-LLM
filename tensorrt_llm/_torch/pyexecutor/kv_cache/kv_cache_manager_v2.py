@@ -9391,10 +9391,10 @@ class KVCacheManagerV2(BaseResourceManager):
                 "take their pool group's slot count, so a rebalance would resize pinned host "
                 "memory outside the host budget."
             )
-        elif spec_config is not None:
+        elif spec_config is not None and not spec_config.spec_dec_mode.is_dspark():
             error = ValueError(
-                "Sparse KV cache offload does not support speculative decoding: a sparse cache "
-                "takes one input token per decode step. Remove speculative_config or disable "
+                "Sparse KV cache offload supports speculative decoding only with DSpark "
+                "(multi-token verify arena). Remove speculative_config or disable "
                 "sparse_attention_config.enable_kv_cache_offload."
             )
         elif mapping.pp_size > 1:
@@ -9407,9 +9407,16 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         elif host_history_size is not None:
             limits = get_host_memory_limits(mapping)
-            # An explicit host cache tier is pinned beside the offloaded history;
-            # an automatic one is sized from what the history leaves.
+            # An explicit host cache tier and any co-located remote-tier donation are
+            # pinned beside the offloaded sparse history on the same rank.
             host_tier_size = max(0, kv_cache_config.host_cache_size or 0)
+            remote_cfg = kv_cache_config.remote_cache_config
+            remote_donor_size = (
+                max(0, int(remote_cfg.donor.size))
+                if remote_cfg is not None and remote_cfg.donor is not None
+                else 0
+            )
+            total_pinned = host_history_size + host_tier_size + remote_donor_size
             pinned = (
                 f"The KV cache offload host_history_size ({host_history_size / (1 << 30):.2f}GiB)"
             )
@@ -9417,12 +9424,16 @@ class KVCacheManagerV2(BaseResourceManager):
                 pinned += (
                     f" plus kv_cache_config.host_cache_size ({host_tier_size / (1 << 30):.2f}GiB)"
                 )
-            if host_history_size + host_tier_size > limits.rank_share:
+            if remote_donor_size:
+                pinned += (
+                    f" plus remote_cache_config.donor.size ({remote_donor_size / (1 << 30):.2f}GiB)"
+                )
+            if total_pinned > limits.rank_share:
                 error = ValueError(
                     f"{pinned} exceeds this rank's {limits.rank_share / (1 << 30):.2f}GiB share of "
                     f"available host memory ({limits.local_ranks} rank(s) on this node)."
                 )
-            elif host_history_size + host_tier_size > limits.memlock_limit:
+            elif total_pinned > limits.memlock_limit:
                 error = ValueError(
                     f"{pinned} exceeds the {limits.memlock_limit / (1 << 30):.2f}GiB "
                     "RLIMIT_MEMLOCK limit."

@@ -679,3 +679,301 @@ def build_sparse_block_table(
     )
     if state.coverage is not None:
         torch._assert_async(state.coverage, SPARSE_ARENA_COVERAGE_MESSAGE)
+
+
+@triton.jit(
+    do_not_specialize=["stride_b", "stride_q", "stride_k", "stride_rb", "stride_rq", "stride_rk"]
+)
+def _merge_verify_selections_kernel(
+    topk,
+    lengths,
+    selected,
+    units,
+    remap,
+    stride_b,
+    stride_q,
+    stride_k,
+    stride_rb,
+    stride_rq,
+    stride_rk,
+    Q_LEN: tl.constexpr,
+    TOPK: tl.constexpr,
+    WIDTH: tl.constexpr,
+    UNIT_TOKENS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    req = tl.program_id(0)
+    q = tl.program_id(1)
+    tile = tl.program_id(2)
+
+    k_offs = tile * TILE + tl.arange(0, TILE)
+    in_k = k_offs < TOPK
+    seq_len = tl.load(lengths + req)
+    max_units = (seq_len + UNIT_TOKENS - 1) // UNIT_TOKENS
+    if q == 0 and tile == 0:
+        tl.store(units + req, max_units)
+
+    vals = tl.load(topk + req * stride_b + q * stride_q + k_offs * stride_k, mask=in_k, other=-1)
+    valid = in_k & (vals >= 0) & (vals < max_units)
+    vals = tl.where(valid, vals, -1)
+
+    self_pos = q * TOPK + k_offs
+    first_pos = tl.where(valid, self_pos, -1)
+    is_dup = tl.zeros([TILE], dtype=tl.int1)
+
+    num_tiles = tl.cdiv(TOPK, TILE)
+    for prev_q in range(0, Q_LEN):
+        if prev_q <= q:
+            for prev_t in range(0, num_tiles):
+                if prev_q < q or prev_t <= tile:
+                    pk_offs = prev_t * TILE + tl.arange(0, TILE)
+                    p_in_k = pk_offs < TOPK
+                    p_vals = tl.load(
+                        topk + req * stride_b + prev_q * stride_q + pk_offs * stride_k,
+                        mask=p_in_k,
+                        other=-1,
+                    )
+                    p_valid = p_in_k & (p_vals >= 0) & (p_vals < max_units)
+                    p_pos = prev_q * TOPK + pk_offs
+                    earlier = (prev_q < q) | (p_pos[None, :] < self_pos[:, None])
+                    eq = (
+                        (vals[:, None] == p_vals[None, :])
+                        & valid[:, None]
+                        & p_valid[None, :]
+                        & earlier
+                    )
+                    # Track the smallest canonical flat index across all earlier matches.
+                    cand = tl.where(eq, p_pos[None, :], WIDTH)
+                    tile_min = tl.min(cand, axis=1)
+                    found = tile_min < WIDTH
+                    first_pos = tl.where(
+                        found & ((~is_dup) | (tile_min < first_pos)), tile_min, first_pos
+                    )
+                    is_dup = is_dup | found
+
+    out_val = tl.where(valid & (~is_dup), vals, -1)
+    tl.store(selected + req * WIDTH + self_pos, out_val, mask=in_k & (self_pos < WIDTH))
+    tl.store(
+        remap + req * stride_rb + q * stride_rq + k_offs * stride_rk,
+        tl.where(valid, first_pos, -1),
+        mask=in_k,
+    )
+
+
+def merge_verify_selections(
+    topk_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    selected: torch.Tensor,
+    units: torch.Tensor,
+    remap: torch.Tensor,
+    *,
+    unit_tokens: int,
+) -> None:
+    """Deduplicate speculative verify selections ``[B, Q_len, K]`` into a per-request union.
+
+    Every valid unit ordinal across a request's ``Q_len`` verify queries (e.g. ``Q_len = 4``
+    for DSpark K=3, ``K = 2048``) is placed once in ``selected[b, :Q_len*K]`` at its earliest
+    flat index, with duplicates set to ``-1``, and ``remap[b, q, k]`` stores that canonical
+    flat index (or ``-1`` for padded / out-of-range slots). Supports both CUDA (Triton,
+    CUDA-graph safe) and CPU (exact reference implementation for unit testing).
+    """
+    if topk_indices.ndim != 3:
+        raise ValueError(f"Expected 3D topk_indices [B, Q_len, K], got {tuple(topk_indices.shape)}")
+    batch, q_len, topk = topk_indices.shape
+    width = q_len * topk
+    if selected.shape[0] < batch or selected.shape[1] != width:
+        raise ValueError(
+            f"selected shape {tuple(selected.shape)} incompatible with [>={batch}, {width}]"
+        )
+    if remap.shape != topk_indices.shape:
+        raise ValueError(f"remap shape {tuple(remap.shape)} must match {tuple(topk_indices.shape)}")
+    if units.shape[0] < batch:
+        raise ValueError(f"units shape {tuple(units.shape)} must hold at least {batch} entries")
+
+    if topk_indices.device.type != "cuda":
+        # Exact CPU reference path matching _merge_verify_selections_kernel bit-for-bit.
+        for b in range(batch):
+            seq_len = int(seq_lens[b].item())
+            max_u = (seq_len + unit_tokens - 1) // unit_tokens
+            units[b] = max_u
+            seen: dict[int, int] = {}
+            for q in range(q_len):
+                for k in range(topk):
+                    pos = q * topk + k
+                    val = int(topk_indices[b, q, k].item())
+                    if val < 0 or val >= max_u:
+                        selected[b, pos] = -1
+                        remap[b, q, k] = -1
+                    elif val in seen:
+                        selected[b, pos] = -1
+                        remap[b, q, k] = seen[val]
+                    else:
+                        seen[val] = pos
+                        selected[b, pos] = val
+                        remap[b, q, k] = pos
+        return
+
+    tile = 128 if topk >= 128 else triton.next_power_of_2(max(topk, 16))
+    grid = (batch, q_len, triton.cdiv(topk, tile))
+    _merge_verify_selections_kernel[grid](
+        topk_indices,
+        seq_lens,
+        selected,
+        units,
+        remap,
+        *topk_indices.stride(),
+        *remap.stride(),
+        Q_LEN=q_len,
+        TOPK=topk,
+        WIDTH=width,
+        UNIT_TOKENS=unit_tokens,
+        TILE=tile,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "stride_fb",
+        "stride_ib",
+        "stride_tb",
+        "stride_tq",
+        "stride_tk",
+        "stride_rb",
+        "stride_rq",
+        "stride_rk",
+        "stride_oq",
+        "stride_ok",
+    ]
+)
+def _remap_verify_slots_kernel(
+    fetched,
+    in_flight,
+    batch_rows,
+    history_lengths,
+    topk,
+    remap,
+    out_slots,
+    stride_fb,
+    stride_ib,
+    stride_tb,
+    stride_tq,
+    stride_tk,
+    stride_rb,
+    stride_rq,
+    stride_rk,
+    stride_oq,
+    stride_ok,
+    Q_LEN: tl.constexpr,
+    TOPK: tl.constexpr,
+    MAX_IN_FLIGHT: tl.constexpr,
+    UNIT_TOKENS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    req = tl.program_id(0)
+    q = tl.program_id(1)
+    tile = tl.program_id(2)
+
+    k_offs = tile * TILE + tl.arange(0, TILE)
+    in_k = k_offs < TOPK
+    row = tl.load(batch_rows + req)
+    live = row >= 0
+    hist_tokens = tl.load(history_lengths + row, mask=live, other=0)
+    hist_units = hist_tokens // UNIT_TOKENS
+
+    ord_val = tl.load(
+        topk + req * stride_tb + q * stride_tq + k_offs * stride_tk, mask=in_k, other=-1
+    )
+    rem_idx = tl.load(
+        remap + req * stride_rb + q * stride_rq + k_offs * stride_rk, mask=in_k, other=-1
+    )
+
+    valid = live & in_k & (ord_val >= 0) & (rem_idx >= 0)
+    is_inflight = valid & (ord_val >= hist_units)
+    inflight_off = ord_val - hist_units
+    inflight_ok = is_inflight & (inflight_off < MAX_IN_FLIGHT)
+
+    hist_slot = tl.load(
+        fetched + row * stride_fb + rem_idx,
+        mask=valid & (~is_inflight),
+        other=-1,
+    )
+    inf_slot = tl.load(
+        in_flight + row * stride_ib + inflight_off,
+        mask=inflight_ok,
+        other=-1,
+    )
+    slot = tl.where(
+        is_inflight, tl.where(inflight_ok, inf_slot, -1), tl.where(valid, hist_slot, -1)
+    )
+    out_row = req * Q_LEN + q
+    tl.store(out_slots + out_row * stride_oq + k_offs * stride_ok, slot, mask=in_k)
+
+
+def remap_verify_slots(
+    fetched_slots: torch.Tensor,
+    in_flight_slots: torch.Tensor,
+    batch_rows: torch.Tensor,
+    history_lengths: torch.Tensor,
+    topk_indices: torch.Tensor,
+    remap: torch.Tensor,
+    out_slots: torch.Tensor,
+    *,
+    unit_tokens: int,
+) -> None:
+    """Resolve ``[B, Q_len, K]`` verify selections to arena slots ``[B * Q_len, K]``.
+
+    History ordinals (``ord < history_units``) read ``fetched_slots[row, remap[b, q, k]]``;
+    in-flight verify ordinals (``ord >= history_units``) read
+    ``in_flight_slots[row, ord - history_units]``. Padded or invalid entries receive ``-1``.
+    Supports both CUDA (Triton, CUDA-graph safe) and CPU (unit-test reference path).
+    """
+    batch, q_len, topk = topk_indices.shape
+    max_in_flight = in_flight_slots.shape[1]
+    if out_slots.shape != (batch * q_len, topk):
+        raise ValueError(
+            f"out_slots shape {tuple(out_slots.shape)} must match {(batch * q_len, topk)}"
+        )
+
+    if topk_indices.device.type != "cuda":
+        for b in range(batch):
+            row = int(batch_rows[b].item())
+            if row < 0:
+                out_slots[b * q_len : (b + 1) * q_len, :] = -1
+                continue
+            hist_units = int(history_lengths[row].item()) // unit_tokens
+            for q in range(q_len):
+                for k in range(topk):
+                    ord_val = int(topk_indices[b, q, k].item())
+                    rem_idx = int(remap[b, q, k].item())
+                    if ord_val < 0 or rem_idx < 0:
+                        out_slots[b * q_len + q, k] = -1
+                    elif ord_val >= hist_units:
+                        off = ord_val - hist_units
+                        out_slots[b * q_len + q, k] = (
+                            int(in_flight_slots[row, off].item()) if off < max_in_flight else -1
+                        )
+                    else:
+                        out_slots[b * q_len + q, k] = int(fetched_slots[row, rem_idx].item())
+        return
+
+    tile = 256 if topk >= 256 else triton.next_power_of_2(max(topk, 16))
+    grid = (batch, q_len, triton.cdiv(topk, tile))
+    _remap_verify_slots_kernel[grid](
+        fetched_slots,
+        in_flight_slots,
+        batch_rows,
+        history_lengths,
+        topk_indices,
+        remap,
+        out_slots,
+        fetched_slots.stride(0),
+        in_flight_slots.stride(0),
+        *topk_indices.stride(),
+        *remap.stride(),
+        *out_slots.stride(),
+        Q_LEN=q_len,
+        TOPK=topk,
+        MAX_IN_FLIGHT=max_in_flight,
+        UNIT_TOKENS=unit_tokens,
+        TILE=tile,
+    )

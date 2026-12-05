@@ -196,26 +196,19 @@ class SparseOffloadState:
         buffer_counts: Collection[int],
         nvfp4_head_dim: int | None,
         unit_masks: bool = False,
+        max_in_flight_units: int = 1,
     ) -> int:
         """Return the device bytes one instance allocates.
 
         Mirrors the allocations of ``allocate_sparse_offload_state``.
-
-        Args:
-            max_batch_size: Rows B, the native Batch capacity.
-            topk: Units one row selects, K.
-            buffer_counts: The distinct sparse buffer counts F of the layers.
-            nvfp4_head_dim: Head dim of the dequantized rows with NVFP4, else None.
-            unit_masks: Whether the state carries per-unit chunk masks.
         """
-        # The active count, the selections, the scatter start positions, the
-        # Batch row map and any coverage flag, then the fetch outputs and write
-        # destinations of each buffer count.
         index_entries = 1 + max_batch_size * topk + 2 * max_batch_size
         index_entries += int(SPARSE_OFFLOAD_DEBUG_ASSERT)
         if unit_masks:
             index_entries += max_batch_size * topk
-        index_entries += sum(max_batch_size * count * (topk + 1) for count in buffer_counts)
+        index_entries += sum(
+            max_batch_size * count * (topk + max_in_flight_units) for count in buffer_counts
+        )
         nvfp4_bytes = 0
         if nvfp4_head_dim is not None:
             nvfp4_rows = max_batch_size * topk + NVFP4_SCRATCH_TAIL_ROWS
@@ -231,18 +224,9 @@ def allocate_sparse_offload_state(
     topk: int,
     nvfp4_head_dim: int | None = None,
     unit_masks: bool = False,
+    max_in_flight_units: int = 1,
 ) -> SparseOffloadState:
-    """Allocate an attention metadata's persistent offload state.
-
-    Args:
-        allocate: Returns an uninitialized tensor of a name, shape and dtype;
-            the metadata's graph-buffer allocator.
-        layers: The manager's descriptor of each offloaded local layer.
-        max_batch_size: Rows B, the native Batch capacity.
-        topk: Units one row selects.
-        nvfp4_head_dim: Head dim of the NVFP4 gather's dequantized rows, else None.
-        unit_masks: Allocate the per-unit chunk masks a head-major layout fetches by.
-    """
+    """Allocate an attention metadata's persistent offload state."""
 
     def index_tensor(name: str, shape: tuple[int, ...], value: int) -> torch.Tensor:
         tensor = allocate(name, shape, torch.int32)
@@ -258,6 +242,11 @@ def allocate_sparse_offload_state(
         return flat[:rows].view(max_batch_size, topk, head_dim)
 
     buffer_counts = sorted({len(descriptor.buffer_ids) for descriptor in layers.values()})
+    write_shape = (
+        (lambda c: (max_batch_size, c, max_in_flight_units))
+        if max_in_flight_units > 1
+        else (lambda c: (max_batch_size, c))
+    )
     return SparseOffloadState(
         layers=layers,
         active_request_count=index_tensor("active_request_count", (1,), 0),
@@ -272,7 +261,7 @@ def allocate_sparse_offload_state(
             for count in buffer_counts
         },
         write_indices={
-            count: index_tensor(f"write_indices_{count}", (max_batch_size, count), BAD_PAGE_INDEX)
+            count: index_tensor(f"write_indices_{count}", write_shape(count), BAD_PAGE_INDEX)
             for count in buffer_counts
         },
         scatter_start_positions=index_tensor("scatter_start_positions", (max_batch_size,), 0),
@@ -287,20 +276,13 @@ def allocate_sparse_offload_state(
 def get_sparse_offload_metadata_layers(
     metadata, *, topk: int | None = None
 ) -> dict[int, SparseOffloadLayerDescriptor]:
-    """Validate an attention metadata's fixed offload configuration and return its layers.
-
-    Offload runs single-beam and non-speculative, so per-batch beam and draft
-    values start at defaults; the manager's configured limits are checked too,
-    before any offload buffer is allocated. History policies are bound after
-    manager construction, before metadata initialization, so they are checked
-    once here rather than on each batch. An empty result means this pipeline
-    stage has no offloaded layer.
-    """
+    """Validate an attention metadata's fixed offload configuration and return its layers."""
     manager = metadata.kv_cache_manager
-    if (
-        metadata.beam_width != 1
-        or manager.max_beam_width != 1
-        or getattr(metadata, "max_draft_tokens", 0)
+    allow_dspark_spec = getattr(manager, "_sparse_max_input_tokens", 1) > 1
+    if metadata.beam_width != 1 or manager.max_beam_width != 1:
+        raise NotImplementedError("Sparse offload requires single-beam execution")
+    if not allow_dspark_spec and (
+        getattr(metadata, "max_draft_tokens", 0)
         or metadata.max_total_draft_tokens
         or manager.max_draft_len
         or manager.max_total_draft_tokens
@@ -363,6 +345,7 @@ class SparseOffloadCacheMixin:
 
     _enable_kv_cache_offload: bool = False
     _sparse_offload_topk: int | None = None
+    _sparse_max_input_tokens: int = 1
     #: Whether this model fetches by chunk (KV head): its metadata then carries per-unit chunk
     #: masks and passes them to ``fetch_sparse_indices``. Layouts with one chunk per unit leave
     #: this off and fetch every unit whole.
@@ -370,9 +353,12 @@ class SparseOffloadCacheMixin:
     _sparse_batch: Batch | None = None
     _sparse_batch_prepared: bool = False
 
-    def _init_sparse_offload(self, *, enabled: bool, topk: int | None) -> None:
+    def _init_sparse_offload(
+        self, *, enabled: bool, topk: int | None, max_input_tokens: int = 1
+    ) -> None:
         self._enable_kv_cache_offload = enabled
         self._sparse_offload_topk = topk
+        self._sparse_max_input_tokens = max(1, int(max_input_tokens))
         self._sparse_batch = None
         self._sparse_batch_members: dict[int, _SparseBatchMember] = {}
         self._sparse_batch_prepared = False
@@ -402,6 +388,7 @@ class SparseOffloadCacheMixin:
             buffer_counts=buffer_counts,
             nvfp4_head_dim=self._sparse_offload_nvfp4_head_dim(),
             unit_masks=self._sparse_offload_unit_masks,
+            max_in_flight_units=self._sparse_max_input_tokens,
         )
 
     def _has_sparse_offload_layers(self) -> bool:
@@ -456,6 +443,11 @@ class SparseOffloadCacheMixin:
         once it exists, which is why a single Batch serves the manager's lifetime.
         """
         if self._sparse_batch is None:
+            batch_kwargs = {}
+            if self._sparse_max_input_tokens > 1:
+                batch_kwargs["max_total_input_tokens"] = (
+                    self.max_batch_size * self._sparse_max_input_tokens
+                )
             self._sparse_batch = Batch(
                 self.impl,
                 CudaStream(self._stream.cuda_stream),
@@ -464,6 +456,7 @@ class SparseOffloadCacheMixin:
                 index_tables=self.impl.sparse_index_table_specs(),
                 max_batch_size=self.max_batch_size,
                 max_blocks_per_seq=self.max_blocks_per_seq,
+                **batch_kwargs,
             )
         return self._sparse_batch
 
@@ -743,19 +736,18 @@ class SparseOffloadCacheMixin:
     ) -> None:
         """Advance sparse decode history from executed inputs before the next schedule.
 
-        Offload decode validates one input token per request, with speculation
-        disabled. That input's KV is produced by this forward; the sampled
-        output has no KV yet. Queue writeback after the forward on the cache
-        stream, independently of when the executor consumes sampling results.
+        For non-speculative offload (``_sparse_max_input_tokens == 1``), the single
+        input token's KV is immediately flushed to host history. For DSpark speculative
+        verify (``_sparse_max_input_tokens > 1``), flushing is deferred to
+        ``flush_accepted_sparse_units`` / ``update_resources`` so only accepted tokens
+        are written back to host DRAM and rejected draft tokens are discarded.
         """
         if not self._enable_kv_cache_offload or not scheduled_batch.generation_requests:
             return
+        if self._sparse_max_input_tokens > 1:
+            return
         wait_for_input_copy()
         self._order_sparse_history_update(scheduled_batch.generation_requests)
-        # Before any history moves: the write-back reads
-        # the converted indices the Batch published, so it has to run while the members are
-        # still seated. A row that is not advancing repeats its own history, which asks for
-        # nothing.
         batch = self._sparse_batch
         if batch is not None:
             batch.wait_published()
@@ -768,8 +760,6 @@ class SparseOffloadCacheMixin:
                     histories[member.row] = member.cache.history_length + 1
             batch.flush_sparse_units(histories)
 
-        # The flush watermark belongs to the attached Batch row. Keep membership
-        # until resize has checked it and advanced the request's history.
         for request in scheduled_batch.generation_requests:
             request_id = request.py_request_id
             cache = self.kv_cache_map.get(request_id)
@@ -784,13 +774,74 @@ class SparseOffloadCacheMixin:
                     f"to {history_length} tokens after model forward"
                 )
             self._allocated_draft_lens.pop(request_id, None)
-            # This step's allocation is settled here rather than in update_resources.
             inflight = self._inflight_draft_lens.get(request_id)
             if inflight:
                 inflight.pop(0)
                 if not inflight:
                     del self._inflight_draft_lens[request_id]
         self._sparse_batch_prepared = False
+
+    def flush_accepted_sparse_units(
+        self, accepted_counts: dict[int, int]
+    ) -> dict[int, tuple[int, int]]:
+        """Flush only verified accepted tokens to host DRAM and rewind rejected draft slots.
+
+        Args:
+            accepted_counts: Mapping from ``request_id`` to number of newly accepted
+                KV tokens (``0 .. max_input_tokens``) produced by the verify step.
+
+        Returns:
+            Mapping ``request_id -> (old_history, new_history)`` for every flushed request.
+        """
+        flushed_ranges: dict[int, tuple[int, int]] = {}
+        if not self._enable_kv_cache_offload:
+            return flushed_ranges
+        batch = self._sparse_batch
+        histories: list[int] | None = None
+        if batch is not None:
+            batch.wait_published()
+            histories = [0] * batch.max_batch_size
+            for member in self._sparse_batch_members.values():
+                histories[member.row] = member.cache.history_length
+        for request_id, num_accepted in accepted_counts.items():
+            cache = self.kv_cache_map.get(request_id)
+            if cache is None or not cache.is_active:
+                continue
+            if num_accepted < 0 or num_accepted > self._sparse_max_input_tokens:
+                raise ValueError(
+                    f"Sparse accepted count {num_accepted} for request {request_id} outside "
+                    f"[0, {self._sparse_max_input_tokens}]"
+                )
+            old_hist = cache.history_length
+            new_hist = old_hist + num_accepted
+            if new_hist > cache.capacity:
+                raise ValueError(
+                    f"Sparse accepted history {new_hist} exceeds capacity {cache.capacity} "
+                    f"for request {request_id}"
+                )
+            flushed_ranges[request_id] = (old_hist, new_hist)
+            if histories is not None:
+                member = self._sparse_batch_members.get(request_id)
+                if member is not None:
+                    histories[member.row] = new_hist
+        if batch is not None and histories is not None:
+            batch.flush_sparse_units(histories)
+        for request_id, (_, new_hist) in flushed_ranges.items():
+            cache = self.kv_cache_map[request_id]
+            # Shrink capacity back to new_hist so rejected draft tokens are dropped cleanly.
+            if not cache.resize(new_hist, new_hist):
+                raise ValueError(
+                    f"Failed to advance/rewind sparse KV history for request {request_id} "
+                    f"to {new_hist} tokens after speculative verification"
+                )
+            self._allocated_draft_lens.pop(request_id, None)
+            inflight = self._inflight_draft_lens.get(request_id)
+            if inflight:
+                inflight.pop(0)
+                if not inflight:
+                    del self._inflight_draft_lens[request_id]
+        self._sparse_batch_prepared = False
+        return flushed_ranges
 
     def update_resources(
         self,
@@ -799,9 +850,26 @@ class SparseOffloadCacheMixin:
         kv_cache_dtype_byte_size: float | None = None,
     ) -> None:
         if self._enable_kv_cache_offload:
-            # Sparse decode has no speculative slots to rewind. History follows
-            # forward completion; delayed sampling updates must neither rewind it
-            # nor detach the Batch prepared for a later forward.
+            if self._sparse_max_input_tokens > 1 and scheduled_batch.generation_requests:
+                self._order_sparse_history_update(scheduled_batch.generation_requests)
+                accepted_counts: dict[int, int] = {}
+                for request in scheduled_batch.generation_requests:
+                    request_id = request.py_request_id
+                    cache = self.kv_cache_map.get(request_id)
+                    if cache is None or not cache.is_active:
+                        continue
+                    # Number of verified tokens committed to KV history (base input token +
+                    # accepted draft tokens; capped to reserved capacity).
+                    target_hist = getattr(request, "max_beam_num_tokens", None)
+                    if target_hist is not None:
+                        # The last sampled token has no KV yet; KV covers max_beam_num_tokens - 1.
+                        delta = max(
+                            0, min(cache.capacity, int(target_hist) - 1) - cache.history_length
+                        )
+                    else:
+                        delta = min(1, cache.capacity - cache.history_length)
+                    accepted_counts[request_id] = min(delta, self._sparse_max_input_tokens)
+                self.flush_accepted_sparse_units(accepted_counts)
             return
         super().update_resources(scheduled_batch, attn_metadata, kv_cache_dtype_byte_size)
 
