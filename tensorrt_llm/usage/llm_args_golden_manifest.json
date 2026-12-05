@@ -1938,6 +1938,11 @@
       "path": "sparse_attention_config.kv_cache_offload_config.host_history_size"
     },
     {
+      "capture_policy": "list[int]|none",
+      "kind": "value",
+      "path": "sparse_attention_config.kv_cache_offload_config.offload_layer_ids"
+    },
+    {
       "capture_policy": "int|none",
       "kind": "value",
       "path": "sparse_attention_config.num_attention_heads"

@@ -15,7 +15,6 @@ import torch
 from tensorrt_llm._torch.attention.backends.sparse.offload import (
     SparseOffloadCacheMixin,
     SparseOffloadState,
-    _SparseBatchMember,
 )
 from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import (
     merge_verify_selections,
@@ -43,6 +42,8 @@ from tensorrt_llm.llmapi.llm_args import (
 from tensorrt_llm.mapping import Mapping
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[6]
+if not (_REPO_ROOT / "cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/config.h").exists():
+    _REPO_ROOT = _REPO_ROOT / "src"
 _GIB = 1 << 30
 
 
@@ -288,9 +289,9 @@ def test_dspark_k3_accepted_only_flush_and_cell_sizing() -> None:
             }
             self._sparse_batch = _FakeBatch(max_batch_size=4)
             self._sparse_batch_members = {
-                101: _SparseBatchMember(row=0, cache=self.kv_cache_map[101]),
-                102: _SparseBatchMember(row=2, cache=self.kv_cache_map[102]),
-                103: _SparseBatchMember(row=1, cache=self.kv_cache_map[103]),
+                101: SimpleNamespace(row=0, cache=self.kv_cache_map[101]),
+                102: SimpleNamespace(row=2, cache=self.kv_cache_map[102]),
+                103: SimpleNamespace(row=1, cache=self.kv_cache_map[103]),
             }
             self._allocated_draft_lens = {101: 3, 102: 3, 103: 3}
             self._inflight_draft_lens = {101: [3], 102: [3], 103: [3]}

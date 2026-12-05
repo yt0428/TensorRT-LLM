@@ -1847,6 +1847,9 @@
                   },
                   "host_history_size": {
                     "const": null
+                  },
+                  "offload_layer_ids": {
+                    "const": null
                   }
                 }
               }
@@ -2043,6 +2046,9 @@
                     "const": 2.0
                   },
                   "host_history_size": {
+                    "const": null
+                  },
+                  "offload_layer_ids": {
                     "const": null
                   }
                 }
@@ -7411,6 +7417,9 @@
                   },
                   "host_history_size": {
                     "const": null
+                  },
+                  "offload_layer_ids": {
+                    "const": null
                   }
                 }
               }
@@ -9500,7 +9509,7 @@
           "title": "Pool Ratio"
         },
         "size": {
-          "description": "Bytes of the level. Pages are stored as the cold tiers store them: byte copies, or encoded by a lossy cold-page codec (kv_cache_compression_config) when one is set. It takes the disk level's place, so it cannot be combined with `disk_cache_size`.",
+          "description": "Bytes of the level. Pages are stored as the cold tiers store them: byte copies, or encoded by a lossy cold-page codec (kv_cache_compression_config) when one is set. It sits above the disk level (GPU -> Host -> Remote -> Disk) and may be combined with `disk_cache_size` on the CTX worker.",
           "exclusiveMinimum": 0,
           "status": "prototype",
           "title": "Size",
@@ -10531,6 +10540,24 @@
           "description": "Pinned host memory in bytes, per rank, for offloaded attention history and the staging buffers that publish it to the GPU. The KV cache manager holds the history pools within it, beside the GPU KV cache quota, which it does not lower; a size too small for the batches the manager must always hold, such as one max_seq_len request, is rejected. It is separate from kv_cache_config.host_cache_size, the host tier that evicted KV cache pages move to, and the two together must fit this rank's share of available host memory and the pinned-memory limit. When unset, the history pools come first: they may take the host memory automatic sizing may pin, beside the staging buffers and, unless kv_cache_config.host_cache_size or a disk tier is set, room in the host tier for one max_seq_len request. Either way it is an upper bound: the history pools share their slot count with the GPU KV cache pools, so they pin only what the GPU quota's slots pair with. When unset, the automatic host tier takes the host memory they leave, up to the GPU KV cache quota.",
           "status": "prototype",
           "title": "Host History Size"
+        },
+        "offload_layer_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional explicit list of global attention layer indices to offload to pinned host sparse history pools (partial-layer offload). When unset, models choose their default offloaded layer subset (e.g. Mistral Large 4 offloads 33 non-shared owner layers and keeps 30 GPU layers including shared KV source Layer 35 and its sharers on GPU).",
+          "status": "prototype",
+          "title": "Offload Layer Ids"
         }
       },
       "title": "SparseKvCacheOffloadConfig",
