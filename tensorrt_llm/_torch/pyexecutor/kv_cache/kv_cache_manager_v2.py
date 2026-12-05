@@ -96,6 +96,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     PoolGroupPeakBlockStats,
     PoolRebalanceConfig,
     RemoteCacheTierConfig,
+    RemoteMemError,
     RemoteTransferConfig,
     RemoteTransport,
     ReuseScope,
@@ -1829,6 +1830,13 @@ class KVCacheManagerV2(BaseResourceManager):
             logger.info(
                 f"KV cache manager v2 host cache quota set to {host_quota / (1 << 30):.2f}GiB"
             )
+        # Order cold tiers warm-to-cold: Local Host DRAM -> Remote Donated DRAM -> Local NVMe Disk.
+        if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
+            try:
+                self._add_remote_level(kv_cache_config.remote_cache_config, cache_tiers)
+            except Exception as error:
+                remote_init_error = error
+                self._report_unstarted_donation(error)
         disk_cache_size = kv_cache_config.disk_cache_size
         self._disk_tier_enabled = disk_cache_size is not None and disk_cache_size > 0
         if self._disk_tier_enabled:
@@ -1840,12 +1848,6 @@ class KVCacheManagerV2(BaseResourceManager):
             logger.info(
                 f"KV cache manager v2 disk cache quota set to {disk_cache_size / (1 << 30):.2f}GiB at {disk_cache_path}"
             )
-        if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
-            try:
-                self._add_remote_level(kv_cache_config.remote_cache_config, cache_tiers)
-            except Exception as error:
-                remote_init_error = error
-                self._report_unstarted_donation(error)
 
         self.vocab_size = vocab_size
 
@@ -7230,7 +7232,18 @@ class KVCacheManagerV2(BaseResourceManager):
         ready = getattr(self, "_ready_context_onboards", None)
         if ready is not None and req_id in ready:
             onboard = ready[req_id]
-            if not onboard.kv_cache.prefetch(CACHE_LEVEL1):
+            try:
+                prefetched = onboard.kv_cache.prefetch(CACHE_LEVEL1)
+            except RemoteMemError as error:
+                ready.pop(req_id, None)
+                onboard.kv_cache.close()
+                self._iter_onboard_failures += 1
+                logger.warning(
+                    f"KV cache onboarding failed on remote tier for request {req_id}; "
+                    f"its affected blocks will be recomputed: {error}"
+                )
+                return ContextOnboardStatus.NO_DISK_WORK
+            if not prefetched:
                 ready.pop(req_id, None)
                 onboard.kv_cache.close()
                 return ContextOnboardStatus.OUT_OF_PAGES
@@ -7253,7 +7266,16 @@ class KVCacheManagerV2(BaseResourceManager):
             ReuseScope(lora_id=req.lora_task_id, salt=salt_int), tokens
         )
         try:
-            if not kv_cache.prefetch(CACHE_LEVEL1):
+            try:
+                prefetched = kv_cache.prefetch(CACHE_LEVEL1)
+            except RemoteMemError as error:
+                self._iter_onboard_failures += 1
+                logger.warning(
+                    f"KV cache onboarding failed on remote tier for request {req_id}; "
+                    f"its affected blocks will be recomputed: {error}"
+                )
+                return ContextOnboardStatus.NO_DISK_WORK
+            if not prefetched:
                 return ContextOnboardStatus.OUT_OF_PAGES
             if kv_cache.poll_disk_reads() == DiskIoStatus.PENDING:
                 self._context_onboards[req_id] = _ContextOnboard(
@@ -7331,7 +7353,18 @@ class KVCacheManagerV2(BaseResourceManager):
                 continue
             if skip_request_ids is not None and request_id in skip_request_ids:
                 continue
-            if not onboard.kv_cache.prefetch(CACHE_LEVEL1):
+            try:
+                prefetched = onboard.kv_cache.prefetch(CACHE_LEVEL1)
+            except RemoteMemError as error:
+                ready.pop(request_id, None)
+                onboard.kv_cache.close()
+                self._iter_onboard_failures += 1
+                logger.warning(
+                    f"KV cache re-onboarding failed on remote tier for request {request_id}; "
+                    f"its affected blocks will be recomputed: {error}"
+                )
+                continue
+            if not prefetched:
                 ready.pop(request_id, None)
                 onboard.kv_cache.close()
                 oom_requests.append(onboard.request)

@@ -5364,11 +5364,6 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         if self.use_kv_cache_manager_v2 is False:
             raise ValueError("kv_cache_config.remote_cache_config requires "
                              "use_kv_cache_manager_v2")
-        if remote.level is not None and self.disk_cache_size:
-            raise ValueError(
-                "kv_cache_config.remote_cache_config.level and "
-                "disk_cache_size cannot both be set: the remote level takes the "
-                "disk level's place")
         if remote.level is not None and self.enable_kv_pool_rebalance:
             raise ValueError(
                 "kv_cache_config.remote_cache_config.level and "

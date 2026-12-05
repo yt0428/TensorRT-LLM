@@ -1187,11 +1187,15 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
 
 void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel srcLevel, PoolGroupIndex dstPgIdx,
     PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
-    std::vector<DiskIoTicket>* /*pageTickets*/)
+    std::vector<DiskIoTicket>* pageTickets)
 {
     TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
     auto* const srcRemote = remoteLevel(srcLevel);
     auto* const dstRemote = remoteLevel(dstLevel);
+    CacheTier const srcTier = cacheTier(srcLevel);
+    CacheTier const dstTier = cacheTier(dstLevel);
+    bool const srcIsDisk = srcTier == CacheTier::DISK;
+    bool const dstIsDisk = dstTier == CacheTier::DISK;
     auto const sizes = slotSize(srcLevel, srcPgIdx);
     TLLM_CHECK_DEBUG(sizes == slotSize(dstLevel, dstPgIdx));
     auto& srcGroup = poolGroup(srcLevel, srcPgIdx);
@@ -1202,11 +1206,11 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
         size_t const pageBytes = sizes.at(poolIdx);
         RemoteRange* const srcRange = srcRemote != nullptr ? &srcRemote->remoteRange(srcPgIdx, poolIdx) : nullptr;
         RemoteRange* const dstRange = dstRemote != nullptr ? &dstRemote->remoteRange(dstPgIdx, poolIdx) : nullptr;
-        // The local side is copied to or from staging by the GPU's batched copy kernel, which needs memory the GPU
-        // can address (the host level's pinned pages are).
-        TLLM_CHECK_WITH_INFO(srcRange != nullptr || isGpuAccessibleMemory(cacheTier(srcLevel)),
+        // The local side is either GPU-accessible (host pinned memory copied over C2C) or a file-backed disk level
+        // transferred via CopyEngine/DiskIoChannel through the aligned page staging ring.
+        TLLM_CHECK_WITH_INFO(srcRange != nullptr || isGpuAccessibleMemory(srcTier) || srcIsDisk,
             "Remote level: unsupported source medium");
-        TLLM_CHECK_WITH_INFO(dstRange != nullptr || isGpuAccessibleMemory(cacheTier(dstLevel)),
+        TLLM_CHECK_WITH_INFO(dstRange != nullptr || isGpuAccessibleMemory(dstTier) || dstIsDisk,
             "Remote level: unsupported destination medium");
         // Stream-ordered only if every remote side's transfers are: the legs (and the local copies) then follow one
         // another on the stream.
@@ -1220,8 +1224,12 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                 remoteRange->client().checkUsable();
             }
         }
+        static_assert(kDiskIoAlignment % 16 == 0);
+        size_t const stagingAlignment
+            = ((srcIsDisk || dstIsDisk) && pageBytes % kDiskIoAlignment == 0) ? kDiskIoAlignment : 16;
         std::vector<RemoteIo> ios;
         std::vector<Task<MemAddress, MemAddress>> tasks;
+        std::vector<CopyTask> diskTasks;
         size_t remaining = numPages;
         size_t offset = 0;
         while (remaining > 0)
@@ -1232,7 +1240,7 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
             // Stream-ordered: the stream's lease, so every leg below is ordered after the range's previous users.
             // On the host: a host-synchronous lease, nothing else is using this range of staging once acquire returns.
             auto staging = std::make_unique<StagingBuffer>(*mPageStagingManager, pageBytes, maxStagingBytes, pageBytes,
-                16, streamOrdered ? std::optional<CUstream>{stream} : std::nullopt);
+                stagingAlignment, streamOrdered ? std::optional<CUstream>{stream} : std::nullopt);
             size_t const batchSize = std::min(remaining, staging->size() / pageBytes);
             MemAddress const base = staging->address();
 
@@ -1246,6 +1254,23 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                     ios.push_back(RemoteIo{base + index * pageBytes, donor, remoteAddr});
                 }
                 runRemoteTransfer(srcRange->client(), /*write=*/false, ios, pageBytes, stream, staging);
+            }
+            else if (srcIsDisk)
+            {
+                diskTasks.clear();
+                diskTasks.reserve(batchSize);
+                for (size_t index = 0; index < batchSize; ++index)
+                {
+                    diskTasks.push_back({Address{std::in_place_type<MemAddress>, base + index * pageBytes},
+                        srcGroup.slotAddress(toSlotId(pageIndices[offset + index].src)).at(poolIdx)});
+                }
+                staging->setStream(stream);
+                mCopyEngine->transfer(CacheTier::HOST_MEM, CacheTier::DISK, pageBytes, diskTasks, stream, pageTickets,
+                    /*fenceDisk=*/true);
+                if (!streamOrdered)
+                {
+                    cuCheck(cuStreamSynchronize(stream));
+                }
             }
             else
             {
@@ -1276,6 +1301,20 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                 }
                 // Stream-ordered, starts when the stream has the source bytes in staging; on the host, they are there.
                 runRemoteTransfer(dstRange->client(), /*write=*/true, ios, pageBytes, stream, staging);
+            }
+            else if (dstIsDisk)
+            {
+                diskTasks.clear();
+                diskTasks.reserve(batchSize);
+                for (size_t index = 0; index < batchSize; ++index)
+                {
+                    diskTasks.push_back({dstGroup.slotAddress(toSlotId(pageIndices[offset + index].dst)).at(poolIdx),
+                        Address{std::in_place_type<MemAddress>, base + index * pageBytes}});
+                }
+                // Fenced so the staging lease retires only once DiskIoEngine finishes reading from staging.
+                staging->setStream(stream);
+                mCopyEngine->transfer(CacheTier::DISK, CacheTier::HOST_MEM, pageBytes, diskTasks, stream, pageTickets,
+                    /*fenceDisk=*/true);
             }
             else
             {
@@ -2939,7 +2978,12 @@ void StorageManager::maintainHostReserve()
     }
     for (CacheLevel level{1}; level + 1 < numCacheLevels(); ++level)
     {
-        if (cacheTier(level) != CacheTier::HOST_MEM || cacheTier(level + 1) != CacheTier::DISK)
+        CacheTier const tier = cacheTier(level);
+        if ((tier != CacheTier::HOST_MEM && tier != CacheTier::REMOTE) || cacheTier(level + 1) != CacheTier::DISK)
+        {
+            continue;
+        }
+        if (remoteLevelFailed(level))
         {
             continue;
         }
@@ -3064,6 +3108,12 @@ void StorageManager::maintainHostReserve()
             {
                 // The level below cannot take the pages, e.g. held pages that a full disk tier has no
                 // room for. The eviction was rolled back; the reserve is best effort.
+            }
+            catch (RemoteMemError const&)
+            {
+                // A remote level failed while maintaining its reserve ahead of disk; drop its pages and let normal
+                // evictions bypass it straight to disk.
+                dropPagesOfFailedRemoteLevels();
             }
         }
     }
