@@ -1266,90 +1266,10 @@ def _create_py_executor(
         if engine is not None:
             engine._warmup_timer.purpose = "memory_profiling" if estimating_kv_cache else "final_executor"
 
-    with allocation_scope(
-            ExecutorMemoryType.INIT_EXTRA_RESOURCES
-            if estimating_kv_cache else ExecutorMemoryType.EXTRA_RESOURCES):
-        # run gc.collect() to free memory of the previous py_executor, avoid cudaFree overlap with cuda graph capture
-        gc.collect()
-        py_executor = create_py_executor_instance(
-            dist=dist,
-            resources=resources,
-            mapping=mapping,
-            llm_args=llm_args,
-            ctx_chunk_config=ctx_chunk_config,
-            model_engine=model_engine,
-            start_worker=False,
-            sampler=sampler,
-            drafter=drafter,
-            guided_decoder=guided_decoder,
-            lora_config=lora_config,
-            garbage_collection_gen0_threshold=garbage_collection_gen0_threshold,
-            kv_connector_manager=kv_connector_manager
-            if not estimating_kv_cache else None,
-            resource_governor_queue=resource_governor_queue,
-            max_seq_len=net_max_seq_len,
-            max_batch_size=max_batch_size,
-            max_beam_width=max_beam_width,
-            max_num_tokens=max_num_tokens,
-            peft_cache_config=peft_cache_config,
-            scheduler_config=scheduler_config,
-            cache_transceiver_config=cache_transceiver_config,
-            virtual_memory_pools=vm_pools if not estimating_kv_cache else None,
-            execution_stream=execution_stream,
-            max_num_sequences=max_num_seq_slots,
-        )
-
-        # Originally, peft_cache_config might be mutated inside
-        # create_py_executor_instance. Restore it here.
-        peft_cache_config = py_executor.peft_cache_config
-
-    if estimating_kv_cache:
-        assert kv_cache_creator is not None
-        _move_model_engine_metrics(py_executor, model_engine, "initial",
-                                   draft_model_engine)
-        # record initial metrics as py_executor will be deleted later
-        initial_model_engine_metrics = dict(py_executor.metrics)
-        with allocation_scope(ExecutorMemoryType.MODEL_EXTRA):
-            kv_cache_creator.configure_kv_cache_capacity(py_executor)
-
-        with _startup_timer.phase("profiling_resource_teardown"):
-            # Shut down the transceiver before tearing down KV cache managers so
-            # that NIXL-registered (pinned) GPU memory is deregistered first;
-            # otherwise the old KV cache memory stays pinned and the subsequent
-            # KV cache allocation will OOM.
-            try:
-                if hasattr(py_executor, 'kv_cache_transceiver'
-                           ) and py_executor.kv_cache_transceiver is not None:
-                    with _startup_timer.phase("profiling_transceiver_shutdown"):
-                        py_executor.kv_cache_transceiver.shutdown()
-            finally:
-                with _startup_timer.phase("profiling_kv_cache_teardown"):
-                    kv_cache_creator.teardown_managers(resources)
-
-            # configure_kv_cache_capacity shuts down the Phase-1 executor, which
-            # releases its CUDA graphs before its resource managers. Only the
-            # profiling attention metadata remains to be discarded here.
-            for eng in [model_engine, draft_model_engine]:
-                if eng is not None:
-                    eng.attn_metadata = None
-
-            del py_executor  # free before constructing new
-            gc.collect()
-            torch.cuda.empty_cache()
-
-        with allocation_scope(ExecutorMemoryType.KV_CACHE):
-            # Before estimating KV cache size, a minimal KV cache has been allocated using
-            # create_kv_cache_manager above, which caps kv_cache_creator.max_seq_len. Restoring
-            # the original value before creating the final KV cache.
-            kv_cache_creator._max_seq_len = model_engine_max_seq_len
-            kv_cache_creator.build_managers(resources, False)
-
-        for engine in (model_engine, draft_model_engine):
-            if engine is not None:
-                engine._warmup_timer.purpose = "final_executor"
-
-        with allocation_scope(ExecutorMemoryType.EXTRA_RESOURCES):
-
+    try:
+        with allocation_scope(
+                ExecutorMemoryType.INIT_EXTRA_RESOURCES
+                if estimating_kv_cache else ExecutorMemoryType.EXTRA_RESOURCES):
             # run gc.collect() to free memory of the previous py_executor, avoid cudaFree overlap with cuda graph capture
             gc.collect()
             py_executor = create_py_executor_instance(
@@ -1366,7 +1286,8 @@ def _create_py_executor(
                 lora_config=lora_config,
                 garbage_collection_gen0_threshold=
                 garbage_collection_gen0_threshold,
-                kv_connector_manager=kv_connector_manager,
+                kv_connector_manager=kv_connector_manager
+                if not estimating_kv_cache else None,
                 resource_governor_queue=resource_governor_queue,
                 max_seq_len=net_max_seq_len,
                 max_batch_size=max_batch_size,
@@ -1375,11 +1296,105 @@ def _create_py_executor(
                 peft_cache_config=peft_cache_config,
                 scheduler_config=scheduler_config,
                 cache_transceiver_config=cache_transceiver_config,
-                virtual_memory_pools=vm_pools,
+                virtual_memory_pools=vm_pools
+                if not estimating_kv_cache else None,
                 execution_stream=execution_stream,
-                dwdp_manager=dwdp_manager,
                 max_num_sequences=max_num_seq_slots,
             )
+
+            # Originally, peft_cache_config might be mutated inside
+            # create_py_executor_instance. Restore it here.
+            peft_cache_config = py_executor.peft_cache_config
+    except BaseException as error:
+        # A failed warmup or capture leaves the donation with no owner that
+        # would withdraw it before exit.
+        if kv_cache_creator is not None:
+            kv_cache_creator.close_remote_donor(error)
+        raise
+
+    if estimating_kv_cache:
+        assert kv_cache_creator is not None
+        try:
+            _move_model_engine_metrics(py_executor, model_engine, "initial",
+                                       draft_model_engine)
+            # record initial metrics as py_executor will be deleted later
+            initial_model_engine_metrics = dict(py_executor.metrics)
+            with allocation_scope(ExecutorMemoryType.MODEL_EXTRA):
+                kv_cache_creator.configure_kv_cache_capacity(py_executor)
+
+            with _startup_timer.phase("profiling_resource_teardown"):
+                # Shut down the transceiver before tearing down KV cache managers so
+                # that NIXL-registered (pinned) GPU memory is deregistered first;
+                # otherwise the old KV cache memory stays pinned and the subsequent
+                # KV cache allocation will OOM.
+                try:
+                    if hasattr(
+                            py_executor, 'kv_cache_transceiver'
+                    ) and py_executor.kv_cache_transceiver is not None:
+                        with _startup_timer.phase(
+                                "profiling_transceiver_shutdown"):
+                            py_executor.kv_cache_transceiver.shutdown()
+                finally:
+                    with _startup_timer.phase("profiling_kv_cache_teardown"):
+                        kv_cache_creator.teardown_managers(resources)
+
+                # configure_kv_cache_capacity shuts down the Phase-1 executor, which
+                # releases its CUDA graphs before its resource managers. Only the
+                # profiling attention metadata remains to be discarded here.
+                for eng in [model_engine, draft_model_engine]:
+                    if eng is not None:
+                        eng.attn_metadata = None
+
+                del py_executor  # free before constructing new
+                gc.collect()
+                torch.cuda.empty_cache()
+
+            with allocation_scope(ExecutorMemoryType.KV_CACHE):
+                # Before estimating KV cache size, a minimal KV cache has been allocated using
+                # create_kv_cache_manager above, which caps kv_cache_creator.max_seq_len. Restoring
+                # the original value before creating the final KV cache.
+                kv_cache_creator._max_seq_len = model_engine_max_seq_len
+                kv_cache_creator.build_managers(resources, False)
+
+            for engine in (model_engine, draft_model_engine):
+                if engine is not None:
+                    engine._warmup_timer.purpose = "final_executor"
+
+            with allocation_scope(ExecutorMemoryType.EXTRA_RESOURCES):
+
+                # run gc.collect() to free memory of the previous py_executor, avoid cudaFree overlap with cuda graph capture
+                gc.collect()
+                py_executor = create_py_executor_instance(
+                    dist=dist,
+                    resources=resources,
+                    mapping=mapping,
+                    llm_args=llm_args,
+                    ctx_chunk_config=ctx_chunk_config,
+                    model_engine=model_engine,
+                    start_worker=False,
+                    sampler=sampler,
+                    drafter=drafter,
+                    guided_decoder=guided_decoder,
+                    lora_config=lora_config,
+                    garbage_collection_gen0_threshold=
+                    garbage_collection_gen0_threshold,
+                    kv_connector_manager=kv_connector_manager,
+                    resource_governor_queue=resource_governor_queue,
+                    max_seq_len=net_max_seq_len,
+                    max_batch_size=max_batch_size,
+                    max_beam_width=max_beam_width,
+                    max_num_tokens=max_num_tokens,
+                    peft_cache_config=peft_cache_config,
+                    scheduler_config=scheduler_config,
+                    cache_transceiver_config=cache_transceiver_config,
+                    virtual_memory_pools=vm_pools,
+                    execution_stream=execution_stream,
+                    dwdp_manager=dwdp_manager,
+                    max_num_sequences=max_num_seq_slots,
+                )
+        except BaseException as error:
+            kv_cache_creator.close_remote_donor(error)
+            raise
 
     _adjust_torch_mem_fraction(
         runtime_hooks_of(getattr(model_engine, "model",

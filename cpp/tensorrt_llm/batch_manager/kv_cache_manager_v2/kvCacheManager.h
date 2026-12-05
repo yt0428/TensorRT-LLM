@@ -153,18 +153,20 @@ public:
     // Defaults false (safe: the scanning path is taken).
     BlockRadixTree::ReuseMatch matchReuse(
         ReuseScope const& reuseScope, TokenSpan inputTokens, bool knownNoDigest = false) const;
-    int probeReuse(ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
+    // Matches under the shared lock. Once a remote level has failed, the first probe after it takes the exclusive lock
+    // to unlink that level's pages, as createKvCache does, so that no probe counts them.
+    int probeReuse(ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
 
     // Read-only, advisory key of the first full block past the reusable prefix.
     // Uses the same fresh, window-aware match as probeReuse without acquiring pages.
     std::optional<BlockKey> probeFirstNewBlockKey(
-        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
+        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
 
     // Read-only check whether the matched prefix currently has any page on a disk tier or with an
     // in-flight disk read. Used by the onboarding gate when onboarding slots are full so disk-hit
     // requests wait for a slot instead of bypassing into synchronous resume-time reads.
     [[nodiscard]] bool hasDiskResidentPrefix(
-        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
+        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
 
     // ---- Memory pool queries -----------------------------------------------
 
@@ -425,6 +427,13 @@ private:
     // points at the mistake rather than at whatever breaks later.
     void _checkNoLivingKvCaches(char const* api) const;
 
+    //! Unlink the committed pages of newly failed remote levels from the radix tree, so that no new match reads them;
+    //! a request still holding such a page fails its next resume (RemoteMemError). Caller holds the exclusive lock.
+    void _unlinkPagesOfFailedRemoteLevels();
+    //! _unlinkPagesOfFailedRemoteLevels() under the exclusive lock if a remote client failed since the last unlink; for
+    //! the probes, which otherwise match under the shared lock. Without a failure it reads only atomics.
+    void _unlinkPagesIfARemoteLevelFailed();
+
     void _adjustLevel(CacheLevel level, size_t quota);
     bool _needAdjustment(CacheLevel level) const;
     TypedVec<PoolGroupIndex, float> const& _getTargetRatioList(CacheLevel level) const;
@@ -443,6 +452,8 @@ private:
     std::shared_ptr<EventSink> mEventSink;
     std::shared_ptr<StorageManager> mStorage;
     std::shared_ptr<BlockRadixTree> mRadixTree;
+    //! StorageManager::numFailedRemoteClients() as of the last _unlinkPagesOfFailedRemoteLevels().
+    std::atomic<size_t> mNumFailedRemoteClientsUnlinked{0};
 
     // Weak references to all living KvCaches.
     std::set<KvCache*> mLivingKvCaches;

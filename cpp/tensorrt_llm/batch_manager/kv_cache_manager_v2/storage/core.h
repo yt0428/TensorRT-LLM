@@ -22,6 +22,7 @@
 #include "kv_cache_manager_v2/diskIoEngine.h"
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/storage/config.h"
+#include "kv_cache_manager_v2/storage/remoteMem.h"
 #include "kv_cache_manager_v2/utils/cudaEvent.h"
 #include "kv_cache_manager_v2/utils/hostMem.h"
 #include "kv_cache_manager_v2/utils/math.h"
@@ -210,6 +211,10 @@ private:
 //! so this is just a rounding quantum.
 inline constexpr size_t kDiskPoolSizeGranularity = size_t{2} << 20;
 
+//! Granularity a remote pool is sized in. Its slots come in whole donated chunks, which RemoteRange
+//! claims as needed, so this is only a rounding quantum.
+inline constexpr size_t kRemotePoolSizeGranularity = size_t{2} << 20;
+
 //! Unit a tier of the given size allocates and releases physical memory in,
 //! and therefore the quantum its pool sizes are rounded to.
 //!
@@ -355,6 +360,35 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// RemoteSlotPool — slots in host memory other processes donate (remoteMem.h).
+// The GPU cannot address them: their pages move through the page-staging buffer.
+// ---------------------------------------------------------------------------
+class RemoteSlotPool : public SlotPoolBase
+{
+public:
+    RemoteSlotPool(SharedPtr<RemoteMemClient> client, size_t slotSize, SlotCount numSlots);
+    ~RemoteSlotPool() override;
+
+    SlotCount numSlots() const noexcept override
+    {
+        return mNumSlots;
+    }
+
+    void destroy() override;
+    //! Growing claims more chunks and throws without resizing if none can be had; shrinking keeps them.
+    void resize(SlotCount newNumSlots) override;
+    //! Remote slots have no local address: their pages move through remoteRange(). Throws LogicError.
+    Address slotAddress(SlotId slot) const override;
+
+    [[nodiscard]] RemoteRange& remoteRange() const;
+
+private:
+    std::unique_ptr<RemoteRange> mRange;
+    // The slots resize() asked for; the range may hold more (whole chunks).
+    SlotCount mNumSlots{0};
+};
+
+// ---------------------------------------------------------------------------
 // PoolGroupBase — manages multiple pools with mirrored slot allocation.
 // Mirrors _storage/_core.py::PoolGroupBase.
 // ---------------------------------------------------------------------------
@@ -467,6 +501,16 @@ class DiskPoolGroup : public PoolGroupBase
 public:
     DiskPoolGroup(SlotCount numSlots, TypedVec<PoolIndex, size_t> const& slotSizeList, std::string const& directory,
         bool directIo = false);
+};
+
+class RemotePoolGroup : public PoolGroupBase
+{
+public:
+    RemotePoolGroup(
+        SlotCount numSlots, TypedVec<PoolIndex, size_t> const& slotSizeList, SharedPtr<RemoteMemClient> const& client);
+
+    //! The remote slots of pool `poolIdx`.
+    [[nodiscard]] RemoteRange& remoteRange(PoolIndex poolIdx) const;
 };
 
 // ---------------------------------------------------------------------------
@@ -691,11 +735,42 @@ private:
     std::string mDirectory;
 };
 
+//! A level whose slots are memory other processes donate, reached through one client (remoteMem.h).
+class RemoteCacheLevelStorage : public CacheLevelStorage
+{
+public:
+    RemoteCacheLevelStorage(TypedVec<PoolGroupIndex, SlotDesc> const& slotDescList,
+        TypedVec<PoolGroupIndex, SlotCount> const& slotCountList, SharedPtr<RemoteMemClient> client);
+
+    CacheTier cacheTier() const noexcept override
+    {
+        return CacheTier::REMOTE;
+    }
+
+    size_t poolSizeGranularity() const noexcept override
+    {
+        return kRemotePoolSizeGranularity;
+    }
+
+    [[nodiscard]] RemoteMemClient& client() const noexcept
+    {
+        return *mClient;
+    }
+
+    //! The remote slots of one pool.
+    [[nodiscard]] RemoteRange& remoteRange(PoolGroupIndex pgIdx, PoolIndex poolIdx) const;
+
+private:
+    SharedPtr<RemoteMemClient> mClient;
+};
+
 // Factory: create appropriate CacheLevelStorage for a given tier config.
 //! `commitUnit` is the tier's allocation granularity, decided once from its
-//! quota and fixed for the tier's lifetime.
+//! quota and fixed for the tier's lifetime. `remoteClient` is required by, and
+//! only used for, a remote tier: the client of its rendezvous directory.
 std::unique_ptr<CacheLevelStorage> createCacheLevelStorage(CacheTierConfig const& tierCfg,
     TypedVec<PoolGroupIndex, SlotDesc> const& slotDescList, TypedVec<PoolGroupIndex, SlotCount> const& slotCountList,
-    PooledPhysMemAllocator* gpuPhysMemAllocator = nullptr, HostMemBackingOptions const& options = {});
+    PooledPhysMemAllocator* gpuPhysMemAllocator = nullptr, HostMemBackingOptions const& options = {},
+    SharedPtr<RemoteMemClient> remoteClient = nullptr);
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

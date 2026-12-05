@@ -220,6 +220,18 @@ public:
     }
 };
 
+// A remote cache level failed (a transfer failed or timed out, or no donor could supply a chunk)
+// (storage/remoteMem.h). Not an out-of-pages error: the level's contents can no longer be trusted, and freeing slots
+// never fixes it.
+class RemoteMemError : public std::runtime_error
+{
+public:
+    explicit RemoteMemError(std::string const& msg)
+        : std::runtime_error(msg)
+    {
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Helper: unwrap a weak_ptr, throw LogicError on dangling reference.
 // Mirrors Python's unwrap_rawref(_utils.py:163).

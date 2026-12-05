@@ -358,6 +358,15 @@ class RequestScheduler(ABC):
         to release; the default is a no-op.
         """
 
+    def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
+        """Requests whose KV pages a failed remote cache level took, which the
+        executor must fail, with their error messages.
+
+        Only the KV cache manager V2 scheduler loses pages this way; the
+        default has none.
+        """
+        return []
+
 
 @dataclass
 class SerializableSchedulerOutput:
@@ -648,6 +657,9 @@ class MultimodalScheduler(RequestScheduler):
     @property
     def scheduling_state_range(self) -> tuple[LlmRequestState, LlmRequestState]:
         return self.scheduler.scheduling_state_range
+
+    def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
+        return self.scheduler.take_lost_kv_requests()
 
     def _acquire_request_cache_entries(
         self, request: LlmRequest, state: MultimodalEncoderRequestState

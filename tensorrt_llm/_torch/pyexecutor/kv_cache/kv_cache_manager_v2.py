@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import functools
 import hashlib
 import math
 import os
@@ -22,6 +23,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum, auto
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
     Iterable,
@@ -30,7 +32,9 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
+    TypeVar,
     Union,
+    cast,
 )
 
 import numpy as np
@@ -58,7 +62,7 @@ from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils impo
     IndexMapper,
     copy_batch_block_offsets_to_device,
 )
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig, KVEventsConfig
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig, KVEventsConfig, RemoteCacheConfig
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_hash import get_effective_kv_cache_event_hash_algo
@@ -91,6 +95,9 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     PlannedDropHandle,
     PoolGroupPeakBlockStats,
     PoolRebalanceConfig,
+    RemoteCacheTierConfig,
+    RemoteTransferConfig,
+    RemoteTransport,
     ReuseScope,
     SsmLayerConfig,
     SwaScratchReuseConfig,
@@ -139,6 +146,8 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
+    from .remote_donor import RemoteMemDonor
+
 KV_CACHE_ITERATION_STATS_DELTA_FIELDS = _KV_CACHE_ITERATION_STATS_DELTA_FIELDS
 KV_CACHE_ITERATION_STATS_REUSE_FIELDS = (
     "iter_reused_blocks",
@@ -163,6 +172,7 @@ _CACHE_TIER_NAMES = {
     CacheTier.GPU_MEM: "gpu",
     CacheTier.HOST_MEM: "host",
     CacheTier.DISK: "disk",
+    CacheTier.REMOTE: "remote",
 }
 
 # The guard page is a permanent sequence that must never collide with any other
@@ -1274,7 +1284,45 @@ def _spec_recompute_claim_limit(
     return max(0, (req.prompt_len - tail) // tokens_per_block * tokens_per_block)
 
 
+_InitT = TypeVar("_InitT", bound=Callable[..., None])
+
+
+def _withdraws_remote_donation_on_error(init: _InitT) -> _InitT:
+    """Wrap ``__init__`` so a construction that raises undoes what it set up (``_abandon_construction``).
+
+    Every subclass's ``__init__`` is wrapped too (``KVCacheManagerV2.__init_subclass__``), so that its own finalization
+    after ``super().__init__()`` is guarded; the outermost wrapper does the cleanup, and ``shutdown()`` inside it leaves
+    the donation to that cleanup.
+    """
+
+    @functools.wraps(init)
+    def wrapper(self: "KVCacheManagerV2", *args: Any, **kwargs: Any) -> None:
+        if self.__dict__.get("_guarding_construction", False):
+            init(self, *args, **kwargs)
+            return
+        self._guarding_construction = True
+        try:
+            init(self, *args, **kwargs)
+        except BaseException as error:
+            self._abandon_construction(error)
+            raise
+        finally:
+            self._guarding_construction = False
+
+    return cast(_InitT, wrapper)
+
+
 class KVCacheManagerV2(BaseResourceManager):
+    # Host memory this rank donates to remote cache levels (remote_cache_config.donor); closed by shutdown().
+    _remote_donor: Optional["RemoteMemDonor"] = None
+    # The remote config of a donation this manager owns, started or not; a failure leaves its marker.
+    _planned_donation: Optional[RemoteCacheConfig] = None
+    # True while a __init__ wrapped by _withdraws_remote_donation_on_error runs.
+    _guarding_construction: bool = False
+    # Whether the configured tiers have a level below the GPU, and whether all of them are remote levels, which retire
+    # at run time when a transfer or their donor fails (see can_evict).
+    _can_evict: bool = False
+    _only_remote_below_gpu: bool = False
     # Sparse managers attach a metadata batch during initialization.
     sparse_metadata_batch: Batch | None = None
     # Filled lazily by _cold_pool_group_membership(); the grouping is fixed after construction.
@@ -1310,6 +1358,13 @@ class KVCacheManagerV2(BaseResourceManager):
     # the class for instances built without running __init__; context onboarding exists only with it.
     _disk_tier_enabled: bool = False
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        init = cls.__dict__.get("__init__")
+        if init is not None:
+            cls.__init__ = _withdraws_remote_donation_on_error(init)
+
+    @_withdraws_remote_donation_on_error
     def __init__(
         self,
         kv_cache_config: KvCacheConfig,
@@ -1344,8 +1399,16 @@ class KVCacheManagerV2(BaseResourceManager):
         cold_page_codec_provider: Optional[object] = None,
         joint_kv_cache_reuse: bool = False,
         max_cuda_graph_batch_size: Optional[int] = None,
+        remote_donor: Optional["RemoteMemDonor"] = None,
         **kwargs,
     ) -> None:
+        # A donation started before this manager (remote_donor.start_donation) is owned from here and closed by
+        # shutdown(). A draft manager gets the target's donation only to wait for it before measuring host memory.
+        remote_config = kv_cache_config.remote_cache_config
+        if not is_draft:
+            self._remote_donor = remote_donor
+            if remote_config is not None and remote_config.donor is not None:
+                self._planned_donation = remote_config
         self.mapping = mapping
         self.dtype = dtype
         self._validate_speculative_config(spec_config)
@@ -1674,6 +1737,8 @@ class KVCacheManagerV2(BaseResourceManager):
         logger.info(f"KV cache manager v2 device quota set to {quota / (1 << 30)}GiB")
 
         cache_tiers: List[CacheTierConfig] = [GpuCacheTierConfig(quota=int(quota))]
+        # A remote-tier failure on one rank, raised once every rank has agreed on the init status.
+        remote_init_error: Optional[Exception] = None
         # A capacity-only connector registers nothing for migration to
         # invalidate, so it keeps the tier the scheduler spills to. The
         # rejection of non-GPU tiers in `PyExecutor` exempts it to match.
@@ -1713,6 +1778,11 @@ class KVCacheManagerV2(BaseResourceManager):
             # OOM the host (observed on GB300 NVL72 with 4 ranks/node and
             # ~170GiB device quota each on a 975GiB node).
             local_ranks = max(1, Distributed.get(mapping).local_world_size)
+            remote_config = kv_cache_config.remote_cache_config
+            donation_started = remote_donor is not None
+            if donation_started:
+                # The co-located ranks started their donations as early as this one: measure with them resident.
+                remote_donor.wait_started()
 
             try:
                 mem_available = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_AVPHYS_PAGES")
@@ -1723,6 +1793,22 @@ class KVCacheManagerV2(BaseResourceManager):
                 memlock_limit = _soft if _soft != resource.RLIM_INFINITY else float("inf")
             except (ValueError, OSError):
                 memlock_limit = float("inf")
+            if (
+                remote_config is not None
+                and remote_config.donor is not None
+                and not donation_started
+            ):
+                # Every co-located rank donates this much more, faulted in after this sizing.
+                donated = local_ranks * remote_config.donor.size
+                if donated >= mem_available:
+                    remote_init_error = ValueError(
+                        f"remote_cache_config.donor.size x {local_ranks} rank(s) leaves none of the "
+                        f"{mem_available / (1 << 30):.2f}GiB available host memory to the automatic "
+                        "host tier; set kv_cache_config.host_cache_size."
+                    )
+                    self._report_unstarted_donation(remote_init_error)
+                else:
+                    mem_available -= donated
             host_quota = _compute_auto_host_tier_quota(
                 quota,
                 local_ranks,
@@ -1754,6 +1840,12 @@ class KVCacheManagerV2(BaseResourceManager):
             logger.info(
                 f"KV cache manager v2 disk cache quota set to {disk_cache_size / (1 << 30):.2f}GiB at {disk_cache_path}"
             )
+        if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
+            try:
+                self._add_remote_level(kv_cache_config.remote_cache_config, cache_tiers)
+            except Exception as error:
+                remote_init_error = error
+                self._report_unstarted_donation(error)
 
         self.vocab_size = vocab_size
 
@@ -1786,24 +1878,28 @@ class KVCacheManagerV2(BaseResourceManager):
             if isinstance(self.event_manager, StreamingKVCacheEventManager)
             else self.event_manager
         )
-        if not has_host_cache_tier:
+        sync_init_status = has_host_cache_tier or kv_cache_config.remote_cache_config is not None
+        if not sync_init_status:
             candidate = KVCacheManagerPy(
                 config,
                 event_manager=event_sink,
                 cold_page_codec=create_cold_page_codec(config),
             )
         else:
-            init_error: Optional[Exception] = None
+            init_error: Optional[Exception] = remote_init_error
             local_init_status = _KVCacheManagerInitStatus.OK
-            try:
-                candidate = KVCacheManagerPy(
-                    config,
-                    event_manager=event_sink,
-                    cold_page_codec=create_cold_page_codec(config),
-                )
-            except Exception as error:
-                init_error = error.with_traceback(None)
+            if init_error is not None:
                 local_init_status = _KVCacheManagerInitStatus.ABORT
+            else:
+                try:
+                    candidate = KVCacheManagerPy(
+                        config,
+                        event_manager=event_sink,
+                        cold_page_codec=create_cold_page_codec(config),
+                    )
+                except Exception as error:
+                    init_error = error.with_traceback(None)
+                    local_init_status = _KVCacheManagerInitStatus.ABORT
 
             init_status = _sync_kv_cache_manager_init_status(local_init_status, mapping)
 
@@ -1817,7 +1913,14 @@ class KVCacheManagerV2(BaseResourceManager):
         assert candidate is not None
         self.kv_cache_manager_py_config = config
         self.impl = candidate
-        self.can_evict = len(config.cache_tiers) > 1
+        if self._remote_donor is not None:
+            # This rank's claims are done: place the donation now (a no-op once placed, as after the estimation), so
+            # it does not fault in and register beside warmup, CUDA-graph capture and the first serving steps.
+            self._remote_donor.wait_started()
+        self._can_evict = len(config.cache_tiers) > 1
+        self._only_remote_below_gpu = self._can_evict and all(
+            isinstance(tier, RemoteCacheTierConfig) for tier in config.cache_tiers[1:]
+        )
         if self.event_manager is not None:
             self.event_manager.set_layer_group_window_sizes(
                 self._get_event_window_sizes_by_layer_group(
@@ -4179,8 +4282,37 @@ class KVCacheManagerV2(BaseResourceManager):
 
     @property
     def has_cache_tier_below_gpu(self) -> bool:
-        """True when a suspended page has somewhere to be evicted to."""
-        return len(self.impl.cache_tier_list) > 1
+        """True when a suspended page has somewhere to be evicted to; a failed remote level takes no more pages."""
+        if len(self.impl.cache_tier_list) <= 1:
+            return False
+        return self._has_durable_tier_below_gpu or not self.impl.any_remote_level_failed
+
+    @property
+    def _has_durable_tier_below_gpu(self) -> bool:
+        """True when a level below the GPU cannot retire at run time, as a remote level does when its donor dies."""
+        return any(tier != CacheTier.REMOTE for tier in self.impl.cache_tier_list[1:])
+
+    @property
+    def can_evict(self) -> bool:
+        """True when the configured tiers have a level below the GPU that has not failed."""
+        return self._can_evict and not (
+            self._only_remote_below_gpu and self.impl.any_remote_level_failed
+        )
+
+    @property
+    def remote_donor(self) -> Optional["RemoteMemDonor"]:
+        """This rank's donation (remote_cache_config.donor) while this manager owns it, else None."""
+        return self._remote_donor
+
+    @property
+    def has_remote_cache_level(self) -> bool:
+        """True when this manager has a remote cache level (remote_cache_config.level)."""
+        return CacheTier.REMOTE in self.impl.cache_tier_list
+
+    @property
+    def any_remote_level_failed(self) -> bool:
+        """Whether any remote cache level of this manager failed on this rank (a transfer or its donor did)."""
+        return self.impl.any_remote_level_failed
 
     def has_pending_preemption(self) -> bool:
         """True while a deferred preemption is still waiting on a connector."""
@@ -6137,7 +6269,126 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         return bool(has_invalid_values)
 
+    def _add_remote_level(self, remote_config: RemoteCacheConfig, cache_tiers: list) -> None:
+        """Start this rank's donation, unless it was started before, and append the remote cache level to
+        `cache_tiers`.
+
+        Both happen once per rank, in the target manager; a draft manager only counts the
+        donation in its automatic host tier."""
+        if self.is_draft:
+            return
+        from .remote_donor import (
+            check_remote_capacity,
+            ensure_rendezvous_directory,
+            nixl_ucx_backend_params,
+            resolve_rendezvous_directory,
+            resolve_ucx_devices,
+            start_donation,
+        )
+
+        remote_dir = resolve_rendezvous_directory(remote_config.directory)
+        ensure_rendezvous_directory(remote_dir)
+        transport = remote_config.transport
+        nixl = transport.kind == "nixl"
+        agent_backend_params = (
+            nixl_ucx_backend_params(resolve_ucx_devices(transport.ucx_devices)) if nixl else {}
+        )
+        if remote_config.donor is not None and self._remote_donor is None:
+            # This rank's memory joins the pool before its own cache exists: clients wait for donors.
+            self._remote_donor = start_donation(remote_config, torch.cuda.current_device())
+        level = remote_config.level
+        if level is not None:
+            if level.expected is not None:
+                check_remote_capacity(
+                    remote_dir,
+                    level.expected.num_donors,
+                    level.expected.claim_size,
+                    transport=transport.kind,
+                    timeout_s=level.donor_wait_timeout_s,
+                    log=logger.info,
+                )
+            # The remote level goes below the host tier.
+            cache_tiers.append(
+                RemoteCacheTierConfig(
+                    quota=level.size,
+                    path=remote_dir,
+                    wait_timeout_ms=math.ceil(level.donor_wait_timeout_s * 1000),
+                    expected_donors=level.expected.num_donors if level.expected is not None else 0,
+                    pool_ratio=list(level.pool_ratio or []),
+                    # How pages move is declared apart from the memory.
+                    transfer=RemoteTransferConfig(
+                        transport=RemoteTransport[transport.kind.upper()],
+                        # Fabric copies run on the stream and are not timed: the binding's default.
+                        timeout_ms=math.ceil(transport.transfer_timeout_s * 1000)
+                        if nixl
+                        else RemoteTransferConfig().timeout_ms,
+                        backend_params=agent_backend_params,
+                    ),
+                )
+            )
+            logger.info(
+                f"KV cache manager v2 remote cache quota set to "
+                f"{level.size / (1 << 30):.2f}GiB via {remote_dir} ({transport.kind})"
+            )
+
+    def _report_unstarted_donation(self, error: BaseException) -> None:
+        """Leave the failure marker of this rank's planned donation now if it never started, before the init-status
+        collective: peers waiting in check_remote_capacity for this donor then stop at once, instead of after
+        donor_wait_timeout_s with no word of this error. A started donation reports through its donor."""
+        if self._remote_donor is None:
+            self._close_remote_donor(error)
+
+    def _abandon_construction(self, error: BaseException) -> None:
+        """Undo a construction that raised `error`: withdraw the donation with it, whose failure marker tells the
+        peers counting on this donor to stop waiting, and shut the runtime down, which returns this rank's remote
+        chunk claims now rather than at garbage collection. The caches construction opened (the guard page's) close
+        first: the runtime's shutdown refuses while one is open."""
+        self._close_remote_donor(error)
+        impl = self.__dict__.get("impl")
+        if impl is not None:
+            for kv_cache in list(self.__dict__.get("kv_cache_map", {}).values()):
+                try:
+                    kv_cache.close()
+                except Exception as close_error:  # noqa: BLE001 - `error` is the one to report
+                    logger.warning(
+                        f"KV cache manager v2: closing a cache after a failed construction failed: {close_error!r}"
+                    )
+            try:
+                impl.shutdown()  # a no-op when it is shut down already
+            except Exception as shutdown_error:  # noqa: BLE001 - `error` is the one to report
+                logger.warning(
+                    f"KV cache manager v2: shutting down after a failed construction failed: {shutdown_error!r}"
+                )
+
+    def _close_remote_donor(self, error: Optional[BaseException] = None) -> None:
+        """Withdraw this rank's donation: clients still holding its chunks fail their next transfer. With `error`, leave
+        the donation's failure marker too, also for a donation that never started, so that peers stop waiting for it."""
+        donor, self._remote_donor = self._remote_donor, None
+        planned, self._planned_donation = self._planned_donation, None
+        if donor is not None:
+            donor.close(error)
+        elif error is not None and planned is not None:
+            from .remote_donor import publish_donation_failure
+
+            publish_donation_failure(planned, error)
+
     def shutdown(self):
+        try:
+            self._shutdown_caches()
+        finally:
+            # A construction that shuts down on an error withdraws the donation with that error itself
+            # (_abandon_construction), so that its failure marker tells peers to stop waiting.
+            if not self._guarding_construction:
+                self._close_remote_donor()
+        # Shut the streaming event manager down last so removals emitted during
+        # cache / impl teardown (via the radix tree's own event-manager
+        # reference) are still flushed before the publisher stops. Do not null
+        # event_manager: get_latest_events/flush snapshot it and operate safely
+        # on a closed manager, so there is no teardown-time None race.
+        if isinstance(self.event_manager, StreamingKVCacheEventManager):
+            self.event_manager.shutdown()
+
+    def _shutdown_caches(self) -> None:
         if self._sharing is not None:
             self._sharing._on_shutdown()
         if self.sparse_metadata_batch is not None:
@@ -6161,13 +6412,6 @@ class KVCacheManagerV2(BaseResourceManager):
             # After the runtime's shutdown, which raises while any cache is open, in the map or not;
             # a poisoned runtime returns at once, and a close then does nothing.
             self._sharing._on_caches_closed()
-        # Shut the streaming event manager down last so removals emitted during
-        # cache / impl teardown (via the radix tree's own event-manager
-        # reference) are still flushed before the publisher stops. Do not null
-        # event_manager: get_latest_events/flush snapshot it and operate safely
-        # on a closed manager, so there is no teardown-time None race.
-        if isinstance(self.event_manager, StreamingKVCacheEventManager):
-            self.event_manager.shutdown()
 
     def get_max_resource_count(self) -> int:
         # TODO: implement this

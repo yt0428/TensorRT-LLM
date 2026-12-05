@@ -21,6 +21,8 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include <cmath>
+#include <cstdint>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -135,8 +137,57 @@ struct DiskCacheTierConfig
     void validate() const;
 };
 
+//! How a remote tier moves pages (storage/remoteTransfer.h). Donors must use the same one.
+enum class RemoteTransport : int
+{
+    //! A NIXL transfer agent (executor::kv_cache::BaseTransferAgent): one-sided RDMA, concluded on the host.
+    kNixl = 0,
+    //! NVLink fabric memory mapped into this process, copied on the caller's stream.
+    kFabric = 1,
+};
+
+//! Upper bound of the remote tier's timeouts: 1e6 s, as RemoteCacheConfig allows.
+inline constexpr int64_t kMaxRemoteTimeoutMs = 1'000'000'000;
+
+//! How a remote tier's pages move, apart from what memory it declares (RemoteCacheTierConfig).
+struct RemoteTransferConfig
+{
+    RemoteTransport transport = RemoteTransport::kNixl;
+    //! NIXL: how long one batch of transfers may take before the level fails (transfer_timeout_s), in (0,
+    //! kMaxRemoteTimeoutMs]. Unused by FABRIC, whose copies run on the stream.
+    int64_t timeoutMs = 30'000;
+    //! NIXL only: the agent's backend parameters, passed as they are (e.g. UCX's {"device_list": "mlx5_0, mlx5_1"});
+    //! empty uses the process's environment.
+    std::map<std::string, std::string> backendParams;
+
+    bool operator==(RemoteTransferConfig const&) const = default;
+};
+
+struct RemoteCacheTierConfig
+{
+    size_t quota = 0; // bytes
+    //! Rendezvous directory the donors publish into (storage/remoteMem.h).
+    std::string path;
+    //! How long one chunk claim waits for a donor with a free chunk, in (0, kMaxRemoteTimeoutMs].
+    int64_t waitTimeoutMs = 900'000;
+    //! Donors the job starts; 0 if unknown. Once that many have reported, a claim stops waiting.
+    uint32_t expectedDonors = 0;
+    //! Normalized share of `quota` per layer group (in layer-group ID order); empty follows the hot level's split.
+    std::vector<double> poolRatio;
+    //! How pages move between this process and the donors' memory.
+    RemoteTransferConfig transfer;
+
+    [[nodiscard]] CacheTier tier() const noexcept
+    {
+        return CacheTier::REMOTE;
+    }
+
+    void validate() const;
+};
+
 // Variant holding any tier config.
-using CacheTierConfig = std::variant<GpuCacheTierConfig, HostCacheTierConfig, DiskCacheTierConfig>;
+using CacheTierConfig
+    = std::variant<GpuCacheTierConfig, HostCacheTierConfig, DiskCacheTierConfig, RemoteCacheTierConfig>;
 
 // Helper to extract tier from a variant.
 inline CacheTier cacheTierOf(CacheTierConfig const& cfg)

@@ -15,7 +15,7 @@
 import copy
 import dataclasses
 import os
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Union
 
 import torch
 
@@ -84,6 +84,9 @@ from .scheduler import (BindCapacityScheduler, BindMicroBatchScheduler,
                         MultimodalScheduler, SimpleScheduler,
                         SimpleUnifiedScheduler)
 from .seq_slot_manager import SeqSlotManager
+
+if TYPE_CHECKING:
+    from .kv_cache.remote_donor import RemoteMemDonor
 
 GB = 1 << 30
 
@@ -898,6 +901,13 @@ class KvCacheCreator:
     # it to both constructors; the managers must not re-derive it.
     _joint_kv_cache_reuse = False
 
+    # This rank's donation (remote_cache_config.donor), started before the
+    # estimation so that clients do not wait out the warmup; the final target
+    # manager takes it over.
+    _remote_donor: Optional["RemoteMemDonor"] = None
+    # The donation handed to the final target manager (close_remote_donor).
+    _handed_remote_donor: Optional["RemoteMemDonor"] = None
+
     def __init__(
         self,
         *,
@@ -950,6 +960,7 @@ class KvCacheCreator:
             model_engine)
         self._is_kv_cache_manager_v2 = issubclass(self._kv_cache_manager_cls,
                                                   KVCacheManagerV2)
+        self._reject_unused_v2_only_fields()
         self._disable_overlap_scheduler = llm_args.disable_overlap_scheduler
         self._draft_config = draft_config
         self._skip_est = skip_est
@@ -958,6 +969,16 @@ class KvCacheCreator:
         # reads it directly instead of re-deriving it from pool layout. None until reserved (or w == 0).
         self._fp8_ctx_mla_kv_len_cap = None
         self._maybe_enable_fabric_memory_for_python_transceiver()
+
+    def _reject_unused_v2_only_fields(self) -> None:
+        """Raise for KV cache fields the resolved manager would ignore."""
+        if (self._kv_cache_config.remote_cache_config is not None
+                and not self._is_kv_cache_manager_v2):
+            raise ValueError(
+                "kv_cache_config.remote_cache_config requires KVCacheManagerV2, "
+                f"but {self._kv_cache_manager_cls.__name__} was selected. Set "
+                "kv_cache_config.use_kv_cache_manager_v2=True and disable "
+                "features that fall back to V1.")
 
     def _maybe_enable_fabric_memory_for_python_transceiver(self) -> None:
         maybe_enable_fabric_memory_for_python_transceiver(
@@ -2041,6 +2062,7 @@ class KvCacheCreator:
         estimating_kv_cache: bool = False,
         kv_cache_config_override: Optional[KvCacheConfig] = None,
         cold_page_codec_provider: Optional[object] = None,
+        remote_donor: Optional["RemoteMemDonor"] = None,
     ) -> KVCacheManager:
         mapping = self._mapping
         assert model_engine.model.model_config.is_generation, "Only construct KV cache for generation models."
@@ -2083,6 +2105,7 @@ class KvCacheCreator:
             self._llm_args.kv_cache_config.kv_events_config,
             cold_page_codec_provider=cold_page_codec_provider,
             joint_kv_cache_reuse=self._joint_kv_cache_reuse,
+            remote_donor=remote_donor,
         )
 
         if not self._skip_est:
@@ -2299,6 +2322,7 @@ class KvCacheCreator:
         estimating_kv_cache: bool = False,
         kv_cache_config_override: Optional[KvCacheConfig] = None,
         cold_page_codec_provider: Optional[object] = None,
+        remote_donor: Optional["RemoteMemDonor"] = None,
     ) -> Optional[KVCacheManager]:
         """
         Create a KV cache manager for draft model layers in one-model mode
@@ -2401,6 +2425,7 @@ class KvCacheCreator:
             disable_overlap_scheduler=self._disable_overlap_scheduler,
             cold_page_codec_provider=cold_page_codec_provider,
             joint_kv_cache_reuse=self._joint_kv_cache_reuse,
+            remote_donor=remote_donor,
         )
 
     def _get_target_and_draft_cache_costs(
@@ -2843,7 +2868,9 @@ class KvCacheCreator:
                              "KV cache pool.")
 
         self_kv_cache_config = base_kv_cache_config.model_copy()
-        cross_kv_cache_config = base_kv_cache_config.model_copy()
+        # The self-attention manager owns the rank's remote level and donation.
+        cross_kv_cache_config = base_kv_cache_config.model_copy(
+            update={"remote_cache_config": None})
         split_any_budget = False
 
         free_fraction = base_kv_cache_config.free_gpu_memory_fraction
@@ -2973,6 +3000,8 @@ class KvCacheCreator:
             for attr in cls._OFFLOAD_TIER_BUDGET_ATTRS
             if getattr(kv_cache_config, attr)
         }
+        if kv_cache_config.remote_cache_config is not None:
+            dropped["remote_cache_config"] = None
         if not dropped:
             return kv_cache_config
         return kv_cache_config.model_copy(update=dropped)
@@ -3013,6 +3042,8 @@ class KvCacheCreator:
                 self_kv_cache_config)
             cross_kv_cache_config = self._drop_explicit_offload_tier_budgets(
                 cross_kv_cache_config)
+            if not self._skip_est:
+                self._start_remote_donation()
 
         # Split combined KV cache budgets before creating managers.
         has_draft = (
@@ -3048,12 +3079,21 @@ class KvCacheCreator:
             compression_manager if compression_manager is not None
             and compression_manager.provides_cold_page_codec else None)
 
+        # The early donation goes to the final target, which owns it; a separate draft only waits for it.
+        early_donor = None if estimating_kv_cache else self._remote_donor
         kv_cache_manager = self._create_kv_cache_manager(
             self._model_engine,
             estimating_kv_cache,
             kv_cache_config_override=self_kv_cache_config,
             cold_page_codec_provider=cold_page_codec_provider,
+            remote_donor=early_donor,
         )
+        if not estimating_kv_cache:
+            # The manager owns it now, or the donation it started itself when the estimation was skipped; kept only
+            # to mark it should startup fail after this. The draft waits for either and does not charge it again.
+            if early_donor is None:
+                early_donor = getattr(kv_cache_manager, "remote_donor", None)
+            self._handed_remote_donor, self._remote_donor = early_donor, None
 
         # Carry the fp8 context-MLA workspace admission cap (computed in configure_kv_cache_capacity) onto
         # the real KV manager so the scheduler reads it directly instead of re-deriving from pool layout.
@@ -3062,44 +3102,56 @@ class KvCacheCreator:
         if not estimating_kv_cache and kv_cache_manager is not None:
             kv_cache_manager.fp8_ctx_mla_kv_len_cap = self._fp8_ctx_mla_kv_len_cap
 
-        if (not estimating_kv_cache and self._kv_connector_manager is not None
-                and self._draft_model_engine is not None):
-            raise NotImplementedError(
-                "Connector manager is not supported for draft model.")
+        try:
+            if (not estimating_kv_cache
+                    and self._kv_connector_manager is not None
+                    and self._draft_model_engine is not None):
+                raise NotImplementedError(
+                    "Connector manager is not supported for draft model.")
 
-        draft_kv_cache_manager = None
-        draft_build_kv_cache_config = (draft_kv_cache_config
-                                       if draft_kv_cache_config is not None else
-                                       self_kv_cache_config)
+            draft_kv_cache_manager = None
+            draft_build_kv_cache_config = (draft_kv_cache_config
+                                           if draft_kv_cache_config is not None
+                                           else self_kv_cache_config)
 
-        # Two-model speculative decoding: draft model has separate engine
-        if self._draft_model_engine is not None:
-            if (self._is_kv_cache_manager_v2
-                    and draft_kv_cache_config is not None):
-                # Offload budgets are divided per manager, GPU budgets are not.
-                assert (draft_kv_cache_config.max_gpu_total_bytes ==
-                        self_kv_cache_config.max_gpu_total_bytes), (
-                            "KVCacheManagerV2 does not support two-model "
-                            "speculative decoding with separate draft GPU "
-                            "budgets.")
-            draft_kv_cache_manager = self._create_kv_cache_manager(
-                self._draft_model_engine,
-                estimating_kv_cache,
-                kv_cache_config_override=draft_build_kv_cache_config)
-        # One-model speculative decoding with different KV layouts
-        elif self._should_create_separate_draft_kv_cache():
-            draft_kv_cache_manager = self._create_one_model_draft_kv_cache_manager(
-                original_max_seq_len,
-                estimating_kv_cache,
-                kv_cache_config_override=draft_build_kv_cache_config,
-                cold_page_codec_provider=cold_page_codec_provider)
+            # Two-model speculative decoding: draft model has separate engine
+            if self._draft_model_engine is not None:
+                if (self._is_kv_cache_manager_v2
+                        and draft_kv_cache_config is not None):
+                    # Offload budgets are divided per manager, GPU budgets are not.
+                    assert (draft_kv_cache_config.max_gpu_total_bytes ==
+                            self_kv_cache_config.max_gpu_total_bytes), (
+                                "KVCacheManagerV2 does not support two-model "
+                                "speculative decoding with separate draft GPU "
+                                "budgets.")
+                draft_kv_cache_manager = self._create_kv_cache_manager(
+                    self._draft_model_engine,
+                    estimating_kv_cache,
+                    kv_cache_config_override=draft_build_kv_cache_config,
+                    remote_donor=early_donor)
+            # One-model speculative decoding with different KV layouts
+            elif self._should_create_separate_draft_kv_cache():
+                draft_kv_cache_manager = self._create_one_model_draft_kv_cache_manager(
+                    original_max_seq_len,
+                    estimating_kv_cache,
+                    kv_cache_config_override=draft_build_kv_cache_config,
+                    cold_page_codec_provider=cold_page_codec_provider,
+                    remote_donor=early_donor)
 
-        # Encoder-decoder cross-attention pool
-        cross_kv_cache_manager = None
-        if cross_kv_cache_config is not None:
-            cross_kv_cache_manager = self._create_cross_kv_cache_manager(
-                cross_kv_cache_config, estimating_kv_cache,
-                original_max_seq_len)
+            # Encoder-decoder cross-attention pool
+            cross_kv_cache_manager = None
+            if cross_kv_cache_config is not None:
+                if early_donor is not None:
+                    early_donor.wait_started()
+                cross_kv_cache_manager = self._create_cross_kv_cache_manager(
+                    cross_kv_cache_config, estimating_kv_cache,
+                    original_max_seq_len)
+        except BaseException as error:
+            if not estimating_kv_cache:
+                self.close_remote_donor(error)
+            if kv_cache_manager is not None:
+                kv_cache_manager.shutdown()
+            raise
 
         resources[ResourceManagerType.KV_CACHE_MANAGER] = kv_cache_manager
         resources[
@@ -3110,6 +3162,27 @@ class KvCacheCreator:
                 and compression_manager.uses_iteration_lifecycle):
             resources[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] = (
                 compression_manager)
+
+    def _start_remote_donation(self) -> None:
+        """Start this rank's donation for the final target manager, once, and wait until it is placed or failed."""
+        remote_config = self._kv_cache_config.remote_cache_config
+        if (remote_config is None or remote_config.donor is None
+                or self._remote_donor is not None):
+            return
+        from .kv_cache.remote_donor import start_donation
+        self._remote_donor = start_donation(remote_config,
+                                            torch.cuda.current_device())
+        # Placed before the estimation probe and its warmup take host memory, which would leave the donation short.
+        self._remote_donor.wait_started()
+
+    def close_remote_donor(self, error: Optional[BaseException] = None) -> None:
+        """Withdraw a donation that no manager took over, leaving its failure marker when `error` is given. With `error`,
+        a donation already handed to the final target manager is withdrawn and marked too; its later close is a no-op."""
+        donor, self._remote_donor = self._remote_donor, None
+        if donor is None and error is not None:
+            donor, self._handed_remote_donor = self._handed_remote_donor, None
+        if donor is not None:
+            donor.close(error)
 
     def teardown_managers(self, resources: Dict) -> None:
         """Clean up KV caches for model, draft model, and cross pool."""
@@ -3257,7 +3330,8 @@ def _create_kv_cache_manager(
         cold_page_codec_provider: Optional[object] = None,
         kv_events_config: Optional[KVEventsConfig] = None,
         joint_kv_cache_reuse: bool = False,
-        max_cuda_graph_batch_size: Optional[int] = None) -> KVCacheManager:
+        max_cuda_graph_batch_size: Optional[int] = None,
+        remote_donor: Optional["RemoteMemDonor"] = None) -> KVCacheManager:
     """
     Returns:
         A KVCacheManager instance for the given model engine or model config
@@ -3430,6 +3504,7 @@ def _create_kv_cache_manager(
             "cold_page_codec_provider"] = cold_page_codec_provider
         manager_extra_kwargs["kv_events_config"] = kv_events_config
         manager_extra_kwargs["joint_kv_cache_reuse"] = joint_kv_cache_reuse
+        manager_extra_kwargs["remote_donor"] = remote_donor
         manager_extra_kwargs[
             "disable_overlap_scheduler"] = disable_overlap_scheduler
         # Vocab size also enables multimodal event decoding and its per-block
@@ -4402,6 +4477,11 @@ def create_py_executor_instance(
             enable_prefix_aware_scheduling=enable_prefix_aware_scheduling,
             # A disaggregated generation worker must not replay context locally.
             enable_recompute_pause=not is_disagg,
+            # Ranks that schedule the same requests in lock step cannot recover
+            # a remote cache level failure that only some of them saw.
+            recover_lost_kv_per_rank=not (
+                mapping.has_pp() or mapping.has_cp() or
+                (mapping.has_tp() and mapping.tp_group_shares_requests)),
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):

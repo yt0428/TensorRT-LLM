@@ -249,6 +249,19 @@ def storage_utilization(manager: Any, cache_level: int = 0) -> list[float]:
     return list(_cpp().storage_utilization(manager, cache_level))
 
 
+def remote_unquiesced_transfers(manager: Any) -> int:
+    """Release the staging of remote transfers that quiesced after their deadline; return how many still have not."""
+    return int(_cpp().remote_unquiesced_transfers(manager))
+
+
+def level_pool_groups(manager: Any, cache_level: int) -> list[tuple[int, int, list[int]]]:
+    """Return (slot count, bytes per slot, layer-group IDs) for each pool group of a cache level."""
+    return [
+        (int(slots), int(slot_bytes), list(life_cycles))
+        for slots, slot_bytes, life_cycles in _cpp().level_pool_groups(manager, cache_level)
+    ]
+
+
 def grains_for_slots(num_slots: int, slot_size_list: list[int], granularity: int) -> int:
     """Return the grain count required for a pool group slot count."""
     return int(_cpp().grains_for_slots(num_slots, slot_size_list, granularity))
