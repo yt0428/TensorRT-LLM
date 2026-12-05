@@ -1370,6 +1370,8 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
     TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
     auto* const srcRemote = remoteLevel(srcLevel);
     auto* const dstRemote = remoteLevel(dstLevel);
+    bool const srcIsDisk = cacheTier(srcLevel) == CacheTier::DISK;
+    bool const dstIsDisk = cacheTier(dstLevel) == CacheTier::DISK;
     auto const sizes = slotSize(srcLevel, srcPgIdx);
     TLLM_CHECK_DEBUG(sizes == slotSize(dstLevel, dstPgIdx));
     auto& srcGroup = poolGroup(srcLevel, srcPgIdx);
@@ -1380,11 +1382,13 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
         size_t const pageBytes = sizes.at(poolIdx);
         RemoteRange* const srcRange = srcRemote != nullptr ? &srcRemote->remoteRange(srcPgIdx, poolIdx) : nullptr;
         RemoteRange* const dstRange = dstRemote != nullptr ? &dstRemote->remoteRange(dstPgIdx, poolIdx) : nullptr;
-        // The local side is copied to or from staging by the GPU's batched copy kernel, which needs memory the GPU
-        // can address (the host level's pinned pages are).
-        TLLM_CHECK_WITH_INFO(srcRange != nullptr || isGpuAccessibleMemory(poolMedium(srcLevel, srcPgIdx, poolIdx)),
+        // The local side is either GPU-accessible (host pinned memory copied over C2C) or a file-backed disk level
+        // transferred via CopyEngine through aligned page staging (enabling 4-tier GPU -> Host -> Remote -> Disk).
+        TLLM_CHECK_WITH_INFO(
+            srcRange != nullptr || isGpuAccessibleMemory(poolMedium(srcLevel, srcPgIdx, poolIdx)) || srcIsDisk,
             "Remote level: unsupported source medium");
-        TLLM_CHECK_WITH_INFO(dstRange != nullptr || isGpuAccessibleMemory(poolMedium(dstLevel, dstPgIdx, poolIdx)),
+        TLLM_CHECK_WITH_INFO(
+            dstRange != nullptr || isGpuAccessibleMemory(poolMedium(dstLevel, dstPgIdx, poolIdx)) || dstIsDisk,
             "Remote level: unsupported destination medium");
         // Stream-ordered only if every remote side's transfers are: the legs (and the local copies) then follow one
         // another on the stream.
@@ -1398,8 +1402,12 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                 remoteRange->client().checkUsable();
             }
         }
+        constexpr size_t kStagingDiskAlign = 4096;
+        size_t const stagingAlignment
+            = ((srcIsDisk || dstIsDisk) && pageBytes % kStagingDiskAlign == 0) ? kStagingDiskAlign : 16;
         std::vector<RemoteIo> ios;
         std::vector<Task<MemAddress, MemAddress>> tasks;
+        std::vector<CopyTask> diskTasks;
         size_t remaining = numPages;
         size_t offset = 0;
         while (remaining > 0)
@@ -1407,10 +1415,8 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
             size_t const maxStagingBytes = remaining > std::numeric_limits<size_t>::max() / pageBytes
                 ? std::numeric_limits<size_t>::max()
                 : pageBytes * remaining;
-            // Stream-ordered: the stream's lease, so every leg below is ordered after the range's previous users.
-            // On the host: a host-synchronous lease, nothing else is using this range of staging once acquire returns.
             auto staging = std::make_unique<StagingBuffer>(*mPageStagingManager, pageBytes, maxStagingBytes, pageBytes,
-                16, streamOrdered ? std::optional<CUstream>{stream} : std::nullopt);
+                stagingAlignment, streamOrdered ? std::optional<CUstream>{stream} : std::nullopt);
             size_t const batchSize = std::min(remaining, staging->size() / pageBytes);
             MemAddress const base = staging->address();
 
@@ -1425,6 +1431,22 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                 }
                 runRemoteTransfer(srcRange->client(), /*write=*/false, ios, pageBytes, stream, staging);
             }
+            else if (srcIsDisk)
+            {
+                diskTasks.clear();
+                diskTasks.reserve(batchSize);
+                for (size_t index = 0; index < batchSize; ++index)
+                {
+                    diskTasks.push_back({Address{std::in_place_type<MemAddress>, base + index * pageBytes},
+                        srcGroup.slotAddress(toSlotId(pageIndices[offset + index].src)).at(poolIdx)});
+                }
+                staging->setStream(stream);
+                mCopyEngine->transfer(CacheTier::HOST_MEM, CacheTier::DISK, pageBytes, diskTasks, stream);
+                if (!streamOrdered)
+                {
+                    cuCheck(cuStreamSynchronize(stream));
+                }
+            }
             else
             {
                 tasks.clear();
@@ -1434,7 +1456,6 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                         std::get<MemAddress>(
                             srcGroup.slotAddress(toSlotId(pageIndices[offset + index].src)).at(poolIdx))});
                 }
-                // The stream already waits for the source pages' writers; the copy kernel reads host memory over C2C.
                 staging->setStream(stream);
                 cuCheck(copyHostToDevice(tasks, static_cast<ssize_t>(pageBytes), stream));
                 if (!streamOrdered)
@@ -1452,8 +1473,19 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                     auto const [donor, remoteAddr] = dstRange->locate(toSlotId(pageIndices[offset + index].dst));
                     ios.push_back(RemoteIo{base + index * pageBytes, donor, remoteAddr});
                 }
-                // Stream-ordered, starts when the stream has the source bytes in staging; on the host, they are there.
                 runRemoteTransfer(dstRange->client(), /*write=*/true, ios, pageBytes, stream, staging);
+            }
+            else if (dstIsDisk)
+            {
+                diskTasks.clear();
+                diskTasks.reserve(batchSize);
+                for (size_t index = 0; index < batchSize; ++index)
+                {
+                    diskTasks.push_back({dstGroup.slotAddress(toSlotId(pageIndices[offset + index].dst)).at(poolIdx),
+                        Address{std::in_place_type<MemAddress>, base + index * pageBytes}});
+                }
+                staging->setStream(stream);
+                mCopyEngine->transfer(CacheTier::DISK, CacheTier::HOST_MEM, pageBytes, diskTasks, stream);
             }
             else
             {
@@ -1464,8 +1496,6 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                                          dstGroup.slotAddress(toSlotId(pageIndices[offset + index].dst)).at(poolIdx)),
                         base + index * pageBytes});
                 }
-                // On the host: the READ above has finished, so handing the lease to the stream needs no
-                // synchronization. Stream-ordered: the lease is the stream's already, and the copy waits for the READ.
                 staging->setStream(stream);
                 cuCheck(copyHostToDevice(tasks, static_cast<ssize_t>(pageBytes), stream));
             }

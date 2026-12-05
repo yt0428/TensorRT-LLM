@@ -3371,6 +3371,12 @@ class KVCacheManagerV2(BaseResourceManager):
             if kv_cache_config.host_cache_bind_to_gpu_numa_node:
                 host_tier_numa_node = _host_tier_numa_node(int(host_quota), mapping)
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
+        if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
+            try:
+                self._add_remote_level(kv_cache_config.remote_cache_config, cache_tiers)
+            except Exception as error:
+                remote_init_error = error
+                self._report_unstarted_donation(error)
         disk_cache_size = kv_cache_config.disk_cache_size
         if disk_cache_size is not None and disk_cache_size > 0:
             disk_cache_path = kv_cache_config.disk_cache_path
@@ -3393,12 +3399,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"write_through={kv_cache_config.disk_write_through}, "
                 f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction})"
             )
-        if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
-            try:
-                self._add_remote_level(kv_cache_config.remote_cache_config, cache_tiers)
-            except Exception as error:
-                remote_init_error = error
-                self._report_unstarted_donation(error)
         if self._sparse_kv_offload is not None:
             self._warn_if_lower_tiers_cannot_take_history(cache_tiers)
 

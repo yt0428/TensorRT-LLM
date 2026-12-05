@@ -358,14 +358,9 @@ void KVCacheManagerConfig::validate() const
     // Remote levels move pages through the page staging buffer, which cannot reach a file-backed disk level, and share
     // one transport, so that their copies are either all stream-ordered or all host-synchronous.
     std::optional<RemoteTransport> remoteTransport;
-    bool hasFileDisk = false;
     for (auto const& tier : cacheTiers)
     {
-        if (std::holds_alternative<DiskCacheTierConfig>(tier))
-        {
-            hasFileDisk = true;
-        }
-        else if (auto const* remote = std::get_if<RemoteCacheTierConfig>(&tier))
+        if (auto const* remote = std::get_if<RemoteCacheTierConfig>(&tier))
         {
             if (remoteTransport.value_or(remote->transfer.transport) != remote->transfer.transport)
             {
@@ -373,11 +368,6 @@ void KVCacheManagerConfig::validate() const
             }
             remoteTransport = remote->transfer.transport;
         }
-    }
-    if (remoteTransport.has_value() && hasFileDisk)
-    {
-        throw AssertionError(
-            "KVCacheManagerConfig: a remote cache level cannot be combined with a file-backed disk level");
     }
 
     // Zero asks for host-backed pools with no room for a single slot. It is not a way to turn
