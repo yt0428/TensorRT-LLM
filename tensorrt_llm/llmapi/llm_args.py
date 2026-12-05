@@ -1084,6 +1084,15 @@ class SparseKvCacheOffloadConfig(StrictBaseModel):
         "GPU KV cache pools, so they pin only what the GPU quota's slots pair "
         "with. When unset, the automatic host tier takes the host memory they "
         "leave, up to the GPU KV cache quota.")
+    offload_layer_ids: Optional[List[NonNegativeInt]] = Field(
+        default=None,
+        status="prototype",
+        description=
+        "Optional explicit list of global attention layer indices to offload to "
+        "pinned host sparse history pools (partial-layer offload). When unset, "
+        "models choose their default offloaded layer subset (e.g. Mistral Large 4 "
+        "offloads 33 non-shared owner layers and keeps 30 GPU layers including "
+        "shared KV source Layer 35 and its sharers on GPU).")
 
 
 class BaseSparseAttentionConfig(StrictBaseModel):

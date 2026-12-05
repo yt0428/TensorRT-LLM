@@ -462,3 +462,115 @@ class DsMlaRopeAppend(OpWrapper):
 
 
 ds_mla_rope_append = DsMlaRopeAppend()
+
+
+@triton.jit
+def _rope_append_arena_kernel(
+    latent_ptr,  # bf16 [T, 576]: RMSNorm(c_kv) | k_pe (unroped)
+    lat_stride,
+    q_ptr,  # bf16 query rows; its rope tail [.., 512:576] per head, roped in place
+    q_stride_t,
+    q_stride_h,
+    num_q_heads,
+    pos_ptr,  # int32/int64 [T]
+    table_ptr,  # fp32 [positions, 64]: cos of the 32 pairs, then their sin
+    write_slots_ptr,  # int32 [T]: flat arena row per token (-1 skipped)
+    arena_ptr,  # uint8 [arena_rows, 1, 1, 656]
+    ROPE: tl.constexpr,
+    HAS_Q: tl.constexpr,
+    H_BLOCK: tl.constexpr,
+):
+    t = tl.program_id(0)
+    part = tl.program_id(1)
+    pos = tl.load(pos_ptr + t).to(tl.int64)
+    slot = tl.load(write_slots_ptr + t).to(tl.int64)
+    lat = latent_ptr + t.to(tl.int64) * lat_stride
+    half = tl.arange(0, 32)
+    if part < 4:
+        if slot < 0:
+            return
+        base = slot * 656
+        cols = part * 128 + tl.arange(0, 128)
+        xt = tl.load(lat + cols).to(tl.float32)
+        ratio = tl.maximum(tl.fdiv(tl.max(tl.abs(xt)), 448.0, ieee_rounding=True), 1e-4)
+        scale = _pow2_ceil(ratio)
+        codes = tl.fdiv(xt, scale, ieee_rounding=True).to(tl.float8e4nv)
+        tl.store(arena_ptr + base + cols, codes.to(tl.uint8, bitcast=True))
+        sp = (arena_ptr + base + 512 + part * 4).to(tl.pointer_type(tl.float32))
+        tl.store(sp, scale)
+    elif part == 4:
+        if slot < 0:
+            return
+        base = slot * 656
+        k0 = tl.load(lat + 512 + 2 * half).to(tl.float32)
+        k1 = tl.load(lat + 513 + 2 * half).to(tl.float32)
+        if ROPE:
+            kc = tl.load(table_ptr + pos * 64 + half)
+            ks = tl.load(table_ptr + pos * 64 + 32 + half)
+            y0 = k0 * kc - k1 * ks
+            y1 = k0 * ks + k1 * kc
+        else:
+            y0 = k0
+            y1 = k1
+        rp = (arena_ptr + base + 528).to(tl.pointer_type(tl.bfloat16))
+        tl.store(rp + 2 * half, y0.to(tl.bfloat16))
+        tl.store(rp + 2 * half + 1, y1.to(tl.bfloat16))
+    else:
+        if HAS_Q and ROPE:
+            qc = tl.load(table_ptr + pos * 64 + half)
+            qs = tl.load(table_ptr + pos * 64 + 32 + half)
+            heads = tl.arange(0, H_BLOCK)
+            hmask = heads[:, None] < num_q_heads
+            qp = (
+                q_ptr
+                + t.to(tl.int64) * q_stride_t
+                + heads[:, None].to(tl.int64) * q_stride_h
+                + 512
+                + 2 * half[None, :]
+            )
+            q0 = tl.load(qp, mask=hmask).to(tl.float32)
+            q1 = tl.load(qp + 1, mask=hmask).to(tl.float32)
+            tl.store(qp, (q0 * qc[None, :] - q1 * qs[None, :]).to(tl.bfloat16), mask=hmask)
+            tl.store(qp + 1, (q0 * qs[None, :] + q1 * qc[None, :]).to(tl.bfloat16), mask=hmask)
+
+
+def ds_mla_rope_append_arena(
+    latent: torch.Tensor,
+    q: Optional[torch.Tensor],
+    pos: torch.Tensor,
+    table: torch.Tensor,
+    write_slots: torch.Tensor,
+    arena: torch.Tensor,
+    rope: bool,
+) -> torch.Tensor:
+    """Rope ``q`` in place and append fp8_ds_mla latent rows directly to sparse arena slots.
+
+    Used for host-offloaded ML4 layers where the KV history lives in pinned host DRAM
+    and in-flight decode/verify tokens are written directly to ``arena[write_slots[t]]``.
+    Slots with value ``< 0`` (CUDA-graph padding) are skipped cleanly.
+    """
+    rows = latent.shape[0]
+    if rows == 0:
+        return arena
+    has_q = q is not None
+    num_q_heads = q.shape[1] if has_q else 1
+    q_ptr = q if has_q else latent
+    q_stride_t = q.stride(0) if has_q else 0
+    q_stride_h = q.stride(1) if has_q else 0
+    h_block = triton.next_power_of_2(max(num_q_heads, 16))
+    _rope_append_arena_kernel[(rows, 6)](
+        latent,
+        latent.stride(0),
+        q_ptr,
+        q_stride_t,
+        q_stride_h,
+        num_q_heads,
+        pos,
+        table,
+        write_slots,
+        arena,
+        ROPE=rope,
+        HAS_Q=has_q,
+        H_BLOCK=h_block,
+    )
+    return arena

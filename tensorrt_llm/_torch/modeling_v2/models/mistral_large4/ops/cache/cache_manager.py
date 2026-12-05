@@ -23,24 +23,30 @@ manager V2.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Optional, Union
+import os
+from collections import Counter
+from dataclasses import replace
+from typing import TYPE_CHECKING, List, Optional, Sequence, Union
 
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import (
+    DSA_SPARSE_UNIT_TOKENS,
     DSACacheManagerV2,
     _get_indexer_k_cache_bytes_per_token,
     derive_indexer_k_cache_layer_mask,
 )
 from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAParams
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
+from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.executor import KvCacheConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import LayerId
+from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, BufferConfig, LayerId
+from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 
 if TYPE_CHECKING:
     import tensorrt_llm.bindings
@@ -58,6 +64,55 @@ TOKEN_BYTES = ROPE_OFFSET + DIM_ROPE * 2  # 656
 #: The layout name targets check before they address the pool.
 LATENT_LAYOUT = "fp8_ds_mla"
 _INDEXER_QUANT_BLOCK = 128
+#: Default host-offloaded owner layer count (30 GPU / 33 Host on 63-owner Mistral Large 4).
+DEFAULT_ML4_HOST_OFFLOAD_LAYERS = 33
+
+
+def select_ml4_offload_layers(
+    sources: Sequence[int],
+    *,
+    num_host_layers: int = DEFAULT_ML4_HOST_OFFLOAD_LAYERS,
+    explicit_layer_ids: Optional[Sequence[int]] = None,
+) -> tuple[list[int], list[int], list[int]]:
+    """Partition ML4 KV owner layers into GPU-resident and Host-offloaded subsets.
+
+    Shared KV source layers (any owner referenced by at least one sharer layer,
+    such as Layer 35 and its 9 KV sharers) are always kept on GPU so sharer layers
+    never incur redundant host fetches.
+
+    Returns:
+        ``(gpu_owner_layers, host_offload_layers, protected_shared_owners)`` sorted ascending.
+    """
+    owners = [i for i, s in enumerate(sources) if s == i]
+    shared_owners = sorted({int(s) for i, s in enumerate(sources) if int(s) != i})
+    shared_set = set(shared_owners)
+    eligible = [i for i in owners if i not in shared_set]
+
+    if explicit_layer_ids is not None:
+        requested = sorted({int(i) for i in explicit_layer_ids})
+        owner_set = set(owners)
+        for layer_id in requested:
+            if layer_id not in owner_set:
+                raise ValueError(
+                    f"offload_layer_ids entry {layer_id} is not a KV owner layer (sharer or out of range)"
+                )
+            if layer_id in shared_set:
+                raise ValueError(
+                    f"offload_layer_ids entry {layer_id} is a shared KV source layer (kept on GPU)"
+                )
+        host_layers = requested
+    else:
+        if num_host_layers < 0 or num_host_layers > len(eligible):
+            raise ValueError(
+                f"Requested {num_host_layers} host offload layers, but only {len(eligible)} "
+                f"non-shared owner layers are eligible (protected shared owners: {shared_owners})"
+            )
+        # Keep early layers and all shared KV owners on GPU; offload the trailing non-shared owners.
+        host_layers = eligible[len(eligible) - num_host_layers :] if num_host_layers > 0 else []
+
+    host_set = set(host_layers)
+    gpu_layers = [i for i in owners if i not in host_set]
+    return gpu_layers, host_layers, shared_owners
 
 
 def kv_source_layers(pretrained_config) -> Optional[List[int]]:
@@ -169,6 +224,34 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
         self.kv_owner_layers = [i for i, s in enumerate(sources) if s == i]
         self.kv_sharer_layers = [i for i, s in enumerate(sources) if s != i]
 
+        offload_cfg = (
+            sparse_attention_config.get_kv_cache_offload_config()
+            if sparse_attention_config is not None
+            else None
+        )
+        if offload_cfg is not None:
+            env_n = os.environ.get("TRTLLM_ML4_SPARSE_OFFLOAD_NUM_LAYERS")
+            num_host = int(env_n) if env_n is not None else DEFAULT_ML4_HOST_OFFLOAD_LAYERS
+            gpu_owners, host_owners, protected_shared = select_ml4_offload_layers(
+                sources,
+                num_host_layers=num_host,
+                explicit_layer_ids=getattr(offload_cfg, "offload_layer_ids", None),
+            )
+            self.gpu_owner_layers = gpu_owners
+            self.offloaded_owner_layers = host_owners
+            self.protected_shared_owner_layers = protected_shared
+        else:
+            self.gpu_owner_layers = list(self.kv_owner_layers)
+            self.offloaded_owner_layers = []
+            self.protected_shared_owner_layers = sorted(
+                {int(s) for i, s in enumerate(sources) if int(s) != i}
+            )
+        self._offloaded_owner_set = frozenset(self.offloaded_owner_layers)
+        self._ml4_max_input_tokens = (
+            1 + int(getattr(spec_config, "max_draft_len", 0) or 0) if spec_config is not None else 1
+        )
+        self._sparse_arena_kv_views: dict[int, torch.Tensor] = {}
+
         super().__init__(
             kv_cache_config,
             kv_cache_type,
@@ -189,6 +272,8 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
             pretrained_config=pretrained_config,
             **kwargs,
         )
+        if offload_cfg is not None:
+            self._sparse_max_input_tokens = self._ml4_max_input_tokens
         actual_owners = [
             layer for local, layer in enumerate(self.pp_layers) if self.has_buffer(local, Role.KEY)
         ]
@@ -196,12 +281,129 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
             raise RuntimeError(f"Physical KEY owners {actual_owners} do not match KV sources")
 
         logger.info(
-            f"[{type(self).__name__}] {len(self.kv_owner_layers)} latent owners x "
-            f"{TOKEN_BYTES} B + {sum(indexer_mask)} indexer layers x "
-            f"{self.get_layer_bytes_per_token(0, Role.INDEX_KEY)} B = "
-            f"{self.get_cache_bytes_per_token()} B/token; "
-            f"sharers {self.kv_sharer_layers} read their source's latent"
+            f"[{type(self).__name__}] {len(self.gpu_owner_layers)} GPU owners + "
+            f"{len(self.offloaded_owner_layers)} host-offloaded owners x {TOKEN_BYTES} B "
+            f"(protected shared GPU owners={self.protected_shared_owner_layers}) + "
+            f"{sum(indexer_mask)} indexer layers x "
+            f"{self.get_layer_bytes_per_token(0, Role.INDEX_KEY)} B; "
+            f"max_input_tokens={self._ml4_max_input_tokens}, "
+            f"sharers {self.kv_sharer_layers} read their GPU source's latent"
         )
+
+    def _check_dsa_offload_support(self, dtype: DataType) -> None:
+        """Allow lossless fp8_ds_mla sparse offload on ML4 (forbid FP4 KV)."""
+        if dtype != DataType.FP8:
+            raise ValueError(
+                f"{type(self).__name__} sparse offload requires lossless fp8_ds_mla (FP8), got {dtype}"
+            )
+        if self._sparse_offload_topk is None or self._sparse_offload_topk <= 0:
+            raise ValueError("ML4 sparse KV cache offload requires a positive index_topk")
+
+    def _offload_selection_leaders(self) -> dict[int, int | None]:
+        """Compute shared selection leaders restricted to host-offloaded owner layers."""
+        base_leaders = self._selection_leaders()
+        # Only share a selection_id across layers that are actually host-offloaded;
+        # a singleton offloaded layer in a group gets None (its own selection).
+        offloaded_leaders = {
+            layer: base_leaders[layer]
+            for layer in self.offloaded_owner_layers
+            if layer in base_leaders and base_leaders[layer] is not None
+        }
+        counts = Counter(offloaded_leaders.values())
+        return {
+            layer: (leader if counts[leader] > 1 else None)
+            for layer, leader in offloaded_leaders.items()
+        }
+
+    def _build_cache_config(self, config: KVCacheManagerConfigPy) -> KVCacheManagerConfigPy:
+        """Mark only the selected non-shared owner layers ``is_sparse=True``.
+
+        GPU-resident owner layers (including Layer 35 and any other shared KV source)
+        keep dense GPU ``KEY`` buffers; host-offloaded owner layers receive pinned
+        host-backed ``KEY`` pools and a ``SparseCacheConfig`` sized for
+        ``topk * max_input_tokens`` (DSpark K=3 verify support).
+        """
+        if self._sparse_kv_offload is None or not self._offloaded_owner_set:
+            return config
+
+        leaders = self._offload_selection_leaders()
+        max_input = self._ml4_max_input_tokens
+        selection_width = int(self._sparse_offload_topk) * max_input
+
+        def selection_id(global_layer_idx: int) -> int | None:
+            leader = leaders.get(global_layer_idx)
+            return None if leader is None else -(leader + 1)
+
+        layers = []
+        for layer in config.layers:
+            if not isinstance(layer, AttentionLayerConfig):
+                layers.append(layer)
+                continue
+            global_layer = self.pp_layers[int(layer.layer_id)]
+            if global_layer not in self._offloaded_owner_set:
+                layers.append(layer)
+                continue
+            buffers = [
+                BufferConfig(role=buf.role, size=buf.size, is_sparse=True)
+                if buf.role == Role.KEY
+                else buf
+                for buf in layer.buffers
+            ]
+            layers.append(
+                AttentionLayerConfig(
+                    layer_id=layer.layer_id,
+                    buffers=buffers,
+                    sliding_window_size=layer.sliding_window_size,
+                    num_sink_tokens=layer.num_sink_tokens,
+                    sparse_cache=sparse_cache_config(
+                        num_selected_units=selection_width,
+                        unit_tokens=DSA_SPARSE_UNIT_TOKENS,
+                        tokens_per_block=self.tokens_per_block,
+                        gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
+                        selection_id=selection_id(global_layer),
+                        max_input_tokens=max_input,
+                    ),
+                )
+            )
+        return replace(config, layers=layers)
+
+    def get_sparse_offload_descriptors(self):
+        """Return sparse arena descriptors for only the host-offloaded owner layers."""
+        if not self._enable_kv_cache_offload or not self._offloaded_owner_set:
+            return {}
+        layout = self._sparse_arena_layout()
+        leaders = self._offload_selection_leaders()
+        return {
+            layer: self._build_sparse_offload_descriptor(
+                layout,
+                self.layer_offsets[layer],
+                Role.KEY,
+                unit_tokens=DSA_SPARSE_UNIT_TOKENS,
+                scale_role=None,
+                selection_owner=leaders.get(layer),
+                name=f"ML4 Layer {layer}",
+            )
+            for layer in self.offloaded_owner_layers
+        }
+
+    def is_layer_sparse_offloaded(self, layer_idx: int) -> bool:
+        """Whether ``layer_idx``'s KV source lives in pinned host sparse memory."""
+        return self.kv_source_layers[layer_idx] in self._offloaded_owner_set
+
+    def get_sparse_arena_kv(self, layer_idx: int) -> torch.Tensor:
+        """Return a FlashMLA-compatible uint8 ``[rows, 1, 1, 656]`` view of a layer's sparse arena."""
+        source = self.kv_source_layers[layer_idx]
+        if source not in self._offloaded_owner_set:
+            raise ValueError(f"Layer {layer_idx} (source {source}) is GPU-resident, not offloaded")
+        cached = self._sparse_arena_kv_views.get(source)
+        if cached is not None:
+            return cached
+        desc = self.get_sparse_offload_descriptors()[source]
+        base = desc.arena_base_addresses[desc.data_buffer_index]
+        rows = desc.arena_row_counts[desc.data_buffer_index]
+        view = convert_to_torch_tensor(TensorWrapper(base, torch.uint8, [rows, 1, 1, TOKEN_BYTES]))
+        self._sparse_arena_kv_views[source] = view
+        return view
 
     def _kv_pool_mapping_offset(
         self, layer_id: LayerId, layer_group_id: int, key_base_addr: int
@@ -212,29 +414,37 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
         )
 
     def get_unique_primary_pool(self) -> torch.Tensor:
-        """Return the contiguous latent pool in physical owner order."""
+        """Return the contiguous GPU-resident latent pool in physical owner order."""
         if self._unique_primary_pool is not None:
             return self._unique_primary_pool
-        owners = self.kv_owner_layers
-        key_buffers = [buffer for buffer in self.impl.all_buffer_ids if buffer.role == Role.KEY]
+        gpu_owners = self.gpu_owner_layers
+        gpu_local_ids = {self.layer_offsets[layer] for layer in gpu_owners}
+        key_buffers = [
+            buffer
+            for buffer in self.impl.all_buffer_ids
+            if buffer.role == Role.KEY and int(buffer.layer_id) in gpu_local_ids
+        ]
         pages = self.impl.get_aggregated_pages(key_buffers)
         if len(pages) != 1:
-            raise ValueError("ML4 latent kernels require a single contiguous KEY pool")
+            raise ValueError("ML4 latent kernels require a single contiguous GPU KEY pool")
         page = pages[0]
-        bytes_per_slot = len(owners) * self.tokens_per_block * TOKEN_BYTES
+        bytes_per_slot = len(gpu_owners) * self.tokens_per_block * TOKEN_BYTES
         if (
             int(page.size) != bytes_per_slot
             or int(page.stride) != bytes_per_slot
             or any(int(buffer.expansion) != 1 for buffer in page.buffers)
         ):
-            raise ValueError("ML4 latent kernels require packed, unexpanded KEY pages")
-        # The descriptor supplies the pool's physical origin. Logical layers
-        # address their source's row through the page-index converter.
+            raise ValueError("ML4 latent kernels require packed, unexpanded GPU KEY pages")
         self._unique_primary_pool = convert_to_torch_tensor(
             TensorWrapper(
                 page.base,
                 self.dtype,
-                [self.blocks_in_primary_pool, len(owners), 1, self.tokens_per_block * TOKEN_BYTES],
+                [
+                    self.blocks_in_primary_pool,
+                    len(gpu_owners),
+                    1,
+                    self.tokens_per_block * TOKEN_BYTES,
+                ],
             )
         )
         return self._unique_primary_pool
@@ -246,13 +456,25 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
         num_layers: Optional[int] = None,
         **kwargs,
     ) -> int:
-        """Owners x 656 + full-indexer layers x the indexer bytes."""
+        """GPU-resident owners x 656 + full-indexer layers x indexer bytes."""
         config = model_config.pretrained_config
         sources = kv_source_layers(config)
         if sources is None or num_layers is not None:
             raise ValueError("the Mistral-Large-4 cache is sized from its own kv_source_layers")
         sparse = model_config.sparse_attention_config
         indexer_mask = derive_indexer_k_cache_layer_mask(sparse, config, len(sources))
+        offload_cfg = sparse.get_kv_cache_offload_config() if sparse is not None else None
+        if offload_cfg is not None:
+            env_n = os.environ.get("TRTLLM_ML4_SPARSE_OFFLOAD_NUM_LAYERS")
+            num_host = int(env_n) if env_n is not None else DEFAULT_ML4_HOST_OFFLOAD_LAYERS
+            gpu_owners, _, _ = select_ml4_offload_layers(
+                sources,
+                num_host_layers=num_host,
+                explicit_layer_ids=getattr(offload_cfg, "offload_layer_ids", None),
+            )
+            return len(gpu_owners) * TOKEN_BYTES + sum(indexer_mask) * _indexer_bytes(
+                sparse.to_sparse_params(pretrained_config=config)
+            )
         return latent_cache_bytes_per_token(
             sources, indexer_mask, _indexer_bytes(sparse.to_sparse_params(pretrained_config=config))
         )

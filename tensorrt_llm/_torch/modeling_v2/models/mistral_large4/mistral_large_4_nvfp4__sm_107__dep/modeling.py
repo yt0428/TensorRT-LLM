@@ -69,6 +69,10 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import (
+    merge_verify_selections,
+    remap_verify_slots,
+)
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
@@ -124,6 +128,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_rope_append import (
     ds_mla_rope_append,
+    ds_mla_rope_append_arena,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_decode import (
     flash_mla_sparse_decode,
@@ -463,10 +468,21 @@ class MistralLarge4DepModelingV2(DecoderModel):
                 self.w["final_norm"].dtype,
                 self.w["final_norm"].device,
             )
-        # Layer i reads owner row `_pool_row[i]` (its source's); a block holds every owner's
-        # page, so a global row is `block * owners * tpb + row * tpb + offset`.
-        self._pool_row = [mgr.latent_pool_row(i) for i in range(self.num_layers)]
-        self._stride_factor = len(mgr.kv_owner_layers) * md.tokens_per_block
+        # Partition layers into GPU-resident owners (indexed through latent_pool) and
+        # host-offloaded sparse owners (indexed through per-layer GPU arenas).
+        offloaded = frozenset(
+            i
+            for i in range(self.num_layers)
+            if getattr(mgr, "is_layer_sparse_offloaded", lambda _: False)(i)
+        )
+        self._offloaded_layers = offloaded
+        self._pool_row = [
+            -1 if i in offloaded else mgr.latent_pool_row(i) for i in range(self.num_layers)
+        ]
+        gpu_owners = getattr(mgr, "gpu_owner_layers", mgr.kv_owner_layers)
+        self._stride_factor = len(gpu_owners) * md.tokens_per_block
+        self._arena_kv = {i: mgr.get_sparse_arena_kv(i) for i in offloaded}
+        self._sparse_fetch_stream = torch.cuda.Stream(device=dev) if offloaded else None
         # The decode scorer's column count: frozen into a capture, so an engine constant.
         self._max_ctx_len = md.max_seq_len
         # The indexer's prefill logits budget and the held context workspace's rows, from the
@@ -1418,7 +1434,7 @@ class DecodeTarget:
             topk_buf = step["topk_indices_buffer"][:rows]
         else:
             topk_buf = torch.empty([rows, core.idx_topk], dtype=torch.int32, device=dev)
-        scratch = self._scratch(rows, h.dtype, dev)
+        scratch = self._scratch(rows, step["num_seqs"], h.dtype, dev)
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
         residual = h
@@ -1434,14 +1450,29 @@ class DecodeTarget:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
 
-    def _scratch(self, rows: int, dtype, dev) -> SimpleNamespace:
+    def _scratch(self, rows: int, num_seqs: int, dtype, dev) -> SimpleNamespace:
         """Per-step scratch every layer rewrites in turn: the attention output, the absorbed
         query at the kernel's 64 heads (this rank's first, the rest zero for the step), a NoPE
         owner's 576-wide latent rows (the rope key zero for the step), the latent attention
-        output the unfused glue copies FlashMLA's live heads into, and the FlashMLA scheduler
-        the step's first layer fills and the rest share (captured with the step)."""
+        output the unfused glue copies FlashMLA's live heads into, the FlashMLA scheduler,
+        and (when partial-layer host offload is active) fixed-shape verify selection buffers."""
         core = self.core
         bf16 = dict(dtype=dtype, device=dev)
+        i32 = dict(dtype=torch.int32, device=dev)
+        offload_scratch = None
+        if core._offloaded_layers:
+            q_len = max(1, rows // max(num_seqs, 1))
+            width = q_len * core.idx_topk
+            offload_scratch = SimpleNamespace(
+                num_seqs=num_seqs,
+                q_len=q_len,
+                union_selected=torch.empty([num_seqs, width], **i32),
+                union_units=torch.empty([num_seqs], **i32),
+                verify_remap=torch.empty([num_seqs, q_len, core.idx_topk], **i32),
+                arena_slots=torch.empty([rows, core.idx_topk], **i32),
+                req_ids=torch.arange(num_seqs, **i32),
+                write_slots_tok=torch.empty([rows], **i32),
+            )
         return SimpleNamespace(
             attn_out=torch.empty([rows, core.heads * core.v_dim], **bf16),
             fused_q=torch.zeros([rows, _FLASH_MLA_HEADS, core.lat_dim], **bf16),
@@ -1450,13 +1481,14 @@ class DecodeTarget:
                 torch.empty([rows, core.heads, core.kv_lora], **bf16) if core.unfused_glue else None
             ),
             sched=get_mla_metadata()[0],
+            offload=offload_scratch,
         )
 
     def _attention(self, step, L, x, pos, req_idx, topk_buf, s, skip_gen: bool):
         """One layer's attention block into `s.attn_out` (returned): the query with SSMax, the
         indexer's selection, the absorbed query, the owner's rope and fp8_ds_mla append,
-        FlashMLA sparse decode over the pool, and the V up-projection of the kernel's live
-        heads, read in place."""
+        FlashMLA sparse decode over the GPU pool or host-offloaded sparse arena, and the V
+        up-projection of the kernel's live heads, read in place."""
         core = self.core
         rows = x.shape[0]
         q = self._linear_fp8(x, L.wq, L.wq_s)
@@ -1475,26 +1507,110 @@ class DecodeTarget:
             )
         if L.indexer is not None:
             self._indexer(step, x, pos, L, topk_buf, skip_gen)
-        slots = convert_req_index_to_global(
-            req_idx, step["block_table"], topk_buf, step["tokens_per_block"], core.idx_topk,
-            core._stride_factor, core._pool_row[L.kv_source],
-        )  # fmt: skip
-        bmm_out(
-            torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
-            torch.transpose(fq[..., : core.kv_lora], 0, 1),
-        )  # fmt: skip
-        if L.owner:
-            ds_mla_rope_append(
-                self._latent(x, L, s.nope_lat), fq, pos, core._rope.indexer, req_idx,
-                step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
+
+        if L.index in core._offloaded_layers:
+            mgr = step["kv_cache_manager"]
+            offload_state = step["sparse_offload_state"]
+            if offload_state is None:
+                raise RuntimeError(
+                    f"Layer {L.index} is host-offloaded, but attention metadata has no sparse_offload_state"
+                )
+            oscr = s.offload
+            num_seqs, q_len = oscr.num_seqs, oscr.q_len
+            topk_3d = topk_buf.view(num_seqs, q_len, core.idx_topk)
+            arena_kv = core._arena_kv[L.index]
+
+            # 1. Reserve 1..K+1 in-flight arena cells on main stream before fetch/append.
+            write_idx = mgr.prepare_sparse_write_indices(offload_state, L.index)
+            desc = offload_state.layers[L.index]
+            data_slot = offload_state.out_slots[L.index][desc.data_buffer_index]
+            if write_idx.ndim == 3:
+                in_flight_data = write_idx[:, data_slot, :]  # [B_batch, max_in_flight]
+            else:
+                in_flight_data = write_idx[:, data_slot].unsqueeze(1)  # [B_batch, 1]
+
+            # Gather per-token write slots [num_seqs * q_len] via batch_rows (CUDA-graph safe).
+            b_rows = offload_state.batch_rows[:num_seqs].clamp_min(0).long()
+            live_mask = offload_state.batch_rows[:num_seqs] >= 0
+            seq_in_flight = in_flight_data.index_select(0, b_rows)[:, :q_len]
+            seq_in_flight = torch.where(live_mask[:, None], seq_in_flight, -1)
+            oscr.write_slots_tok.copy_(seq_in_flight.reshape(rows))
+
+            # 2. Deduplicate [num_seqs, q_len, topk] verify selections into per-request union.
+            merge_verify_selections(
+                topk_3d,
+                step["kv_lens_cuda"][:num_seqs],
+                oscr.union_selected,
+                oscr.union_units,
+                oscr.verify_remap,
+                unit_tokens=desc.unit_tokens,
+            )
+
+            # 3. Overlap host->GPU sparse fetch on dedicated stream with Q absorption & arena append.
+            main_stream = torch.cuda.current_stream()
+            fetch_stream = core._sparse_fetch_stream
+            fetch_stream.wait_stream(main_stream)
+            with torch.cuda.stream(fetch_stream):
+                fetched = mgr.fetch_sparse_indices(
+                    offload_state,
+                    L.index,
+                    oscr.union_selected,
+                    oscr.req_ids,
+                    oscr.union_units,
+                )
+            bmm_out(
+                torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
+                torch.transpose(fq[..., : core.kv_lora], 0, 1),
             )  # fmt: skip
+            if L.owner:
+                ds_mla_rope_append_arena(
+                    self._latent(x, L, s.nope_lat),
+                    fq,
+                    pos,
+                    core._rope.indexer,
+                    oscr.write_slots_tok,
+                    arena_kv,
+                    L.rope,
+                )
+            main_stream.wait_stream(fetch_stream)
+
+            # 4. Remap union + in-flight arena slots to [rows, topk] and run FlashMLA over arena.
+            fetched_data = fetched[:, data_slot, :]
+            remap_verify_slots(
+                fetched_data,
+                in_flight_data,
+                offload_state.batch_rows[:num_seqs],
+                offload_state.history_lengths,
+                topk_3d,
+                oscr.verify_remap,
+                oscr.arena_slots,
+                unit_tokens=desc.unit_tokens,
+            )
+            kv_source = arena_kv
+            slots = oscr.arena_slots
+        else:
+            slots = convert_req_index_to_global(
+                req_idx, step["block_table"], topk_buf, step["tokens_per_block"], core.idx_topk,
+                core._stride_factor, core._pool_row[L.kv_source],
+            )  # fmt: skip
+            bmm_out(
+                torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
+                torch.transpose(fq[..., : core.kv_lora], 0, 1),
+            )  # fmt: skip
+            if L.owner:
+                ds_mla_rope_append(
+                    self._latent(x, L, s.nope_lat), fq, pos, core._rope.indexer, req_idx,
+                    step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
+                )  # fmt: skip
+            kv_source = step["latent_kv"]
+
         if core.unfused_glue:
             lat = flash_mla_sparse_decode(
-                s.fused_q, step["latent_kv"], slots, s.sched, core.softmax_scale, s.lat_out
+                s.fused_q, kv_source, slots, s.sched, core.softmax_scale, s.lat_out
             )
         else:
             lat = flash_mla_sparse_decode(
-                s.fused_q, step["latent_kv"], slots, s.sched, core.softmax_scale, None
+                s.fused_q, kv_source, slots, s.sched, core.softmax_scale, None
             )[:, : core.heads]
         bmm_out(
             torch.transpose(lat, 0, 1),
