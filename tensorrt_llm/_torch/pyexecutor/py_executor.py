@@ -93,7 +93,7 @@ from .hang_detector import (HangDetector, all_ranks_crashed,
                             hard_kill_on_rank_crash, propagate_hard_kill,
                             start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
-from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from .kv_cache.kv_cache_manager_v2 import ContextOnboardStatus, KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
 from .kv_cache_load import KvLoadTracker, aggregate_load
@@ -122,7 +122,8 @@ from .scheduler import (RequestScheduler, ScheduledRequests,
                         create_waiting_queue)
 from .scheduler.adp_router import (ADPRouter, RankIterStatsPayload, RankState,
                                    count_retiring_requests)
-from .scheduler.scheduler import RemoteTailPhase
+from .scheduler.scheduler import (RemoteTailPhase,
+                                  is_context_request_waiting_for_kv_onboard)
 from .scheduler.scheduler_v2 import KVCacheV2Scheduler
 
 if TYPE_CHECKING:
@@ -134,6 +135,10 @@ if TYPE_CHECKING:
 
 _UNBOUNDED_STATS_MAX_LEN = -1
 _V2_RETENTION_IGNORED_LOG_KEY = "kv_cache_manager_v2_retention_config_ignored"
+# Minimum interval before proactively re-probing a host-resident queued request
+# for host-to-disk eviction; the scheduler's pre-admission check still catches
+# any eviction that happens sooner.
+_HOST_ONBOARD_RECHECK_INTERVAL_S = 0.25
 
 
 class _ADPForwardIntent(IntEnum):
@@ -767,6 +772,8 @@ class PyExecutor:
         # context resources before transfer or response handling can terminate
         # a request.
         self._prefetched_request_ids: set[int] = set()
+        self._host_verified_at: dict[int, float] = {}
+        self._inflight_onboard_ids: set[int] = set()
         self.enable_kv_cache_events = self.kv_cache_manager is not None and (
             self.kv_cache_manager.event_buffer_max_size > 0 or getattr(
                 self.kv_cache_manager, "streaming_kv_events_enabled", False))
@@ -4226,6 +4233,71 @@ class PyExecutor:
                 if self.enable_joint_kv_cache_reuse:
                     self.draft_kv_cache_manager.free_resources(req)
 
+    @staticmethod
+    def _try_start_context_onboard(kv_cache_manager,
+                                   req: LlmRequest) -> ContextOnboardStatus:
+        try_start = getattr(kv_cache_manager, "try_start_context_onboard", None)
+        if try_start is not None:
+            return try_start(req)
+        if kv_cache_manager.start_context_onboard(req):
+            return ContextOnboardStatus.STARTED
+        return ContextOnboardStatus.NO_DISK_WORK
+
+    def _has_other_progressing_work_for_onboard(self, kv_cache_manager,
+                                                target_req: LlmRequest) -> bool:
+        if kv_cache_manager.num_context_onboards > 0:
+            return True
+        scheduler = getattr(self, "scheduler", None)
+        for other in self.active_requests:
+            if other is target_req or other.is_dummy:
+                continue
+            if other.py_request_id in kv_cache_manager.kv_cache_map:
+                return True
+            if scheduler is not None:
+                if scheduler.is_request_in_schedulable_state(other):
+                    return True
+            elif (not is_context_request_waiting_for_kv_onboard(other)
+                  and not other.is_disagg_generation_init_state):
+                return True
+        has_pending_writes = getattr(kv_cache_manager,
+                                     "has_pending_disk_writes", None)
+        if has_pending_writes is not None and has_pending_writes():
+            return True
+        return False
+
+    def _maybe_release_oom_context_onboard(self, kv_cache_manager,
+                                           deferred_oom_reqs: list[LlmRequest],
+                                           inflight_ids: set[int],
+                                           host_verified_at: dict[int, float],
+                                           now: float) -> None:
+        first_oom = deferred_oom_reqs[0]
+        if PyExecutor._has_other_progressing_work_for_onboard(
+                self, kv_cache_manager, first_oom):
+            return
+        release_all_ready = getattr(kv_cache_manager,
+                                    "release_all_ready_context_onboards", None)
+        if release_all_ready is not None and release_all_ready() > 0:
+            status = PyExecutor._try_start_context_onboard(
+                kv_cache_manager, first_oom)
+            if status == ContextOnboardStatus.STARTED:
+                first_oom.py_kv_onboard_pending = True
+                inflight_ids.add(first_oom.py_request_id)
+                host_verified_at.pop(first_oom.py_request_id, None)
+                return
+            if status == ContextOnboardStatus.NO_DISK_WORK:
+                first_oom.py_kv_onboard_pending = False
+                host_verified_at[first_oom.py_request_id] = now
+                return
+        first_oom.py_kv_onboard_pending = False
+        allow_bypass = getattr(kv_cache_manager, "allow_context_onboard_bypass",
+                               None)
+        if allow_bypass is not None:
+            allow_bypass(first_oom.py_request_id)
+        logger.warning(
+            f"KV cache disk onboarding could not fit request "
+            f"{first_oom.py_request_id} in host memory with no other "
+            f"progressing work; allowing synchronous resume")
+
     @nvtx_range("_prefetch_for_context_requests")
     def _prefetch_for_context_requests(self) -> None:
         """Move reused disk blocks into host memory before their context requests run.
@@ -4240,37 +4312,157 @@ class PyExecutor:
         kv_cache_manager = self.kv_cache_manager
         if not kv_cache_manager.enable_block_reuse:
             return
-        if kv_cache_manager.disk_prefetch_num_reqs <= 0:
+        limit = kv_cache_manager.disk_prefetch_num_reqs
+        if limit <= 0:
             return
+
+        host_verified_at = getattr(self, "_host_verified_at", None)
+        if host_verified_at is None:
+            host_verified_at = {}
+            self._host_verified_at = host_verified_at
+        inflight_ids = getattr(self, "_inflight_onboard_ids", None)
+        if inflight_ids is None:
+            inflight_ids = set()
+            self._inflight_onboard_ids = inflight_ids
+
+        active_req_ids = {req.py_request_id for req in self.active_requests}
+        for stale_id in [
+                req_id for req_id in host_verified_at
+                if req_id not in active_req_ids
+        ]:
+            del host_verified_at[stale_id]
+        inflight_ids.intersection_update(active_req_ids)
+
+        now = time.monotonic()
+        just_finished_ids: set[int] = set()
         for request in kv_cache_manager.poll_context_onboards():
             request.py_kv_onboard_pending = False
+            just_finished_ids.add(request.py_request_id)
+            inflight_ids.discard(request.py_request_id)
 
         gate = kv_cache_manager.can_gate_context_onboards
-        budget = (kv_cache_manager.disk_prefetch_num_reqs -
-                  kv_cache_manager.num_context_onboards)
+        deferred_oom_reqs: list[LlmRequest] = []
+        refresh_ready = getattr(kv_cache_manager,
+                                "refresh_ready_context_onboards", None)
+        if refresh_ready is not None:
+            re_onboarded, ready_oom = refresh_ready(
+                active_req_ids, skip_request_ids=just_finished_ids)
+            for req in re_onboarded:
+                req.py_kv_onboard_pending = gate
+                inflight_ids.add(req.py_request_id)
+            for req in ready_oom:
+                req.py_kv_onboard_pending = gate
+                if gate:
+                    deferred_oom_reqs.append(req)
+
+        is_inflight_fn = getattr(kv_cache_manager,
+                                 "is_context_onboard_inflight", None)
+        is_ready_fn = getattr(kv_cache_manager, "is_context_onboard_ready",
+                              None)
+        is_bypassed_fn = getattr(kv_cache_manager,
+                                 "is_context_onboard_bypassed", None)
+        scheduler = getattr(self, "scheduler", None)
+        if is_ready_fn is None:
+            for req_id in just_finished_ids:
+                host_verified_at[req_id] = now
+
+        num_inflight = kv_cache_manager.num_context_onboards
+        schedulable_ready = 0
+        if is_ready_fn is not None:
+            for req in self.active_requests:
+                if is_ready_fn(req.py_request_id):
+                    if (scheduler is None
+                            or scheduler.is_request_in_schedulable_state(req)):
+                        schedulable_ready += 1
+        budget = min(max(0, limit - num_inflight),
+                     max(0, 2 * limit - num_inflight - schedulable_ready))
+
+        head_rechecks_left = limit
         for req in self.active_requests:
+            req_id = req.py_request_id
             if (not req.is_first_context_chunk or req.is_dummy
                     or req.is_disagg_generation_init_state
-                    or req.py_request_id in kv_cache_manager.kv_cache_map
-                    or req.py_request_id in self._prefetched_request_ids):
+                    or req_id in kv_cache_manager.kv_cache_map):
                 continue
-            if budget > 0:
-                self._prefetched_request_ids.add(req.py_request_id)
-                if kv_cache_manager.start_context_onboard(req):
+            if is_bypassed_fn is not None and is_bypassed_fn(req_id):
+                continue
+            if is_ready_fn is not None and is_ready_fn(req_id):
+                continue
+            if req_id in just_finished_ids:
+                continue
+            if (is_inflight_fn(req_id)
+                    if is_inflight_fn is not None else req_id in inflight_ids):
+                continue
+
+            if req.py_kv_onboard_pending:
+                if budget <= 0:
+                    continue
+                status = PyExecutor._try_start_context_onboard(
+                    kv_cache_manager, req)
+                if status == ContextOnboardStatus.STARTED:
                     budget -= 1
                     req.py_kv_onboard_pending = gate
-                else:
+                    inflight_ids.add(req_id)
+                    host_verified_at.pop(req_id, None)
+                elif status == ContextOnboardStatus.NO_DISK_WORK:
                     req.py_kv_onboard_pending = False
+                    host_verified_at[req_id] = now
+                else:
+                    req.py_kv_onboard_pending = gate
+                    if gate:
+                        deferred_oom_reqs.append(req)
+                continue
+
+            last_verified = host_verified_at.get(req_id)
+            if last_verified is not None:
+                if (gate and budget > 0 and head_rechecks_left > 0 and
+                    (now - last_verified) >= _HOST_ONBOARD_RECHECK_INTERVAL_S):
+                    head_rechecks_left -= 1
+                    if kv_cache_manager.has_disk_prefix_to_onboard(req):
+                        status = PyExecutor._try_start_context_onboard(
+                            kv_cache_manager, req)
+                        if status == ContextOnboardStatus.STARTED:
+                            budget -= 1
+                            req.py_kv_onboard_pending = True
+                            inflight_ids.add(req_id)
+                            host_verified_at.pop(req_id, None)
+                        elif status == ContextOnboardStatus.OUT_OF_PAGES:
+                            req.py_kv_onboard_pending = True
+                            host_verified_at.pop(req_id, None)
+                            deferred_oom_reqs.append(req)
+                        else:
+                            host_verified_at[req_id] = now
+                    else:
+                        host_verified_at[req_id] = now
+                continue
+
+            if budget > 0:
+                status = PyExecutor._try_start_context_onboard(
+                    kv_cache_manager, req)
+                if status == ContextOnboardStatus.STARTED:
+                    budget -= 1
+                    req.py_kv_onboard_pending = gate
+                    inflight_ids.add(req_id)
+                elif status == ContextOnboardStatus.NO_DISK_WORK:
+                    req.py_kv_onboard_pending = False
+                    host_verified_at[req_id] = now
+                else:
+                    req.py_kv_onboard_pending = gate
+                    if gate:
+                        deferred_oom_reqs.append(req)
             elif gate:
-                if req.py_kv_onboard_pending:
-                    continue
                 if kv_cache_manager.has_disk_prefix_to_onboard(req):
                     req.py_kv_onboard_pending = True
                 else:
-                    self._prefetched_request_ids.add(req.py_request_id)
                     req.py_kv_onboard_pending = False
+                    host_verified_at[req_id] = now
             else:
                 break
+
+        if gate and deferred_oom_reqs:
+            PyExecutor._maybe_release_oom_context_onboard(
+                self, kv_cache_manager, deferred_oom_reqs, inflight_ids,
+                host_verified_at, now)
 
     def _commit_kv_cache_stats(self,
                                scheduled_batch: ScheduledRequests) -> None:
@@ -7773,7 +7965,9 @@ class PyExecutor:
         if (not self._enable_scheduler_aware_adp_dummy
                 or self.kv_cache_transceiver is None):
             if self.kv_cache_transceiver is None:
-                return len(self.active_requests)
+                return sum(
+                    1 for req in self.active_requests
+                    if not is_context_request_waiting_for_kv_onboard(req))
 
             # PP intentionally preserves its established ADP padding behavior
             # until its dummy lifecycle is generalized. Keep this fallback on
@@ -7782,7 +7976,8 @@ class PyExecutor:
             return sum(
                 1 for req in self.active_requests
                 if not (req.is_disagg_generation_init_state
-                        or req.is_disagg_generation_transmission_in_progress))
+                        or req.is_disagg_generation_transmission_in_progress
+                        or is_context_request_waiting_for_kv_onboard(req)))
 
         return sum(1 for req in self.active_requests
                    if self.scheduler.is_request_in_schedulable_state(req))
@@ -9065,6 +9260,12 @@ class PyExecutor:
         """Release execution resources without removing response routing."""
         self.resource_manager.free_resources(request)
         self._prefetched_request_ids.discard(request.py_request_id)
+        host_verified_at = getattr(self, "_host_verified_at", None)
+        if host_verified_at is not None:
+            host_verified_at.pop(request.py_request_id, None)
+        inflight_ids = getattr(self, "_inflight_onboard_ids", None)
+        if inflight_ids is not None:
+            inflight_ids.discard(request.py_request_id)
         self.disagg.forget_request(request.py_request_id)
         for engine in (self.model_engine, self.draft_model_engine):
             release = getattr(getattr(engine, "model", None),

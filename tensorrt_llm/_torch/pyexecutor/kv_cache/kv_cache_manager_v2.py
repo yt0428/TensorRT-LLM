@@ -19,7 +19,7 @@ import sys
 import time
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
-from enum import IntEnum
+from enum import Enum, IntEnum, auto
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -332,6 +332,14 @@ def _request_conversation_id(request: LlmRequest) -> Optional[str]:
         return None
     conversation_id = conversation_params.conversation_id.strip()
     return conversation_id or None
+
+
+class ContextOnboardStatus(Enum):
+    """Outcome of starting or refreshing async disk-to-host context onboarding."""
+
+    STARTED = auto()
+    NO_DISK_WORK = auto()
+    OUT_OF_PAGES = auto()
 
 
 @dataclass(slots=True)
@@ -1848,6 +1856,12 @@ class KVCacheManagerV2(BaseResourceManager):
         # Context requests whose reusable prefix is being read from disk into host memory, each with
         # the transient cache that holds the matched blocks until the reads land.
         self._context_onboards: dict[int, _ContextOnboard] = {}
+        # Completed async disk-to-host onboards held until prepare_context_cache() consumes them or
+        # the request terminates, bounded by 2 * disk_prefetch_num_reqs.
+        self._ready_context_onboards: dict[int, _ContextOnboard] = {}
+        # Requests explicitly allowed to bypass async disk onboarding when host memory cannot fit
+        # them and no other work can make progress.
+        self._onboard_bypass_request_ids: set[int] = set()
         self._iter_onboarded_requests = 0
         self._iter_onboard_failures = 0
         self._iter_onboard_wait_s = 0.0
@@ -3850,30 +3864,35 @@ class KVCacheManagerV2(BaseResourceManager):
             # matched, which is also the case where no branch point applies.
             num_lookup_tokens = None
             if kv_cache is None:
-                if self.enable_block_reuse:
-                    # Empty (not None) for a zero limit: lookup is off, but
-                    # newly computed blocks may still be committed.
-                    tokens = self._context_reuse_tokens(req, reuse_limit)
-                else:
-                    tokens = None
-                # Taken from the augmented sequence rather than derived as
-                # prompt_len - 1, because augmentation can change the length
-                # for multimodal requests.
-                num_lookup_tokens = len(tokens) if tokens is not None else None
-                kv_cache = self._create_kv_cache(
-                    req.py_request_id,
-                    req.lora_task_id,
-                    tokens,
-                    cache_salt=req.cache_salt,
-                    is_dummy=req.is_dummy,
-                    enable_request_stats=req.return_perf_metrics,
-                    expected_prompt_length=(
-                        req.total_input_len_cp if self._has_cp_helix else req.prompt_len
-                    ),
-                )
+                try:
+                    if self.enable_block_reuse:
+                        # Empty (not None) for a zero limit: lookup is off, but
+                        # newly computed blocks may still be committed.
+                        tokens = self._context_reuse_tokens(req, reuse_limit)
+                    else:
+                        tokens = None
+                    # Taken from the augmented sequence rather than derived as
+                    # prompt_len - 1, because augmentation can change the length
+                    # for multimodal requests.
+                    num_lookup_tokens = len(tokens) if tokens is not None else None
+                    kv_cache = self._create_kv_cache(
+                        req.py_request_id,
+                        req.lora_task_id,
+                        tokens,
+                        cache_salt=req.cache_salt,
+                        is_dummy=req.is_dummy,
+                        enable_request_stats=req.return_perf_metrics,
+                        expected_prompt_length=(
+                            req.total_input_len_cp if self._has_cp_helix else req.prompt_len
+                        ),
+                    )
+                finally:
+                    self.release_ready_context_onboard(req.py_request_id)
                 if kv_cache is None:
                     return None
                 kv_cache.cuda_stream = self._stream.cuda_stream
+            else:
+                self.release_ready_context_onboard(req.py_request_id)
 
             if not self.enable_block_reuse:
                 kv_cache.stop_committing()
@@ -6129,9 +6148,7 @@ class KVCacheManagerV2(BaseResourceManager):
             kv_cache.close()
         self.kv_cache_map.clear()
         if self._disk_tier_enabled:
-            for onboard in self._context_onboards.values():
-                onboard.kv_cache.close()
-            self._context_onboards.clear()
+            self._close_all_context_onboards()
         self._disagg_receive_ready.clear()
         self._request_stats_enabled_ids.clear()
         self._fresh_pages_filled.clear()
@@ -6874,6 +6891,71 @@ class KVCacheManagerV2(BaseResourceManager):
     def num_context_onboards(self) -> int:
         return len(self._context_onboards)
 
+    @property
+    def num_ready_context_onboards(self) -> int:
+        ready = getattr(self, "_ready_context_onboards", None)
+        return len(ready) if ready is not None else 0
+
+    def is_context_onboard_inflight(self, request_id: int) -> bool:
+        return request_id in self._context_onboards
+
+    def is_context_onboard_ready(self, request_id: int) -> bool:
+        ready = getattr(self, "_ready_context_onboards", None)
+        return ready is not None and request_id in ready
+
+    def is_context_onboard_bypassed(self, request_id: int) -> bool:
+        bypassed = getattr(self, "_onboard_bypass_request_ids", None)
+        return bypassed is not None and request_id in bypassed
+
+    def allow_context_onboard_bypass(self, request_id: int) -> None:
+        bypassed = getattr(self, "_onboard_bypass_request_ids", None)
+        if bypassed is None:
+            bypassed = set()
+            self._onboard_bypass_request_ids = bypassed
+        bypassed.add(request_id)
+
+    def has_pending_disk_writes(self) -> bool:
+        """Whether the disk tier has queued host-to-disk writes holding deferred host slots."""
+        if not getattr(self, "_disk_tier_enabled", False):
+            return False
+        self._collect_disk_io_stats()
+        return self._disk_io_stats_window.get("pendingWriteBytes", 0) > 0
+
+    def _ready_onboard_map(self) -> dict[int, _ContextOnboard]:
+        ready = getattr(self, "_ready_context_onboards", None)
+        if ready is None:
+            ready = {}
+            self._ready_context_onboards = ready
+        return ready
+
+    def _store_ready_context_onboard(self, request_id: int, onboard: _ContextOnboard) -> None:
+        max_ready = max(0, getattr(self, "disk_prefetch_num_reqs", 0) * 2)
+        kv_cache_map = getattr(self, "kv_cache_map", None)
+        if max_ready <= 0 or (kv_cache_map is not None and request_id in kv_cache_map):
+            onboard.kv_cache.close()
+            return
+        ready = self._ready_onboard_map()
+        previous = ready.pop(request_id, None)
+        if previous is not None:
+            previous.kv_cache.close()
+        ready[request_id] = onboard
+        while len(ready) > max_ready:
+            oldest_id = next(iter(ready))
+            ready.pop(oldest_id).kv_cache.close()
+
+    def _close_all_context_onboards(self) -> None:
+        for onboard in self._context_onboards.values():
+            onboard.kv_cache.close()
+        self._context_onboards.clear()
+        ready = getattr(self, "_ready_context_onboards", None)
+        if ready is not None:
+            for onboard in ready.values():
+                onboard.kv_cache.close()
+            ready.clear()
+        bypassed = getattr(self, "_onboard_bypass_request_ids", None)
+        if bypassed is not None:
+            bypassed.clear()
+
     def has_disk_prefix_to_onboard(self, req: LlmRequest) -> bool:
         """Read-only check whether ``req``'s matched prefix currently needs disk reads."""
         if (
@@ -6888,17 +6970,38 @@ class KVCacheManagerV2(BaseResourceManager):
             ReuseScope(lora_id=req.lora_task_id, salt=salt_int), tokens
         )
 
-    def start_context_onboard(self, req: LlmRequest) -> bool:
-        """Start reading the disk-resident blocks of ``req``'s reusable prefix into host memory.
+    def try_start_context_onboard(self, req: LlmRequest) -> ContextOnboardStatus:
+        """Attempt to start async disk-to-host onboarding for ``req``'s matched prefix.
 
-        A transient cache holds the matched blocks, so they cannot be dropped while the reads run.
-        It never resumes, so it costs no GPU pages. Returns True while reads are in flight; the
-        request then appears in a later poll_context_onboards(). Returns False when no matched
-        block is on disk, or the host tier cannot take them. In that case the request reads at
-        resume, as without onboarding.
+        Returns ``STARTED`` when disk reads are in flight, ``NO_DISK_WORK`` when no matched
+        blocks require disk reads, and ``OUT_OF_PAGES`` when the host tier cannot currently
+        absorb the prefix so the caller can defer and retry rather than falling straight into
+        a synchronous disk-to-GPU resume.
         """
-        if not self.enable_block_reuse or req.py_request_id in self._context_onboards:
-            return False
+        if not self.enable_block_reuse:
+            return ContextOnboardStatus.NO_DISK_WORK
+        req_id = req.py_request_id
+        if req_id in self._context_onboards:
+            return ContextOnboardStatus.STARTED
+        ready = getattr(self, "_ready_context_onboards", None)
+        if ready is not None and req_id in ready:
+            onboard = ready[req_id]
+            if not onboard.kv_cache.prefetch(CACHE_LEVEL1):
+                ready.pop(req_id, None)
+                onboard.kv_cache.close()
+                return ContextOnboardStatus.OUT_OF_PAGES
+            status = onboard.kv_cache.poll_disk_reads()
+            if status == DiskIoStatus.PENDING:
+                ready.pop(req_id, None)
+                self._context_onboards[req_id] = _ContextOnboard(
+                    request=req, kv_cache=onboard.kv_cache, start_time=time.monotonic()
+                )
+                return ContextOnboardStatus.STARTED
+            if status == DiskIoStatus.FAILED:
+                ready.pop(req_id, None)
+                onboard.kv_cache.close()
+                self._iter_onboard_failures += 1
+            return ContextOnboardStatus.NO_DISK_WORK
         tokens = self._context_reuse_tokens(req)
         # Same salt derivation as _create_kv_cache, so the transient cache matches the same blocks.
         salt_int = self._derive_reuse_salt(req.cache_salt)
@@ -6906,50 +7009,169 @@ class KVCacheManagerV2(BaseResourceManager):
             ReuseScope(lora_id=req.lora_task_id, salt=salt_int), tokens
         )
         try:
-            if (
-                kv_cache.prefetch(CACHE_LEVEL1)
-                and kv_cache.poll_disk_reads() == DiskIoStatus.PENDING
-            ):
-                self._context_onboards[req.py_request_id] = _ContextOnboard(
+            if not kv_cache.prefetch(CACHE_LEVEL1):
+                return ContextOnboardStatus.OUT_OF_PAGES
+            if kv_cache.poll_disk_reads() == DiskIoStatus.PENDING:
+                self._context_onboards[req_id] = _ContextOnboard(
                     request=req, kv_cache=kv_cache, start_time=time.monotonic()
                 )
                 kv_cache = None
-                return True
-            return False
+                return ContextOnboardStatus.STARTED
+            return ContextOnboardStatus.NO_DISK_WORK
         finally:
             if kv_cache is not None:
                 kv_cache.close()
 
+    def start_context_onboard(self, req: LlmRequest) -> bool:
+        """Start reading the disk-resident blocks of ``req``'s reusable prefix into host memory.
+
+        A transient cache holds the matched blocks, so they cannot be dropped while the reads run.
+        It never resumes, so it costs no GPU pages. Returns True while reads are in flight; the
+        request then appears in a later poll_context_onboards(). Returns False when no matched
+        block is on disk, or the host tier cannot take them.
+        """
+        if not self.enable_block_reuse or req.py_request_id in self._context_onboards:
+            return False
+        return self.try_start_context_onboard(req) == ContextOnboardStatus.STARTED
+
     def poll_context_onboards(self) -> list[LlmRequest]:
         """Return the requests whose onboarding finished since the last call, without blocking.
 
-        A failed read leaves the affected blocks out of the radix tree, so the request recomputes
-        them like any other miss.
+        Completed onboards stay held in ``_ready_context_onboards`` until
+        ``prepare_context_cache()`` consumes them (or cancellation/teardown releases them). A
+        failed read closes its handle immediately and leaves the affected blocks out of the radix
+        tree, so the request recomputes them like any other miss.
         """
         finished = []
         for request_id, onboard in list(self._context_onboards.items()):
             status = onboard.kv_cache.poll_disk_reads()
             if status == DiskIoStatus.PENDING:
                 continue
-            onboard.kv_cache.close()
             del self._context_onboards[request_id]
             self._iter_onboarded_requests += 1
             self._iter_onboard_wait_s += time.monotonic() - onboard.start_time
             if status == DiskIoStatus.FAILED:
+                onboard.kv_cache.close()
                 self._iter_onboard_failures += 1
                 logger.warning(
                     f"KV cache disk onboarding failed for request {request_id}; "
                     "its unreadable blocks will be recomputed"
                 )
+            else:
+                self._store_ready_context_onboard(request_id, onboard)
             finished.append(onboard.request)
         return finished
+
+    def refresh_ready_context_onboards(
+        self,
+        active_request_ids: set[int],
+        skip_request_ids: set[int] | None = None,
+    ) -> tuple[list[LlmRequest], list[LlmRequest]]:
+        """Keep completed onboards at host MRU and re-onboard any pages evicted back to disk.
+
+        Returns ``(re_onboarded, out_of_pages)`` request lists for entries that had to re-enter
+        async onboarding or could not fit back into host memory.
+        """
+        ready = getattr(self, "_ready_context_onboards", None)
+        if not ready:
+            return [], []
+        re_onboarded: list[LlmRequest] = []
+        oom_requests: list[LlmRequest] = []
+        kv_cache_map = getattr(self, "kv_cache_map", None)
+        for request_id, onboard in list(ready.items()):
+            if request_id not in active_request_ids or (
+                kv_cache_map is not None and request_id in kv_cache_map
+            ):
+                ready.pop(request_id, None)
+                onboard.kv_cache.close()
+                continue
+            if skip_request_ids is not None and request_id in skip_request_ids:
+                continue
+            if not onboard.kv_cache.prefetch(CACHE_LEVEL1):
+                ready.pop(request_id, None)
+                onboard.kv_cache.close()
+                oom_requests.append(onboard.request)
+                continue
+            status = onboard.kv_cache.poll_disk_reads()
+            if status == DiskIoStatus.PENDING:
+                ready.pop(request_id, None)
+                self._context_onboards[request_id] = _ContextOnboard(
+                    request=onboard.request,
+                    kv_cache=onboard.kv_cache,
+                    start_time=time.monotonic(),
+                )
+                re_onboarded.append(onboard.request)
+            elif status == DiskIoStatus.FAILED:
+                ready.pop(request_id, None)
+                onboard.kv_cache.close()
+                self._iter_onboard_failures += 1
+                logger.warning(
+                    f"KV cache disk re-onboarding failed for request {request_id}; "
+                    "its unreadable blocks will be recomputed"
+                )
+        return re_onboarded, oom_requests
+
+    def release_ready_context_onboard(self, request_id: int) -> None:
+        ready = getattr(self, "_ready_context_onboards", None)
+        if ready is None:
+            return
+        onboard = ready.pop(request_id, None)
+        if onboard is not None:
+            onboard.kv_cache.close()
+
+    def release_all_ready_context_onboards(self) -> int:
+        ready = getattr(self, "_ready_context_onboards", None)
+        if not ready:
+            return 0
+        released = len(ready)
+        for onboard in ready.values():
+            onboard.kv_cache.close()
+        ready.clear()
+        return released
+
+    def should_defer_context_for_disk_onboard(self, req: LlmRequest) -> bool:
+        """Check right before context admission whether ``req`` needs async disk onboarding.
+
+        Catches queued requests whose host-resident prefix was evicted to disk while waiting for
+        scheduling, routing them back through async onboarding instead of a synchronous disk-to-GPU
+        resume.
+        """
+        if (
+            not getattr(self, "_disk_tier_enabled", False)
+            or not self.enable_block_reuse
+            or getattr(self, "disk_prefetch_num_reqs", 0) <= 0
+            or not self.can_gate_context_onboards
+            or req.is_dummy
+            or req.is_disagg_generation_init_state
+        ):
+            return False
+        req_id = req.py_request_id
+        if self.is_context_onboard_bypassed(req_id) or self.is_context_onboard_ready(req_id):
+            return False
+        if req_id in self._context_onboards:
+            req.py_kv_onboard_pending = True
+            return True
+        if not self.has_disk_prefix_to_onboard(req):
+            return False
+        if len(self._context_onboards) < self.disk_prefetch_num_reqs:
+            status = self.try_start_context_onboard(req)
+            if status == ContextOnboardStatus.NO_DISK_WORK:
+                return False
+        req.py_kv_onboard_pending = True
+        return True
 
     def cancel_context_onboard(self, request_id: int) -> None:
         onboard = self._context_onboards.pop(request_id, None)
         if onboard is not None:
             onboard.kv_cache.close()
+        self.release_ready_context_onboard(request_id)
+        bypassed = getattr(self, "_onboard_bypass_request_ids", None)
+        if bypassed is not None:
+            bypassed.discard(request_id)
 
     def reset_reuse_state(self):
+        if getattr(self, "_disk_tier_enabled", False):
+            self._close_all_context_onboards()
         self.impl.clear_reusable_blocks()
         if self.conversation_manager is not None:
             self.conversation_manager.clear()
