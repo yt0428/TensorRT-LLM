@@ -6634,8 +6634,9 @@ class RemoteLevelConfig(StrictBaseModel):
         description=
         "Bytes of the level. Pages are stored as the cold tiers store them: "
         "byte copies, or encoded by a lossy cold-page codec "
-        "(kv_cache_compression_config) when one is set. It takes the disk "
-        "level's place, so it cannot be combined with `disk_cache_size`.")
+        "(kv_cache_compression_config) when one is set. It sits above the disk "
+        "level (GPU -> Host -> Remote -> Disk) and may be combined with "
+        "`disk_cache_size` on the CTX worker.")
 
     pool_ratio: Optional[List[_PositiveFiniteFloat]] = Field(
         default=None,
