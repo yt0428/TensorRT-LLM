@@ -175,12 +175,12 @@ def test_sparse_max_seq_len_includes_the_in_flight_ordinal(
             num_selected_blocks=2, max_cached_units=128, unit_tokens=unit_tokens
         ),
     )
-    assert layer.sparse_cache.max_unit_ordinal == 262_142
-    last_supported_length = 262_143 * unit_tokens - 1
+    assert layer.sparse_cache.max_unit_ordinal == 16_777_214
+    last_supported_length = 16_777_215 * unit_tokens - 1
     # Partial units use floor division, and a window does not rebase ordinals.
-    for length in (262_142 * unit_tokens, last_supported_length):
+    for length in (16_777_214 * unit_tokens, last_supported_length):
         validate_sparse_max_seq_len([layer], max_seq_len=length)
-    for length in (last_supported_length + 1, 262_144 * unit_tokens):
+    for length in (last_supported_length + 1, 16_777_216 * unit_tokens):
         with pytest.raises(ValueError, match=f"layer 7 with unit_tokens={unit_tokens}") as exc:
             validate_sparse_max_seq_len([layer], max_seq_len=length)
         assert f"max_seq_len={length}" in str(exc.value)
@@ -195,9 +195,10 @@ def test_sparse_max_seq_len_checks_each_layers_unit_size() -> None:
         num_selected_blocks=2, max_cached_units=128, unit_tokens=1
     )
 
-    validate_sparse_max_seq_len([compressed], max_seq_len=1_000_000)
+    validate_sparse_max_seq_len([compressed, token_sparse], max_seq_len=1_048_576)
+    validate_sparse_max_seq_len([compressed], max_seq_len=20_000_000)
     with pytest.raises(ValueError, match="layer 1 with unit_tokens=1"):
-        validate_sparse_max_seq_len([compressed, token_sparse], max_seq_len=1_000_000)
+        validate_sparse_max_seq_len([compressed, token_sparse], max_seq_len=20_000_000)
 
 
 @pytest.mark.cpu_only

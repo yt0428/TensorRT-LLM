@@ -627,7 +627,7 @@ def sparse_cache_config(
     units_per_page = sparse_units_per_page(unit_tokens, tokens_per_block)
     resolved_unit_tokens = tokens_per_block // units_per_page
     max_in_flight = ceil_div(max_input_tokens, resolved_unit_tokens) + (
-        1 if resolved_unit_tokens > 1 else 0
+        1 if (max_input_tokens > 1 and resolved_unit_tokens > 1) else 0
     )
     cells = sparse_cache_cells(
         gpu_cache_factor, num_selected_units, units_per_page, max_in_flight_units=max_in_flight
