@@ -67,10 +67,12 @@ SsmLayerConfig = base.SsmLayerConfig
 Step = base.Step
 TokenId = base.TokenId
 _introspection = base._introspection
-RemoteCacheTierConfig = base.RemoteCacheTierConfig
-RemoteMemError = base.RemoteMemError
-RemoteTransferConfig = base.RemoteTransferConfig
-RemoteTransport = base.RemoteTransport
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (  # noqa: E402
+    RemoteCacheTierConfig,
+    RemoteMemError,
+    RemoteTransferConfig,
+    RemoteTransport,
+)
 
 
 def _sync_device() -> None:
