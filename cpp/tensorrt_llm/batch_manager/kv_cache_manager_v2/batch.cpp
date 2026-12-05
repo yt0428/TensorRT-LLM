@@ -361,9 +361,22 @@ Batch::LayoutGenerator Batch::_layoutStepScratchForLifecycle(LifeCycleId lcId)
     auto const outSlot = rows * static_cast<size_t>(width);
     auto const inFlightSlot = rows * static_cast<size_t>(scratch.maxInFlightUnits);
     auto const flushCount = rows * layers;
+    // Allocate a per-row L2-cached resolve workspace only when the 64-bit probe table + staged
+    // entries exceed the device's opt-in SMEM limit (e.g. DSpark K=3 verify W=8192, entries=16384).
+    int32_t const entriesPerSelection
+        = mManager->_sparseCacheSubSlotsPerBuffer(lcId) * mManager->sparseCacheUnitsPerPage(lcId);
+    size_t const resolveBytes = sparseResolveSharedBytes(entriesPerSelection, width, scratch.maxInFlightUnits);
+    size_t const smemLimit = sparseResolveSharedLimitBytes();
+    size_t resolveScratchInts = 0;
+    if (resolveBytes > smemLimit)
+    {
+        // Round up to 16-byte alignment (4 int32_t) so every row starts aligned for uint64_t QueryTable.
+        scratch.resolveScratchStride = ((resolveBytes + 15U) & ~size_t{15U});
+        resolveScratchInts = (rows * scratch.resolveScratchStride) / sizeof(int32_t);
+    }
 
-    int32_t* cursor
-        = co_yield outSlot + rows + inFlightSlot + 4 * (fetchEntries + restoreEntries + flushEntries) + flushCount;
+    int32_t* cursor = co_yield outSlot + rows + inFlightSlot + 4 * (fetchEntries + restoreEntries + flushEntries)
+        + flushCount + resolveScratchInts + 4;
 
     auto const carve = [&cursor](size_t count)
     {
@@ -388,6 +401,13 @@ Batch::LayoutGenerator Batch::_layoutStepScratchForLifecycle(LifeCycleId lcId)
     scratch.restoreWork.mask = nullptr;
     carveList(scratch.flushWork, flushEntries);
     scratch.flushCount = carve(flushCount);
+    if (resolveScratchInts > 0)
+    {
+        auto const raw = reinterpret_cast<uintptr_t>(cursor);
+        auto const aligned = (raw + 15U) & ~uintptr_t{15U};
+        scratch.resolveScratch = reinterpret_cast<unsigned char*>(aligned);
+        cursor = reinterpret_cast<int32_t*>(aligned) + resolveScratchInts;
+    }
     // -1 so that "no write-back has run" stays distinguishable from "one ran and found
     // nothing to move".
     cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(scratch.flushCount), 0xFFFFFFFFU, flushCount, cudaStream()));
@@ -1977,10 +1997,7 @@ void Batch::prepareSparseWriteIndices(
         indices.numRows = numRows;
         indices.selected = nullptr;
         indices.outSlot = scratch.inFlightSlot;
-        // One entry per request: resize() bounds capacity - history to a single token, so at
-        // most one unit is ever in flight. The scratch row is the reservation's headroom,
-        // which is wider, hence the separate stride.
-        indices.selectionWidth = 1;
+        indices.selectionWidth = scratch.maxInFlightUnits;
         indices.outSlotStride = scratch.maxInFlightUnits;
         indices.out = out;
         // The row stride is the caller's: `out` keeps one entry per buffer, and an entry
@@ -2142,6 +2159,8 @@ void Batch::resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t
     resolve.stepAge = _sparseStepAgeMirror();
     // Every row adds its own hits and misses as it resolves them.
     resolve.hitMiss = scratch.hitMiss;
+    resolve.resolveScratch = scratch.resolveScratch;
+    resolve.resolveScratchStride = scratch.resolveScratchStride;
     launchSparseResolve(resolve, stream);
 }
 
@@ -2283,8 +2302,9 @@ void Batch::_buildSparseArenas()
             TLLM_CHECK_WITH_INFO(static_cast<int32_t>(entry.layout.numChunks) == shape.unitChunks,
                 "Sparse buffers of one life cycle must share a chunk count per unit");
         }
-        (void) checkedSparseResolveSharedBytes(shape.entriesPerSelection, mManager->_sparseCacheSelectionWidth(lcId),
-            mManager->_sparseCacheMaxInFlightUnits(lcId));
+        // Ensure the device opt-in dynamic shared memory limit is queried once at Batch setup;
+        // configurations exceeding the device SMEM limit transparently use scratch.resolveScratch.
+        (void) sparseResolveSharedLimitBytes();
 
         // The arena mirrors the hot pool group: one region per pool the life cycle's sparse
         // buffers draw on, sized by that pool's cell and the buffers sharing it.

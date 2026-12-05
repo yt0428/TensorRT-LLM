@@ -100,6 +100,8 @@ struct SparseCacheShape
     int unitsPerPage = 1;
     //! Whether a partially written unit is resident and written back each step.
     bool includePartialUnits = false;
+    //! Maximum input tokens appended per request in one sparse step (1 standard, 4 DSpark K=3).
+    int maxInputTokens = 1;
     //! Sparse buffers this life cycle has.
     int buffers = 0;
     //! Units a step selects per buffer.
@@ -483,6 +485,26 @@ public:
     [[nodiscard]] bool hasSparseCache() const noexcept
     {
         return std::ranges::any_of(mSparseCacheShape, [](SparseCacheShape const& shape) { return shape.maxUnits > 0; });
+    }
+
+    //! Maximum input tokens per request supported by this life cycle's sparse cache (1 standard, K+1 spec verify).
+    [[nodiscard]] int sparseCacheMaxInputTokens(LifeCycleId lifeCycle) const noexcept
+    {
+        return _sparseCacheShape(lifeCycle).maxInputTokens;
+    }
+
+    //! Tightest sparse maxInputTokens across all sparse life cycles, or nullopt without a sparse fetch path.
+    [[nodiscard]] std::optional<int> maxSparseInputLength() const noexcept
+    {
+        std::optional<int> bound;
+        for (auto const& shape : mSparseCacheShape)
+        {
+            if (shape.maxUnits > 0)
+            {
+                bound = bound.has_value() ? std::min(*bound, shape.maxInputTokens) : shape.maxInputTokens;
+            }
+        }
+        return bound;
     }
 
     //! Selection units carried by one buffer of this life cycle, i.e. tokens_per_block

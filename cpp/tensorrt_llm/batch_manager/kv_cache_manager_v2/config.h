@@ -316,10 +316,10 @@ struct BufferConfig
 // ---------------------------------------------------------------------------
 struct SparseCacheConfig
 {
-    //! The 32-bit probe word packs a cache slot beside a unit ordinal. Both fields
-    //! reserve their all-ones value, so the largest ordinal is two below 2^18.
-    static constexpr uint32_t kProbeSlotBits = 14;
-    static constexpr int32_t kMaxUnitOrdinal = static_cast<int32_t>((1U << (32 - kProbeSlotBits)) - 2U);
+    //! The 64-bit probe word packs a 16-bit cache slot beside a unit ordinal
+    //! (bounded by SparseEntry's 24-bit ordinal field, supporting >16M units / tokens).
+    static constexpr uint32_t kProbeSlotBits = 16;
+    static constexpr int32_t kMaxUnitOrdinal = static_cast<int32_t>((1U << 24) - 2U);
     //! Maximum cache entries per selection supported by the sparse resolve probe.
     static constexpr int32_t kMaxCacheEntries = static_cast<int32_t>((1U << kProbeSlotBits) - 2U);
 
@@ -328,36 +328,20 @@ struct SparseCacheConfig
 
     //! Cells one buffer gets in a request's GPU cache, counting both populations: the
     //! history it caches and every unit still in flight.
-    //!
-    //! Two to four times numSelectedBlocks is the usual choice: a cache only as wide as the
-    //! selection retains nothing between steps, so what it holds above the selection is
-    //! what survives to be hit next step. Only one unit of it is ever in flight, because a
-    //! sparse request contributes one query token per step, so the rest is all reuse.
     int maxCachedUnits;
 
     //! Original tokens one selection unit spans. A whole page is `tokensPerBlock`.
-    //!
-    //! Must divide KVCacheManagerConfig::tokensPerBlock; the quotient is how many units a
-    //! page holds. It sets the sparse cache's granularity only: pages, page indices and
-    //! index spaces all keep the manager's tokensPerBlock.
     int unitTokens;
 
     //! Layers whose selection is one selection, named so they can say so.
-    //!
-    //! A model that runs one indexer across several layers hands them all the same units
-    //! every step. Naming that lets those layers share one resident set and one resolve,
-    //! where otherwise each repeats the other's answer against its own copy of it.
-    //!
-    //! Unset means this layer selects for itself, and is read as the layer's own id -- so a
-    //! layer that says nothing never shares, and no explicit id may name a layer that said
-    //! nothing. Layers that do share must agree on the rest of this config.
     std::optional<int> selectionId;
 
-    //! Cache a growing block before its last token is written. On first reservation,
-    //! restore its existing prefix from host memory; each flush writes back only the tokens
-    //! appended since the previous one, in the buffer's sparseWriteBackGranularity groups.
-    //! False for compressed representations whose unit is produced only when complete.
+    //! Cache a growing block before its last token is written.
     bool includePartialUnits = false;
+
+    //! Maximum new input tokens a single sparse decode/verify step may append per request
+    //! (1 for standard decode; K + 1 = 4 for DSpark K = 3 speculative verification).
+    int maxInputTokens = 1;
 
     //! The id this layer's selection goes by, which is its own when it named none.
     [[nodiscard]] int effectiveSelectionId(LayerId layerId) const noexcept

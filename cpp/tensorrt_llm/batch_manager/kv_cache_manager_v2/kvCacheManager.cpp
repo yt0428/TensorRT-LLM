@@ -258,13 +258,15 @@ void KvCacheManager::_computeSparseCacheShape()
         if (shape.layers > 0)
         {
             TLLM_CHECK_WITH_INFO(shape.maxUnits == cache.maxCachedUnits && shape.selection == cache.numSelectedBlocks
-                    && shape.unitsPerPage == unitsPerPage && shape.includePartialUnits == cache.includePartialUnits,
+                    && shape.unitsPerPage == unitsPerPage && shape.includePartialUnits == cache.includePartialUnits
+                    && shape.maxInputTokens == cache.maxInputTokens,
                 "Layers sharing a life cycle must declare the same sparse_cache; they share one arena");
         }
         shape.maxUnits = cache.maxCachedUnits;
         shape.selection = cache.numSelectedBlocks;
         shape.unitsPerPage = unitsPerPage;
         shape.includePartialUnits = cache.includePartialUnits;
+        shape.maxInputTokens = cache.maxInputTokens;
 
         bool layerCounted = false;
         for (auto const& buf : attn->buffers)
@@ -343,10 +345,11 @@ int KvCacheManager::_sparseCacheMaxInFlightUnits(LifeCycleId lifeCycle) const no
     {
         return 0;
     }
-    // A step advances capacity one token past history, and one token straddles at most one
-    // unit boundary, so at most one unit is ever in flight. That is the whole of the
-    // headroom: everything else the reservation holds is available to the selection.
-    return 1;
+    int const maxInput = sparseCacheMaxInputTokens(lifeCycle);
+    int const unitTokens = sparseCacheUnitTokens(lifeCycle);
+    // For unitTokens == 1 (e.g. DSA/ML4), K+1 tokens occupy exactly K+1 units; for wider
+    // units, a span of maxInput tokens can straddle one extra unit boundary.
+    return divUp(maxInput, unitTokens) + (unitTokens > 1 ? 1 : 0);
 }
 
 std::vector<SparseBufferPlan> KvCacheManager::_sparseBufferPlan(LifeCycleId lifeCycle) const

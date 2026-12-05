@@ -110,14 +110,13 @@ void SparseCacheConfig::validate(int tokensPerBlock) const
     TLLM_CHECK_WITH_INFO(numSelectedBlocks > 0 && maxCachedUnits > 0,
         "SparseCacheConfig: numSelectedBlocks and maxCachedUnits must be positive; omit sparse_cache "
         "entirely for a layer with no fetch path");
-    // Equality leaves no cell for the unit being written, so the request could not take a
-    // single token. The cache holds a full selection plus everything in flight, and those
-    // populations are disjoint: selection is below the watermark, in flight is above it.
-    TLLM_CHECK_WITH_INFO(maxCachedUnits > numSelectedBlocks,
-        "SparseCacheConfig: maxCachedUnits must exceed numSelectedBlocks, to leave room for units in "
-        "flight");
+    TLLM_CHECK_WITH_INFO(maxInputTokens > 0, "SparseCacheConfig: maxInputTokens must be positive");
     TLLM_CHECK_WITH_INFO(unitTokens > 0 && tokensPerBlock > 0 && tokensPerBlock % unitTokens == 0,
         "SparseCacheConfig: unitTokens must be a divisor of positive tokensPerBlock");
+    int const maxInFlightUnits = (maxInputTokens + unitTokens - 1) / unitTokens + (unitTokens > 1 ? 1 : 0);
+    TLLM_CHECK_WITH_INFO(maxCachedUnits >= numSelectedBlocks + maxInFlightUnits,
+        "SparseCacheConfig: maxCachedUnits (%d) must cover numSelectedBlocks (%d) + maxInFlightUnits (%d)",
+        maxCachedUnits, numSelectedBlocks, maxInFlightUnits);
     // The arena rounds capacity up to whole pages. Bound it by the largest whole-page
     // capacity the probe supports, without rounding an arbitrarily large input upward.
     int const units = unitsPerPage(tokensPerBlock);

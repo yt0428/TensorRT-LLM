@@ -227,13 +227,22 @@ struct SparseResolveArgs
     //! step's counters are cleared once per publish, not per fetch, so a reader downstream
     //! would count two fetches of one layer twice.
     SparseHitMiss* hitMiss = nullptr;
+
+    //! Optional per-row device workspace [numRows][resolveScratchStride] used when the
+    //! resolve's probe table + metadata exceeds the device's opt-in dynamic shared memory
+    //! (e.g. wide speculative verify selections W=8192, entries=16384). Null uses SMEM.
+    unsigned char* resolveScratch = nullptr;
+    size_t resolveScratchStride = 0;
 };
 
-//! Shared memory one CTA needs for `entriesPerSelection` entries and `selectionWidth`
-//! selections. The probe index grows as next_pow2(2 * (selectionWidth + maxInFlightUnits));
+//! Scratch bytes one CTA needs for `entriesPerSelection` entries and `selectionWidth`
+//! selections. The 64-bit probe index grows as next_pow2(2 * (selectionWidth + maxInFlightUnits));
 //! the staged entry words and their classification grow linearly with entriesPerSelection.
 [[nodiscard]] size_t sparseResolveSharedBytes(
     int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits);
+
+//! Device opt-in dynamic shared memory limit for sparseResolveKernel.
+[[nodiscard]] size_t sparseResolveSharedLimitBytes();
 
 //! Return the resolve's shared-memory requirement after checking it against the current
 //! device's opt-in limit less the kernel's static shared memory. Used when constructing

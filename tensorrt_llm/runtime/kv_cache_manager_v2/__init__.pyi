@@ -478,6 +478,9 @@ class SparseCacheConfig:
     require an independent selection per layer (``selection_id=None``).
     """
 
+    max_input_tokens: int = 1
+    """Maximum new input tokens a sparse decode or verify step may append per request."""
+
 class ReusePolicy(enum.IntEnum):
     REQUIRED = 0
     PRIVATE = 1

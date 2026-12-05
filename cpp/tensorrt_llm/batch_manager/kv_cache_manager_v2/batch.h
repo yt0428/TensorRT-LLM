@@ -145,6 +145,11 @@ struct SparseStepScratch
     //! chunks reach kSparseCtaCopyMinChunkBytes calls for. Set with the descriptors; sizes
     //! the grids of the fetch and of the partial-prefix restore.
     bool fetchCopiesByCta = false;
+
+    //! Optional per-row device workspace [numRows][resolveScratchStride] when sparseResolveSharedBytes
+    //! exceeds the device's opt-in dynamic shared memory limit (e.g. wide DSpark K=3 verify selections).
+    unsigned char* resolveScratch = nullptr;
+    size_t resolveScratchStride = 0;
 };
 
 //! Per-row watermarks, in tokens. Everything a step needs about how far a request has got
