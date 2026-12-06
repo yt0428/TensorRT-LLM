@@ -678,6 +678,13 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             = std::make_unique<StagingBufferManager>(pageStagingBytes, StagingBufferMemory::kPinnedHost);
     }
 
+    if (mHasRemoteLevel)
+    {
+        size_t const remoteColdStagingBytes = std::max(kRemoteColdStagingBytes, kPageStagingDepth * maxColdPageBytes);
+        mRemoteColdStagingManager
+            = std::make_unique<StagingBufferManager>(remoteColdStagingBytes, StagingBufferMemory::kPinnedHost);
+    }
+
     bool const hasDiskLevel = std::any_of(config.cacheTiers.begin(), config.cacheTiers.end(),
         [](CacheTierConfig const& tier) { return std::holds_alternative<DiskCacheTierConfig>(tier); });
     if (mHasRemoteLevel && hasDiskLevel)
@@ -689,12 +696,16 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     mCopyEngine = std::make_unique<CopyEngine>(mPageStagingManager.get());
 
-    // A remote level moves its pages between the page staging buffer and remote memory, so the staging buffer is
+    // A remote level moves its pages between the page staging buffers and remote memory, so each staging ring is
     // registered with each client once, for the life of this manager.
     for (auto const& client : mRemoteClients)
     {
         TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
         client->registerLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
+        if (mRemoteColdStagingManager != nullptr)
+        {
+            client->registerLocal(mRemoteColdStagingManager->baseAddress(), mRemoteColdStagingManager->totalSize());
+        }
         if (mRemoteDiskStagingManager != nullptr)
         {
             client->registerLocal(mRemoteDiskStagingManager->baseAddress(), mRemoteDiskStagingManager->totalSize());
@@ -899,6 +910,10 @@ void StorageManager::destroy()
     {
         client->drain();
         client->deregisterLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
+        if (mRemoteColdStagingManager != nullptr)
+        {
+            client->deregisterLocal(mRemoteColdStagingManager->baseAddress(), mRemoteColdStagingManager->totalSize());
+        }
         if (mRemoteDiskStagingManager != nullptr)
         {
             client->deregisterLocal(mRemoteDiskStagingManager->baseAddress(), mRemoteDiskStagingManager->totalSize());
@@ -919,9 +934,11 @@ void StorageManager::destroy()
     if (leakStaging)
     {
         static_cast<void>(mPageStagingManager.release());
+        static_cast<void>(mRemoteColdStagingManager.release());
         static_cast<void>(mRemoteDiskStagingManager.release());
     }
     mRemoteDiskStagingManager.reset();
+    mRemoteColdStagingManager.reset();
     mPageStagingManager.reset();
 }
 
@@ -1421,36 +1438,19 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                 remoteRange->client().checkUsable();
             }
         }
-        // Fast path: stream-ordered (NVLink Fabric) Host <-> Remote transfers copy directly between the
-        // CUDA-registered host tier and mapped fabric memory, bypassing the 64 MiB staging ring and the
-        // extra C2C host->staging->host bounce.
-        if (streamOrdered
-            && ((srcRange != nullptr && cacheTier(dstLevel) == CacheTier::HOST_MEM)
-                || (dstRange != nullptr && cacheTier(srcLevel) == CacheTier::HOST_MEM)))
-        {
-            std::vector<RemoteIo> directIos;
-            directIos.reserve(numPages);
-            bool const writeToRemote = dstRange != nullptr;
-            RemoteRange& remoteRange = writeToRemote ? *dstRange : *srcRange;
-            auto& hostGroup = writeToRemote ? srcGroup : dstGroup;
-            for (size_t index = 0; index < numPages; ++index)
-            {
-                SlotId const hostSlot = toSlotId(writeToRemote ? pageIndices[index].src : pageIndices[index].dst);
-                SlotId const remoteSlot = toSlotId(writeToRemote ? pageIndices[index].dst : pageIndices[index].src);
-                MemAddress const hostAddr = std::get<MemAddress>(hostGroup.slotAddress(hostSlot).at(poolIdx));
-                auto const [donor, remoteAddr] = remoteRange.locate(remoteSlot);
-                directIos.push_back(RemoteIo{hostAddr, donor, remoteAddr});
-            }
-            std::unique_ptr<StagingBuffer> noStaging;
-            runRemoteTransfer(remoteRange.client(), writeToRemote, directIos, pageBytes, stream, noStaging);
-            continue;
-        }
         bool const touchesDisk = srcIsDisk || dstIsDisk;
-        StagingBufferManager& stagingMgr
-            = (touchesDisk && mRemoteDiskStagingManager != nullptr) ? *mRemoteDiskStagingManager : *mPageStagingManager;
+        // Isolate the three remote migration paths across dedicated contiguous cuMemHostAlloc rings:
+        // - GPU <-> Remote uses mPageStagingManager (64 MiB) exclusively
+        // - Host <-> Remote uses mRemoteColdStagingManager (128 MiB) via 1-launch copyHostToDevice + coalesced
+        //   32-64 MiB cuMemcpyAsync (avoiding uncoalesced cuMemHostRegister -> Fabric copies)
+        // - Remote <-> Disk uses mRemoteDiskStagingManager (512 MiB) with 32 MiB pipelined chunks
+        StagingBufferManager& stagingMgr = (touchesDisk && mRemoteDiskStagingManager != nullptr)
+            ? *mRemoteDiskStagingManager
+            : (mRemoteColdStagingManager != nullptr ? *mRemoteColdStagingManager : *mPageStagingManager);
         constexpr size_t kStagingDiskAlign = 4096;
         size_t const stagingAlignment = (touchesDisk && pageBytes % kStagingDiskAlign == 0) ? kStagingDiskAlign : 16;
-        size_t const chunkCapPages = std::max<size_t>(1, kRemoteDiskChunkBytes / pageBytes);
+        size_t const chunkBytes = touchesDisk ? kRemoteDiskChunkBytes : kRemoteColdChunkBytes;
+        size_t const chunkCapPages = std::max<size_t>(1, chunkBytes / pageBytes);
         std::vector<RemoteIo> ios;
         std::vector<Task<MemAddress, MemAddress>> tasks;
         std::vector<CopyTask> diskTasks;
@@ -1465,7 +1465,7 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
         size_t offset = 0;
         while (remaining > 0)
         {
-            size_t const maxBatchPages = touchesDisk ? std::min(remaining, chunkCapPages) : remaining;
+            size_t const maxBatchPages = std::min(remaining, chunkCapPages);
             size_t const maxStagingBytes = maxBatchPages > std::numeric_limits<size_t>::max() / pageBytes
                 ? std::numeric_limits<size_t>::max() - (std::numeric_limits<size_t>::max() % pageBytes)
                 : pageBytes * maxBatchPages;
