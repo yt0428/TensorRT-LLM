@@ -2448,14 +2448,19 @@ class Sender(SenderBase):
         peer_extractor = self._registrar.peer_extractor(
             peer_ri.instance_name, peer_ri.instance_rank
         )
-        pool_mapping = self._registrar.get_pool_mapping(peer_ri)
+        get_pairs = getattr(self._registrar, "get_pool_pairs", None)
+        pool_pairs = (
+            get_pairs(peer_ri)
+            if callable(get_pairs)
+            else list(self._registrar.get_pool_mapping(peer_ri).items())
+        )
         dst_block_ids_per_groups = req_info.block_ids_per_layer_groups
         src_block_ids_per_groups = task._chunk.block_ids_per_layer_groups
 
         # Aggregate fragments from all matching pools using numpy concatenation.
         # Send ownership is per pool: replicated pools elect one fan-in
         # owner, sharded pools keep head-duplication routing.
-        for (self_lg, self_pi), (peer_lg, peer_pi) in pool_mapping.items():
+        for (self_lg, self_pi), (peer_lg, peer_pi) in pool_pairs:
             if (self_lg, self_pi) in task._chunk.excluded_pool_views:
                 continue
             if not self._registrar.should_send_pool(targets, peer_ri, self_lg, self_pi):

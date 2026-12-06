@@ -87,6 +87,9 @@ class PeerRegistrar:
         self._lg_pool_mapping_cache: Dict[
             str, Dict[LGPoolKey, LGPoolKey]
         ] = {}  # peer_key -> {(self_lg, self_pi) -> (peer_lg, peer_pi)}
+        self._lg_pool_pairs_cache: Dict[
+            str, List[Tuple[LGPoolKey, LGPoolKey]]
+        ] = {}  # peer_key -> [((self_lg, self_pi), (peer_lg, peer_pi)), ...]
 
     def register(self, peer_name: str, peer_rank: int, peer_ri: RankInfo):
         assert self._self_ext_cache is not None
@@ -105,9 +108,7 @@ class PeerRegistrar:
         self_page_table = self._self_ext_cache.page_table
         nhd_fragments_per_token = 0
         nhd_heads: set[tuple[int, int]] = set()
-        for (layer_group_id, pool_idx), (peer_lg, peer_pi) in self.get_pool_mapping(
-            peer_ri
-        ).items():
+        for (layer_group_id, pool_idx), (peer_lg, peer_pi) in self.get_pool_pairs(peer_ri):
             self_pv = self_page_table.layer_groups[layer_group_id].pool_views[pool_idx]
             if self_pv.mapper_kind != MapperKind.NHD:
                 continue
@@ -152,6 +153,8 @@ class PeerRegistrar:
             del self._kv_map_cache[k]
         if key in self._lg_pool_mapping_cache:
             del self._lg_pool_mapping_cache[key]
+        if key in self._lg_pool_pairs_cache:
+            del self._lg_pool_pairs_cache[key]
 
     def get_peer_rank_info(self, peer_name: str, peer_rank: int):
         return self._peer_ri_cache[self._unique_key(peer_name, peer_rank)]
@@ -281,7 +284,7 @@ class PeerRegistrar:
         self_page_table = self._self_ext_cache.page_table
         peer_page_table = peer_ri.page_table
         policy = self._get_policy(CacheKind.PAGED)
-        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_mapping(peer_ri).items():
+        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_pairs(peer_ri):
             layer_group = self_page_table.layer_groups[self_lg]
             self_pv = layer_group.pool_views[self_pi]
             if layer_group.kind != CacheKind.PAGED or self_pv.mapper_kind == MapperKind.REPLICATED:
@@ -309,45 +312,30 @@ class PeerRegistrar:
                     f"peer={bytes_per_head[1]})"
                 )
 
-    def get_pool_mapping(self, peer_ri: RankInfo) -> Dict[LGPoolKey, LGPoolKey]:
-        """Get mapping from (self_lg_idx, self_pool_idx) -> (peer_lg_idx, peer_pool_idx).
+    def get_pool_pairs(self, peer_ri: RankInfo) -> List[Tuple[LGPoolKey, LGPoolKey]]:
+        """Get all matching ``((self_lg, self_pi), (peer_lg, peer_pi))`` pool view pairs.
 
-        Two-step matching:
-        1. Find peer layer_group via layer_to_layer_group (global_layer_id -> lg_idx).
-        2. Within the matched peer layer_group, find the unique peer pool whose
-           ``PoolView.pool_role`` equals self's and whose global_layer_ids
-           overlap.
-
-        Layer-overlap is required: a peer pool with the same pool_role but
-        zero layer overlap with self is *not* a match — the two pools cover
-        disjoint layers and have nothing to transfer.
-
-        A self layer group never matches multiple peer layer groups, so the
-        result is one peer pool per self pool. Layer groups partition each
-        rank's layers by attention/life-cycle class, which both sides derive
-        from the same model config; PP only changes which layers overlap (the
-        fan-out across peer PP ranks is handled by calling this method once
-        per peer rank). Step 1 raises if this invariant is ever violated.
+        Supports both 1:1 matching and 1:N / N:1 splits when one peer partitions a
+        layer group's same-role layers across multiple physical pools (e.g. partial-layer
+        sparse KV host offload splitting GPU-resident VRAM and host-offloaded DRAM pools
+        while the context peer holds all layers in one VRAM pool). Every overlapping
+        layer of a matched role must be covered without silent drops.
         """
         key = self._unique_key(peer_ri.instance_name, peer_ri.instance_rank)
-        if key in self._lg_pool_mapping_cache:
-            return self._lg_pool_mapping_cache[key]
+        if key in self._lg_pool_pairs_cache:
+            return self._lg_pool_pairs_cache[key]
 
-        mapping: Dict[LGPoolKey, LGPoolKey] = {}
+        pairs: List[Tuple[LGPoolKey, LGPoolKey]] = []
         self_pt = self._self_ext_cache.page_table
         peer_pt = peer_ri.page_table
 
         if self_pt is None or peer_pt is None:
-            self._lg_pool_mapping_cache[key] = mapping
-            return mapping
+            self._lg_pool_pairs_cache[key] = pairs
+            return pairs
         if not self_pt.layer_groups or not peer_pt.layer_groups:
-            self._lg_pool_mapping_cache[key] = mapping
-            return mapping
+            self._lg_pool_pairs_cache[key] = pairs
+            return pairs
 
-        # Build kind-specific peer layer-to-group mappings lazily. In hybrid
-        # models (e.g. Qwen3Next) a global_layer_id may appear in both a
-        # PAGED and a STATE layer group, so the lookup must be scoped to
-        # the same CacheKind as self's layer group.
         _peer_l2g_cache: Dict[CacheKind, Dict[int, int]] = {}
 
         def _peer_l2g(kind: CacheKind) -> Dict[int, int]:
@@ -359,27 +347,9 @@ class PeerRegistrar:
             if self_lg.kind not in (CacheKind.PAGED, CacheKind.STATE):
                 continue
             for self_pi, self_pv in enumerate(self_lg.pool_views):
-                # Every view carries buffer_entries, so a view's exact layer
-                # set always comes from its entries (a view may cover a
-                # subset of the LG when V2 splits an LG into multiple pools
-                # by buffer-size class, or when a role class exists only on
-                # some layers, e.g. sparse-layer index-K).
                 pv_global_ids = get_pool_view_global_layer_ids(self_pv, self_lg)
                 if not pv_global_ids:
                     continue
-
-                # Step 1: find the peer layer_group via overlapping global_layer_ids.
-                # A self layer group (hence each of its pool views) never matches
-                # multiple peer layer groups: layer groups partition a rank's
-                # layers by attention/life-cycle class, both sides derive that
-                # class from the same model config, and global ids are
-                # PP-invariant. So PP only changes WHICH layers overlap — layers
-                # the peer doesn't hold are a legal skip (PP slices, one-sided
-                # MTP layers) — never how many peer LGs they land in; the PP
-                # fan-out is handled by per-peer-rank calls of this method. A
-                # multi-LG hit therefore means the two peers group layers
-                # differently (unsupported topology), and we fail loudly instead
-                # of silently transferring only the first LG's overlap.
                 peer_layer_to_group = _peer_l2g(self_lg.kind)
                 peer_lg_indices = {
                     peer_layer_to_group[g] for g in pv_global_ids if g in peer_layer_to_group
@@ -396,19 +366,6 @@ class PeerRegistrar:
                 peer_lg_idx = next(iter(peer_lg_indices))
                 peer_lg = peer_pt.layer_groups[peer_lg_idx]
 
-                # Step 2: pick the first peer pool with the same pool_role
-                # whose layers overlap self's (zero-overlap pools cover
-                # disjoint layers — nothing to transfer).
-                #
-                # Uniqueness assumption: at most one peer pool can match on
-                # both ``pool_role`` (frozenset equality) and layer overlap.
-                # We do *not* assume ``pool_role`` is unique within a peer LG
-                # — V2 may split an LG into multiple same-role pools by
-                # buffer-size class (e.g. VSWA). What we rely on is that both
-                # peers run the same pool-grouping logic, so for every self_pv
-                # there is exactly one peer pool with the same role *and* an
-                # overlapping layer set; other same-role peer pools cover
-                # disjoint layers and fall out via the overlap filter.
                 self_layer_set = set(pv_global_ids)
                 candidates = []
                 for peer_pi, peer_pv in enumerate(peer_lg.pool_views):
@@ -440,36 +397,33 @@ class PeerRegistrar:
                             f"as {unmatched}"
                         )
                     continue
-                # The pairing must be exact: one view per side carrying the
-                # same layers of the role. A self view split over several peer
-                # views (or the reverse) means the peers partition their
-                # layers differently, e.g. target and draft layers pooled
-                # together on one side only; matching the first candidate would
-                # silently drop the rest of the layers.
-                if len(candidates) > 1:
-                    raise ValueError(
-                        "PeerRegistrar.get_pool_mapping: pool view "
-                        f"(lg={self_lg_idx}, pool={self_pi}, role={sorted(self_pv.pool_role)}) "
-                        f"overlaps several peer views {[pi for pi, _ in candidates]}; "
-                        "the peers split their layers into views differently"
-                    )
-                matched_peer_pi, peer_layer_set = candidates[0]
-                self_other_layers = {
-                    gid
-                    for other_pi, other_pv in enumerate(self_lg.pool_views)
-                    if other_pi != self_pi and other_pv.pool_role == self_pv.pool_role
-                    for gid in get_pool_view_global_layer_ids(other_pv, self_lg)
-                }
-                misplaced = (peer_layer_set & self_other_layers) - self_layer_set
-                if misplaced:
-                    raise ValueError(
-                        "PeerRegistrar.get_pool_mapping: peer view "
-                        f"(lg={peer_lg_idx}, pool={matched_peer_pi}) also holds layers "
-                        f"{sorted(misplaced)} that this rank keeps in another view of role "
-                        f"{sorted(self_pv.pool_role)}; the peers split their layers into "
-                        "views differently"
-                    )
-                mapping[(self_lg_idx, self_pi)] = (peer_lg_idx, matched_peer_pi)
+                for matched_peer_pi, _ in candidates:
+                    pairs.append(((self_lg_idx, self_pi), (peer_lg_idx, matched_peer_pi)))
+
+        self._lg_pool_pairs_cache[key] = pairs
+        return pairs
+
+    def get_pool_mapping(self, peer_ri: RankInfo) -> Dict[LGPoolKey, LGPoolKey]:
+        """Get 1:1 mapping from (self_lg_idx, self_pool_idx) -> (peer_lg_idx, peer_pool_idx).
+
+        Preserved for callers/tests that expect a single peer view per local view.
+        When a single local view spans multiple peer views (e.g. CTX unified VRAM pool
+        paired with GEN split VRAM+DRAM sparse-offload pools), callers should use
+        :meth:`get_pool_pairs`.
+        """
+        key = self._unique_key(peer_ri.instance_name, peer_ri.instance_rank)
+        if key in self._lg_pool_mapping_cache:
+            return self._lg_pool_mapping_cache[key]
+
+        mapping: Dict[LGPoolKey, LGPoolKey] = {}
+        for self_key, peer_key in self.get_pool_pairs(peer_ri):
+            if self_key in mapping:
+                raise ValueError(
+                    "PeerRegistrar.get_pool_mapping: pool view "
+                    f"(lg={self_key[0]}, pool={self_key[1]}) overlaps several peer views; "
+                    "use get_pool_pairs() for split-pool transfers"
+                )
+            mapping[self_key] = peer_key
 
         self._lg_pool_mapping_cache[key] = mapping
         return mapping
@@ -719,7 +673,7 @@ class PeerRegistrar:
         self_page_table = self._self_ext_cache.page_table
         peer_page_table = peer_ri.page_table
         factors: Dict[LGPoolKey, Tuple[int, int]] = {}
-        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_mapping(peer_ri).items():
+        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_pairs(peer_ri):
             layer_group = self_page_table.layer_groups[self_lg]
             self_pv = layer_group.pool_views[self_pi]
             if layer_group.kind != CacheKind.PAGED or self_pv.mapper_kind == MapperKind.REPLICATED:
