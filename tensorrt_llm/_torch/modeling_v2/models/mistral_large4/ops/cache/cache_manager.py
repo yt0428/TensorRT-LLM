@@ -252,9 +252,15 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
                 {int(s) for i, s in enumerate(sources) if int(s) != i}
             )
         self._offloaded_owner_set = frozenset(self.offloaded_owner_layers)
-        self._ml4_max_input_tokens = (
-            1 + int(getattr(spec_config, "max_draft_len", 0) or 0) if spec_config is not None else 1
+        # Verify step appends 1 + max_draft_len tokens; KVCacheManagerV2 also adds
+        # _kv_alloc_extra_tokens (max_draft_len - 1 in one-engine spec modes like DSpark)
+        # to capacity above history_length during warmup and generation allocation.
+        max_draft = (
+            int(getattr(spec_config, "max_draft_len", 0) or 0) if spec_config is not None else 0
         )
+        self._ml4_verify_tokens = 1 + max_draft
+        extra_spec_tokens = max(0, max_draft - 1) if max_draft > 0 else 0
+        self._ml4_max_input_tokens = self._ml4_verify_tokens + extra_spec_tokens
         self._sparse_arena_kv_views: dict[int, torch.Tensor] = {}
 
         super().__init__(
@@ -332,8 +338,9 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
             return config
 
         leaders = self._offload_selection_leaders()
+        verify_tokens = self._ml4_verify_tokens
         max_input = self._ml4_max_input_tokens
-        selection_width = int(self._sparse_offload_topk) * max_input
+        selection_width = int(self._sparse_offload_topk) * verify_tokens
 
         def selection_id(global_layer_idx: int) -> int | None:
             leader = leaders.get(global_layer_idx)

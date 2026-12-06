@@ -380,13 +380,14 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
         # Native fetch always processes every Batch row, including for smaller
         # graph profiles. Its selection width is fixed by the layer's sparse_cache
-        # (topk * max_input_tokens when DSpark multi-token verify is active).
+        # (topk * verify_tokens when DSpark multi-token verify is active).
         max_in_flight = getattr(manager, "_sparse_max_input_tokens", 1)
+        verify_tokens = getattr(manager, "_ml4_verify_tokens", max_in_flight)
         self.sparse_offload_state = allocate_sparse_offload_state(
             allocate,
             layers,
             max_batch_size=batch,
-            topk=self.sparse_mla_topk * max_in_flight,
+            topk=self.sparse_mla_topk * verify_tokens,
             nvfp4_head_dim=manager._sparse_offload_nvfp4_head_dim(),
             max_in_flight_units=max_in_flight,
         )

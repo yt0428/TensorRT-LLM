@@ -1462,8 +1462,8 @@ class DecodeTarget:
         offload_scratch = None
         if core._offloaded_layers:
             q_len = max(1, rows // max(num_seqs, 1))
-            max_in_flight = getattr(core._derived_for, "_sparse_max_input_tokens", q_len)
-            fetch_width = max_in_flight * core.idx_topk
+            verify_tokens = getattr(core._derived_for, "_ml4_verify_tokens", q_len)
+            fetch_width = verify_tokens * core.idx_topk
             offload_scratch = SimpleNamespace(
                 num_seqs=num_seqs,
                 q_len=q_len,

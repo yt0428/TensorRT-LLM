@@ -390,9 +390,10 @@ class SparseOffloadCacheMixin:
         }
         if not buffer_counts:
             return 0
+        verify_tokens = getattr(self, "_ml4_verify_tokens", self._sparse_max_input_tokens)
         return SPARSE_OFFLOAD_STATE_COPIES * SparseOffloadState.device_bytes(
             max_batch_size=self.max_batch_size,
-            topk=self._sparse_offload_topk * self._sparse_max_input_tokens,
+            topk=self._sparse_offload_topk * verify_tokens,
             buffer_counts=buffer_counts,
             nvfp4_head_dim=self._sparse_offload_nvfp4_head_dim(),
             unit_masks=self._sparse_offload_unit_masks,
@@ -972,16 +973,16 @@ class SparseOffloadCacheMixin:
         # only the sparse buffers: the dense ones are not fetched through the cache.
         layer_config = layout.layer_configs[layer_id]
         cache = layer_config.sparse_cache
+        verify_tokens = getattr(self, "_ml4_verify_tokens", self._sparse_max_input_tokens)
         if (
             cache is None
             or cache.max_cached_units <= 0
-            or cache.num_selected_blocks
-            != self._sparse_offload_topk * self._sparse_max_input_tokens
+            or cache.num_selected_blocks != self._sparse_offload_topk * verify_tokens
         ):
             raise ValueError(
                 "A sparse layer must configure the runtime's selection width and cache capacity "
                 f"(got num_selected_blocks={getattr(cache, 'num_selected_blocks', None)}, "
-                f"expected {self._sparse_offload_topk} * {self._sparse_max_input_tokens})"
+                f"expected {self._sparse_offload_topk} * {verify_tokens})"
             )
         if (cache.selection_id is None) != (selection_owner is None):
             raise ValueError(
