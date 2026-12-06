@@ -1450,13 +1450,12 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
             = (touchesDisk && mRemoteDiskStagingManager != nullptr) ? *mRemoteDiskStagingManager : *mPageStagingManager;
         constexpr size_t kStagingDiskAlign = 4096;
         size_t const stagingAlignment = (touchesDisk && pageBytes % kStagingDiskAlign == 0) ? kStagingDiskAlign : 16;
-        size_t const chunkCapBytes
-            = touchesDisk ? std::max(pageBytes, kRemoteDiskChunkBytes) : std::numeric_limits<size_t>::max();
+        size_t const chunkCapPages = std::max<size_t>(1, kRemoteDiskChunkBytes / pageBytes);
         std::vector<RemoteIo> ios;
         std::vector<Task<MemAddress, MemAddress>> tasks;
         std::vector<CopyTask> diskTasks;
         std::vector<CachedCudaEvent> chunkDoneEvents;
-        bool const pipelineDiskChunks = touchesDisk && streamOrdered && numPages > chunkCapBytes / pageBytes;
+        bool const pipelineDiskChunks = touchesDisk && streamOrdered && numPages > chunkCapPages;
         std::optional<CachedCudaEvent> entryEvent;
         if (pipelineDiskChunks)
         {
@@ -1466,10 +1465,10 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
         size_t offset = 0;
         while (remaining > 0)
         {
-            size_t const remainingBytes = remaining > std::numeric_limits<size_t>::max() / pageBytes
-                ? std::numeric_limits<size_t>::max()
-                : pageBytes * remaining;
-            size_t const maxStagingBytes = std::min(remainingBytes, chunkCapBytes);
+            size_t const maxBatchPages = touchesDisk ? std::min(remaining, chunkCapPages) : remaining;
+            size_t const maxStagingBytes = maxBatchPages > std::numeric_limits<size_t>::max() / pageBytes
+                ? std::numeric_limits<size_t>::max() - (std::numeric_limits<size_t>::max() % pageBytes)
+                : pageBytes * maxBatchPages;
             std::optional<TemporaryCudaStream> chunkTempStream;
             CUstream chunkStream = stream;
             if (pipelineDiskChunks)
