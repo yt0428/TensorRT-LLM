@@ -604,10 +604,14 @@ private:
     // Owns the configured codec and outlives the storage and staging resources declared below.
     std::unique_ptr<IKvCacheColdPageCodec> mColdPageCodec;
 
-    // Optional model-sized page staging is owned here and borrowed by CopyEngine.
+    // Optional model-sized page staging is owned here and borrowed by CopyEngine (used for GPU <-> Remote).
     std::unique_ptr<StagingBufferManager> mPageStagingManager;
+    // Dedicated pinned-host ring for Host <-> Remote migrations so GPU <-> Remote never contends with Host <-> Remote
+    // and Host <-> Remote always copies through a single contiguous cuMemHostAlloc ring (1-launch copyHostToDevice +
+    // coalesced 32-64 MiB cuMemcpyAsync over Fabric).
+    std::unique_ptr<StagingBufferManager> mRemoteColdStagingManager;
     // Dedicated pinned-host ring for Remote <-> Disk migrations so slow NVMe I/O never head-of-line blocks
-    // Remote <-> GPU onboards or Host <-> Remote transfers sharing mPageStagingManager.
+    // Remote <-> GPU onboards or Host <-> Remote transfers.
     std::unique_ptr<StagingBufferManager> mRemoteDiskStagingManager;
     // Present iff a cold tier is disk. Borrowed by CopyEngine, so declared before it.
     std::unique_ptr<DiskIoChannel> mDiskIo;
@@ -725,6 +729,8 @@ private:
     TypedVec<CacheLevel, CacheLevelManager> mLevels;
 
     static constexpr size_t kDefaultPageStagingBytes = 64u << 20u;
+    static constexpr size_t kRemoteColdStagingBytes = 128u << 20u;
+    static constexpr size_t kRemoteColdChunkBytes = 64u << 20u;
     static constexpr size_t kRemoteDiskStagingBytes = 512u << 20u;
     static constexpr size_t kRemoteDiskChunkBytes = 32u << 20u;
     static constexpr size_t kPageStagingDepth = 3;
