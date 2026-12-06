@@ -1462,11 +1462,12 @@ class DecodeTarget:
         offload_scratch = None
         if core._offloaded_layers:
             q_len = max(1, rows // max(num_seqs, 1))
-            width = q_len * core.idx_topk
+            max_in_flight = getattr(core._derived_for, "_sparse_max_input_tokens", q_len)
+            fetch_width = max_in_flight * core.idx_topk
             offload_scratch = SimpleNamespace(
                 num_seqs=num_seqs,
                 q_len=q_len,
-                union_selected=torch.empty([num_seqs, width], **i32),
+                union_selected=torch.full([num_seqs, fetch_width], -1, **i32),
                 union_units=torch.empty([num_seqs], **i32),
                 verify_remap=torch.empty([num_seqs, q_len, core.idx_topk], **i32),
                 arena_slots=torch.empty([rows, core.idx_topk], **i32),
@@ -1540,7 +1541,7 @@ class DecodeTarget:
             merge_verify_selections(
                 topk_3d,
                 step["kv_lens_cuda"][:num_seqs],
-                oscr.union_selected,
+                oscr.union_selected[:, : q_len * core.idx_topk],
                 oscr.union_units,
                 oscr.verify_remap,
                 unit_tokens=desc.unit_tokens,

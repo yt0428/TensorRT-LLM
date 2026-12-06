@@ -621,8 +621,11 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             kv_cache_config, tokens_per_block, head_dim, dtype
         )
         sparse_kv_offload_config = sparse_attention_config.get_kv_cache_offload_config()
+        max_input_tokens = getattr(self, "_ml4_max_input_tokens", 1)
         self._init_sparse_offload(
-            enabled=sparse_kv_offload_config is not None, topk=sparse_params.index_topk
+            enabled=sparse_kv_offload_config is not None,
+            topk=sparse_params.index_topk,
+            max_input_tokens=max_input_tokens,
         )
         if sparse_kv_offload_config is not None:
             self._check_dsa_offload_support(dtype)

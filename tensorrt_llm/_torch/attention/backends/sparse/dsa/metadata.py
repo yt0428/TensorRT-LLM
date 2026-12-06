@@ -379,13 +379,16 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             )
 
         # Native fetch always processes every Batch row, including for smaller
-        # graph profiles. Its selection width is fixed by the layer's sparse_cache.
+        # graph profiles. Its selection width is fixed by the layer's sparse_cache
+        # (topk * max_input_tokens when DSpark multi-token verify is active).
+        max_in_flight = getattr(manager, "_sparse_max_input_tokens", 1)
         self.sparse_offload_state = allocate_sparse_offload_state(
             allocate,
             layers,
             max_batch_size=batch,
-            topk=self.sparse_mla_topk,
+            topk=self.sparse_mla_topk * max_in_flight,
             nvfp4_head_dim=manager._sparse_offload_nvfp4_head_dim(),
+            max_in_flight_units=max_in_flight,
         )
         self.sparse_latent_block_offsets = allocate(
             "latent_block_offsets", (1, batch, 2, 1), torch.int32
@@ -398,12 +401,15 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         )
 
     def _validate_dsa_sparse_offload_batch(self) -> None:
-        """Reject batches offload cannot run, on the host before any model writes.
-
-        An offloading worker only decodes, one query token per request.
-        """
+        """Reject batches offload cannot run, on the host before any model writes."""
         self.sparse_offload_state.prepared = False
-        validate_sparse_offload_batch(self.num_contexts, self.seq_lens, self.seq_lens_kv)
+        max_input = getattr(self.kv_cache_manager, "_sparse_max_input_tokens", 1)
+        validate_sparse_offload_batch(
+            self.num_contexts,
+            self.seq_lens,
+            self.seq_lens_kv,
+            max_input_tokens=max_input,
+        )
 
     def _has_mixed_precision_staging(self) -> bool:
         # No staging: attention reads the gather's FP8 scratch.

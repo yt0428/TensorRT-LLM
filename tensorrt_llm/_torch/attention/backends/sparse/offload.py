@@ -69,15 +69,23 @@ NVFP4_SCRATCH_TAIL_ROWS = 128
 
 
 def validate_sparse_offload_batch(
-    num_contexts: int, seq_lens: torch.Tensor, seq_lens_kv: torch.Tensor
+    num_contexts: int,
+    seq_lens: torch.Tensor,
+    seq_lens_kv: torch.Tensor,
+    *,
+    max_input_tokens: int = 1,
 ) -> None:
     """Reject unsupported rows on the host before any model or cache writes."""
     if num_contexts:
         raise NotImplementedError("Sparse KV cache offload runs decode batches only")
     if seq_lens.device.type != "cpu" or seq_lens_kv.device.type != "cpu":
         raise ValueError("Sparse offload batch validation requires host sequence lengths")
-    if not torch.equal(seq_lens, seq_lens_kv) or not torch.all(seq_lens == 1):
-        raise NotImplementedError("Sparse offload decode requires one query per request")
+    if not torch.equal(seq_lens, seq_lens_kv) or not torch.all(
+        (seq_lens >= 1) & (seq_lens <= max_input_tokens)
+    ):
+        raise NotImplementedError(
+            f"Sparse offload decode requires 1..{max_input_tokens} queries per request"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,7 +392,7 @@ class SparseOffloadCacheMixin:
             return 0
         return SPARSE_OFFLOAD_STATE_COPIES * SparseOffloadState.device_bytes(
             max_batch_size=self.max_batch_size,
-            topk=self._sparse_offload_topk,
+            topk=self._sparse_offload_topk * self._sparse_max_input_tokens,
             buffer_counts=buffer_counts,
             nvfp4_head_dim=self._sparse_offload_nvfp4_head_dim(),
             unit_masks=self._sparse_offload_unit_masks,
@@ -967,10 +975,13 @@ class SparseOffloadCacheMixin:
         if (
             cache is None
             or cache.max_cached_units <= 0
-            or cache.num_selected_blocks != self._sparse_offload_topk
+            or cache.num_selected_blocks
+            != self._sparse_offload_topk * self._sparse_max_input_tokens
         ):
             raise ValueError(
-                "A sparse layer must configure the runtime's selection width and cache capacity"
+                "A sparse layer must configure the runtime's selection width and cache capacity "
+                f"(got num_selected_blocks={getattr(cache, 'num_selected_blocks', None)}, "
+                f"expected {self._sparse_offload_topk} * {self._sparse_max_input_tokens})"
             )
         if (cache.selection_id is None) != (selection_owner is None):
             raise ValueError(
