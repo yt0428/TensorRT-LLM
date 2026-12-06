@@ -63,8 +63,12 @@ public:
         return true;
     }
 
-    //! Enqueues the copies on `stream`, merging runs that are contiguous on both sides within one mapped chunk; the
-    //! attempt concludes at once, with the enqueue's outcome, and quiesces when the stream has run them.
+    void registerLocal(MemAddress base, size_t bytes) override;
+    void deregisterLocal(MemAddress base, size_t bytes) noexcept override;
+
+    //! Enqueues the copies on `stream`, merging runs that are contiguous on both sides within one mapped chunk
+    //! and within one registered local staging region; the attempt concludes at once, with the enqueue's outcome,
+    //! and quiesces when the stream has run them.
     [[nodiscard]] std::unique_ptr<RemoteTransferAttempt> submit(bool write, std::vector<RemoteDonor> const& donors,
         std::vector<RemoteIo> const& ios, size_t bytes, CUstream stream) override;
 
@@ -85,9 +89,10 @@ private:
     [[nodiscard]] CUresult synchronizeContext() const noexcept;
 
     CUdevice mDevice = 0;
-    CUcontext mContext = nullptr;                   // mDevice's primary context, retained
-    std::vector<FabricMapping> mMappings;           // every mapped chunk
-    std::map<CUdeviceptr, CUdeviceptr> mMappingEnd; // start -> end of every mapped chunk
+    CUcontext mContext = nullptr;                     // mDevice's primary context, retained
+    std::vector<FabricMapping> mMappings;             // every mapped chunk
+    std::map<CUdeviceptr, CUdeviceptr> mMappingEnd;   // start -> end of every mapped chunk
+    std::map<MemAddress, MemAddress> mLocalRegionEnd; // start -> end of contiguous registered staging regions
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
