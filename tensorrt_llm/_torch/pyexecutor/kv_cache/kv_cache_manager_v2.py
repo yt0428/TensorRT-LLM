@@ -3585,6 +3585,16 @@ class KVCacheManagerV2(BaseResourceManager):
                 for coalesced in variant.coalesced_buffers:
                     for buffer_id in coalesced.buffer_ids:
                         self._buffer_roles.add((int(buffer_id.layer_id), buffer_id.role))
+                        if not self.impl.is_sparse(buffer_id.layer_id, buffer_id.role):
+                            self._pool_layer_ids_by_role.setdefault(
+                                (pool_id, buffer_id.role), buffer_id.layer_id
+                            )
+        # Fallback for pools whose role exists only on sparse-offloaded buffers.
+        for pool_group in self.impl.pool_group_descs:
+            for variant in pool_group.slot_desc.variants:
+                pool_id = int(variant.layer_group_id)
+                for coalesced in variant.coalesced_buffers:
+                    for buffer_id in coalesced.buffer_ids:
                         self._pool_layer_ids_by_role.setdefault(
                             (pool_id, buffer_id.role), buffer_id.layer_id
                         )

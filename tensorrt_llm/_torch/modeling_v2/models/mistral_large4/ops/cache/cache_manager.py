@@ -45,7 +45,12 @@ from tensorrt_llm.bindings.executor import KvCacheConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, BufferConfig, LayerId
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+    AttentionLayerConfig,
+    BufferConfig,
+    LayerId,
+    PageIndexMode,
+)
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 
 if TYPE_CHECKING:
@@ -409,6 +414,23 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
         self, layer_id: LayerId, layer_group_id: int, key_base_addr: int
     ) -> int:
         source = self.kv_source_layers[self.pp_layers[int(layer_id)]]
+        if source in self._offloaded_owner_set:
+            # Sparse-offloaded owner layers live in pinned host history pools rather
+            # than the contiguous GPU KEY pool. The ML4 forward reads them via
+            # get_sparse_arena_kv(), never via kv_cache_pool_pointers/mapping.
+            return 0
+        # When partial-layer sparse offload is active, _pool_layer_ids_by_role may
+        # have picked a host-offloaded layer as the group representative (giving a
+        # host-memory key_base_addr). Always anchor GPU-resident owners against the
+        # GPU-resident owner pool base address.
+        if self._offloaded_owner_set:
+            gpu_base = min(
+                self.impl.get_mem_pool_base_address(
+                    self.layer_offsets[owner], Role.KEY, PageIndexMode.SHARED
+                )
+                for owner in self.gpu_owner_layers
+            )
+            key_base_addr = gpu_base
         return super()._kv_pool_mapping_offset(
             self.layer_offsets[source], layer_group_id, key_base_addr
         )
