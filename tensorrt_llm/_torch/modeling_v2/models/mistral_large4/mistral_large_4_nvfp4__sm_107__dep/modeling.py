@@ -1482,6 +1482,7 @@ class DecodeTarget:
                 torch.empty([rows, core.heads, core.kv_lora], **bf16) if core.unfused_glue else None
             ),
             sched=get_mla_metadata()[0],
+            offload_sched=get_mla_metadata()[0] if core._offloaded_layers else None,
             offload=offload_scratch,
         )
 
@@ -1589,6 +1590,7 @@ class DecodeTarget:
             )
             kv_source = arena_kv
             slots = oscr.arena_slots
+            sched = s.offload_sched
         else:
             slots = convert_req_index_to_global(
                 req_idx, step["block_table"], topk_buf, step["tokens_per_block"], core.idx_topk,
@@ -1604,14 +1606,15 @@ class DecodeTarget:
                     step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
                 )  # fmt: skip
             kv_source = step["latent_kv"]
+            sched = s.sched
 
         if core.unfused_glue:
             lat = flash_mla_sparse_decode(
-                s.fused_q, kv_source, slots, s.sched, core.softmax_scale, s.lat_out
+                s.fused_q, kv_source, slots, sched, core.softmax_scale, s.lat_out
             )
         else:
             lat = flash_mla_sparse_decode(
-                s.fused_q, kv_source, slots, s.sched, core.softmax_scale, None
+                s.fused_q, kv_source, slots, sched, core.softmax_scale, None
             )[:, : core.heads]
         bmm_out(
             torch.transpose(lat, 0, 1),
