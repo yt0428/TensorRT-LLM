@@ -10686,7 +10686,11 @@ class KVCacheManagerV2(BaseResourceManager):
         skip_sparse = self._sparse_kv_offload is not None
         pool_handled = set()
         for layer_id, layer_offset in self.layer_offsets.items():
-            if skip_sparse and self.impl.is_sparse(LayerId(layer_offset), Role.KEY):
+            if (
+                skip_sparse
+                and self.has_buffer(layer_offset, Role.KEY)
+                and self.impl.is_sparse(LayerId(layer_offset), Role.KEY)
+            ):
                 continue
             if self.num_locality_domains > 1:
                 pool_id = self.layer_to_pool_mapping_dict[layer_offset]
