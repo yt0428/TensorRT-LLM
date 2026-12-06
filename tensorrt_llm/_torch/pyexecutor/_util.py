@@ -4481,7 +4481,7 @@ def create_py_executor_instance(
             # a remote cache level failure that only some of them saw.
             recover_lost_kv_per_rank=not (
                 mapping.has_pp() or mapping.has_cp() or
-                (mapping.has_tp() and mapping.tp_group_shares_requests)),
+                (mapping.has_tp() and not mapping.enable_attention_dp)),
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):
