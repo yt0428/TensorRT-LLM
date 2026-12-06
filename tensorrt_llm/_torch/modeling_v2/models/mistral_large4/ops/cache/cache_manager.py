@@ -24,7 +24,6 @@ manager V2.
 from __future__ import annotations
 
 import os
-from collections import Counter
 from dataclasses import replace
 from typing import TYPE_CHECKING, List, Optional, Sequence, Union
 
@@ -311,20 +310,30 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
             raise ValueError("ML4 sparse KV cache offload requires a positive index_topk")
 
     def _offload_selection_leaders(self) -> dict[int, int | None]:
-        """Compute shared selection leaders restricted to host-offloaded owner layers."""
+        """Compute shared selection leaders restricted to host-offloaded owner layers.
+
+        When a shared-indexer group spans the GPU/Host boundary (for example,
+        group ``[28, 29, 30]`` under 30/33 offload where layer 28 stays on GPU
+        and layers 29, 30 are host-offloaded), the first *offloaded* member
+        (layer 29) becomes the group's ``selection_owner`` so it invokes
+        ``resolve_sparse_selection`` once before ``fetch_resolved_pages`` runs
+        for every offloaded member in that group.
+        """
         base_leaders = self._selection_leaders()
-        # Only share a selection_id across layers that are actually host-offloaded;
-        # a singleton offloaded layer in a group gets None (its own selection).
-        offloaded_leaders = {
-            layer: base_leaders[layer]
-            for layer in self.offloaded_owner_layers
-            if layer in base_leaders and base_leaders[layer] is not None
-        }
-        counts = Counter(offloaded_leaders.values())
-        return {
-            layer: (leader if counts[leader] > 1 else None)
-            for layer, leader in offloaded_leaders.items()
-        }
+        groups: dict[int, list[int]] = {}
+        for layer in sorted(self.offloaded_owner_layers):
+            base_leader = base_leaders.get(layer)
+            if base_leader is not None:
+                groups.setdefault(base_leader, []).append(layer)
+        result: dict[int, int | None] = {}
+        for members in groups.values():
+            if len(members) > 1:
+                owner = members[0]
+                for layer in members:
+                    result[layer] = owner
+            else:
+                result[members[0]] = None
+        return result
 
     def _build_cache_config(self, config: KVCacheManagerConfigPy) -> KVCacheManagerConfigPy:
         """Mark only the selected non-shared owner layers ``is_sparse=True``.
