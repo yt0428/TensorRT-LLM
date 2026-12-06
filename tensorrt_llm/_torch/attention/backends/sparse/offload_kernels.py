@@ -682,7 +682,16 @@ def build_sparse_block_table(
 
 
 @triton.jit(
-    do_not_specialize=["stride_b", "stride_q", "stride_k", "stride_rb", "stride_rq", "stride_rk"]
+    do_not_specialize=[
+        "stride_b",
+        "stride_q",
+        "stride_k",
+        "stride_sb",
+        "stride_sk",
+        "stride_rb",
+        "stride_rq",
+        "stride_rk",
+    ]
 )
 def _merge_verify_selections_kernel(
     topk,
@@ -693,6 +702,8 @@ def _merge_verify_selections_kernel(
     stride_b,
     stride_q,
     stride_k,
+    stride_sb,
+    stride_sk,
     stride_rb,
     stride_rq,
     stride_rk,
@@ -752,7 +763,11 @@ def _merge_verify_selections_kernel(
                     is_dup = is_dup | found
 
     out_val = tl.where(valid & (~is_dup), vals, -1)
-    tl.store(selected + req * WIDTH + self_pos, out_val, mask=in_k & (self_pos < WIDTH))
+    tl.store(
+        selected + req * stride_sb + self_pos * stride_sk,
+        out_val,
+        mask=in_k & (self_pos < WIDTH),
+    )
     tl.store(
         remap + req * stride_rb + q * stride_rq + k_offs * stride_rk,
         tl.where(valid, first_pos, -1),
@@ -822,6 +837,7 @@ def merge_verify_selections(
         units,
         remap,
         *topk_indices.stride(),
+        *selected.stride(),
         *remap.stride(),
         Q_LEN=q_len,
         TOPK=topk,
