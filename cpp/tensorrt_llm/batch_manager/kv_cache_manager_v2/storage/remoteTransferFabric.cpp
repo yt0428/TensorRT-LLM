@@ -213,19 +213,40 @@ uint64_t FabricTransferBackend::attachChunk(RemoteDonor& donor, size_t chunk)
     return address;
 }
 
+void FabricTransferBackend::registerLocal(MemAddress base, size_t bytes)
+{
+    mLocalRegionEnd[base] = base + bytes;
+}
+
+void FabricTransferBackend::deregisterLocal(MemAddress base, size_t /*bytes*/) noexcept
+{
+    mLocalRegionEnd.erase(base);
+}
+
 std::unique_ptr<RemoteTransferAttempt> FabricTransferBackend::submit(bool write,
     std::vector<RemoteDonor> const& /*donors*/, std::vector<RemoteIo> const& ios, size_t bytes, CUstream stream)
 {
-    // Runs of pages that are contiguous on both sides go as one copy, within one mapped chunk: two chunks' separate
-    // mappings may happen to be adjacent in the address space.
+    // Runs of pages that are contiguous on both sides go as one copy, within one mapped remote chunk and one
+    // contiguous local staging region. Direct host-tier pools are registered in separate cuMemHostRegister chunks
+    // (e.g. 2-32 MiB) that cuMemcpyAsync must not straddle, so non-staging local addresses copy one page per call.
     size_t i = 0;
     while (i < ios.size())
     {
         auto const mapping = mMappingEnd.upper_bound(static_cast<CUdeviceptr>(ios[i].remoteAddr));
         TLLM_CHECK_WITH_INFO(mapping != mMappingEnd.begin(), "KVCM2 remote level: fabric address outside every chunk");
         CUdeviceptr const mappingEnd = std::prev(mapping)->second;
+        MemAddress localEnd = ios[i].local + bytes;
+        auto const localReg = mLocalRegionEnd.upper_bound(ios[i].local);
+        if (localReg != mLocalRegionEnd.begin())
+        {
+            auto const prevReg = std::prev(localReg);
+            if (ios[i].local + bytes <= prevReg->second)
+            {
+                localEnd = prevReg->second;
+            }
+        }
         size_t j = i + 1;
-        while (j < ios.size() && ios[j].local == ios[j - 1].local + bytes
+        while (j < ios.size() && ios[j].local == ios[j - 1].local + bytes && ios[j].local + bytes <= localEnd
             && ios[j].remoteAddr == ios[j - 1].remoteAddr + bytes && ios[j].remoteAddr + bytes <= mappingEnd)
         {
             ++j;
