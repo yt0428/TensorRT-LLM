@@ -691,6 +691,9 @@ private:
 
     // Optional model-sized page staging is owned here and borrowed by CopyEngine.
     std::unique_ptr<StagingBufferManager> mPageStagingManager;
+    // Dedicated pinned-host ring for Remote <-> Disk migrations so slow NVMe I/O never head-of-line blocks
+    // Remote <-> GPU onboards or Host <-> Remote transfers sharing mPageStagingManager.
+    std::unique_ptr<StagingBufferManager> mRemoteDiskStagingManager;
     std::unique_ptr<CopyEngine> mCopyEngine;
     // One remote-memory client per rendezvous directory, shared by this manager's levels that name it. The page
     // staging buffer is registered with each and deregistered before the staging is freed.
@@ -749,6 +752,8 @@ private:
     std::optional<TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>>> mSleepingPoolSlots;
 
     static constexpr size_t kDefaultPageStagingBytes = 64u << 20u;
+    static constexpr size_t kRemoteDiskStagingBytes = 512u << 20u;
+    static constexpr size_t kRemoteDiskChunkBytes = 32u << 20u;
     static constexpr size_t kPageStagingDepth = 3;
     static constexpr size_t kMaxIndexBatchBytes = 64u << 10u;
     static constexpr size_t kIndexStagingBytes = 256u << 10u;
