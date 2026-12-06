@@ -1271,14 +1271,15 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
         static_assert(kDiskIoAlignment % 16 == 0);
         size_t const stagingAlignment = (touchesDisk && pageBytes % kDiskIoAlignment == 0) ? kDiskIoAlignment : 16;
         // Cap per-chunk staging acquisition on the dedicated Remote <-> Disk ring so a multi-GiB migration
-        // pipelines across multiple chunks instead of grabbing the whole ring in one lease.
-        size_t const chunkCapBytes
-            = touchesDisk ? std::max(pageBytes, kRemoteDiskChunkBytes) : std::numeric_limits<size_t>::max();
+        // pipelines across multiple chunks instead of grabbing the whole ring in one lease. Round down to a whole
+        // number of pages so maxStagingBytes always satisfies StagingBufferManager's sizeGranularity check even
+        // when pageBytes does not divide kRemoteDiskChunkBytes (e.g. ML4's 1,511,424 B cold page).
+        size_t const chunkCapPages = std::max<size_t>(1, kRemoteDiskChunkBytes / pageBytes);
         std::vector<RemoteIo> ios;
         std::vector<Task<MemAddress, MemAddress>> tasks;
         std::vector<CopyTask> diskTasks;
         std::vector<CachedCudaEvent> chunkDoneEvents;
-        bool const pipelineDiskChunks = touchesDisk && streamOrdered && numPages > chunkCapBytes / pageBytes;
+        bool const pipelineDiskChunks = touchesDisk && streamOrdered && numPages > chunkCapPages;
         std::optional<CachedCudaEvent> entryEvent;
         if (pipelineDiskChunks)
         {
@@ -1288,10 +1289,10 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
         size_t offset = 0;
         while (remaining > 0)
         {
-            size_t const remainingBytes = remaining > std::numeric_limits<size_t>::max() / pageBytes
-                ? std::numeric_limits<size_t>::max()
-                : pageBytes * remaining;
-            size_t const maxStagingBytes = std::min(remainingBytes, chunkCapBytes);
+            size_t const maxBatchPages = touchesDisk ? std::min(remaining, chunkCapPages) : remaining;
+            size_t const maxStagingBytes = maxBatchPages > std::numeric_limits<size_t>::max() / pageBytes
+                ? std::numeric_limits<size_t>::max() - (std::numeric_limits<size_t>::max() % pageBytes)
+                : pageBytes * maxBatchPages;
             // When pipelining multiple Remote <-> Disk chunks, give each chunk its own TemporaryCudaStream chained
             // after `stream`'s entry state so chunk N+1's Fabric copy + DiskIoEngine activation run concurrently
             // with chunk N's NVMe I/O instead of serializing behind chunk N's cuStreamWaitValue32.
