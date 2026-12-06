@@ -1154,6 +1154,16 @@ class SparseOffloadCacheMixin:
             raise RuntimeError("Sparse writes require prepared decode metadata")
         descriptor = state.layers[layer_idx]
         out = state.write_indices[len(descriptor.buffer_ids)]
+        # The C++ nanobind binding takes a C-contiguous DeviceArray2D of shape
+        # (max_batch_size, len(buffers)) and passes its base pointer directly to
+        # Batch::prepareSparseWriteIndices, which writes [B, F, maxInFlightUnits]
+        # contiguous int32 entries. When multi-token speculative verify is active
+        # (out.ndim == 3), pass a 2D contiguous prefix view sharing out's base pointer.
+        out_arg = (
+            out.reshape(-1)[: out.shape[0] * out.shape[1]].view(out.shape[0], out.shape[1])
+            if out.ndim == 3
+            else out
+        )
         state.write_layer = None
         with torch.cuda.device(out.device):
             if layer_idx not in state.out_slots:
@@ -1162,7 +1172,7 @@ class SparseOffloadCacheMixin:
                 )
             state.batch.prepare_sparse_write_indices(
                 buffers=descriptor.buffer_ids,
-                out=out,
+                out=out_arg,
                 stream=CudaStream(torch.cuda.current_stream().cuda_stream),
             )
         state.write_layer = layer_idx

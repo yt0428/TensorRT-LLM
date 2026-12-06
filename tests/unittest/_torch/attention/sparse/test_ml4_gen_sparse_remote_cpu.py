@@ -446,3 +446,61 @@ def test_coordinated_gen_dram_remote_donor_and_ctx_4tier_coexistence(tmp_path) -
     )
     assert ctx_4tier.disk_cache_size == 2048 * _GIB
     assert ctx_4tier.remote_cache_config.level.size == 140 * _GIB
+
+
+@pytest.mark.cpu_only
+def test_prepare_sparse_write_indices_passes_2d_contiguous_view_for_3d_out() -> None:
+    """Verify 3D [B, F, max_in_flight] write_indices aliases as 2D [B, F] for C++ nanobind."""
+    recorded: dict[str, object] = {}
+
+    class _FakeBatch:
+        def sparse_out_slots(self, buffers: list[object]) -> list[int]:
+            return list(range(len(buffers)))
+
+        def prepare_sparse_write_indices(
+            self,
+            *,
+            buffers: tuple[object, ...],
+            out: torch.Tensor,
+            stream: int,
+        ) -> None:
+            recorded["buffers"] = buffers
+            recorded["shape"] = tuple(out.shape)
+            recorded["ndim"] = out.ndim
+            recorded["is_contiguous"] = out.is_contiguous()
+            recorded["data_ptr"] = out.data_ptr()
+            recorded["stream"] = stream
+
+    class _DummyCtx:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class _Harness(SparseOffloadCacheMixin):
+        def __init__(self) -> None:
+            self._init_sparse_offload(enabled=True, topk=2048, max_input_tokens=6)
+
+    out_3d = torch.full((32, 1, 6), -1, dtype=torch.int32)
+    state = SimpleNamespace(
+        prepared=True,
+        batch=_FakeBatch(),
+        layers={3: SimpleNamespace(buffer_ids=("buf0",))},
+        write_indices={1: out_3d},
+        out_slots={},
+        write_layer=None,
+    )
+    h = _Harness()
+    with (
+        patch("torch.cuda.device", return_value=_DummyCtx()),
+        patch("torch.cuda.current_stream", return_value=SimpleNamespace(cuda_stream=1234)),
+    ):
+        ret = h.prepare_sparse_write_indices(state, 3)
+
+    assert ret is out_3d
+    assert recorded["ndim"] == 2
+    assert recorded["shape"] == (32, 1)
+    assert recorded["is_contiguous"] is True
+    assert recorded["data_ptr"] == out_3d.data_ptr()
+    assert recorded["stream"] == 1234
