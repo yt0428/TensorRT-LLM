@@ -21,6 +21,7 @@
 
 #include <cuda.h>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -56,8 +57,11 @@ public:
 
     //! Queues `ops` behind the work already on `stream`. With `fence`, the work queued on `stream`
     //! afterwards also waits for them; without it, nothing on the GPU waits, and the caller orders
-    //! every later use of the buffers and slots through the ticket instead.
-    DiskIoTicket enqueue(CUstream stream, DiskIoKind kind, std::vector<DiskIoOp> ops, bool fence = true);
+    //! every later use of the buffers and slots through the ticket instead. `priorityOverride` lets
+    //! a fenced staging write (such as background reserve eviction from a remote tier to disk) stay
+    //! in the background write queue so it never preempts critical-path disk reads.
+    DiskIoTicket enqueue(CUstream stream, DiskIoKind kind, std::vector<DiskIoOp> ops, bool fence = true,
+        std::optional<DiskIoPriority> priorityOverride = std::nullopt);
 
     [[nodiscard]] DiskIoEngine& engine() const
     {

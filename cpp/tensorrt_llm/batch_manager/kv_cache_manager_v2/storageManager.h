@@ -606,6 +606,9 @@ private:
 
     // Optional model-sized page staging is owned here and borrowed by CopyEngine.
     std::unique_ptr<StagingBufferManager> mPageStagingManager;
+    // Dedicated pinned-host ring for Remote <-> Disk migrations so slow NVMe I/O never head-of-line blocks
+    // Remote <-> GPU onboards or Host <-> Remote transfers sharing mPageStagingManager.
+    std::unique_ptr<StagingBufferManager> mRemoteDiskStagingManager;
     // Present iff a cold tier is disk. Borrowed by CopyEngine, so declared before it.
     std::unique_ptr<DiskIoChannel> mDiskIo;
     std::unique_ptr<CopyEngine> mCopyEngine;
@@ -722,6 +725,8 @@ private:
     TypedVec<CacheLevel, CacheLevelManager> mLevels;
 
     static constexpr size_t kDefaultPageStagingBytes = 64u << 20u;
+    static constexpr size_t kRemoteDiskStagingBytes = 512u << 20u;
+    static constexpr size_t kRemoteDiskChunkBytes = 32u << 20u;
     static constexpr size_t kPageStagingDepth = 3;
     static constexpr size_t kMaxIndexBatchBytes = 64u << 10u;
     static constexpr size_t kIndexStagingBytes = 256u << 10u;

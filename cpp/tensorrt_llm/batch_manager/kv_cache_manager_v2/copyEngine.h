@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cuda.h>
+#include <optional>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -59,14 +60,16 @@ public:
     // Without fenceDisk, a host/disk transfer leaves `stream` free to run ahead of the I/O (see
     // DiskIoChannel::enqueue); two-hop transfers always fence, since GPU work consumes or produces them.
     void transfer(CacheTier dstTier, CacheTier srcTier, size_t numBytes, std::vector<CopyTask> const& tasks,
-        CUstream stream, std::vector<DiskIoTicket>* taskTickets = nullptr, bool fenceDisk = true);
+        CUstream stream, std::vector<DiskIoTicket>* taskTickets = nullptr, bool fenceDisk = true,
+        std::optional<DiskIoPriority> diskPriority = std::nullopt);
 
 private:
     [[nodiscard]] StagingBufferManager& pageStagingManager() const;
 
     // Queues tasks[begin, end) of a host/disk pair on the disk channel and returns its ticket.
     DiskIoTicket submitDisk(CacheTier dstTier, CacheTier srcTier, size_t numBytes, std::vector<CopyTask> const& tasks,
-        size_t begin, size_t end, CUstream stream, bool fence = true);
+        size_t begin, size_t end, CUstream stream, bool fence = true,
+        std::optional<DiskIoPriority> priorityOverride = std::nullopt);
 
     template <CacheTier DstTier, CacheTier MidTier, CacheTier SrcTier>
     void twoHopTransfer(

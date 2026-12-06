@@ -100,11 +100,12 @@ DiskIoChannel::~DiskIoChannel()
     destroy();
 }
 
-DiskIoTicket DiskIoChannel::enqueue(CUstream stream, DiskIoKind kind, std::vector<DiskIoOp> ops, bool fence)
+DiskIoTicket DiskIoChannel::enqueue(CUstream stream, DiskIoKind kind, std::vector<DiskIoOp> ops, bool fence,
+    std::optional<DiskIoPriority> priorityOverride)
 {
     TLLM_CHECK_WITH_INFO(mEngine != nullptr, "DiskIoChannel used after destroy()");
-    DiskIoPriority const priority
-        = (kind == DiskIoKind::kRead || fence) ? DiskIoPriority::kRequired : DiskIoPriority::kBackground;
+    DiskIoPriority const priority = priorityOverride.value_or(
+        (kind == DiskIoKind::kRead || fence) ? DiskIoPriority::kRequired : DiskIoPriority::kBackground);
     DiskIoTicket const ticket = mEngine->submit(kind, std::move(ops), /*activate=*/false, priority);
 
     auto activateArgs = std::make_unique<HostFnArgs>(HostFnArgs{mEngine.get(), ticket});
