@@ -3193,9 +3193,9 @@ void StorageManager::maintainHostReserve()
                     continue;
                 }
                 auto const lifeCycles = poolGroupMapping(level).lifeCycles(pgIdx);
-                SlotCount const remoteFree = lifeCycles.empty()
+                SlotCount const remoteFree = lifeCycles.size() == 0
                     ? SlotCount{0}
-                    : remoteStorage.numFreeSlots(getPoolGroupIndex(level + 1, lifeCycles.front()));
+                    : remoteStorage.numFreeSlots(getPoolGroupIndex(level + 1, lifeCycles[0]));
                 shortfall[pgIdx] = std::min(shortfall[pgIdx], remoteFree);
                 auto const& sizes = slotSize(level, pgIdx);
                 uint64_t const pageBytes = std::accumulate(sizes.begin(), sizes.end(), uint64_t{0});
