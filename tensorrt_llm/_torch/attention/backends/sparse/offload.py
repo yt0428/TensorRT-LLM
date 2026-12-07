@@ -25,7 +25,10 @@ from typing import TYPE_CHECKING, Callable, Collection, Iterable
 
 import torch
 
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import CUDA_GRAPH_DUMMY_REQUEST_ID
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    _CUDA_GRAPH_DUMMY_RESERVED_WINDOW,
+    CUDA_GRAPH_DUMMY_REQUEST_ID,
+)
 from tensorrt_llm._utils import (
     TensorWrapper,
     convert_to_torch_tensor,
@@ -51,6 +54,16 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor import llm_request
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig
+
+
+def _is_cuda_graph_dummy_request_id(request_id: int) -> bool:
+    """Return whether ``request_id`` is a CUDA-graph padding dummy (including spec-decode variants)."""
+    return (
+        CUDA_GRAPH_DUMMY_REQUEST_ID - _CUDA_GRAPH_DUMMY_RESERVED_WINDOW
+        < request_id
+        <= CUDA_GRAPH_DUMMY_REQUEST_ID
+    )
+
 
 # Attention metadata holding a SparseOffloadState: the eager one, and the CUDA
 # graph metadata, which share theirs through the graph buffer pool.
@@ -509,7 +522,7 @@ class SparseOffloadCacheMixin:
         caches = {}
         padding = False
         for request_id in request_ids:
-            if request_id == CUDA_GRAPH_DUMMY_REQUEST_ID:
+            if _is_cuda_graph_dummy_request_id(request_id):
                 padding = True
                 continue
             if padding:
@@ -572,9 +585,12 @@ class SparseOffloadCacheMixin:
             len(request_ids) > self._sparse_batch.max_batch_size
             or len(live_ids) != len(members)
             or set(live_ids) != members.keys()
-            or any(req != CUDA_GRAPH_DUMMY_REQUEST_ID for req in request_ids[len(members) :])
+            or any(not _is_cuda_graph_dummy_request_id(req) for req in request_ids[len(members) :])
         ):
-            raise ValueError("Attention requests do not match the published sparse Batch")
+            raise ValueError(
+                "Attention requests do not match the published sparse Batch "
+                f"(request_ids={request_ids}, members={list(members.keys())})"
+            )
         return self._sparse_batch
 
     def _refresh_sparse_page_index_bufs(self) -> None:

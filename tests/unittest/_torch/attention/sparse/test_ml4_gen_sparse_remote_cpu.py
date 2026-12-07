@@ -504,3 +504,23 @@ def test_prepare_sparse_write_indices_passes_2d_contiguous_view_for_3d_out() -> 
     assert recorded["is_contiguous"] is True
     assert recorded["data_ptr"] == out_3d.data_ptr()
     assert recorded["stream"] == 1234
+
+
+def test_sparse_batch_accepts_spec_decode_padding_dummy_ids() -> None:
+    """CUDA-graph padding dummies for spec decode use CUDA_GRAPH_DUMMY_REQUEST_ID - draft_len."""
+    from tensorrt_llm._torch.attention.backends.sparse.offload import (
+        _is_cuda_graph_dummy_request_id,
+    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+        _CUDA_GRAPH_DUMMY_RESERVED_WINDOW,
+        CUDA_GRAPH_DUMMY_REQUEST_ID,
+    )
+
+    assert _is_cuda_graph_dummy_request_id(CUDA_GRAPH_DUMMY_REQUEST_ID)
+    assert _is_cuda_graph_dummy_request_id(CUDA_GRAPH_DUMMY_REQUEST_ID - 3)
+    assert _is_cuda_graph_dummy_request_id(CUDA_GRAPH_DUMMY_REQUEST_ID - 7)
+    assert not _is_cuda_graph_dummy_request_id(
+        CUDA_GRAPH_DUMMY_REQUEST_ID - _CUDA_GRAPH_DUMMY_RESERVED_WINDOW
+    )
+    assert not _is_cuda_graph_dummy_request_id(0)
+    assert not _is_cuda_graph_dummy_request_id(12345)
