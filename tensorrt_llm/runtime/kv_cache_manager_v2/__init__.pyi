@@ -796,6 +796,35 @@ def sequence_to_blockchain_keys(
     reuse_scope: ReuseScope,
     tokens: Sequence[TokenIdExt],
 ) -> Iterator[tuple[list[TokenIdExt], bytes]]: ...
+def sparse_resolve_shared_bytes(
+    entries_per_selection: int,
+    selection_width: int,
+    max_in_flight_units: int,
+    multi_chunk: bool = True,
+) -> int: ...
+def sparse_resolve_shared_limit_bytes() -> int: ...
+def merge_verify_selections_smem_bytes(width: int) -> int: ...
+def merge_verify_selections_smem_limit_bytes() -> int: ...
+def merge_verify_selections_cuda(
+    topk_ptr: int,
+    lengths_ptr: int,
+    selected_ptr: int,
+    units_ptr: int,
+    remap_ptr: int,
+    batch: int,
+    q_len: int,
+    topk_width: int,
+    unit_tokens: int,
+    stride_b: int,
+    stride_q: int,
+    stride_k: int,
+    stride_sb: int,
+    stride_sk: int,
+    stride_rb: int,
+    stride_rq: int,
+    stride_rk: int,
+    stream: CudaStream = 0,
+) -> None: ...
 
 # From _core/_kv_cache.py
 class _Status(enum.Enum):
@@ -1715,6 +1744,17 @@ class Batch:
 
         Every layer of the selection copies the same units, each into its own cells: the
         entry index is shared, the bytes behind it are not.
+        """
+
+    def copy_resolved_pages(
+        self,
+        buffers: Sequence[BufferId],
+        stream: CudaStream | None = None,
+    ) -> None:
+        """Copy one layer's share of a resolved selection into its arena cells.
+
+        Skips writing expanded output indices; used to prefetch follower layers of a
+        shared-indexer group.
         """
 
     def sparse_out_slots(self, buffers: Sequence[BufferId]) -> list[int]:

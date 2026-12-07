@@ -361,16 +361,18 @@ Batch::LayoutGenerator Batch::_layoutStepScratchForLifecycle(LifeCycleId lcId)
     auto const outSlot = rows * static_cast<size_t>(width);
     auto const inFlightSlot = rows * static_cast<size_t>(scratch.maxInFlightUnits);
     auto const flushCount = rows * layers;
-    // Allocate a per-row L2-cached resolve workspace only when the 64-bit probe table + staged
-    // entries exceed the device's opt-in SMEM limit (e.g. DSpark K=3 verify W=8192, entries=16384).
+    // Allocate a per-row L2-cached resolve workspace only when the probe table + staged
+    // entries exceed the device's opt-in SMEM limit.
     int32_t const entriesPerSelection
         = mManager->_sparseCacheSubSlotsPerBuffer(lcId) * mManager->sparseCacheUnitsPerPage(lcId);
-    size_t const resolveBytes = sparseResolveSharedBytes(entriesPerSelection, width, scratch.maxInFlightUnits);
+    bool const multiChunk = _sparseArena(lcId).shape().unitChunks > 1;
+    size_t const resolveBytes
+        = sparseResolveSharedBytes(entriesPerSelection, width, scratch.maxInFlightUnits, multiChunk);
     size_t const smemLimit = sparseResolveSharedLimitBytes();
     size_t resolveScratchInts = 0;
     if (resolveBytes > smemLimit)
     {
-        // Round up to 16-byte alignment (4 int32_t) so every row starts aligned for uint64_t QueryTable.
+        // Round up to 16-byte alignment (4 int32_t) so every row starts aligned.
         scratch.resolveScratchStride = ((resolveBytes + 15U) & ~size_t{15U});
         resolveScratchInts = (rows * scratch.resolveScratchStride) / sizeof(int32_t);
     }
@@ -2162,6 +2164,30 @@ void Batch::resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t
     resolve.resolveScratch = scratch.resolveScratch;
     resolve.resolveScratchStride = scratch.resolveScratchStride;
     launchSparseResolve(resolve, stream);
+}
+
+void Batch::copyResolvedPages(std::vector<BufferId> const& buffers, std::optional<CUstream> streamOpt)
+{
+    TLLM_CHECK_WITH_INFO(!mSleeping, "Batch memory is released");
+    CUstream const stream = streamOpt.value_or(cudaStream());
+
+    auto const span = mManager->_sparseLayerSpan(buffers, "copyResolvedPages");
+    LifeCycleId const lcId = span.lifeCycle;
+    auto const& scratch = sparseStepScratch(lcId);
+    TLLM_CHECK_WITH_INFO(scratch.outSlot != nullptr, "copyResolvedPages: this layer group carries no sparse cache");
+
+    SparseUnitCopyArgs copy;
+    copy.leases = _leaseMirror();
+    copy.arena = _sparseArena(lcId).view();
+    copy.numRows = maxBatchSize();
+    copy.copyDesc = scratch.copyDesc;
+    copy.bufferBase = span.bufferBase;
+    copy.numBuffers = span.numBuffers;
+    copy.direction = SparseCopyDirection::kFetch;
+    copy.unitsPerPage = mManager->sparseCacheUnitsPerPage(lcId);
+    copy.work = _sparseFetchWork(scratch, span.selectionSlot);
+    copy.gridCtas = sparseCopyGridCtas(scratch.fetchWork.capacity, mManager->_smCount(), scratch.fetchCopiesByCta);
+    launchSparseUnitCopy(copy, stream);
 }
 
 void Batch::fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,

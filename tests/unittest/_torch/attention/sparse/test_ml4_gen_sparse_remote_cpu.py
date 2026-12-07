@@ -14,15 +14,19 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.offload import (
     SparseOffloadCacheMixin,
+    SparseOffloadLayerDescriptor,
     SparseOffloadState,
 )
 from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import (
+    gather_sparse_write_slots,
     merge_verify_selections,
+    offset_sparse_slots_inplace,
     remap_verify_slots,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manager import (
     DEFAULT_ML4_HOST_OFFLOAD_LAYERS,
     TOKEN_BYTES,
+    ml4_offload_selection_groups,
     select_ml4_offload_layers,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -56,66 +60,104 @@ def _ml4_72layer_sources() -> list[int]:
     return sources
 
 
-class _QueryTable64Sim:
-    """Bit-exact Python model of the 64-bit QueryTable in sparseCacheKernels.cu."""
+class _QueryTableSplitSim:
+    """Bit-exact Python model of the compact split QueryTable (uint32 key + uint16 slot) in sparseCacheKernels.cu."""
 
-    SLOT_BITS = 16
-    SLOT_MASK = (1 << SLOT_BITS) - 1
-    EMPTY = (1 << 64) - 1
+    KEY_EMPTY = 0xFFFFFFFF
+    SLOT_EMPTY = 0xFFFF
     MAX_ORDINAL = (1 << 24) - 2
-    MAX_SLOT = (1 << SLOT_BITS) - 2
+    MAX_SLOT = (1 << 16) - 2
 
     def __init__(self, table_size: int) -> None:
         assert table_size > 0 and (table_size & (table_size - 1)) == 0
         self.mask = table_size - 1
-        self.words = [self.EMPTY] * table_size
+        self.keys = [self.KEY_EMPTY] * table_size
+        self.slots = [self.SLOT_EMPTY] * table_size
+
+    @staticmethod
+    def table_size_for(required: int) -> int:
+        target = required + (required // 2) + 1
+        res = 1
+        while res < target:
+            res <<= 1
+        return res
 
     @staticmethod
     def slot_of(key: int, mask: int) -> int:
         return ((key * 0x9E3779B1) & 0xFFFFFFFF) & mask
 
-    def find(self, ordinal: int) -> tuple[int, int]:
+    def find(self, ordinal: int) -> tuple[bool, int]:
         pos = self.slot_of(ordinal, self.mask)
-        cur = self.words[pos]
-        while cur != self.EMPTY and (cur >> self.SLOT_BITS) != ordinal:
+        cur = self.keys[pos]
+        while cur != self.KEY_EMPTY and cur != ordinal:
             pos = (pos + 1) & self.mask
-            cur = self.words[pos]
-        return cur, pos
+            cur = self.keys[pos]
+        return cur == ordinal, pos
 
     def insert(self, ordinal: int) -> None:
         assert 0 <= ordinal <= self.MAX_ORDINAL
-        want = (ordinal << self.SLOT_BITS) | self.SLOT_MASK
         pos = self.slot_of(ordinal, self.mask)
         while True:
-            cur = self.words[pos]
-            if cur == self.EMPTY:
-                self.words[pos] = want
+            cur = self.keys[pos]
+            if cur == self.KEY_EMPTY:
+                self.keys[pos] = ordinal
                 return
-            if (cur >> self.SLOT_BITS) == ordinal:
+            if cur == ordinal:
                 return
             pos = (pos + 1) & self.mask
 
     def publish(self, ordinal: int, slot: int) -> bool:
         assert 0 <= slot <= self.MAX_SLOT
-        cur, pos = self.find(ordinal)
-        if cur == self.EMPTY:
+        found, pos = self.find(ordinal)
+        if not found:
             return False
-        self.words[pos] = (ordinal << self.SLOT_BITS) | slot
+        self.slots[pos] = slot
         return True
 
     def lookup(self, ordinal: int) -> int:
-        cur, _ = self.find(ordinal)
-        if cur == self.EMPTY:
+        found, pos = self.find(ordinal)
+        if not found:
             return -1
-        slot = cur & self.SLOT_MASK
-        return -1 if slot == self.SLOT_MASK else slot
+        slot = self.slots[pos]
+        return -1 if slot == self.SLOT_EMPTY else slot
+
+
+def _align_up_16(n: int) -> int:
+    return (n + 15) & ~15
+
+
+def _sparse_resolve_smem_bytes(
+    entries: int, width: int, max_in_flight: int, *, multi_chunk: bool
+) -> int:
+    """Exact mirror of smemLayout() in sparseCacheKernels.cu."""
+    req = width + max_in_flight
+    table_size = _QueryTableSplitSim.table_size_for(req)
+    off = 0
+    off = _align_up_16(off + 4 * table_size)  # uint32_t tableKey
+    off = _align_up_16(off + 2 * table_size)  # uint16_t tableSlot
+    off = _align_up_16(off + 4 * entries)  # uint32_t entryCache
+    off = _align_up_16(off + 1 * entries)  # uint8_t flag
+    if multi_chunk:
+        off = _align_up_16(off + 1 * entries)  # uint8_t validCache
+    off = _align_up_16(off + 4 * req)  # int32_t missOrd
+    off = _align_up_16(off + 2 * req)  # uint16_t missIdx
+    if multi_chunk:
+        off = _align_up_16(off + 1 * req)  # uint8_t missMask
+        off = _align_up_16(off + 4 * req)  # int32_t partOrd
+        off = _align_up_16(off + 2 * req)  # uint16_t partSlot
+        off = _align_up_16(off + 1 * req)  # uint8_t partNeed
+    off = _align_up_16(off + 4 * 256)  # int32_t hist[256]
+    return off
 
 
 @pytest.mark.cpu_only
 def test_query_table_64bit_1m_tokens_and_cpp_constants() -> None:
-    """Gap 1: Verify 64-bit QueryTable C++ constants and exact 1M+ ordinal lookup."""
+    """P0 #2: Verify compact split QueryTable (uint32 key + uint16 slot) 1M+ lookup & <= 227 KiB SMEM fit."""
     config_h = (
         _REPO_ROOT / "cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/config.h"
+    ).read_text()
+    kernels_h = (
+        _REPO_ROOT / "cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/sparseCacheKernels.h"
     ).read_text()
     kernels_cu = (
         _REPO_ROOT / "cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/sparseCacheKernels.cu"
@@ -124,11 +166,18 @@ def test_query_table_64bit_1m_tokens_and_cpp_constants() -> None:
     m_bits = re.search(r"kProbeSlotBits\s*=\s*(\d+)", config_h)
     assert m_bits is not None and int(m_bits.group(1)) == 16
     assert "(1U << 24) - 2U" in config_h
-    assert "uint64_t* word;" in kernels_cu
     assert "int maxInputTokens = 1;" in config_h
+    assert "uint32_t* key;" in kernels_cu
+    assert "uint16_t* slot;" in kernels_cu
+    assert "sparseResolveTableSize" in kernels_h
+    assert "mergeVerifySelectionsKernel" in kernels_cu
 
-    # Verify 1M+ ordinals (> old 262,142 limit) and cache slots > old 16,382 limit.
-    tbl = _QueryTable64Sim(table_size=32768)
+    # Verify tableSize = 16384 handles worst-case full 8198 distinct 1M+ ordinals (load factor 0.5004).
+    assert _QueryTableSplitSim.table_size_for(8192 + 6) == 16384
+    assert _QueryTableSplitSim.table_size_for(2048 + 1) == 4096
+    assert _QueryTableSplitSim.table_size_for(1) == 2
+
+    tbl = _QueryTableSplitSim(table_size=16384)
     ordinals = [
         0,
         262_142,
@@ -137,12 +186,13 @@ def test_query_table_64bit_1m_tokens_and_cpp_constants() -> None:
         1_048_575,
         1_048_576,
         16_777_214,
-        *[300_000 + i * 97 for i in range(4096)],
+        *[300_000 + i * 97 for i in range(8191)],
     ]
+    assert len(ordinals) == 8198
     for ord_val in ordinals:
         tbl.insert(ord_val)
-    # Publish resident subset using slots up to 20,000 (> 2^14 old limit).
-    resident = {ord_val: (i * 5) % 20_000 for i, ord_val in enumerate(ordinals) if i % 2 == 0}
+    # Publish resident subset using slots up to 65,534 (> old 16,382 limit).
+    resident = {ord_val: (i * 7) % 65_534 for i, ord_val in enumerate(ordinals) if i % 2 == 0}
     for ord_val, slot in resident.items():
         assert tbl.publish(ord_val, slot) is True
     assert tbl.publish(9_999_999, 7) is False  # unkeyed ordinal rejected
@@ -150,23 +200,36 @@ def test_query_table_64bit_1m_tokens_and_cpp_constants() -> None:
         expected = resident.get(ord_val, -1)
         assert tbl.lookup(ord_val) == expected
 
-    # Verify SMEM vs L2 resolveScratch byte sizing math on Rubin (227 KiB SMEM limit).
-    def smem_bytes(entries: int, width: int, max_in_flight: int) -> int:
-        req = width + max_in_flight
-        table_size = 1 << (2 * req - 1).bit_length()
-        return (
-            8 * table_size  # uint64_t QueryTable
-            + 4 * entries  # entryCache
-            + 2 * entries  # flag + validCache
-            + 18 * req  # missIdx/Ord/Mask + partOrd/Slot/Need
-            + 1024  # hist[256]
-        )
+    # SM107 opt-in SMEM ceiling = 227 KiB (232,448 B).
+    sm107_limit = 227 * 1024
+    # ML4 DSpark K=3 (entries=12320, W=8192, maxInFlight=6, numChunks=1): MUST fit <= 227 KiB!
+    ml4_smem = _sparse_resolve_smem_bytes(
+        entries=12_320, width=8_192, max_in_flight=6, multi_chunk=False
+    )
+    assert ml4_smem == 210_128  # 205.20 KiB (down from 484,704 B / 473.34 KiB!)
+    assert ml4_smem <= sm107_limit - 20 * 1024  # > 20 KiB safety margin below 227 KiB
 
-    assert smem_bytes(entries=4096, width=2048, max_in_flight=1) < 227 * 1024
-    # DSpark K=3 worst-case union (W=8192, entries=16384) cleanly triggers L2 resolveScratch.
-    k3_bytes = smem_bytes(entries=16384, width=8192, max_in_flight=4)
-    assert k3_bytes > 227 * 1024
-    assert k3_bytes * 32 < 24 * (1 << 20)  # < 24 MiB total across B=32 (L2-resident)
+    # Even gpu_cache_factor=2.0 (entries=16384, W=8192, maxInFlight=6, numChunks=1) fits <= 227 KiB.
+    f2_smem = _sparse_resolve_smem_bytes(
+        entries=16_384, width=8_192, max_in_flight=6, multi_chunk=False
+    )
+    assert f2_smem == 230_448
+    assert f2_smem <= sm107_limit
+
+    # Standard 1-token decode stays tiny.
+    assert _sparse_resolve_smem_bytes(4096, 2048, 1, multi_chunk=False) < 64 * 1024
+
+    # Multi-chunk configs at W=8192 exceed 227 KiB and cleanly fall back to resolveScratch.
+    mc_smem = _sparse_resolve_smem_bytes(
+        entries=12_320, width=8_192, max_in_flight=6, multi_chunk=True
+    )
+    assert mc_smem == 288_064 > sm107_limit
+
+    # Linear O(Q * K) mergeVerifySelectionsKernel SMEM for W=8192 is 128 KiB <= 227 KiB.
+    merge_table = _QueryTableSplitSim.table_size_for(8192)
+    assert merge_table == 16384
+    merge_smem = _align_up_16(4 * merge_table) + _align_up_16(4 * merge_table)
+    assert merge_smem == 131_072 <= sm107_limit
 
 
 @pytest.mark.cpu_only
@@ -604,3 +667,326 @@ def test_try_allocate_generation_resumed_sparse_cache_stays_within_inflight_boun
     assert c2.is_active is True
     assert c2.capacity == 1004
     assert c2.resize_calls == [1004]
+
+
+def _ml4_real_routing_topology() -> tuple[list[int], list[str]]:
+    """Exact 72-layer Mistral Large 4 routing.py topology."""
+    sources = [35 if i > 35 and i % 4 == 3 else i for i in range(72)]
+    index_sharing = ["full" if i < 17 or i % 4 in (0, 3) else "shared" for i in range(72)]
+    return sources, index_sharing
+
+
+@pytest.mark.cpu_only
+def test_linear_smem_hash_merge_bit_exact_and_gather_offset_helpers() -> None:
+    """P0 #1: Verify O(Q*K) SMEM hash merge algorithm is bit-exact with reference, plus gather/offset helpers."""
+    import random
+
+    def sim_merge_verify_cuda(
+        topk: torch.Tensor,
+        lengths: torch.Tensor,
+        selected: torch.Tensor,
+        units: torch.Tensor,
+        remap: torch.Tensor,
+        *,
+        unit_tokens: int,
+        reverse_thread_order: bool = False,
+    ) -> None:
+        """Exact bit-model of mergeVerifySelectionsKernel (SMEM Fibonacci hash + atomicMin)."""
+        batch, q_len, k_width = topk.shape
+        width = q_len * k_width
+        table_size = _QueryTableSplitSim.table_size_for(width)
+        mask = table_size - 1
+        empty = 0xFFFFFFFF
+        order = list(range(width - 1, -1, -1)) if reverse_thread_order else list(range(width))
+
+        for req in range(batch):
+            seq_len = int(lengths[req].item())
+            max_u = (seq_len + unit_tokens - 1) // unit_tokens if seq_len > 0 else 0
+            units[req] = max_u
+            key = [empty] * table_size
+            min_pos = [empty] * table_size
+
+            # Pass 1: concurrent insert + atomicMin (simulated in arbitrary thread order).
+            for pos in order:
+                q, k = divmod(pos, k_width)
+                val = int(topk[req, q, k].item())
+                if val < 0 or val >= max_u:
+                    continue
+                slot = _QueryTableSplitSim.slot_of(val, mask)
+                while key[slot] != empty and key[slot] != val:
+                    slot = (slot + 1) & mask
+                key[slot] = val
+                if pos < min_pos[slot]:
+                    min_pos[slot] = pos
+
+            # Pass 2: emit selected & remap.
+            for pos in range(width):
+                q, k = divmod(pos, k_width)
+                val = int(topk[req, q, k].item())
+                if val < 0 or val >= max_u:
+                    selected[req, pos] = -1
+                    remap[req, q, k] = -1
+                    continue
+                slot = _QueryTableSplitSim.slot_of(val, mask)
+                while key[slot] != val:
+                    slot = (slot + 1) & mask
+                first_pos = min_pos[slot]
+                selected[req, pos] = val if pos == first_pos else -1
+                remap[req, q, k] = first_pos
+
+    rng = random.Random(20261207)
+    batch, q_len, topk_w = 3, 4, 256
+    width = q_len * topk_w
+    seq_lens = torch.tensor([1_048_576, 512, 0], dtype=torch.int32)
+    topk = torch.full((batch, q_len, topk_w), -1, dtype=torch.int32)
+    # Req 0: 1M context with heavy overlap across verify queries + intra-row duplicates + OOB + padding.
+    shared_pool = [rng.randint(0, 1_048_575) for _ in range(180)]
+    for q in range(q_len):
+        vals = list(shared_pool) + [rng.randint(0, 1_048_575) for _ in range(60)]
+        vals[10] = shared_pool[0]  # intra-row duplicate
+        vals[20] = 1_048_576  # out-of-range
+        vals[30] = -1  # negative padding
+        topk[0, q, : len(vals)] = torch.tensor(vals, dtype=torch.int32)
+    # Req 1: short sequence with collisions modulo 16384.
+    for q in range(q_len):
+        vals = [((i * 17 + q * 3) % 520) for i in range(topk_w)]
+        topk[1, q] = torch.tensor(vals, dtype=torch.int32)
+    # Req 2: seq_len == 0 (all invalid).
+    topk[2].fill_(0)
+
+    # Test non-contiguous selected view (stride(0) > width, matching modeling.py q_len < verify_tokens).
+    ref_sel_backing = torch.full((batch, width + 128), -7, dtype=torch.int32)
+    sim_sel_backing = torch.full((batch, width + 128), -7, dtype=torch.int32)
+    ref_sel = ref_sel_backing[:, :width]
+    sim_sel = sim_sel_backing[:, :width]
+    ref_units = torch.zeros(batch, dtype=torch.int32)
+    sim_units = torch.zeros(batch, dtype=torch.int32)
+    ref_remap = torch.zeros((batch, q_len, topk_w), dtype=torch.int32)
+    sim_remap = torch.zeros((batch, q_len, topk_w), dtype=torch.int32)
+
+    merge_verify_selections(topk, seq_lens, ref_sel, ref_units, ref_remap, unit_tokens=1)
+    # Run simulator in REVERSE thread order to prove atomicMin determinism!
+    sim_merge_verify_cuda(
+        topk, seq_lens, sim_sel, sim_units, sim_remap, unit_tokens=1, reverse_thread_order=True
+    )
+
+    assert torch.equal(sim_units, ref_units)
+    assert torch.equal(sim_sel, ref_sel)
+    assert torch.equal(sim_remap, ref_remap)
+    # Trailing slice outside width untouched.
+    assert torch.equal(sim_sel_backing[:, width:], ref_sel_backing[:, width:])
+
+    # Verify gather_sparse_write_slots matches the original 6-op PyTorch sequence bit-for-bit.
+    in_flight = torch.arange(100, 100 + 6 * 6, dtype=torch.int32).view(6, 6)
+    batch_rows = torch.tensor([4, -1, 0, 2], dtype=torch.int32)
+    num_seqs = 4
+    out_fast = torch.full((num_seqs * q_len,), -99, dtype=torch.int32)
+    gather_sparse_write_slots(in_flight, batch_rows, out_fast, q_len=q_len)
+    b_rows = batch_rows[:num_seqs].clamp_min(0).long()
+    live_mask = batch_rows[:num_seqs] >= 0
+    expected = torch.where(live_mask[:, None], in_flight.index_select(0, b_rows)[:, :q_len], -1)
+    assert torch.equal(out_fast, expected.reshape(-1))
+
+    # Verify offset_sparse_slots_inplace preserves -1 and shifts all >= 0 entries by exact delta.
+    slots = torch.tensor([[-1, 0, 12319, -1], [500, -1, 1000, 12319]], dtype=torch.int32)
+    offset_sparse_slots_inplace(slots, 12320)
+    assert slots.tolist() == [[-1, 12320, 24639, -1], [12820, -1, 13320, 24639]]
+
+
+@pytest.mark.cpu_only
+def test_group_owner_offload_plan_and_no_cross_layer_aliasing() -> None:
+    """P0 #1 + #3: Verify 12x owner / 21x follower plan, zero arena aliasing, and safety fallbacks."""
+    from tensorrt_llm._torch.attention.backends.sparse.offload import (
+        build_offload_layer_plan as _build_offload_layer_plan,
+    )
+
+    sources, index_sharing = _ml4_real_routing_topology()
+    _, host_layers, _ = select_ml4_offload_layers(sources, num_host_layers=33)
+    groups, split_leaders = ml4_offload_selection_groups(host_layers, index_sharing)
+    assert len(groups) == 12
+    assert split_leaders == [28]
+
+    entries_per_sel = 12_320
+    num_leases = 32
+    cells_per_buf = entries_per_sel // 32
+    cells_per_lease = len(host_layers) * cells_per_buf
+    pool_base = 0x7F00_0000_0000
+    owner_by_layer = {
+        m: (owner if len(members) > 1 else None) for owner, members in groups for m in members
+    }
+    descriptors = {
+        layer: SparseOffloadLayerDescriptor(
+            buffer_ids=(f"L{layer}_KEY",),
+            arena_base_addresses=(pool_base,),
+            arena_row_counts=(num_leases * len(host_layers) * entries_per_sel,),
+            data_buffer_index=0,
+            scale_buffer_index=None,
+            group_id=0,
+            unit_tokens=1,
+            selection_owner=owner_by_layer[layer],
+            arena_slot_offset=pos * entries_per_sel,
+            include_partial_units=False,
+        )
+        for pos, layer in enumerate(host_layers)
+    }
+
+    plan, max_group_size = _build_offload_layer_plan(descriptors)
+    assert max_group_size == 3
+    owners = sorted(layer for layer, p in plan.items() if p.is_group_owner)
+    followers = sorted(layer for layer, p in plan.items() if not p.is_group_owner)
+    assert owners == [29, 31, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68]
+    assert len(owners) == 12
+    assert len(followers) == 21
+    assert plan[29].prefetch_followers == (30,)
+    assert plan[31].prefetch_followers == ()
+    assert plan[32].prefetch_followers == (33, 34)
+    assert plan[68].prefetch_followers == (69, 70)
+
+    # Prove exact arena-index parity with C++ sparseOutIndexKernel and ZERO cross-layer aliasing.
+    pos_of = {layer: pos for pos, layer in enumerate(host_layers)}
+
+    def cpp_out_index(lease: int, pos: int, slot: int) -> int:
+        cell = lease * cells_per_lease + pos * cells_per_buf + slot // 32
+        return cell * 32 + (slot % 32)
+
+    seen_rows: set[int] = set()
+    for lease in (0, 1, 15, 31):
+        for slot in (0, 1, 31, 32, 8191, 12_319):
+            for owner, members in groups:
+                owner_row = cpp_out_index(lease, pos_of[owner], slot)
+                running_row = owner_row
+                assert owner_row not in seen_rows
+                seen_rows.add(owner_row)
+                for m in members[1:]:
+                    p = plan[m]
+                    assert not p.is_group_owner and p.can_shift_indices
+                    running_row += p.offset_from_prev
+                    expected_row = cpp_out_index(lease, pos_of[m], slot)
+                    assert owner_row + p.offset_from_owner == expected_row
+                    assert running_row == expected_row
+                    assert expected_row not in seen_rows
+                    seen_rows.add(expected_row)
+
+    # Safety fallback: mismatched base address or include_partial_units disables index shifting.
+    bad_desc = dict(descriptors)
+    bad_desc[33] = SparseOffloadLayerDescriptor(
+        buffer_ids=("L33_KEY",),
+        arena_base_addresses=(pool_base + 0x1000,),
+        arena_row_counts=(num_leases * len(host_layers) * entries_per_sel,),
+        data_buffer_index=0,
+        scale_buffer_index=None,
+        group_id=0,
+        unit_tokens=1,
+        selection_owner=32,
+        arena_slot_offset=pos_of[33] * entries_per_sel,
+        include_partial_units=False,
+    )
+    bad_plan, _ = _build_offload_layer_plan(bad_desc)
+    assert bad_plan[33].can_shift_indices is False
+    assert 33 not in bad_plan[32].prefetch_followers
+    assert bad_plan[32].prefetch_followers == (34,)
+    assert bad_plan[34].offset_from_prev == (pos_of[34] - pos_of[32]) * entries_per_sel
+
+
+@pytest.mark.cpu_only
+def test_shallow_layer_sweep_0_12_18_24_30_33_group_alignment() -> None:
+    """Sweep readiness: 0/12/18/24/30/33 offload protects Layer 35 and aligns cleanly to 3-layer groups."""
+    sources, index_sharing = _ml4_real_routing_topology()
+    sharers = {39, 43, 47, 51, 55, 59, 63, 67, 71}
+
+    expected_specs = [
+        # (num_host, expected_gpu, expected_groups, expected_followers, expected_splits)
+        (0, 63, 0, 0, 0),
+        (12, 51, 4, 8, 0),
+        (18, 45, 6, 12, 0),
+        (24, 39, 8, 16, 0),
+        (30, 33, 10, 20, 0),
+        (33, 30, 12, 21, 1),
+    ]
+    for num_host, exp_gpu, exp_groups, exp_followers, exp_splits in expected_specs:
+        gpu_layers, host_layers, shared = select_ml4_offload_layers(
+            sources, num_host_layers=num_host
+        )
+        assert shared == [35]
+        assert len(gpu_layers) == exp_gpu
+        assert len(host_layers) == num_host
+        assert 35 in gpu_layers and 35 not in host_layers
+        assert sharers.isdisjoint(set(host_layers))
+        assert sharers.isdisjoint(set(gpu_layers))
+
+        groups, splits = ml4_offload_selection_groups(host_layers, index_sharing)
+        assert len(groups) == exp_groups
+        assert sum(len(m) - 1 for _, m in groups) == exp_followers
+        assert len(splits) == exp_splits
+        if num_host in (12, 18, 24, 30):
+            # Every group is a complete 3-layer shared-indexer group starting on a full indexer layer.
+            assert all(len(m) == 3 and index_sharing[owner] == "full" for owner, m in groups)
+
+
+@pytest.mark.cpu_only
+def test_sparse_offload_peek_hit_miss_telemetry(monkeypatch) -> None:
+    """P0 #3: Verify periodic non-stalling peek_hit_miss_counter telemetry & C2C GB/step math."""
+
+    class _FakeBatch:
+        def __init__(self) -> None:
+            self.hits = 0
+            self.misses = 0
+            self.peek_calls = 0
+
+        def peek_hit_miss_counter(self) -> tuple[int, int]:
+            self.peek_calls += 1
+            return (self.hits, self.misses)
+
+    class _Harness(SparseOffloadCacheMixin):
+        def __init__(self, batch: _FakeBatch) -> None:
+            self._init_sparse_offload(enabled=True, topk=2048, max_input_tokens=6)
+            self._sparse_batch = batch
+            self.mapping = SimpleNamespace(rank=0)
+
+        def _sparse_offload_stats_unit_bytes(self) -> int:
+            return TOKEN_BYTES  # 656 B
+
+        def _sparse_offload_layers_per_selection(self) -> float:
+            return 3.0  # e.g. 12/18/24/30-layer 3-layer groups
+
+    monkeypatch.setenv("TRTLLM_SPARSE_OFFLOAD_STATS_INTERVAL_S", "2.0")
+    fake_time = [100.0]
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.attention.backends.sparse.offload.time.monotonic",
+        lambda: fake_time[0],
+    )
+    batch = _FakeBatch()
+    h = _Harness(batch)
+
+    # Steps before interval elapses must NOT call peek_hit_miss_counter (zero per-step overhead).
+    batch.hits, batch.misses = 60_000, 40_000
+    fake_time[0] = 100.5
+    h._record_sparse_offload_step(16)
+    fake_time[0] = 101.0
+    h._record_sparse_offload_step(16)
+    assert batch.peek_calls == 0
+
+    # Once elapsed >= 2.0s, one peek runs and computes exact hit rate & C2C bytes/step.
+    batch.hits, batch.misses = 150_000, 50_000
+    fake_time[0] = 102.0
+    h._record_sparse_offload_step(28)
+    assert batch.peek_calls == 1
+    snap = h.get_sparse_offload_stats()
+    assert snap["window_steps"] == 3
+    assert snap["avg_active_reqs"] == pytest.approx(20.0)
+    assert snap["hit_rate"] == pytest.approx(0.75)
+    assert snap["cumulative_hit_rate"] == pytest.approx(0.75)
+    assert snap["misses_per_step"] == pytest.approx(50_000 / 3.0)
+    # 50,000 misses * 3 layers/sel * 656 B = 98,400,000 B across 3 steps -> 0.0328 GB/step, 0.0492 GB/s
+    assert snap["est_c2c_gb_per_step"] == pytest.approx(98_400_000 / (3 * 1e9))
+    assert snap["est_c2c_gb_per_s"] == pytest.approx(98_400_000 / (2.0 * 1e9))
+
+    # Next window reports clean deltas (not double-counted).
+    batch.hits, batch.misses = 230_000, 70_000  # +80k hits, +20k misses -> 80% window hit rate
+    fake_time[0] = 104.0
+    h._record_sparse_offload_step(10)
+    snap2 = h.get_sparse_offload_stats()
+    assert snap2["window_hits"] == 80_000
+    assert snap2["window_misses"] == 20_000
+    assert snap2["hit_rate"] == pytest.approx(0.80)
+    assert snap2["cumulative_hit_rate"] == pytest.approx(230_000 / 300_000)

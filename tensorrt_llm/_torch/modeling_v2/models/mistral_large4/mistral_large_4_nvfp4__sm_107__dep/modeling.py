@@ -38,8 +38,14 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.attention.backends.sparse.offload import (
+    build_offload_layer_plan as _build_offload_layer_plan,
+)
 from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import (
+    _can_use_native_merge_verify,
+    gather_sparse_write_slots,
     merge_verify_selections,
+    offset_sparse_slots_inplace,
     remap_verify_slots,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
@@ -399,6 +405,9 @@ class MistralLarge4DepModelingV2(DecoderModel):
         self._ix_k = None
         self._ix_k_checked = False
         self._pool_row: list[int] = []
+        self._offloaded_layers: frozenset[int] = frozenset()
+        self._offload_plan: dict[int, SimpleNamespace] = {}
+        self._offload_max_group_size: int = 1
         self._stride_factor = 0
         self._max_ctx_len = 0
         self.prefill_logits_budget = 0
@@ -497,6 +506,15 @@ class MistralLarge4DepModelingV2(DecoderModel):
         self._stride_factor = len(gpu_owners) * md.tokens_per_block
         self._arena_kv = {i: mgr.get_sparse_arena_kv(i) for i in offloaded}
         self._sparse_fetch_stream = torch.cuda.Stream(device=dev) if offloaded else None
+        descriptors = mgr.get_sparse_offload_descriptors() if offloaded else {}
+        self._offload_plan, self._offload_max_group_size = _build_offload_layer_plan(descriptors)
+        if offloaded:
+            # Warm native merge_verify_selections opt-in SMEM limit once outside CUDA graph capture.
+            dummy_1d = torch.empty(1, dtype=torch.int32, device=dev)
+            verify_tokens = getattr(mgr, "_ml4_verify_tokens", 1)
+            _can_use_native_merge_verify(verify_tokens * self.idx_topk, dummy_1d, dummy_1d)
+            if self._decode is not None:
+                self._decode._ensure_fetch_join_events(self._offload_max_group_size)
         # The decode scorer's column count: frozen into a capture, so an engine constant.
         self._max_ctx_len = md.max_seq_len
         self.prefill_logits_budget = _prefill_logits_budget(md.max_num_tokens, md.max_seq_len)
@@ -1118,8 +1136,14 @@ class DecodeTarget:
         self._keys_ready = torch.cuda.Event()
         self._latent_ready = torch.cuda.Event()
         self._codes_ready = torch.cuda.Event()
+        self._write_ready = torch.cuda.Event()
         self._fetch_fork = torch.cuda.Event()
         self._fetch_join = torch.cuda.Event()
+        self._fetch_join_events = [torch.cuda.Event() for _ in range(4)]
+
+    def _ensure_fetch_join_events(self, count: int) -> None:
+        while len(self._fetch_join_events) < count:
+            self._fetch_join_events.append(torch.cuda.Event())
 
     def _check_step_contract(self, md) -> None:
         if not self._contract_pending:
@@ -1244,8 +1268,6 @@ class DecodeTarget:
                 kw = self._indexer_keys(step, x, pos, L)
 
         if L.index in core._offloaded_layers:
-            if L.indexer is not None and not skip_gen:
-                self._indexer(step, x, pos, L, topk_buf, False, kw=kw, keys_ready=keys_ready)
             mgr = step["kv_cache_manager"]
             offload_state = step["sparse_offload_state"]
             if offload_state is None:
@@ -1254,24 +1276,93 @@ class DecodeTarget:
                 )
             oscr = s.offload
             num_seqs, q_len = oscr.num_seqs, oscr.q_len
-            topk_3d = topk_buf.view(num_seqs, q_len, core.idx_topk)
             arena_kv = core._arena_kv[L.index]
+            plan = core._offload_plan[L.index]
 
-            # 1. Reserve 1..K+1 in-flight arena cells on main stream before fetch/append.
-            write_idx = mgr.prepare_sparse_write_indices(offload_state, L.index)
+            # Fast path for shared-indexer follower layers: write reservation, union merge,
+            # sparse resolve, and host->GPU miss copies were already issued by the group owner.
+            if not plan.is_group_owner and plan.can_shift_indices and L.indexer is None:
+                q = cute_dsl_fp8_block_scale_linear(x, L.wq, L.wq_s)
+                q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
+                ssmax_scaling_fused_q(
+                    q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
+                )
+                bmm_out(
+                    torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
+                    torch.transpose(fq[..., : core.kv_lora], 0, 1),
+                )  # fmt: skip
+                if L.owner:
+                    ds_mla_rope_append_arena(
+                        self._latent(x, L, s.nope_lat),
+                        fq,
+                        pos,
+                        core._rope.indexer,
+                        oscr.write_slots_tok,
+                        arena_kv,
+                        L.rope,
+                        slot_offset=plan.offset_from_owner,
+                    )
+                offset_sparse_slots_inplace(oscr.arena_slots, plan.offset_from_prev)
+                self._fetch_join_events[plan.group_member_idx].wait()
+                lat = flash_mla_sparse_decode(
+                    s.fused_q, arena_kv, oscr.arena_slots, s.offload_sched, core.softmax_scale,
+                    None, topk_length=s.topk_len,
+                )  # fmt: skip
+                return mla_v_up_fp8_block_scale_linear(lat, L.v_b_t, L.wo, L.wo_s)
+
+            # Group-owner path (runs once per shared-indexer group, e.g. 12x instead of 33x).
+            topk_3d = topk_buf.view(num_seqs, q_len, core.idx_topk)
             desc = offload_state.layers[L.index]
+
+            # 1. Reserve 1..K+1 in-flight arena cells and gather per-token write slots in one launch.
+            write_idx = mgr.prepare_sparse_write_indices(offload_state, L.index)
             data_slot = offload_state.out_slots[L.index][desc.data_buffer_index]
             if write_idx.ndim == 3:
                 in_flight_data = write_idx[:, data_slot, :]  # [B_batch, max_in_flight]
             else:
                 in_flight_data = write_idx[:, data_slot].unsqueeze(1)  # [B_batch, 1]
+            gather_sparse_write_slots(
+                in_flight_data,
+                offload_state.batch_rows[:num_seqs],
+                oscr.write_slots_tok,
+                q_len=q_len,
+            )
 
-            # Gather per-token write slots [num_seqs * q_len] via batch_rows (CUDA-graph safe).
-            b_rows = offload_state.batch_rows[:num_seqs].clamp_min(0).long()
-            live_mask = offload_state.batch_rows[:num_seqs] >= 0
-            seq_in_flight = in_flight_data.index_select(0, b_rows)[:, :q_len]
-            seq_in_flight = torch.where(live_mask[:, None], seq_in_flight, -1)
-            oscr.write_slots_tok.copy_(seq_in_flight.reshape(rows))
+            def _run_query_and_append(*, wait_write: bool = False) -> None:
+                q = cute_dsl_fp8_block_scale_linear(x, L.wq, L.wq_s)
+                q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
+                ssmax_scaling_fused_q(
+                    q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
+                )
+                bmm_out(
+                    torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
+                    torch.transpose(fq[..., : core.kv_lora], 0, 1),
+                )  # fmt: skip
+                if L.owner:
+                    lat_x = self._latent(x, L, s.nope_lat)
+                    if wait_write:
+                        self._write_ready.wait()
+                    ds_mla_rope_append_arena(
+                        lat_x,
+                        fq,
+                        pos,
+                        core._rope.indexer,
+                        oscr.write_slots_tok,
+                        arena_kv,
+                        L.rope,
+                    )
+
+            overlap_indexer_q = capturing and L.indexer is not None
+            if overlap_indexer_q:
+                # Overlap Q projection, absorption, latent projection & arena append on `side`
+                # with `_indexer`, union merge, and host->GPU fetch on main / `_sparse_fetch_stream`.
+                self._write_ready.record()
+                with torch.cuda.stream(side):
+                    _run_query_and_append(wait_write=True)
+                    self._latent_join.record()
+
+            if L.indexer is not None and not skip_gen:
+                self._indexer(step, x, pos, L, topk_buf, False, kw=kw, keys_ready=keys_ready)
 
             # 2. Deduplicate [num_seqs, q_len, topk] verify selections into per-request union.
             merge_verify_selections(
@@ -1283,7 +1374,8 @@ class DecodeTarget:
                 unit_tokens=desc.unit_tokens,
             )
 
-            # 3. Overlap host->GPU sparse fetch on dedicated stream with Q projection, absorption & arena append.
+            # 3. Launch resolve + host->GPU fetch for this owner layer, immediately followed on
+            #    `_sparse_fetch_stream` by async cross-layer prefetch for all follower layers.
             fetch_stream = core._sparse_fetch_stream
             self._fetch_fork.record()
             with torch.cuda.stream(fetch_stream):
@@ -1295,27 +1387,17 @@ class DecodeTarget:
                     oscr.req_ids,
                     oscr.union_units,
                 )
-                self._fetch_join.record()
-            q = cute_dsl_fp8_block_scale_linear(x, L.wq, L.wq_s)
-            q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
-            ssmax_scaling_fused_q(
-                q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
-            )
-            bmm_out(
-                torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
-                torch.transpose(fq[..., : core.kv_lora], 0, 1),
-            )  # fmt: skip
-            if L.owner:
-                ds_mla_rope_append_arena(
-                    self._latent(x, L, s.nope_lat),
-                    fq,
-                    pos,
-                    core._rope.indexer,
-                    oscr.write_slots_tok,
-                    arena_kv,
-                    L.rope,
-                )
-            self._fetch_join.wait()
+                self._fetch_join_events[0].record()
+                for m_idx, follower_layer in enumerate(plan.prefetch_followers, start=1):
+                    mgr.copy_resolved_sparse_pages(offload_state, follower_layer)
+                    self._fetch_join_events[m_idx].record()
+
+            if overlap_indexer_q:
+                self._latent_join.wait()
+            else:
+                _run_query_and_append(wait_write=False)
+
+            self._fetch_join_events[0].wait()
 
             # 4. Remap union + in-flight arena slots to [rows, topk] and run FlashMLA over arena.
             fetched_data = fetched[:, data_slot, :]

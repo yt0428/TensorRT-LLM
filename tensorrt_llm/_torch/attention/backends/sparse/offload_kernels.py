@@ -21,6 +21,23 @@ import torch
 import triton
 import triton.language as tl
 
+try:
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        merge_verify_selections_cuda as _merge_verify_selections_cuda,
+    )
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        merge_verify_selections_smem_bytes as _merge_verify_selections_smem_bytes,
+    )
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        merge_verify_selections_smem_limit_bytes as _merge_verify_selections_smem_limit_bytes,
+    )
+except Exception:
+    _merge_verify_selections_cuda = None
+    _merge_verify_selections_smem_bytes = None
+    _merge_verify_selections_smem_limit_bytes = None
+
+_MERGE_VERIFY_CUDA_SMEM_LIMIT_CACHE: int | None = None
+
 if TYPE_CHECKING:
     from .offload import SparseOffloadState
 
@@ -775,6 +792,25 @@ def _merge_verify_selections_kernel(
     )
 
 
+def _can_use_native_merge_verify(width: int, seq_lens: torch.Tensor, units: torch.Tensor) -> bool:
+    """Return whether the native O(Q * K) CUDA SMEM hash merge kernel can handle this call."""
+    global _MERGE_VERIFY_CUDA_SMEM_LIMIT_CACHE
+    if (
+        not callable(_merge_verify_selections_cuda)
+        or not callable(_merge_verify_selections_smem_bytes)
+        or not callable(_merge_verify_selections_smem_limit_bytes)
+    ):
+        return False
+    if seq_lens.stride(0) != 1 or units.stride(0) != 1:
+        return False
+    if _MERGE_VERIFY_CUDA_SMEM_LIMIT_CACHE is None:
+        try:
+            _MERGE_VERIFY_CUDA_SMEM_LIMIT_CACHE = int(_merge_verify_selections_smem_limit_bytes())
+        except Exception:
+            return False
+    return int(_merge_verify_selections_smem_bytes(width)) <= _MERGE_VERIFY_CUDA_SMEM_LIMIT_CACHE
+
+
 def merge_verify_selections(
     topk_indices: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -789,8 +825,9 @@ def merge_verify_selections(
     Every valid unit ordinal across a request's ``Q_len`` verify queries (e.g. ``Q_len = 4``
     for DSpark K=3, ``K = 2048``) is placed once in ``selected[b, :Q_len*K]`` at its earliest
     flat index, with duplicates set to ``-1``, and ``remap[b, q, k]`` stores that canonical
-    flat index (or ``-1`` for padded / out-of-range slots). Supports both CUDA (Triton,
-    CUDA-graph safe) and CPU (exact reference implementation for unit testing).
+    flat index (or ``-1`` for padded / out-of-range slots). On CUDA, dispatches to the native
+    linear O(Q * K) SMEM open-addressed hash kernel (CUDA-graph capture safe), falling back
+    to Triton if the native binding is unavailable or exceeds device SMEM.
     """
     if topk_indices.ndim != 3:
         raise ValueError(f"Expected 3D topk_indices [B, Q_len, K], got {tuple(topk_indices.shape)}")
@@ -806,10 +843,10 @@ def merge_verify_selections(
         raise ValueError(f"units shape {tuple(units.shape)} must hold at least {batch} entries")
 
     if topk_indices.device.type != "cuda":
-        # Exact CPU reference path matching _merge_verify_selections_kernel bit-for-bit.
+        # Exact CPU reference path matching mergeVerifySelectionsKernel bit-for-bit.
         for b in range(batch):
             seq_len = int(seq_lens[b].item())
-            max_u = (seq_len + unit_tokens - 1) // unit_tokens
+            max_u = (seq_len + unit_tokens - 1) // unit_tokens if seq_len > 0 else 0
             units[b] = max_u
             seen: dict[int, int] = {}
             for q in range(q_len):
@@ -826,6 +863,26 @@ def merge_verify_selections(
                         seen[val] = pos
                         selected[b, pos] = val
                         remap[b, q, k] = pos
+        return
+
+    if _can_use_native_merge_verify(width, seq_lens, units):
+        with torch.cuda.device(topk_indices.device):
+            stream = int(torch.cuda.current_stream().cuda_stream)
+            _merge_verify_selections_cuda(
+                topk_indices.data_ptr(),
+                seq_lens.data_ptr(),
+                selected.data_ptr(),
+                units.data_ptr(),
+                remap.data_ptr(),
+                batch,
+                q_len,
+                topk,
+                unit_tokens,
+                *topk_indices.stride(),
+                *selected.stride(),
+                *remap.stride(),
+                stream,
+            )
         return
 
     tile = 128 if topk >= 128 else triton.next_power_of_2(max(topk, 16))
@@ -993,3 +1050,114 @@ def remap_verify_slots(
         UNIT_TOKENS=unit_tokens,
         TILE=tile,
     )
+
+
+@triton.jit(do_not_specialize=["num_tokens", "num_rows", "stride_ib", "stride_iq", "stride_br"])
+def _gather_sparse_write_slots_kernel(
+    in_flight_ptr,
+    batch_rows_ptr,
+    out_ptr,
+    stride_ib,
+    stride_iq,
+    stride_br,
+    num_rows,
+    num_tokens,
+    Q_LEN: tl.constexpr,
+    MAX_IN_FLIGHT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    tok = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    in_range = tok < num_tokens
+    req = tok // Q_LEN
+    q = tok - req * Q_LEN
+    row = tl.load(batch_rows_ptr + req * stride_br, mask=in_range, other=-1)
+    valid = in_range & (row >= 0) & (row < num_rows) & (q < MAX_IN_FLIGHT)
+    val = tl.load(in_flight_ptr + row * stride_ib + q * stride_iq, mask=valid, other=-1)
+    tl.store(out_ptr + tok, tl.where(valid, val, -1), mask=in_range)
+
+
+def gather_sparse_write_slots(
+    in_flight_data: torch.Tensor,
+    batch_rows: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    q_len: int,
+) -> torch.Tensor:
+    """Gather per-token in-flight arena write slots ``[num_seqs * q_len]`` in one kernel launch.
+
+    Replaces the 6-op PyTorch gather sequence (``clamp_min``, ``long``, ``>= 0``,
+    ``index_select``, ``where``, ``copy_``) with a single CUDA-graph-safe kernel.
+    """
+    num_rows, max_in_flight = in_flight_data.shape
+    num_tokens = out.numel()
+    if num_tokens == 0:
+        return out
+    if in_flight_data.device.type != "cuda":
+        num_seqs = num_tokens // q_len
+        for req in range(num_seqs):
+            row = int(batch_rows[req].item())
+            for q in range(q_len):
+                tok = req * q_len + q
+                if 0 <= row < num_rows and q < max_in_flight:
+                    out[tok] = int(in_flight_data[row, q].item())
+                else:
+                    out[tok] = -1
+        return out
+
+    block = 128
+    with torch.cuda.device(out.device):
+        _gather_sparse_write_slots_kernel[(triton.cdiv(num_tokens, block),)](
+            in_flight_data,
+            batch_rows,
+            out,
+            in_flight_data.stride(0),
+            in_flight_data.stride(1),
+            batch_rows.stride(0),
+            num_rows,
+            num_tokens,
+            Q_LEN=q_len,
+            MAX_IN_FLIGHT=max_in_flight,
+            BLOCK=block,
+        )
+    return out
+
+
+@triton.jit(do_not_specialize=["num_elements", "offset"])
+def _offset_sparse_slots_inplace_kernel(
+    slots_ptr,
+    num_elements,
+    offset,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    in_range = idx < num_elements
+    val = tl.load(slots_ptr + idx, mask=in_range, other=-1)
+    shifted = tl.where(val >= 0, val + offset, val)
+    tl.store(slots_ptr + idx, shifted, mask=in_range)
+
+
+def offset_sparse_slots_inplace(slots: torch.Tensor, offset: int) -> torch.Tensor:
+    """Add ``offset`` in place to all non-negative arena row indices, leaving ``-1`` intact.
+
+    Used by shared-indexer follower layers whose arena rows in the shared pool sit at a
+    constant slot delta from the preceding member of the selection group.
+    """
+    num_elements = slots.numel()
+    if offset == 0 or num_elements == 0:
+        return slots
+    if not slots.is_contiguous():
+        raise ValueError("offset_sparse_slots_inplace requires a contiguous int32 tensor")
+    if slots.device.type != "cuda":
+        mask = slots >= 0
+        slots[mask] = slots[mask] + int(offset)
+        return slots
+
+    block = 1024
+    with torch.cuda.device(slots.device):
+        _offset_sparse_slots_inplace_kernel[(triton.cdiv(num_elements, block),)](
+            slots,
+            num_elements,
+            int(offset),
+            BLOCK=block,
+        )
+    return slots

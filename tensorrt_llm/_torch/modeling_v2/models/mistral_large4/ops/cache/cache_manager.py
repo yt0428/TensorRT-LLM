@@ -119,6 +119,39 @@ def select_ml4_offload_layers(
     return gpu_layers, host_layers, shared_owners
 
 
+def ml4_offload_selection_groups(
+    offloaded_layers: Sequence[int],
+    index_sharing: Sequence[str],
+) -> tuple[list[tuple[int, tuple[int, ...]]], list[int]]:
+    """Group host-offloaded ML4 layers by shared-indexer selection owner.
+
+    Returns:
+        ``(groups, split_leaders)`` where ``groups`` is a list of
+        ``(selection_owner, (member_layers...))`` sorted ascending, and
+        ``split_leaders`` lists base full-indexer leaders whose 3-layer group was
+        split across the GPU/Host boundary.
+    """
+    offload_set = set(int(i) for i in offloaded_layers)
+    if not offload_set:
+        return [], []
+    base_groups: dict[int, list[int]] = {}
+    leader = 0
+    for layer_idx, role in enumerate(index_sharing):
+        if role == "full" or layer_idx == 0:
+            leader = layer_idx
+        base_groups.setdefault(leader, []).append(layer_idx)
+    groups: list[tuple[int, tuple[int, ...]]] = []
+    split_leaders: list[int] = []
+    for base_leader, members in sorted(base_groups.items()):
+        offloaded_members = tuple(m for m in members if m in offload_set)
+        if not offloaded_members:
+            continue
+        groups.append((offloaded_members[0], offloaded_members))
+        if len(offloaded_members) < len(members):
+            split_leaders.append(base_leader)
+    return groups, split_leaders
+
+
 def kv_source_layers(pretrained_config) -> Optional[List[int]]:
     """The checkpoint's per-layer KV source, or None when it shares nothing."""
     sources = getattr(pretrained_config, "kv_source_layers", None)
@@ -233,6 +266,7 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
             if sparse_attention_config is not None
             else None
         )
+        effective_sparse_cfg = sparse_attention_config
         if offload_cfg is not None:
             env_n = os.environ.get("TRTLLM_ML4_SPARSE_OFFLOAD_NUM_LAYERS")
             num_host = int(env_n) if env_n is not None else DEFAULT_ML4_HOST_OFFLOAD_LAYERS
@@ -244,6 +278,12 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
             self.gpu_owner_layers = gpu_owners
             self.offloaded_owner_layers = host_owners
             self.protected_shared_owner_layers = protected_shared
+            if not host_owners:
+                # 0-layer shallow-sweep baseline: cleanly run dense GPU without sparse Batch overhead.
+                offload_cfg = None
+                effective_sparse_cfg = sparse_attention_config.model_copy(
+                    update={"enable_kv_cache_offload": False, "kv_cache_offload_config": None}
+                )
         else:
             self.gpu_owner_layers = list(self.kv_owner_layers)
             self.offloaded_owner_layers = []
@@ -251,6 +291,12 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
                 {int(s) for i, s in enumerate(sources) if int(s) != i}
             )
         self._offloaded_owner_set = frozenset(self.offloaded_owner_layers)
+        index_sharing = list(getattr(pretrained_config, "index_sharing", None) or [])
+        self._offload_selection_groups, self._offload_split_leaders = (
+            ml4_offload_selection_groups(self.offloaded_owner_layers, index_sharing)
+            if self.offloaded_owner_layers and len(index_sharing) == num_layers
+            else ([], [])
+        )
         # Verify step appends 1 + max_draft_len tokens; KVCacheManagerV2 also adds
         # _kv_alloc_extra_tokens (max_draft_len - 1 in one-engine spec modes like DSpark)
         # to capacity above history_length during warmup and generation allocation.
@@ -278,7 +324,7 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
             max_num_tokens=max_num_tokens,
             model_config=model_config,
             max_beam_width=max_beam_width,
-            sparse_attention_config=sparse_attention_config,
+            sparse_attention_config=effective_sparse_cfg,
             pretrained_config=pretrained_config,
             **kwargs,
         )
@@ -290,15 +336,36 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
         if actual_owners != self.kv_owner_layers:
             raise RuntimeError(f"Physical KEY owners {actual_owners} do not match KV sources")
 
+        num_groups = len(self._offload_selection_groups)
+        num_followers = max(0, len(self.offloaded_owner_layers) - num_groups)
+        group_summary = (
+            f" ({num_groups} selection groups, {num_followers} shared followers, "
+            f"{len(self._offload_split_leaders)} split boundary groups)"
+            if self.offloaded_owner_layers
+            else ""
+        )
         logger.info(
             f"[{type(self).__name__}] {len(self.gpu_owner_layers)} GPU owners + "
-            f"{len(self.offloaded_owner_layers)} host-offloaded owners x {TOKEN_BYTES} B "
+            f"{len(self.offloaded_owner_layers)} host-offloaded owners{group_summary} x {TOKEN_BYTES} B "
             f"(protected shared GPU owners={self.protected_shared_owner_layers}) + "
             f"{sum(indexer_mask)} indexer layers x "
             f"{self.get_layer_bytes_per_token(0, Role.INDEX_KEY)} B; "
             f"max_input_tokens={self._ml4_max_input_tokens}, "
             f"sharers {self.kv_sharer_layers} read their GPU source's latent"
         )
+
+    def _sparse_offload_stats_unit_bytes(self) -> int:
+        return TOKEN_BYTES
+
+    def _sparse_offload_layers_per_selection(self) -> float:
+        if not self.offloaded_owner_layers:
+            return 1.0
+        num_groups = len(self._offload_selection_groups)
+        if num_groups > 0:
+            return len(self.offloaded_owner_layers) / float(num_groups)
+        leaders = self._offload_selection_leaders()
+        unique_groups = {owner if owner is not None else layer for layer, owner in leaders.items()}
+        return len(self.offloaded_owner_layers) / float(max(len(unique_groups), 1))
 
     def _check_dsa_offload_support(self, dtype: DataType) -> None:
         """Allow lossless fp8_ds_mla sparse offload on ML4 (forbid FP4 KV)."""

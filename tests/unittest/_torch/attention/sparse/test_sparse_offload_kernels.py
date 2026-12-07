@@ -10,7 +10,10 @@ import torch
 from tensorrt_llm._torch.attention.backends.sparse.offload_kernels import (
     SPARSE_ARENA_COVERAGE_MESSAGE,
     gather_sparse_batch_rows,
+    gather_sparse_write_slots,
     merge_sparse_arena_indices,
+    merge_verify_selections,
+    offset_sparse_slots_inplace,
     select_sparse_history_units,
 )
 
@@ -300,3 +303,91 @@ def test_gather_rejects_invalid_layout(invalid):
         out = torch.empty(3, dtype=torch.int32, device="cuda")
     with pytest.raises(ValueError):
         gather_sparse_batch_rows(values, rows, out)
+
+
+@_requires_cuda
+def test_merge_verify_selections_cuda_matches_cpu_reference_and_cuda_graph():
+    """Verify native O(Q*K) SMEM hash merge matches CPU reference bit-for-bit at 1M & in CUDA graph."""
+    batch, q_len, topk_w = 4, 4, 2048
+    width = q_len * topk_w
+    gen = torch.Generator().manual_seed(42)
+    seq_lens_cpu = torch.tensor([1_048_576, 112_000, 2048, 0], dtype=torch.int32)
+    topk_cpu = torch.randint(0, 1_048_576, (batch, q_len, topk_w), generator=gen, dtype=torch.int32)
+    # Inject shared history across verify queries, intra-row dupes, negative padding, and OOB ordinals.
+    shared = torch.randint(0, 100_000, (1, 1, 1024), generator=gen, dtype=torch.int32)
+    topk_cpu[:, :, :1024] = shared
+    topk_cpu[1, :, 1024:] %= 112_000
+    topk_cpu[2, :, :] %= 2048
+    topk_cpu[:, :, 7::19] = -1
+    topk_cpu[0, 2, 1500] = 1_048_576
+
+    ref_sel = torch.full((batch, width), -1, dtype=torch.int32)
+    ref_units = torch.zeros(batch, dtype=torch.int32)
+    ref_remap = torch.full((batch, q_len, topk_w), -1, dtype=torch.int32)
+    merge_verify_selections(topk_cpu, seq_lens_cpu, ref_sel, ref_units, ref_remap, unit_tokens=1)
+
+    topk_gpu = topk_cpu.cuda()
+    seq_lens_gpu = seq_lens_cpu.cuda()
+    # Non-contiguous selected view (stride(0) > width) matching modeling.py decode scratch.
+    sel_backing = torch.full((batch, width + 64), -9, dtype=torch.int32, device="cuda")
+    sel_gpu = sel_backing[:, :width]
+    units_gpu = torch.zeros(batch, dtype=torch.int32, device="cuda")
+    remap_gpu = torch.full((batch, q_len, topk_w), -9, dtype=torch.int32, device="cuda")
+
+    merge_verify_selections(topk_gpu, seq_lens_gpu, sel_gpu, units_gpu, remap_gpu, unit_tokens=1)
+    torch.testing.assert_close(units_gpu.cpu(), ref_units)
+    torch.testing.assert_close(sel_gpu.cpu(), ref_sel)
+    torch.testing.assert_close(remap_gpu.cpu(), ref_remap)
+    assert (sel_backing[:, width:].cpu() == -9).all()
+
+    # Verify CUDA graph capture and replay produce bit-exact results.
+    sel_gpu.fill_(-9)
+    units_gpu.zero_()
+    remap_gpu.fill_(-9)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        merge_verify_selections(
+            topk_gpu, seq_lens_gpu, sel_gpu, units_gpu, remap_gpu, unit_tokens=1
+        )
+    graph.replay()
+    torch.testing.assert_close(units_gpu.cpu(), ref_units)
+    torch.testing.assert_close(sel_gpu.cpu(), ref_sel)
+    torch.testing.assert_close(remap_gpu.cpu(), ref_remap)
+
+    # Verify gather_sparse_write_slots & offset_sparse_slots_inplace on CUDA.
+    in_flight = torch.arange(10, 10 + 8 * 6, dtype=torch.int32, device="cuda").view(8, 6)
+    batch_rows = torch.tensor([5, -1, 2, 0], dtype=torch.int32, device="cuda")
+    out_write = torch.empty(batch * q_len, dtype=torch.int32, device="cuda")
+    gather_sparse_write_slots(in_flight, batch_rows, out_write, q_len=q_len)
+    out_cpu = torch.empty(batch * q_len, dtype=torch.int32)
+    gather_sparse_write_slots(in_flight.cpu(), batch_rows.cpu(), out_cpu, q_len=q_len)
+    torch.testing.assert_close(out_write.cpu(), out_cpu)
+
+    slots_gpu = torch.tensor([[-1, 0, 12319], [42, -1, 12319]], dtype=torch.int32, device="cuda")
+    offset_sparse_slots_inplace(slots_gpu, 12320)
+    assert slots_gpu.cpu().tolist() == [[-1, 12320, 24639], [12362, -1, 24639]]
+
+
+@_requires_cuda
+def test_sparse_resolve_smem_fits_ml4_dspark_k3_under_device_limit():
+    """P0 #2: Verify live C++ sparse_resolve_shared_bytes for ML4 (12320, 8192, 6, False) <= device SMEM limit."""
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
+        merge_verify_selections_smem_bytes,
+        merge_verify_selections_smem_limit_bytes,
+        sparse_resolve_shared_bytes,
+        sparse_resolve_shared_limit_bytes,
+    )
+
+    if sparse_resolve_shared_bytes is None:
+        pytest.skip("Native sparse_resolve_shared_bytes binding not built")
+    needed = sparse_resolve_shared_bytes(12320, 8192, 6, False)
+    limit = sparse_resolve_shared_limit_bytes()
+    assert needed == 210128
+    # On Hopper/Blackwell/Rubin (>= 227 KiB opt-in SMEM), ML4 fits 100% in SMEM (zero resolveScratch spill).
+    if limit >= 220 * 1024:
+        assert needed <= limit
+    merge_needed = merge_verify_selections_smem_bytes(8192)
+    merge_limit = merge_verify_selections_smem_limit_bytes()
+    assert merge_needed == 131072
+    if merge_limit >= 131072:
+        assert merge_needed <= merge_limit

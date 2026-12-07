@@ -464,7 +464,7 @@ class DsMlaRopeAppend(OpWrapper):
 ds_mla_rope_append = DsMlaRopeAppend()
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["slot_offset"])
 def _rope_append_arena_kernel(
     latent_ptr,  # bf16 [T, 576]: RMSNorm(c_kv) | k_pe (unroped)
     lat_stride,
@@ -475,6 +475,7 @@ def _rope_append_arena_kernel(
     pos_ptr,  # int32/int64 [T]
     table_ptr,  # fp32 [positions, 64]: cos of the 32 pairs, then their sin
     write_slots_ptr,  # int32 [T]: flat arena row per token (-1 skipped)
+    slot_offset,  # int64: constant pool-slot offset for shared-indexer follower layers
     arena_ptr,  # uint8 [arena_rows, 1, 1, 656]
     ROPE: tl.constexpr,
     HAS_Q: tl.constexpr,
@@ -489,7 +490,7 @@ def _rope_append_arena_kernel(
     if part < 4:
         if slot < 0:
             return
-        base = slot * 656
+        base = (slot + slot_offset) * 656
         cols = part * 128 + tl.arange(0, 128)
         xt = tl.load(lat + cols).to(tl.float32)
         ratio = tl.maximum(tl.fdiv(tl.max(tl.abs(xt)), 448.0, ieee_rounding=True), 1e-4)
@@ -501,7 +502,7 @@ def _rope_append_arena_kernel(
     elif part == 4:
         if slot < 0:
             return
-        base = slot * 656
+        base = (slot + slot_offset) * 656
         k0 = tl.load(lat + 512 + 2 * half).to(tl.float32)
         k1 = tl.load(lat + 513 + 2 * half).to(tl.float32)
         if ROPE:
@@ -542,12 +543,15 @@ def ds_mla_rope_append_arena(
     write_slots: torch.Tensor,
     arena: torch.Tensor,
     rope: bool,
+    *,
+    slot_offset: int = 0,
 ) -> torch.Tensor:
     """Rope ``q`` in place and append fp8_ds_mla latent rows directly to sparse arena slots.
 
     Used for host-offloaded ML4 layers where the KV history lives in pinned host DRAM
-    and in-flight decode/verify tokens are written directly to ``arena[write_slots[t]]``.
-    Slots with value ``< 0`` (CUDA-graph padding) are skipped cleanly.
+    and in-flight decode/verify tokens are written directly to
+    ``arena[write_slots[t] + slot_offset]``. Slots with value ``< 0`` (CUDA-graph padding)
+    are skipped cleanly.
     """
     rows = latent.shape[0]
     if rows == 0:
@@ -568,6 +572,7 @@ def ds_mla_rope_append_arena(
         pos,
         table,
         write_slots,
+        int(slot_offset),
         arena,
         ROPE=rope,
         HAS_Q=has_q,

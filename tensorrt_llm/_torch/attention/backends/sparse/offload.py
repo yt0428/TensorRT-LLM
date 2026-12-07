@@ -19,6 +19,7 @@ offloaded layer with ``_build_sparse_offload_descriptor``.
 from __future__ import annotations
 
 import os
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Collection, Iterable
@@ -35,6 +36,7 @@ from tensorrt_llm._utils import (
     nvtx_range_debug,
     prefer_pinned,
 )
+from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BAD_PAGE_INDEX,
     AttentionLayerConfig,
@@ -142,6 +144,104 @@ class SparseOffloadLayerDescriptor:
     unit_tokens: int
     padding_regions: tuple[SparseOffloadPaddingRegion, ...] = ()
     selection_owner: int | None = None
+    arena_slot_offset: int = 0
+    include_partial_units: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SparseOffloadLayerPlan:
+    """Precomputed shared-indexer owner/follower execution plan for one offloaded layer."""
+
+    is_group_owner: bool
+    can_shift_indices: bool
+    prefetch_followers: tuple[int, ...]
+    group_member_idx: int
+    offset_from_owner: int
+    offset_from_prev: int
+
+
+def build_offload_layer_plan(
+    descriptors: dict[int, SparseOffloadLayerDescriptor],
+) -> tuple[dict[int, SparseOffloadLayerPlan], int]:
+    """Precompute shared-indexer owner/follower offload execution plan outside graph capture.
+
+    For each selection group (e.g. ML4's 12 unique groups across 33 offloaded layers), only
+    the owner layer runs ``prepare_sparse_write_indices``, ``merge_verify_selections``,
+    ``select_sparse_history_units``, ``resolve_sparse_selection``, ``sparseOutIndexKernel``,
+    and ``remap_verify_slots``. Eligible followers in the same arena pool reuse the owner's
+    arena row indices shifted by their exact constant pool-slot offset, and their host->GPU
+    miss copies are prefetched asynchronously on ``_sparse_fetch_stream`` behind the owner's
+    attention and MoE.
+    """
+    if not descriptors:
+        return {}, 1
+    groups: dict[int, list[int]] = {}
+    for layer_idx in sorted(descriptors):
+        desc = descriptors[layer_idx]
+        owner = desc.selection_owner if desc.selection_owner is not None else layer_idx
+        groups.setdefault(owner, []).append(layer_idx)
+
+    plan: dict[int, SparseOffloadLayerPlan] = {}
+    max_group_size = 1
+    for owner, members in groups.items():
+        owner_desc = descriptors.get(owner)
+        owner_valid = owner_desc is not None and members[0] == owner
+        eligible_followers: list[int] = []
+        if owner_valid:
+            owner_base = owner_desc.arena_base_addresses[owner_desc.data_buffer_index]
+            owner_rows = owner_desc.arena_row_counts[owner_desc.data_buffer_index]
+            owner_single_buf = len(owner_desc.buffer_ids) == 1
+            owner_no_partial = not bool(getattr(owner_desc, "include_partial_units", False))
+            for m in members[1:]:
+                m_desc = descriptors[m]
+                can_shift = (
+                    m_desc.selection_owner == owner
+                    and owner_single_buf
+                    and len(m_desc.buffer_ids) == 1
+                    and owner_no_partial
+                    and not bool(getattr(m_desc, "include_partial_units", False))
+                    and m_desc.unit_tokens == owner_desc.unit_tokens
+                    and m_desc.arena_base_addresses[m_desc.data_buffer_index] == owner_base
+                    and m_desc.arena_row_counts[m_desc.data_buffer_index] == owner_rows
+                )
+                if can_shift:
+                    eligible_followers.append(m)
+
+        max_group_size = max(max_group_size, 1 + len(eligible_followers))
+        eligible_set = set(eligible_followers)
+        if owner_valid:
+            owner_off = int(getattr(owner_desc, "arena_slot_offset", 0))
+            plan[owner] = SparseOffloadLayerPlan(
+                is_group_owner=True,
+                can_shift_indices=True,
+                prefetch_followers=tuple(eligible_followers),
+                group_member_idx=0,
+                offset_from_owner=0,
+                offset_from_prev=0,
+            )
+            prev_off = owner_off
+            for idx, m in enumerate(eligible_followers, start=1):
+                m_off = int(getattr(descriptors[m], "arena_slot_offset", 0))
+                plan[m] = SparseOffloadLayerPlan(
+                    is_group_owner=False,
+                    can_shift_indices=True,
+                    prefetch_followers=(),
+                    group_member_idx=idx,
+                    offset_from_owner=m_off - owner_off,
+                    offset_from_prev=m_off - prev_off,
+                )
+                prev_off = m_off
+        for m in members:
+            if m not in plan and m not in eligible_set:
+                plan[m] = SparseOffloadLayerPlan(
+                    is_group_owner=True,
+                    can_shift_indices=False,
+                    prefetch_followers=(),
+                    group_member_idx=0,
+                    offset_from_owner=0,
+                    offset_from_prev=0,
+                )
+    return plan, max_group_size
 
 
 @dataclass(kw_only=True)
@@ -383,6 +483,108 @@ class SparseOffloadCacheMixin:
         self._sparse_batch = None
         self._sparse_batch_members: dict[int, _SparseBatchMember] = {}
         self._sparse_batch_prepared = False
+        raw_interval = os.environ.get("TRTLLM_SPARSE_OFFLOAD_STATS_INTERVAL_S", "5.0")
+        try:
+            self._sparse_stats_interval_s = max(0.0, float(raw_interval))
+        except ValueError:
+            self._sparse_stats_interval_s = 5.0
+        self._sparse_stats_last_ts = time.monotonic()
+        self._sparse_stats_last_hits = 0
+        self._sparse_stats_last_misses = 0
+        self._sparse_stats_steps = 0
+        self._sparse_stats_active_req_sum = 0
+        self._sparse_stats_last_snapshot: dict[str, float | int] = {}
+
+    def _sparse_offload_stats_unit_bytes(self) -> int:
+        """Bytes per selection unit per offloaded layer, used for C2C traffic telemetry."""
+        return 0
+
+    def _sparse_offload_layers_per_selection(self) -> float:
+        """Average number of offloaded layers sharing each selection resolve."""
+        return 1.0
+
+    def _sparse_offload_stats_rank(self) -> int:
+        mapping = getattr(self, "mapping", None)
+        return int(getattr(mapping, "rank", 0)) if mapping is not None else 0
+
+    def _record_sparse_offload_step(self, num_active_reqs: int) -> None:
+        """Track decode steps and periodically log non-stalling peek_hit_miss_counter telemetry."""
+        batch = self._sparse_batch
+        if batch is None or not hasattr(batch, "peek_hit_miss_counter"):
+            return
+        self._sparse_stats_steps += 1
+        self._sparse_stats_active_req_sum += max(0, int(num_active_reqs))
+        interval = self._sparse_stats_interval_s
+        if interval <= 0.0:
+            return
+        now = time.monotonic()
+        elapsed = now - self._sparse_stats_last_ts
+        if elapsed < interval:
+            return
+        snap = self._sample_sparse_offload_stats(now, elapsed)
+        if snap and self._sparse_offload_stats_rank() == 0:
+            logger.info(
+                "[SparseOffloadStats] rank=0 "
+                f"steps={snap['window_steps']} avg_B={snap['avg_active_reqs']:.2f} "
+                f"step_ms={snap['avg_step_ms']:.2f} "
+                f"arena_hit_rate={snap['hit_rate'] * 100.0:.2f}% "
+                f"hits={snap['window_hits']} misses={snap['window_misses']} "
+                f"misses_per_step={snap['misses_per_step']:.1f} "
+                f"est_c2c_gb_per_step={snap['est_c2c_gb_per_step']:.4f} "
+                f"est_c2c_gb_s={snap['est_c2c_gb_per_s']:.2f} "
+                f"(cum_hit_rate={snap['cumulative_hit_rate'] * 100.0:.2f}%)"
+            )
+
+    def _sample_sparse_offload_stats(self, now: float, elapsed: float) -> dict[str, float | int]:
+        batch = self._sparse_batch
+        if batch is None or not hasattr(batch, "peek_hit_miss_counter"):
+            return {}
+        hits, misses = batch.peek_hit_miss_counter()
+        hits = int(hits)
+        misses = int(misses)
+        d_hits = max(0, hits - self._sparse_stats_last_hits)
+        d_misses = max(0, misses - self._sparse_stats_last_misses)
+        d_resolved = d_hits + d_misses
+        cum_resolved = hits + misses
+        steps = max(1, self._sparse_stats_steps)
+        avg_reqs = self._sparse_stats_active_req_sum / steps
+        unit_bytes = self._sparse_offload_stats_unit_bytes()
+        layers_per_sel = self._sparse_offload_layers_per_selection()
+        c2c_bytes = float(d_misses) * layers_per_sel * float(unit_bytes)
+        safe_elapsed = max(elapsed, 1e-6)
+        snap: dict[str, float | int] = {
+            "window_steps": self._sparse_stats_steps,
+            "window_elapsed_s": elapsed,
+            "avg_step_ms": (elapsed * 1000.0) / steps,
+            "avg_active_reqs": avg_reqs,
+            "window_hits": d_hits,
+            "window_misses": d_misses,
+            "hit_rate": (d_hits / d_resolved) if d_resolved > 0 else 0.0,
+            "cumulative_hits": hits,
+            "cumulative_misses": misses,
+            "cumulative_hit_rate": (hits / cum_resolved) if cum_resolved > 0 else 0.0,
+            "misses_per_step": d_misses / steps,
+            "layers_per_selection": layers_per_sel,
+            "unit_bytes": unit_bytes,
+            "est_c2c_gb_per_step": c2c_bytes / (steps * 1e9),
+            "est_c2c_gb_per_s": c2c_bytes / (safe_elapsed * 1e9),
+        }
+        self._sparse_stats_last_ts = now
+        self._sparse_stats_last_hits = hits
+        self._sparse_stats_last_misses = misses
+        self._sparse_stats_steps = 0
+        self._sparse_stats_active_req_sum = 0
+        self._sparse_stats_last_snapshot = snap
+        return snap
+
+    def get_sparse_offload_stats(self, *, force_refresh: bool = False) -> dict[str, float | int]:
+        """Return the latest arena hit/miss & C2C fetch statistics snapshot."""
+        if force_refresh and self._sparse_batch is not None:
+            now = time.monotonic()
+            return self._sample_sparse_offload_stats(
+                now, max(0.0, now - self._sparse_stats_last_ts)
+            )
+        return dict(self._sparse_stats_last_snapshot)
 
     def _sparse_offload_nvfp4_head_dim(self) -> int | None:
         """Head dim of the dequantized rows an NVFP4 gather keeps per selection.
@@ -821,6 +1023,7 @@ class SparseOffloadCacheMixin:
                 if not inflight:
                     del self._inflight_draft_lens[request_id]
         self._sparse_batch_prepared = False
+        self._record_sparse_offload_step(len(scheduled_batch.generation_requests))
 
     def flush_accepted_sparse_units(
         self, accepted_counts: dict[int, int]
@@ -882,6 +1085,7 @@ class SparseOffloadCacheMixin:
                 if not inflight:
                     del self._inflight_draft_lens[request_id]
         self._sparse_batch_prepared = False
+        self._record_sparse_offload_step(len(flushed_ranges))
         return flushed_ranges
 
     def update_resources(
@@ -1074,6 +1278,8 @@ class SparseOffloadCacheMixin:
             unit_tokens=unit_tokens,
             padding_regions=tuple(padding_regions),
             selection_owner=selection_owner,
+            arena_slot_offset=layout.positions[data_id][1] * reserved_units,
+            include_partial_units=bool(getattr(cache, "include_partial_units", False)),
         )
 
     def _initialize_sparse_arena_padding(
@@ -1307,3 +1513,26 @@ class SparseOffloadCacheMixin:
                     stream=stream,
                 )
         return out
+
+    @nvtx_range_debug("copy_resolved_sparse_pages")
+    def copy_resolved_sparse_pages(
+        self,
+        state: SparseOffloadState,
+        layer_idx: int,
+    ) -> None:
+        """Prefetch one follower layer's misses into its arena cells without writing ``out``.
+
+        Requires that the layer's ``selection_owner`` has already executed
+        ``resolve_sparse_selection`` earlier on the same stream. Does not touch
+        ``state.selected_history_units`` or ``state.fetched_indices``, so it can safely run
+        asynchronously behind the owner layer's attention and MoE.
+        """
+        if not self._enable_kv_cache_offload or not state.prepared or state.batch is None:
+            raise RuntimeError("Sparse prefetch requires prepared decode metadata")
+        descriptor = state.layers[layer_idx]
+        with torch.cuda.device(state.selected_history_units.device):
+            stream = CudaStream(torch.cuda.current_stream().cuda_stream)
+            state.batch.copy_resolved_pages(
+                buffers=descriptor.buffer_ids,
+                stream=stream,
+            )

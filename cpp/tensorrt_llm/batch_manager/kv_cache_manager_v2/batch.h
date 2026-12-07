@@ -507,6 +507,11 @@ public:
     void fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
         int32_t* out, std::optional<CUstream> stream = std::nullopt);
 
+    //! Copy one layer's share of a resolved selection into its arena cells without writing
+    //! expanded output indices. Used to prefetch follower layers of a shared-indexer group
+    //! whose arena row indices are a constant pool-slot offset from the selection owner's.
+    void copyResolvedPages(std::vector<BufferId> const& buffers, std::optional<CUstream> stream = std::nullopt);
+
     //! Give the in-flight unit of each request a cell, and report where to write it.
     //!
     //! The unit between the watermarks is the one the model is about to produce.

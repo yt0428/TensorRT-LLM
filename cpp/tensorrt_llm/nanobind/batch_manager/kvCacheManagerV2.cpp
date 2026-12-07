@@ -30,6 +30,7 @@
 #include "kv_cache_manager_v2/kvCacheManager.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/page.h"
+#include "kv_cache_manager_v2/sparseCacheKernels.h"
 #include "kv_cache_manager_v2/stats.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
@@ -3476,6 +3477,19 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "resolve_sparse_selection read, since the indices written are those units'; out is as "
             "fetch_sparse_pages describes it, for this layer's buffers alone.")
         .def(
+            "copy_resolved_pages",
+            [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, nb::object stream)
+            {
+                auto const handle = stream.is_none()
+                    ? std::optional<CUstream>{}
+                    : std::optional<CUstream>{reinterpret_cast<CUstream>(nb::cast<intptr_t>(stream))};
+                nb::gil_scoped_release rel;
+                self.copyResolvedPages(buffers, handle);
+            },
+            nb::arg("buffers"), nb::arg("stream") = nb::none(),
+            "Copy one layer's share of a resolved selection into its arena cells without writing "
+            "expanded output indices. Used to prefetch follower layers of a shared-indexer group.")
+        .def(
             "flushed_history", [](kv::Batch const& self, int row) { return self.flushedHistory(kv::BatchRow{row}); },
             nb::arg("row"),
             "The history a row has been written back to. A row that has never needed a flush reads its own "
@@ -4135,6 +4149,49 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             return BlockchainKeyIterator(tokensPerBlock, rs, std::move(vec), knownNoDigest);
         },
         nb::arg("tokens_per_block"), nb::arg("reuse_scope"), nb::arg("tokens"));
+
+    m.def("sparse_resolve_shared_bytes", &kv::sparseResolveSharedBytes, nb::arg("entries_per_selection"),
+        nb::arg("selection_width"), nb::arg("max_in_flight_units"), nb::arg("multi_chunk") = true,
+        "Shared memory bytes required per CTA by sparseResolveKernel.");
+    m.def("sparse_resolve_shared_limit_bytes", &kv::sparseResolveSharedLimitBytes,
+        "Device opt-in dynamic shared memory limit for sparseResolveKernel.");
+    m.def("merge_verify_selections_smem_bytes", &kv::mergeVerifySelectionsSmemBytes, nb::arg("width"),
+        "Dynamic shared memory bytes required per CTA by mergeVerifySelectionsKernel.");
+    m.def("merge_verify_selections_smem_limit_bytes", &kv::mergeVerifySelectionsSmemLimitBytes,
+        "Device opt-in dynamic shared memory limit for mergeVerifySelectionsKernel.");
+    m.def(
+        "merge_verify_selections_cuda",
+        [](uintptr_t topkPtr, uintptr_t lengthsPtr, uintptr_t selectedPtr, uintptr_t unitsPtr, uintptr_t remapPtr,
+            int32_t batch, int32_t qLen, int32_t topkWidth, int32_t unitTokens, int64_t strideB, int64_t strideQ,
+            int64_t strideK, int64_t strideSB, int64_t strideSK, int64_t strideRB, int64_t strideRQ, int64_t strideRK,
+            uintptr_t streamPtr)
+        {
+            kv::MergeVerifySelectionsArgs args;
+            args.topk = reinterpret_cast<int32_t const*>(topkPtr);
+            args.lengths = reinterpret_cast<int32_t const*>(lengthsPtr);
+            args.selected = reinterpret_cast<int32_t*>(selectedPtr);
+            args.units = reinterpret_cast<int32_t*>(unitsPtr);
+            args.remap = reinterpret_cast<int32_t*>(remapPtr);
+            args.batch = batch;
+            args.qLen = qLen;
+            args.topkWidth = topkWidth;
+            args.unitTokens = unitTokens;
+            args.strideB = strideB;
+            args.strideQ = strideQ;
+            args.strideK = strideK;
+            args.strideSB = strideSB;
+            args.strideSK = strideSK;
+            args.strideRB = strideRB;
+            args.strideRQ = strideRQ;
+            args.strideRK = strideRK;
+            nb::gil_scoped_release rel;
+            kv::launchMergeVerifySelections(args, reinterpret_cast<CUstream>(streamPtr));
+        },
+        nb::arg("topk_ptr"), nb::arg("lengths_ptr"), nb::arg("selected_ptr"), nb::arg("units_ptr"),
+        nb::arg("remap_ptr"), nb::arg("batch"), nb::arg("q_len"), nb::arg("topk_width"), nb::arg("unit_tokens"),
+        nb::arg("stride_b"), nb::arg("stride_q"), nb::arg("stride_k"), nb::arg("stride_sb"), nb::arg("stride_sk"),
+        nb::arg("stride_rb"), nb::arg("stride_rq"), nb::arg("stride_rk"), nb::arg("stream") = 0,
+        "Linear O(Q * K) SMEM hash deduplication of speculative verify selections.");
 }
 
 } // namespace tensorrt_llm::nanobind::batch_manager

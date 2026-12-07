@@ -191,9 +191,16 @@ _cpp_introspection = getattr(_cpp, "_introspection", None)
 _KV_CACHE_ITERATION_STATS_DELTA_FIELDS = tuple(KVCacheIterationStatsDelta._field_names)
 
 gen_multimodal_cache_key_tokens = _cpp.gen_multimodal_cache_key_tokens
+merge_verify_selections_cuda = getattr(_cpp, "merge_verify_selections_cuda", None)
+merge_verify_selections_smem_bytes = getattr(_cpp, "merge_verify_selections_smem_bytes", None)
+merge_verify_selections_smem_limit_bytes = getattr(
+    _cpp, "merge_verify_selections_smem_limit_bytes", None
+)
 num_live_managers = _cpp.num_live_managers
 poison_reason = _cpp.poison_reason
 sequence_to_blockchain_keys = _cpp.sequence_to_blockchain_keys
+sparse_resolve_shared_bytes = getattr(_cpp, "sparse_resolve_shared_bytes", None)
+sparse_resolve_shared_limit_bytes = getattr(_cpp, "sparse_resolve_shared_limit_bytes", None)
 take_poison = _cpp.take_poison
 
 BeamIndex = int
@@ -334,9 +341,14 @@ __all__ = [
     "create_default_kv_cache_cold_page_codec",
     "exact_div",
     "gen_multimodal_cache_key_tokens",
+    "merge_verify_selections_cuda",
+    "merge_verify_selections_smem_bytes",
+    "merge_verify_selections_smem_limit_bytes",
     "num_live_managers",
     "poison_reason",
     "sequence_to_blockchain_keys",
+    "sparse_resolve_shared_bytes",
+    "sparse_resolve_shared_limit_bytes",
     "take_poison",
     "typed_range",
 ]

@@ -103,12 +103,13 @@ __host__ __device__ inline size_t alignUp16(size_t bytes) noexcept
 //! 16-byte aligned: flag is a byte array, so an unaligned int32 region after it faults.
 struct SmemLayout
 {
-    size_t table = 0;
+    size_t tableKey = 0;
+    size_t tableSlot = 0;
     size_t entry = 0;
     size_t flag = 0;
     size_t valid = 0;
-    size_t missIdx = 0;
     size_t missOrd = 0;
+    size_t missIdx = 0;
     size_t missMask = 0;
     size_t partOrd = 0;
     size_t partSlot = 0;
@@ -119,46 +120,46 @@ struct SmemLayout
 
 //! @param required Length of the virtual list the probe walks: in-flight units first,
 //! then the selection.
-__host__ __device__ inline SmemLayout smemLayout(int32_t tableSize, int32_t entries, int32_t required) noexcept
+//! @param multiChunk Whether per-chunk validity / partial-unit tracking is active.
+__host__ __device__ inline SmemLayout smemLayout(
+    int32_t tableSize, int32_t entries, int32_t required, bool multiChunk) noexcept
 {
     SmemLayout layout;
     size_t offset = 0;
-    layout.table = offset;
-    offset = alignUp16(offset + sizeof(uint64_t) * static_cast<size_t>(tableSize));
+    layout.tableKey = offset;
+    offset = alignUp16(offset + sizeof(uint32_t) * static_cast<size_t>(tableSize));
+    layout.tableSlot = offset;
+    offset = alignUp16(offset + sizeof(uint16_t) * static_cast<size_t>(tableSize));
     layout.entry = offset;
     offset = alignUp16(offset + sizeof(uint32_t) * static_cast<size_t>(entries));
     layout.flag = offset;
     offset = alignUp16(offset + sizeof(uint8_t) * static_cast<size_t>(entries));
-    layout.valid = offset;
-    offset = alignUp16(offset + sizeof(uint8_t) * static_cast<size_t>(entries));
-    layout.missIdx = offset;
-    offset = alignUp16(offset + sizeof(int32_t) * static_cast<size_t>(required));
+    if (multiChunk)
+    {
+        layout.valid = offset;
+        offset = alignUp16(offset + sizeof(uint8_t) * static_cast<size_t>(entries));
+    }
     layout.missOrd = offset;
     offset = alignUp16(offset + sizeof(int32_t) * static_cast<size_t>(required));
-    layout.missMask = offset;
-    offset = alignUp16(offset + sizeof(uint8_t) * static_cast<size_t>(required));
-    // Resident units whose entry lacks chunks the selection reads: the ordinal, the entry and
-    // the chunks missing.
-    layout.partOrd = offset;
-    offset = alignUp16(offset + sizeof(int32_t) * static_cast<size_t>(required));
-    layout.partSlot = offset;
-    offset = alignUp16(offset + sizeof(int32_t) * static_cast<size_t>(required));
-    layout.partNeed = offset;
-    offset = alignUp16(offset + sizeof(uint8_t) * static_cast<size_t>(required));
+    layout.missIdx = offset;
+    offset = alignUp16(offset + sizeof(uint16_t) * static_cast<size_t>(required));
+    if (multiChunk)
+    {
+        layout.missMask = offset;
+        offset = alignUp16(offset + sizeof(uint8_t) * static_cast<size_t>(required));
+        // Resident units whose entry lacks chunks the selection reads: the ordinal, the entry and
+        // the chunks missing.
+        layout.partOrd = offset;
+        offset = alignUp16(offset + sizeof(int32_t) * static_cast<size_t>(required));
+        layout.partSlot = offset;
+        offset = alignUp16(offset + sizeof(uint16_t) * static_cast<size_t>(required));
+        layout.partNeed = offset;
+        offset = alignUp16(offset + sizeof(uint8_t) * static_cast<size_t>(required));
+    }
     layout.hist = offset;
     offset = alignUp16(offset + sizeof(int32_t) * static_cast<size_t>(kAgeBuckets));
     layout.total = offset;
     return layout;
-}
-
-[[nodiscard]] constexpr int32_t nextPow2(int32_t value) noexcept
-{
-    int32_t result = 1;
-    while (result < value)
-    {
-        result <<= 1;
-    }
-    return result;
 }
 
 //! Programmatic dependent launch, where the hardware has it.
@@ -189,70 +190,71 @@ __device__ inline uint32_t slotOf(int32_t key, uint32_t mask) noexcept
     return (static_cast<uint32_t>(key) * 0x9E3779B1U) & mask;
 }
 
-//! Bits of a 64-bit probe-index position given to the entry holding the keyed ordinal,
-//! leaving the upper bits for the ordinal itself (supporting >= 16M units / 1M+ token contexts).
-constexpr uint32_t kTableSlotBits = SparseCacheConfig::kProbeSlotBits;
-constexpr uint64_t kTableSlotMask = (1ULL << kTableSlotBits) - 1ULL;
-constexpr uint64_t kTableEmpty = ~0ULL;
+//! Sentinels and bounds for the split open-addressed probe index (uint32_t key + uint16_t slot = 6 B/entry).
+//! Supports >= 16M unit ordinals (24-bit live range matching SparseEntry::kOrdinalBits) and up to 65,534
+//! cache entries per selection while using 32-bit SMEM atomics instead of 64-bit atomics.
+constexpr uint32_t kTableKeyEmpty = ~0U;
+constexpr uint16_t kTableSlotEmpty = static_cast<uint16_t>(~0U);
 constexpr int32_t kMaxTableOrdinal = SparseCacheConfig::kMaxUnitOrdinal;
 constexpr int32_t kMaxTableSlot = SparseCacheConfig::kMaxCacheEntries;
+constexpr int32_t kMaxMissIdx = 65535;
 
-//! The resolve's open-addressed probe index, one 64-bit word per position:
-//!   bits 63..16  unit ordinal (24-bit live range matching SparseEntry::kOrdinalBits)
-//!   bits 15..0   cache slot index (or kTableSlotMask if keyed but not resident)
+//! The resolve's open-addressed probe index split into parallel arrays:
+//!   key[pos]   32-bit unit ordinal (kTableKeyEmpty if unoccupied)
+//!   slot[pos]  16-bit cache slot index (kTableSlotEmpty if keyed but not resident)
 struct QueryTable
 {
-    uint64_t* word;
+    uint32_t* key;
+    uint16_t* slot;
 
-    __device__ explicit QueryTable(unsigned char* base)
-        : word(reinterpret_cast<uint64_t*>(base))
+    __device__ QueryTable(unsigned char* keyBase, unsigned char* slotBase)
+        : key(reinterpret_cast<uint32_t*>(keyBase))
+        , slot(reinterpret_cast<uint16_t*>(slotBase))
     {
     }
 
     __device__ void clear(int32_t position) const
     {
-        word[position] = kTableEmpty;
+        key[position] = kTableKeyEmpty;
+        slot[position] = kTableSlotEmpty;
     }
 
-    __device__ uint64_t find(int32_t ordinal, uint32_t mask, uint32_t& position) const
+    __device__ bool find(int32_t ordinal, uint32_t mask, uint32_t& position) const
     {
+        auto const target = static_cast<uint32_t>(ordinal);
         position = slotOf(ordinal, mask);
-        uint64_t current = word[position];
-        while (current != kTableEmpty && (current >> kTableSlotBits) != static_cast<uint64_t>(ordinal))
+        uint32_t current = key[position];
+        while (current != kTableKeyEmpty && current != target)
         {
             position = (position + 1U) & mask;
-            current = word[position];
+            current = key[position];
         }
-        return current;
+        return current == target;
     }
 
     //! Key `ordinal`, with no entry named yet.
     __device__ void insert(int32_t ordinal, uint32_t mask) const
     {
-        uint64_t const want = (static_cast<uint64_t>(ordinal) << kTableSlotBits) | kTableSlotMask;
+        auto const target = static_cast<uint32_t>(ordinal);
         uint32_t position = slotOf(ordinal, mask);
-        auto* addr = reinterpret_cast<unsigned long long*>(&word[position]);
-        uint64_t previous = static_cast<uint64_t>(
-            atomicCAS(addr, static_cast<unsigned long long>(kTableEmpty), static_cast<unsigned long long>(want)));
-        while (previous != kTableEmpty && (previous >> kTableSlotBits) != static_cast<uint64_t>(ordinal))
+        uint32_t previous = atomicCAS(&key[position], kTableKeyEmpty, target);
+        while (previous != kTableKeyEmpty && previous != target)
         {
             position = (position + 1U) & mask;
-            addr = reinterpret_cast<unsigned long long*>(&word[position]);
-            previous = static_cast<uint64_t>(
-                atomicCAS(addr, static_cast<unsigned long long>(kTableEmpty), static_cast<unsigned long long>(want)));
+            previous = atomicCAS(&key[position], kTableKeyEmpty, target);
         }
     }
 
-    //! Name `slot` as the entry holding `ordinal`, if the ordinal was keyed. Returns whether
+    //! Name `entrySlot` as the entry holding `ordinal`, if the ordinal was keyed. Returns whether
     //! it was, which is what says the entry is selected this step.
-    __device__ bool publish(int32_t ordinal, int32_t slot, uint32_t mask) const
+    __device__ bool publish(int32_t ordinal, int32_t entrySlot, uint32_t mask) const
     {
         uint32_t position = 0;
-        if (find(ordinal, mask, position) == kTableEmpty)
+        if (!find(ordinal, mask, position))
         {
             return false;
         }
-        word[position] = (static_cast<uint64_t>(ordinal) << kTableSlotBits) | static_cast<uint64_t>(slot);
+        slot[position] = static_cast<uint16_t>(entrySlot);
         return true;
     }
 
@@ -260,13 +262,12 @@ struct QueryTable
     __device__ int32_t lookup(int32_t ordinal, uint32_t mask) const
     {
         uint32_t position = 0;
-        uint64_t const current = find(ordinal, mask, position);
-        if (current == kTableEmpty)
+        if (!find(ordinal, mask, position))
         {
             return kNoSparseSlot;
         }
-        uint64_t const slot = current & kTableSlotMask;
-        return slot == kTableSlotMask ? kNoSparseSlot : static_cast<int32_t>(slot);
+        uint16_t const found = slot[position];
+        return found == kTableSlotEmpty ? kNoSparseSlot : static_cast<int32_t>(found);
     }
 };
 
@@ -385,7 +386,7 @@ __global__ __launch_bounds__(kThreads) void sparsePrepareWriteKernel(SparseResol
 //! `kResolveThreads` is chosen per shape by resolveThreads(): every pass but the probe is a
 //! stride loop over the resident set, so a wider CTA shortens the kernel wherever a
 //! multiprocessor has the room to hold more warps of it.
-template <int kResolveThreads>
+template <int kResolveThreads, bool kMultiChunk>
 __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseResolveArgs args, int32_t tableSize)
 {
     // The threshold search below gives one thread to each histogram bucket.
@@ -419,21 +420,22 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     // The probe walks one virtual list: the in-flight units, which must be resident before
     // the selection takes any victim, then the selection itself.
     int32_t const required = inFlight + width;
+    KVCM2_SPARSE_REQUIRE(required <= kMaxMissIdx);
 
-    SmemLayout const layout = smemLayout(tableSize, entries, args.maxInFlightUnits + width);
+    SmemLayout const layout = smemLayout(tableSize, entries, args.maxInFlightUnits + width, kMultiChunk);
     unsigned char* const scratch = args.resolveScratch != nullptr
         ? (args.resolveScratch + static_cast<size_t>(row) * args.resolveScratchStride)
         : smem;
-    QueryTable const table(scratch + layout.table);
+    QueryTable const table(scratch + layout.tableKey, scratch + layout.tableSlot);
     auto* entryCache = reinterpret_cast<uint32_t*>(scratch + layout.entry);
     auto* flag = reinterpret_cast<uint8_t*>(scratch + layout.flag);
-    auto* validCache = reinterpret_cast<uint8_t*>(scratch + layout.valid);
-    auto* missIdx = reinterpret_cast<int32_t*>(scratch + layout.missIdx);
+    [[maybe_unused]] auto* validCache = kMultiChunk ? reinterpret_cast<uint8_t*>(scratch + layout.valid) : nullptr;
     auto* missOrd = reinterpret_cast<int32_t*>(scratch + layout.missOrd);
-    auto* missMask = reinterpret_cast<uint8_t*>(scratch + layout.missMask);
-    auto* partOrd = reinterpret_cast<int32_t*>(scratch + layout.partOrd);
-    auto* partSlot = reinterpret_cast<int32_t*>(scratch + layout.partSlot);
-    auto* partNeed = reinterpret_cast<uint8_t*>(scratch + layout.partNeed);
+    auto* missIdx = reinterpret_cast<uint16_t*>(scratch + layout.missIdx);
+    [[maybe_unused]] auto* missMask = kMultiChunk ? reinterpret_cast<uint8_t*>(scratch + layout.missMask) : nullptr;
+    [[maybe_unused]] auto* partOrd = kMultiChunk ? reinterpret_cast<int32_t*>(scratch + layout.partOrd) : nullptr;
+    [[maybe_unused]] auto* partSlot = kMultiChunk ? reinterpret_cast<uint16_t*>(scratch + layout.partSlot) : nullptr;
+    [[maybe_unused]] auto* partNeed = kMultiChunk ? reinterpret_cast<uint8_t*>(scratch + layout.partNeed) : nullptr;
     auto* hist = reinterpret_cast<int32_t*>(scratch + layout.hist);
     // Every chunk of a unit, which is what an in-flight unit and an unmasked selection read.
     auto const chunkFull = static_cast<uint8_t>(args.arena.fullChunkMask());
@@ -529,7 +531,10 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
             entry[s] = word;
         }
         entryCache[s] = word;
-        validCache[s] = validGlobal[s];
+        if constexpr (kMultiChunk)
+        {
+            validCache[s] = validGlobal[s];
+        }
         int32_t const ordinal = SparseEntry::ordinal(word);
         bool const matched = ordinal >= 0 && table.publish(ordinal, s, mask);
         bool const held = ordinal >= historyUnits;
@@ -557,23 +562,27 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         }
         resolvedMine += i < inFlight ? 0 : 1;
         // The chunks this unit is read through. An in-flight unit is written whole.
-        auto const want = static_cast<uint8_t>(i < inFlight || args.unitMask == nullptr
-                ? chunkFull
-                : (args.unitMask[selectionBase + i - inFlight] & chunkFull));
+        uint8_t const want = kMultiChunk ? static_cast<uint8_t>(i < inFlight || args.unitMask == nullptr
+                                     ? chunkFull
+                                     : (args.unitMask[selectionBase + i - inFlight] & chunkFull))
+                                         : chunkFull;
         int32_t const slot = table.lookup(ord, mask);
         if (slot != kNoSparseSlot)
         {
             (i < inFlight ? inFlightSlot[i] : outSlot[i - inFlight]) = slot;
-            // Resident, but the entry may hold only some of the chunks this selection reads.
-            // The check reads the validity the call started with: nothing writes the bytes
-            // until the pass below, after every probe.
-            auto const need = static_cast<uint8_t>(want & ~validCache[slot]);
-            if (need != 0)
+            if constexpr (kMultiChunk)
             {
-                int32_t const j = atomicAdd(&numPartial, 1);
-                partOrd[j] = ord;
-                partSlot[j] = slot;
-                partNeed[j] = need;
+                // Resident, but the entry may hold only some of the chunks this selection reads.
+                // The check reads the validity the call started with: nothing writes the bytes
+                // until the pass below, after every probe.
+                auto const need = static_cast<uint8_t>(want & ~validCache[slot]);
+                if (need != 0)
+                {
+                    int32_t const j = atomicAdd(&numPartial, 1);
+                    partOrd[j] = ord;
+                    partSlot[j] = static_cast<uint16_t>(slot);
+                    partNeed[j] = need;
+                }
             }
         }
         else if (i < inFlight && ord < copyableUnits)
@@ -587,8 +596,11 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         {
             int32_t const j = atomicAdd(&numMiss, 1);
             missOrd[j] = ord;
-            missIdx[j] = i;
-            missMask[j] = want;
+            missIdx[j] = static_cast<uint16_t>(i);
+            if constexpr (kMultiChunk)
+            {
+                missMask[j] = want;
+            }
         }
     }
     if (resolvedMine > 0)
@@ -635,22 +647,25 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     }
     __syncthreads();
 
-    // The resident units that need chunks. Their entries are matched, so the eviction pass
-    // below leaves them alone, and each names its own entry, so the writes do not overlap.
-    // They become valid for the launches after this one, which is when the copy has run.
-    for (int32_t j = tid; j < numPartial; j += kResolveThreads)
+    if constexpr (kMultiChunk)
     {
-        int32_t const slot = partSlot[j];
-        validGlobal[slot] = static_cast<uint8_t>(validCache[slot] | partNeed[j]);
-        auto const c = copyBase + claimedMisses + j;
-        args.work.row[c] = row;
-        args.work.ordinal[c] = partOrd[j];
-        args.work.slot[c] = slot;
-        if (args.work.mask != nullptr)
+        // The resident units that need chunks. Their entries are matched, so the eviction pass
+        // below leaves them alone, and each names its own entry, so the writes do not overlap.
+        // They become valid for the launches after this one, which is when the copy has run.
+        for (int32_t j = tid; j < numPartial; j += kResolveThreads)
         {
-            args.work.mask[c] = partNeed[j];
+            int32_t const slot = static_cast<int32_t>(partSlot[j]);
+            validGlobal[slot] = static_cast<uint8_t>(validCache[slot] | partNeed[j]);
+            auto const c = copyBase + claimedMisses + j;
+            args.work.row[c] = row;
+            args.work.ordinal[c] = partOrd[j];
+            args.work.slot[c] = slot;
+            if (args.work.mask != nullptr)
+            {
+                args.work.mask[c] = partNeed[j];
+            }
+            atomicAdd(&numSlices, __popc(static_cast<uint32_t>(partNeed[j])));
         }
-        atomicAdd(&numSlices, __popc(static_cast<uint32_t>(partNeed[j])));
     }
 
     // Where the misses run out, walking the histogram down from its stalest bucket. One
@@ -699,12 +714,19 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         }
         int32_t const j = atomicAdd(&victimCounter, 1);
         int32_t const ordinal = missOrd[j];
-        int32_t const position = missIdx[j];
+        int32_t const position = static_cast<int32_t>(missIdx[j]);
         entry[s] = SparseEntry::pack(SparseEntry::usedByte(stepAge, false), static_cast<uint32_t>(ordinal));
         (position < inFlight ? inFlightSlot[position] : outSlot[position - inFlight]) = s;
         // The cell holds nothing of its previous unit. An in-flight unit is whole once
         // written; a selected one holds the chunks its copy brings.
-        uint8_t const chunks = position < inFlight ? chunkFull : missMask[j];
+        uint8_t chunks = chunkFull;
+        if constexpr (kMultiChunk)
+        {
+            if (position >= inFlight)
+            {
+                chunks = missMask[j];
+            }
+        }
         validGlobal[s] = chunks;
         // Fetch complete history only. An in-flight miss is just reserved: the one with a
         // host prefix was left to write preparation above, so no copy queued here can land
@@ -721,7 +743,7 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
             }
             if (position >= inFlight)
             {
-                atomicAdd(&numSlices, __popc(static_cast<uint32_t>(chunks)));
+                atomicAdd(&numSlices, kMultiChunk ? __popc(static_cast<uint32_t>(chunks)) : 1);
             }
         }
     }
@@ -1055,6 +1077,96 @@ __global__ __launch_bounds__(kThreads) void sparseFlushListKernel(SparseFlushLis
     gridDependencyRelease();
 }
 
+//! One CTA per request: linear O(Q * K) SMEM open-addressed hash table deduplicating
+//! `[batch, qLen, topk]` into `[batch, qLen * topk]` (canonical earliest flat index kept;
+//! duplicates set to -1) and `[batch, qLen, topk]` remap indices.
+__global__ __launch_bounds__(kThreads) void mergeVerifySelectionsKernel(
+    MergeVerifySelectionsArgs args, int32_t tableSize)
+{
+    extern __shared__ unsigned char smem[];
+    int32_t const req = static_cast<int32_t>(blockIdx.x);
+    int32_t const tid = static_cast<int32_t>(threadIdx.x);
+    int32_t const width = args.qLen * args.topkWidth;
+    uint32_t const mask = static_cast<uint32_t>(tableSize) - 1U;
+
+    auto* key = reinterpret_cast<uint32_t*>(smem);
+    auto* minPos = reinterpret_cast<uint32_t*>(smem + alignUp16(sizeof(uint32_t) * static_cast<size_t>(tableSize)));
+
+    int32_t const seqLen = args.lengths[req];
+    int32_t const maxUnits = seqLen > 0 ? (seqLen + args.unitTokens - 1) / args.unitTokens : 0;
+    if (tid == 0)
+    {
+        args.units[req] = maxUnits;
+    }
+
+    for (int32_t i = tid; i < tableSize; i += kThreads)
+    {
+        key[i] = kTableKeyEmpty;
+        minPos[i] = kTableKeyEmpty;
+    }
+    __syncthreads();
+
+    // Overlap SMEM hash table initialization with the preceding top-k producer under PDL.
+    gridDependencyWait();
+
+    int64_t const reqIdx = static_cast<int64_t>(req);
+    int64_t const topkBase = reqIdx * args.strideB;
+    int64_t const selBase = reqIdx * args.strideSB;
+    int64_t const remapBase = reqIdx * args.strideRB;
+
+    // Pass 1: insert every valid ordinal and atomically record its smallest flat position.
+    for (int32_t pos = tid; pos < width; pos += kThreads)
+    {
+        int32_t const q = pos / args.topkWidth;
+        int32_t const k = pos - q * args.topkWidth;
+        int32_t const val
+            = args.topk[topkBase + static_cast<int64_t>(q) * args.strideQ + static_cast<int64_t>(k) * args.strideK];
+        if (val < 0 || val >= maxUnits)
+        {
+            continue;
+        }
+        auto const uval = static_cast<uint32_t>(val);
+        uint32_t slot = slotOf(val, mask);
+        uint32_t prev = atomicCAS(&key[slot], kTableKeyEmpty, uval);
+        while (prev != kTableKeyEmpty && prev != uval)
+        {
+            slot = (slot + 1U) & mask;
+            prev = atomicCAS(&key[slot], kTableKeyEmpty, uval);
+        }
+        atomicMin(&minPos[slot], static_cast<uint32_t>(pos));
+    }
+    __syncthreads();
+
+    // Pass 2: emit canonical union and remap using read-only SMEM probe table.
+    for (int32_t pos = tid; pos < width; pos += kThreads)
+    {
+        int32_t const q = pos / args.topkWidth;
+        int32_t const k = pos - q * args.topkWidth;
+        int32_t const val
+            = args.topk[topkBase + static_cast<int64_t>(q) * args.strideQ + static_cast<int64_t>(k) * args.strideK];
+        int64_t const selOff = selBase + static_cast<int64_t>(pos) * args.strideSK;
+        int64_t const remapOff
+            = remapBase + static_cast<int64_t>(q) * args.strideRQ + static_cast<int64_t>(k) * args.strideRK;
+        if (val < 0 || val >= maxUnits)
+        {
+            args.selected[selOff] = -1;
+            args.remap[remapOff] = -1;
+            continue;
+        }
+        auto const uval = static_cast<uint32_t>(val);
+        uint32_t slot = slotOf(val, mask);
+        while (key[slot] != uval)
+        {
+            slot = (slot + 1U) & mask;
+        }
+        auto const firstPos = static_cast<int32_t>(minPos[slot]);
+        args.selected[selOff] = pos == firstPos ? val : -1;
+        args.remap[remapOff] = firstPos;
+    }
+    __syncthreads();
+    gridDependencyRelease();
+}
+
 } // namespace
 
 //! Throw unless the work list is fully described.
@@ -1178,10 +1290,11 @@ int32_t sparseCopyGridCtas(int32_t workCapacity, int32_t smCount, bool ctaPerIte
     return std::max(1, std::min(full, needed));
 }
 
-size_t sparseResolveSharedBytes(int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits)
+size_t sparseResolveSharedBytes(
+    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool multiChunk)
 {
     int32_t const required = maxInFlightUnits + selectionWidth;
-    return smemLayout(nextPow2(2 * required), entriesPerSelection, required).total;
+    return smemLayout(sparseResolveTableSize(required), entriesPerSelection, required, multiChunk).total;
 }
 
 namespace
@@ -1193,8 +1306,8 @@ namespace
 //! opt-in is a ceiling, and a block's occupancy follows the bytes its launch asks for
 //! rather than the ceiling, so granting the most the device allows costs nothing.
 //!
-//! The narrower allowance of the two is what a caller is told, since the shape is sized
-//! before the width that will run it is chosen.
+//! The narrower allowance across instantiations is what a caller is told, since the shape
+//! is sized before the width that will run it is chosen.
 int32_t sparseResolveSharedLimit()
 {
     static int32_t const limit = []
@@ -1204,12 +1317,14 @@ int32_t sparseResolveSharedLimit()
         int deviceMax = 0;
         cuCheck(cuDeviceGetAttribute(&deviceMax, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, device));
         int allowed = deviceMax;
-        for (void const* function : {reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow>),
-                 reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsWide>)})
+        for (void const* function : {reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow, false>),
+                 reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsWide, false>),
+                 reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow, true>),
+                 reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsWide, true>)})
         {
             // The opt-in names dynamic bytes, and what an instantiation declares statically
             // is spent from the same per-block budget, so only the rest of it can be asked
-            // for. The two differ: cub's scan storage follows the thread count.
+            // for. The instantiations differ: cub's scan storage follows the thread count.
             cudaFuncAttributes attr{};
             TLLM_CUDA_CHECK(cudaFuncGetAttributes(&attr, function));
             int const value = deviceMax - static_cast<int>(attr.sharedSizeBytes);
@@ -1232,15 +1347,16 @@ int32_t sparseResolveSharedLimit()
 //! therefore the whole decision, and a tie goes to the narrow one, whose smaller blocks
 //! leave a smaller tail on a grid that does not fill the device.
 //!
-//! The three extents are the life cycle's, so the answer never changes within one; it is
+//! The four extents are the life cycle's, so the answer never changes within one; it is
 //! held rather than asked per launch.
-int resolveThreads(int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, size_t shared)
+int resolveThreads(
+    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool multiChunk, size_t shared)
 {
-    using Shape = std::tuple<int32_t, int32_t, int32_t>;
+    using Shape = std::tuple<int32_t, int32_t, int32_t, bool>;
     static std::mutex mutex;
     static std::map<Shape, int> decided;
 
-    Shape const shape{entriesPerSelection, selectionWidth, maxInFlightUnits};
+    Shape const shape{entriesPerSelection, selectionWidth, maxInFlightUnits, multiChunk};
     std::lock_guard<std::mutex> const guard(mutex);
     auto const found = decided.find(shape);
     if (found != decided.end())
@@ -1255,12 +1371,16 @@ int resolveThreads(int32_t entriesPerSelection, int32_t selectionWidth, int32_t 
         TLLM_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSm, kernel, threads, shared));
         return blocksPerSm;
     };
-    int const narrowWarps = residentBlocks(reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow>),
-                                kResolveThreadsNarrow)
-        * (kResolveThreadsNarrow / static_cast<int>(kWarpSize));
+    void const* const narrowFn = multiChunk
+        ? reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow, true>)
+        : reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow, false>);
+    void const* const wideFn = multiChunk
+        ? reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsWide, true>)
+        : reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsWide, false>);
+    int const narrowWarps
+        = residentBlocks(narrowFn, kResolveThreadsNarrow) * (kResolveThreadsNarrow / static_cast<int>(kWarpSize));
     int const wideWarps
-        = residentBlocks(reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsWide>), kResolveThreadsWide)
-        * (kResolveThreadsWide / static_cast<int>(kWarpSize));
+        = residentBlocks(wideFn, kResolveThreadsWide) * (kResolveThreadsWide / static_cast<int>(kWarpSize));
 
     // A CTA's work is one row and does not grow with its width, so a wider one is worth
     // taking only where it raises the warps a multiprocessor holds. Where both widths reach
@@ -1271,6 +1391,24 @@ int resolveThreads(int32_t entriesPerSelection, int32_t selectionWidth, int32_t 
     return threads;
 }
 
+int32_t mergeVerifySharedLimit()
+{
+    static int32_t const limit = []
+    {
+        CUdevice device = 0;
+        cuCheck(cuCtxGetDevice(&device));
+        int deviceMax = 0;
+        cuCheck(cuDeviceGetAttribute(&deviceMax, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, device));
+        void const* const fn = reinterpret_cast<void const*>(&mergeVerifySelectionsKernel);
+        cudaFuncAttributes attr{};
+        TLLM_CUDA_CHECK(cudaFuncGetAttributes(&attr, fn));
+        int const value = deviceMax - static_cast<int>(attr.sharedSizeBytes);
+        TLLM_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, value));
+        return static_cast<int32_t>(value);
+    }();
+    return limit;
+}
+
 } // namespace
 
 size_t sparseResolveSharedLimitBytes()
@@ -1278,9 +1416,10 @@ size_t sparseResolveSharedLimitBytes()
     return static_cast<size_t>(sparseResolveSharedLimit());
 }
 
-size_t checkedSparseResolveSharedBytes(int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits)
+size_t checkedSparseResolveSharedBytes(
+    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool multiChunk)
 {
-    size_t const shared = sparseResolveSharedBytes(entriesPerSelection, selectionWidth, maxInFlightUnits);
+    size_t const shared = sparseResolveSharedBytes(entriesPerSelection, selectionWidth, maxInFlightUnits, multiChunk);
     int32_t const limit = sparseResolveSharedLimit();
     TLLM_CHECK_WITH_INFO(shared <= static_cast<size_t>(limit),
         "Sparse resolve: the cache needs " + std::to_string(shared)
@@ -1334,9 +1473,14 @@ void launchSparseResolve(SparseResolveArgs const& args, CUstream stream)
         return;
     }
 
-    int32_t const tableSize = nextPow2(2 * (args.maxInFlightUnits + args.selectionWidth));
-    size_t const needed
-        = sparseResolveSharedBytes(args.arena.entriesPerSelection, args.selectionWidth, args.maxInFlightUnits);
+    int32_t const required = args.maxInFlightUnits + args.selectionWidth;
+    TLLM_CHECK_WITH_INFO(required <= kMaxMissIdx,
+        "Sparse resolve: required units " + std::to_string(required) + " exceeds uint16_t index bound "
+            + std::to_string(kMaxMissIdx));
+    int32_t const tableSize = sparseResolveTableSize(required);
+    bool const multiChunk = (args.arena.unitChunks > 1) || (args.unitMask != nullptr);
+    size_t const needed = sparseResolveSharedBytes(
+        args.arena.entriesPerSelection, args.selectionWidth, args.maxInFlightUnits, multiChunk);
     size_t const limit = sparseResolveSharedLimitBytes();
     SparseResolveArgs launchArgs = args;
     size_t shared = 0;
@@ -1352,16 +1496,71 @@ void launchSparseResolve(SparseResolveArgs const& args, CUstream stream)
             "Sparse resolve: needs " + std::to_string(needed) + " bytes per row (above device SMEM limit "
                 + std::to_string(limit) + "), requiring a per-row resolveScratch device workspace");
     }
-    if (resolveThreads(
-            launchArgs.arena.entriesPerSelection, launchArgs.selectionWidth, launchArgs.maxInFlightUnits, shared)
-        == kResolveThreadsWide)
+    bool const wide = resolveThreads(launchArgs.arena.entriesPerSelection, launchArgs.selectionWidth,
+                          launchArgs.maxInFlightUnits, multiChunk, shared)
+        == kResolveThreadsWide;
+    auto const cudaStream = reinterpret_cast<cudaStream_t>(stream);
+    if (multiChunk)
     {
-        tensorrt_llm::common::launchWithPdlWhenEnabled("sparseResolve", sparseResolveKernel<kResolveThreadsWide>, grid,
-            dim3(kResolveThreadsWide), shared, reinterpret_cast<cudaStream_t>(stream), launchArgs, tableSize);
+        if (wide)
+        {
+            tensorrt_llm::common::launchWithPdlWhenEnabled("sparseResolve",
+                sparseResolveKernel<kResolveThreadsWide, true>, grid, dim3(kResolveThreadsWide), shared, cudaStream,
+                launchArgs, tableSize);
+            return;
+        }
+        tensorrt_llm::common::launchWithPdlWhenEnabled("sparseResolve",
+            sparseResolveKernel<kResolveThreadsNarrow, true>, grid, dim3(kResolveThreadsNarrow), shared, cudaStream,
+            launchArgs, tableSize);
         return;
     }
-    tensorrt_llm::common::launchWithPdlWhenEnabled("sparseResolve", sparseResolveKernel<kResolveThreadsNarrow>, grid,
-        dim3(kResolveThreadsNarrow), shared, reinterpret_cast<cudaStream_t>(stream), launchArgs, tableSize);
+    if (wide)
+    {
+        tensorrt_llm::common::launchWithPdlWhenEnabled("sparseResolve", sparseResolveKernel<kResolveThreadsWide, false>,
+            grid, dim3(kResolveThreadsWide), shared, cudaStream, launchArgs, tableSize);
+        return;
+    }
+    tensorrt_llm::common::launchWithPdlWhenEnabled("sparseResolve", sparseResolveKernel<kResolveThreadsNarrow, false>,
+        grid, dim3(kResolveThreadsNarrow), shared, cudaStream, launchArgs, tableSize);
+}
+
+size_t mergeVerifySelectionsSmemBytes(int32_t width) noexcept
+{
+    if (width <= 0)
+    {
+        return 0;
+    }
+    int32_t const tableSize = sparseResolveTableSize(width);
+    return alignUp16(sizeof(uint32_t) * static_cast<size_t>(tableSize))
+        + alignUp16(sizeof(uint32_t) * static_cast<size_t>(tableSize));
+}
+
+size_t mergeVerifySelectionsSmemLimitBytes()
+{
+    return static_cast<size_t>(mergeVerifySharedLimit());
+}
+
+void launchMergeVerifySelections(MergeVerifySelectionsArgs const& args, CUstream stream)
+{
+    TLLM_CHECK_WITH_INFO(args.batch >= 0 && args.qLen >= 0 && args.topkWidth >= 0 && args.unitTokens > 0,
+        "launchMergeVerifySelections: extents must be non-negative and unitTokens positive");
+    if (args.batch == 0 || args.qLen == 0 || args.topkWidth == 0)
+    {
+        return;
+    }
+    TLLM_CHECK_WITH_INFO(args.topk != nullptr && args.lengths != nullptr && args.selected != nullptr
+            && args.units != nullptr && args.remap != nullptr,
+        "launchMergeVerifySelections: every device pointer must be provided");
+    int32_t const width = args.qLen * args.topkWidth;
+    int32_t const tableSize = sparseResolveTableSize(width);
+    size_t const shared = mergeVerifySelectionsSmemBytes(width);
+    size_t const limit = mergeVerifySelectionsSmemLimitBytes();
+    TLLM_CHECK_WITH_INFO(shared <= limit,
+        "launchMergeVerifySelections: needs " + std::to_string(shared) + " bytes SMEM (above device limit "
+            + std::to_string(limit) + ")");
+    dim3 const grid(static_cast<unsigned>(args.batch));
+    tensorrt_llm::common::launchWithPdlWhenEnabled("mergeVerifySelections", mergeVerifySelectionsKernel, grid,
+        dim3(kThreads), shared, reinterpret_cast<cudaStream_t>(stream), args, tableSize);
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

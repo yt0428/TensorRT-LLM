@@ -235,11 +235,25 @@ struct SparseResolveArgs
     size_t resolveScratchStride = 0;
 };
 
+//! Open-addressed probe table capacity for `required` units (load factor <= 2/3, always > required).
+[[nodiscard]] constexpr int32_t sparseResolveTableSize(int32_t required) noexcept
+{
+    int32_t const target = required + (required / 2) + 1;
+    int32_t result = 1;
+    while (result < target)
+    {
+        result <<= 1;
+    }
+    return result;
+}
+
 //! Scratch bytes one CTA needs for `entriesPerSelection` entries and `selectionWidth`
-//! selections. The 64-bit probe index grows as next_pow2(2 * (selectionWidth + maxInFlightUnits));
-//! the staged entry words and their classification grow linearly with entriesPerSelection.
+//! selections. The split key/slot probe index (uint32_t key + uint16_t slot = 6 B/entry)
+//! grows as sparseResolveTableSize(selectionWidth + maxInFlightUnits); staged entry words
+//! and flags grow linearly with entriesPerSelection; per-chunk partial arrays are omitted
+//! when `multiChunk` is false (unitChunks == 1 and unitMask == nullptr).
 [[nodiscard]] size_t sparseResolveSharedBytes(
-    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits);
+    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool multiChunk = true);
 
 //! Device opt-in dynamic shared memory limit for sparseResolveKernel.
 [[nodiscard]] size_t sparseResolveSharedLimitBytes();
@@ -248,7 +262,7 @@ struct SparseResolveArgs
 //! device's opt-in limit less the kernel's static shared memory. Used when constructing
 //! a Batch and before launching the kernel; also opts the kernel in to that limit.
 [[nodiscard]] size_t checkedSparseResolveSharedBytes(
-    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits);
+    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool multiChunk = true);
 
 //! Multiprocessors `device` has, which is the one part of the grid sizing below that costs
 //! a driver call and so the one part worth holding on to.
@@ -530,5 +544,39 @@ void launchSparseFlushList(SparseFlushListArgs const& args, CUstream stream);
 //!
 //! Rejects shapes that are inconsistent or need more shared memory than the device allows.
 void launchSparseResolve(SparseResolveArgs const& args, CUstream stream);
+
+//! Linear O(Q * K) SMEM open-addressed hash deduplication of speculative verify selections
+//! `[batch, qLen, topk]` into a per-request union `[batch, qLen * topk]` and canonical remap.
+struct MergeVerifySelectionsArgs
+{
+    int32_t const* topk = nullptr;
+    int32_t const* lengths = nullptr;
+    int32_t* selected = nullptr;
+    int32_t* units = nullptr;
+    int32_t* remap = nullptr;
+
+    int32_t batch = 0;
+    int32_t qLen = 0;
+    int32_t topkWidth = 0;
+    int32_t unitTokens = 1;
+
+    int64_t strideB = 0;
+    int64_t strideQ = 0;
+    int64_t strideK = 0;
+    int64_t strideSB = 0;
+    int64_t strideSK = 0;
+    int64_t strideRB = 0;
+    int64_t strideRQ = 0;
+    int64_t strideRK = 0;
+};
+
+//! Dynamic shared memory bytes required by mergeVerifySelectionsKernel for `width = qLen * topk`.
+[[nodiscard]] size_t mergeVerifySelectionsSmemBytes(int32_t width) noexcept;
+
+//! Device opt-in dynamic shared memory limit for mergeVerifySelectionsKernel.
+[[nodiscard]] size_t mergeVerifySelectionsSmemLimitBytes();
+
+//! Launch mergeVerifySelectionsKernel (one CTA per request; CUDA-graph capture safe).
+void launchMergeVerifySelections(MergeVerifySelectionsArgs const& args, CUstream stream);
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
