@@ -506,6 +506,7 @@ def test_prepare_sparse_write_indices_passes_2d_contiguous_view_for_3d_out() -> 
     assert recorded["stream"] == 1234
 
 
+@pytest.mark.cpu_only
 def test_sparse_batch_accepts_spec_decode_padding_dummy_ids() -> None:
     """CUDA-graph padding dummies for spec decode use CUDA_GRAPH_DUMMY_REQUEST_ID - draft_len."""
     from tensorrt_llm._torch.attention.backends.sparse.offload import (
@@ -524,3 +525,82 @@ def test_sparse_batch_accepts_spec_decode_padding_dummy_ids() -> None:
     )
     assert not _is_cuda_graph_dummy_request_id(0)
     assert not _is_cuda_graph_dummy_request_id(12345)
+
+
+@pytest.mark.cpu_only
+def test_try_allocate_generation_resumed_sparse_cache_stays_within_inflight_bound() -> None:
+    """Resuming a suspended sparse cache with capacity > history must not double-grow capacity."""
+
+    class _FakeCache:
+        def __init__(self, history: int, capacity: int, *, active: bool) -> None:
+            self.history_length = history
+            self.capacity = capacity
+            self.is_active = active
+            self.resumed = 0
+            self.resize_calls: list[int] = []
+
+        def resume(self, stream: int) -> bool:
+            self.resumed += 1
+            self.is_active = True
+            return True
+
+        def resize(self, new_cap: int) -> bool:
+            if new_cap - self.history_length > 6:
+                raise RuntimeError(
+                    "capacity - history_length exceeds what the sparse cache can hold"
+                )
+            self.resize_calls.append(new_cap)
+            self.capacity = new_cap
+            return True
+
+    class _Base:
+        def try_allocate_generation(self, req: object) -> bool:
+            raise AssertionError(
+                "super().try_allocate_generation must not double-grow reserved cache"
+            )
+
+    class _Harness(SparseOffloadCacheMixin, _Base):
+        def __init__(self, cache: _FakeCache, draft_slots: int) -> None:
+            self._init_sparse_offload(enabled=True, topk=2048, max_input_tokens=6)
+            self._stream = SimpleNamespace(cuda_stream=42)
+            self.kv_cache_map = {7: cache}
+            self._retained_generation_allocations: dict[int, int] = {}
+            self._allocated_draft_lens: dict[int, int] = {}
+            self._inflight_draft_lens: dict[int, list[int]] = {}
+            self._draft_slots = draft_slots
+            self.restored: list[int] = []
+
+        def _restore_page_index_bufs(self, req_id: int, cache: object) -> None:
+            self.restored.append(req_id)
+
+        def _generation_draft_slots(self, req: object) -> int:
+            return self._draft_slots
+
+        def _ensure_generation_beam_width(self, req: object, cache: object) -> bool:
+            return True
+
+        def _fill_fresh_kv_pages(self, req_id: int) -> None:
+            return None
+
+        def _log_window_crossing(self, *args: object) -> None:
+            return None
+
+    req = SimpleNamespace(py_request_id=7)
+
+    # Case 1: suspended with capacity = H + 4 (already enough for 1 + draft_slots=3).
+    c1 = _FakeCache(history=1000, capacity=1004, active=False)
+    h1 = _Harness(c1, draft_slots=3)
+    assert h1.try_allocate_generation(req) is True
+    assert c1.is_active is True
+    assert c1.resumed == 1
+    assert h1.restored == [7]
+    assert c1.capacity == 1004
+    assert c1.resize_calls == []
+
+    # Case 2: suspended with capacity = H + 2 (disagg gen-init extra headroom); top up to H + 4, not H + 6.
+    c2 = _FakeCache(history=1000, capacity=1002, active=False)
+    h2 = _Harness(c2, draft_slots=3)
+    assert h2.try_allocate_generation(req) is True
+    assert c2.is_active is True
+    assert c2.capacity == 1004
+    assert c2.resize_calls == [1004]

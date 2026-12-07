@@ -723,14 +723,14 @@ class SparseOffloadCacheMixin:
         super().update_context_resources(scheduled_batch)
 
     def try_allocate_generation(self, req: llm_request.LlmRequest) -> bool:
-        """Reserve a decode request's next input token unless it is already reserved.
+        """Reserve a decode request's next input tokens without exceeding the sparse in-flight bound.
 
-        With offload, history advances right after each forward, so at scheduling
-        time a cache holding capacity beyond its history has already reserved this
-        step. Attention-DP padding dummies are created that way. Growing such a
-        cache again would exceed the sparse cache's one-token bound between
-        capacity and history. No growth is recorded, so a skipped step reverts
-        nothing.
+        With offload, a cache may already hold capacity beyond its history (attention-DP
+        padding dummies, disagg gen-init extra headroom, or a DSpark request suspended while
+        its in-flight capacity was still reserved). Growing from ``capacity`` instead of
+        ``history_length`` would push ``capacity - history_length`` past ``maxInputLength()``.
+        Resume suspended caches first, then either reuse the existing reservation or top up
+        only to ``history_length + 1 + draft_slots``.
 
         A step a KV-moving connector kept (`keep_generation_allocation`) also
         leaves capacity beyond history, but goes to the base manager, which
@@ -739,14 +739,30 @@ class SparseOffloadCacheMixin:
         if self._enable_kv_cache_offload:
             if self._sparse_batch is not None:
                 self._sparse_batch.wait_published()
-            cache = self.kv_cache_map.get(req.py_request_id)
-            if (
-                cache is not None
-                and cache.is_active
-                and cache.capacity > cache.history_length
-                and req.py_request_id not in self._retained_generation_allocations
-            ):
-                return True
+            request_id = req.py_request_id
+            cache = self.kv_cache_map.get(request_id)
+            if cache is not None and request_id not in self._retained_generation_allocations:
+                if not cache.is_active:
+                    if not cache.resume(self._stream.cuda_stream):
+                        return False
+                    self._restore_page_index_bufs(request_id, cache)
+                if cache.capacity > cache.history_length:
+                    draft_slots = self._generation_draft_slots(req)
+                    target_capacity = cache.history_length + 1 + draft_slots
+                    if cache.capacity >= target_capacity:
+                        return True
+                    if not self._ensure_generation_beam_width(req, cache):
+                        return False
+                    pre_capacity = cache.capacity
+                    if not cache.resize(target_capacity):
+                        return False
+                    self._fill_fresh_kv_pages(request_id)
+                    self._log_window_crossing(
+                        req, cache, pre_capacity, target_capacity, "generation"
+                    )
+                    self._allocated_draft_lens[request_id] = draft_slots
+                    self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
+                    return True
         return super().try_allocate_generation(req)
 
     def revert_allocate_generation(self, req: llm_request.LlmRequest) -> None:
