@@ -92,14 +92,20 @@ class RankState:
     iter_stats: RankIterStatsPayload = field(default_factory=RankIterStatsPayload)
     num_context_requests: int = 0
     num_generation_requests: int = 0
+    recent_disk_io_kb: int = 0
+    recent_uncached_tokens: int = 0
 
     def copy_iter_stats_from(self, iter_stats_payload: RankIterStatsPayload | None) -> None:
         if iter_stats_payload is not None:
             self.iter_stats = replace(iter_stats_payload)
 
-    def serialize(self, include_kv_cache_load: bool = False) -> list[int]:
+    def serialize(
+        self,
+        include_kv_cache_load: bool = False,
+        include_physical_feedback: bool = False,
+    ) -> list[int]:
         """Serialize to a flat list for allgather transport."""
-        return [
+        values = [
             self.rank,
             self.num_active_requests,
             self.num_active_tokens,
@@ -108,6 +114,13 @@ class RankState:
             self.num_context_requests,
             self.num_generation_requests,
         ]
+        if (
+            include_physical_feedback
+            or self.recent_disk_io_kb != 0
+            or self.recent_uncached_tokens != 0
+        ):
+            values.extend([self.recent_disk_io_kb, self.recent_uncached_tokens])
+        return values
 
     @classmethod
     def deserialize(cls, data: list[int]) -> RankState:
@@ -115,7 +128,7 @@ class RankState:
         values = list(data)
         prefix_field_count = 4
         rank_state_fields = fields(cls)[:prefix_field_count]
-        max_field_count = prefix_field_count + len(fields(RankIterStatsPayload)) + 2
+        max_field_count = prefix_field_count + len(fields(RankIterStatsPayload)) + 4
         if not values:
             raise ValueError("RankState payload is missing required field rank")
         if len(values) > max_field_count:
@@ -130,9 +143,10 @@ class RankState:
                 rank_values.append(field_info.default_factory())
             else:
                 raise ValueError(f"RankState payload is missing required field {field_info.name}")
-        # The compact/full stats payloads have 13/16 fields; the forward-work
-        # counters, when present, follow them.
-        stats_field_count = 16 if len(values) >= prefix_field_count + 16 else 13
+        # Compact stats use 13 fields (total wire lengths 17, 19, or 21 with
+        # optional physical feedback); full KV-load stats use 16 fields (total
+        # wire lengths 20, 22, or 24).
+        stats_field_count = 16 if (len(values) == 20 or len(values) >= 22) else 13
         stats_end = prefix_field_count + stats_field_count
         return cls(
             rank=rank_values[0],
@@ -142,4 +156,6 @@ class RankState:
             iter_stats=RankIterStatsPayload.deserialize(values[prefix_field_count:stats_end]),
             num_context_requests=values[stats_end] if len(values) > stats_end else 0,
             num_generation_requests=values[stats_end + 1] if len(values) > stats_end + 1 else 0,
+            recent_disk_io_kb=values[stats_end + 2] if len(values) > stats_end + 2 else 0,
+            recent_uncached_tokens=values[stats_end + 3] if len(values) > stats_end + 3 else 0,
         )

@@ -1978,3 +1978,307 @@ class TestDefaultADPRouterGraphBucketGuard:
         eng_empty = SimpleNamespace(cuda_graph_config=cg_cfg, _cuda_graph_batch_sizes=[])
         assert _resolve_adp_cuda_graph_batch_sizes(eng_empty, llm_args_on) is None
         assert _resolve_adp_cuda_graph_batch_sizes(MagicMock(), llm_args_on) is None
+
+
+class TestRankStatePhysicalFeedback:
+    """Backward compatibility and roundtrip of optional RankState physical-feedback fields."""
+
+    @pytest.mark.parametrize("include_kv_cache_load", [False, True])
+    def test_physical_feedback_roundtrip(self, include_kv_cache_load: bool) -> None:
+        state = RankState(
+            rank=2,
+            num_active_requests=4,
+            num_active_tokens=1200,
+            num_retiring_requests=1,
+            num_context_requests=3,
+            num_generation_requests=1,
+            recent_disk_io_kb=84_000,
+            recent_uncached_tokens=16_384,
+        )
+        wire = state.serialize(
+            include_kv_cache_load=include_kv_cache_load,
+            include_physical_feedback=True,
+        )
+        assert len(wire) == (24 if include_kv_cache_load else 21)
+        restored = RankState.deserialize(wire)
+        assert restored == state
+
+    def test_legacy_wire_formats_default_physical_feedback_to_zero(self) -> None:
+        base = RankState(rank=1, num_active_requests=2, num_active_tokens=500)
+        wire_compact = base.serialize(include_kv_cache_load=False)
+        wire_full = base.serialize(include_kv_cache_load=True)
+        assert len(wire_compact) == 19
+        assert len(wire_full) == 22
+        for wire in ([1, 2, 500], wire_compact[:-2], wire_compact, wire_full[:-2], wire_full):
+            restored = RankState.deserialize(wire)
+            assert restored.recent_disk_io_kb == 0
+            assert restored.recent_uncached_tokens == 0
+
+    def test_gather_all_rank_states_transports_physical_feedback(self) -> None:
+        dist = _mock_dist(tp_rank=0, tp_size=2, has_cp_helix=False)
+        r0_expected = RankState(
+            rank=0,
+            num_active_requests=1,
+            num_active_tokens=10,
+            recent_disk_io_kb=512,
+            recent_uncached_tokens=2048,
+        )
+        r1_expected = RankState(
+            rank=1,
+            num_active_requests=2,
+            num_active_tokens=20,
+            recent_disk_io_kb=4096,
+            recent_uncached_tokens=8192,
+        )
+        dist.tp_allgather.return_value = [
+            r0_expected.serialize(include_physical_feedback=True),
+            r1_expected.serialize(include_physical_feedback=True),
+        ]
+        router = ConversationAwareADPRouter(
+            dist=dist,
+            new_conv_placement="working_set",
+            routing_mode="gen_ab_phys_unc",
+        )
+        assert router.needs_physical_feedback is True
+        states = router.gather_all_rank_states(
+            [Mock(py_orig_prompt_len=10)],
+            physical_feedback=(512, 2048),
+        )
+        assert states == [r0_expected, r1_expected]
+        dist.tp_allgather.assert_called_once_with(
+            r0_expected.serialize(include_physical_feedback=True)
+        )
+
+
+class TestConversationAwareADPRouterWorkingSet:
+    """Tests for scale-free Gen-A-KVheavy and Gen-AB-physUnc working-set routing."""
+
+    @staticmethod
+    def _router(
+        tp_size: int = 4,
+        placement: str = "least_tokens",
+        active_window_reqs: int = 2000,
+        routing_mode: str = "gen_a",
+    ) -> ConversationAwareADPRouter:
+        return ConversationAwareADPRouter(
+            dist=_mock_dist(tp_size=tp_size),
+            has_seq_slot_headroom=True,
+            new_conv_placement=placement,
+            active_window_reqs=active_window_reqs,
+            routing_mode=routing_mode,
+        )
+
+    @staticmethod
+    def _states(
+        tp_size: int = 4,
+        active: list[int] | None = None,
+        disk_kb: list[int] | None = None,
+        unc_tok: list[int] | None = None,
+    ) -> list[RankState]:
+        counts = active or [0] * tp_size
+        disks = disk_kb or [0] * tp_size
+        uncs = unc_tok or [0] * tp_size
+        return [
+            RankState(
+                rank=r,
+                num_active_requests=counts[r],
+                num_active_tokens=0,
+                recent_disk_io_kb=disks[r],
+                recent_uncached_tokens=uncs[r],
+            )
+            for r in range(tp_size)
+        ]
+
+    @staticmethod
+    def _route(router: ConversationAwareADPRouter, states: list[RankState], items: list):
+        assign, _ = router.route_requests(states, items, max_num_active_requests=128)
+        return {item.id: r for r, reqs in assign.items() for item in reqs}
+
+    @pytest.mark.parametrize("tokens", [0, 400])
+    def test_cold_start_burst_uniform_spreading(self, tokens: int) -> None:
+        """Cold-start bursts spread uniformly via immediate live_cnt reservation."""
+        router = self._router(tp_size=4, placement="working_set")
+        counts = [0, 0, 0, 0]
+        for idx in range(16):
+            item = _make_conv_request_item(idx, f"cold-{idx}", num_tokens=tokens)
+            pos = self._route(router, self._states(4), [item])
+            counts[pos[idx]] += 1
+        assert counts == [4, 4, 4, 4]
+        assert [router._ws_tracker.live_cnt(r) for r in range(4)] == [4, 4, 4, 4]
+
+    def test_heavy_tail_active_working_set_avoidance_when_idle(self) -> None:
+        """Rank holding a 500K-token idle session is avoided over a 20K-token idle rank."""
+        router = self._router(tp_size=2)
+        p0 = self._route(
+            router, self._states(2), [_make_conv_request_item(1, "big", num_tokens=500_000)]
+        )[1]
+        p1 = self._route(
+            router, self._states(2), [_make_conv_request_item(2, "small", num_tokens=20_000)]
+        )[2]
+        assert p0 != p1
+        # Both ranks now have 0 instantaneous active tokens/requests and live_cnt == 1.
+        # New conversation must pick p1 (20K WS) over p0 (500K WS).
+        p2 = self._route(
+            router, self._states(2), [_make_conv_request_item(3, "new", num_tokens=1000)]
+        )[3]
+        assert p2 == p1
+
+    def test_scale_invariance_across_10x_token_scaling(self) -> None:
+        """Scaling all token counts by 10x yields identical placement (zero magic constants)."""
+
+        def run_stream(scale: int) -> list[int]:
+            router = self._router(tp_size=4)
+            stream = [
+                ("c0", 50),
+                ("c1", 200),
+                ("c2", 150),
+                ("c3", 30),
+                ("c0", 900),
+                ("c1", 260),
+                ("c4", 40),
+                ("c5", 400),
+                ("c3", 500),
+                ("c6", 120),
+                ("c7", 80),
+            ]
+            placed = []
+            for idx, (cid, tok) in enumerate(stream):
+                pos = self._route(
+                    router,
+                    self._states(4),
+                    [_make_conv_request_item(idx, cid, num_tokens=tok * scale)],
+                )
+                placed.append(pos[idx])
+            return placed
+
+        assert run_stream(1) == run_stream(10) == run_stream(1000)
+
+    def test_zero_turn0_kv_mult_bias(self) -> None:
+        """Turn-0 prompt length (500 vs 300K) never biases placement (no kv_mult)."""
+
+        def probe_next_rank(turn0_tokens: int) -> int:
+            router = self._router(tp_size=4)
+            setup = [
+                ("r0", 400_000),
+                ("r1", 100_000),
+                ("r2", 250_000),
+                ("r3", 120_000),
+                ("r1", 350_000),  # r1 grows big
+            ]
+            for idx, (cid, tok) in enumerate(setup):
+                self._route(
+                    router, self._states(4), [_make_conv_request_item(idx, cid, num_tokens=tok)]
+                )
+            return self._route(
+                router,
+                self._states(4),
+                [_make_conv_request_item(99, "probe", num_tokens=turn0_tokens)],
+            )[99]
+
+        assert probe_next_rank(500) == probe_next_rank(300_000)
+
+    def test_subagent_affinity_preserved_and_tracks_working_set(self) -> None:
+        """Subagents carrying subagent_affinity_id stick to parent rank and update tracker."""
+        router = self._router(tp_size=4)
+        parent = _make_conv_request_item(1, "root-1", num_tokens=200_000)
+        parent_rank = self._route(router, self._states(4), [parent])[1]
+
+        sub = _make_conv_request_item(2, "sub-1", num_tokens=320_000, subagent_affinity_id="root-1")
+        assert self._route(router, self._states(4), [sub])[2] == parent_rank
+        assert router._ws_tracker.live_ws(parent_rank) == 320_000.0
+        assert router._ws_tracker.live_cnt(parent_rank) == 1
+
+    def test_window_expiry_reactivation_and_determinism_without_drift(self) -> None:
+        """Expired sessions zero out cleanly, reactivate without double-count, and stay deterministic."""
+        r0 = self._router(tp_size=2, active_window_reqs=3)
+        r1 = self._router(tp_size=2, active_window_reqs=3)
+
+        stream = [
+            _make_conv_request_item(1, "old-heavy", num_tokens=600_000),
+            _make_conv_request_item(2, "c2", num_tokens=100_000),
+            _make_conv_request_item(3, "c2", num_tokens=110_000),
+            _make_conv_request_item(4, "c2", num_tokens=120_000),
+            _make_conv_request_item(5, "c2", num_tokens=130_000),
+            _make_conv_request_item(6, "fresh", num_tokens=300_000),
+            # Re-activate expired "old-heavy" on its pinned rank 0.
+            _make_conv_request_item(7, "old-heavy", num_tokens=650_000),
+        ]
+        out0, out1 = [], []
+        for item in stream:
+            out0.append(self._route(r0, self._states(2), [item])[item.id])
+            out1.append(self._route(r1, self._states(2), [item])[item.id])
+        assert out0 == out1
+        # old-heavy (seq=1) expired once seq reached 5, leaving rank 0 empty for fresh.
+        assert out0[0] == 0
+        assert out0[5] == 0
+        assert out0[6] == 0  # Sticky return to rank 0 after reactivation
+        assert r0._ws_tracker.live_cnt(0) == 2
+        assert r0._ws_tracker.live_ws(0) == 950_000.0
+        assert r0._ws_tracker.live_ws(1) == r1._ws_tracker.live_ws(1)
+        assert r0._ws_tracker.live_unc(0) == r1._ws_tracker.live_unc(0)
+
+    def test_gen_ab_phys_unc_steers_away_from_disk_and_compute_hotspots(self) -> None:
+        """Gen-AB-physUnc uses physical disk I/O and uncached tokens, degrading cleanly when disk=0."""
+        from tensorrt_llm.runtime.working_set_routing import score_working_set_targets
+
+        router = self._router(tp_size=2, routing_mode="gen_ab_phys_unc")
+        assert router.needs_physical_feedback is True
+        # Give both ranks identical live_ws, live_unc, live_cnt.
+        self._route(router, self._states(2), [_make_conv_request_item(1, "a", num_tokens=100_000)])
+        self._route(router, self._states(2), [_make_conv_request_item(2, "b", num_tokens=100_000)])
+
+        # Rank 0 has heavy disk pressure -> new conv must go to rank 1.
+        pos_disk = self._route(
+            router,
+            self._states(2, disk_kb=[500_000, 10_000], unc_tok=[50_000, 50_000]),
+            [_make_conv_request_item(3, "c", num_tokens=10_000)],
+        )
+        assert pos_disk[3] == 1
+
+        # Fresh symmetric router: disk == 0 on all ranks, rank 1 has heavy physical uncached tokens.
+        router2 = self._router(tp_size=2, routing_mode="gen_ab_phys_unc")
+        self._route(router2, self._states(2), [_make_conv_request_item(1, "a", num_tokens=100_000)])
+        self._route(router2, self._states(2), [_make_conv_request_item(2, "b", num_tokens=100_000)])
+        pos_unc = self._route(
+            router2,
+            self._states(2, disk_kb=[0, 0], unc_tok=[10_000, 400_000]),
+            [_make_conv_request_item(3, "c", num_tokens=10_000)],
+        )
+        assert pos_unc[3] == 0
+
+        # Auto-degradation invariant: phys_disk=[0, 0] matches phys_disk=None bit-for-bit.
+        s_zero = score_working_set_targets(
+            [200.0, 100.0],
+            [50.0, 50.0],
+            [2, 2],
+            [1.0, 1.0],
+            phys_disk_vals=[0.0, 0.0],
+            phys_unc_vals=[0.0, 0.0],
+            routing_mode="gen_ab_phys_unc",
+        )
+        s_none = score_working_set_targets(
+            [200.0, 100.0],
+            [50.0, 50.0],
+            [2, 2],
+            [1.0, 1.0],
+            phys_disk_vals=None,
+            phys_unc_vals=None,
+            routing_mode="gen_ab_phys_unc",
+        )
+        assert s_zero == s_none
+
+    def test_lru_eviction_cleans_working_set_tracker(self) -> None:
+        """Evicting old conversations from _conv_to_rank drops them from _ws_tracker cleanly."""
+        router = ConversationAwareADPRouter(
+            dist=_mock_dist(tp_size=2),
+            max_sessions=2,
+            new_conv_placement="working_set",
+        )
+        self._route(router, self._states(2), [_make_conv_request_item(1, "s1", num_tokens=100_000)])
+        self._route(router, self._states(2), [_make_conv_request_item(2, "s2", num_tokens=200_000)])
+        self._route(router, self._states(2), [_make_conv_request_item(3, "s3", num_tokens=50_000)])
+        assert "s1" not in router._conv_to_rank
+        assert "s1" not in router._ws_tracker._sessions
+        assert router._ws_tracker.live_cnt(0) + router._ws_tracker.live_cnt(1) == 2
+        assert router._ws_tracker.live_ws(0) >= 0.0
+        assert router._ws_tracker.live_ws(1) >= 0.0

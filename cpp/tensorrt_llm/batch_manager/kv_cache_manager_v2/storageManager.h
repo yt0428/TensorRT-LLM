@@ -729,10 +729,13 @@ private:
     TypedVec<CacheLevel, CacheLevelManager> mLevels;
 
     static constexpr size_t kDefaultPageStagingBytes = 64u << 20u;
+    static constexpr size_t kRemoteHotStagingBytes = 128u << 20u;
+    static constexpr size_t kRemoteHotChunkBytes = 32u << 20u;
     static constexpr size_t kRemoteColdStagingBytes = 128u << 20u;
-    static constexpr size_t kRemoteColdChunkBytes = 64u << 20u;
+    static constexpr size_t kRemoteColdChunkBytes = 32u << 20u;
     static constexpr size_t kRemoteDiskStagingBytes = 512u << 20u;
     static constexpr size_t kRemoteDiskChunkBytes = 32u << 20u;
+    static constexpr size_t kMaxHostToRemoteReserveBytes = size_t{2} << 30u;
     static constexpr size_t kPageStagingDepth = 3;
     static constexpr size_t kMaxIndexBatchBytes = 64u << 10u;
     static constexpr size_t kIndexStagingBytes = 256u << 10u;

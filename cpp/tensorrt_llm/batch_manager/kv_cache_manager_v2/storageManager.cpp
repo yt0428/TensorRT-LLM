@@ -566,8 +566,11 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     if (needsPageStaging)
     {
+        size_t const effectivePageStagingBytes = mHasRemoteLevel
+            ? std::max({pageStagingBytes, kRemoteHotStagingBytes, kPageStagingDepth * maxColdPageBytes})
+            : pageStagingBytes;
         mPageStagingManager
-            = std::make_unique<StagingBufferManager>(pageStagingBytes, StagingBufferMemory::kPinnedHost);
+            = std::make_unique<StagingBufferManager>(effectivePageStagingBytes, StagingBufferMemory::kPinnedHost);
     }
 
     if (mHasRemoteLevel)
@@ -1148,18 +1151,34 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
     // with a plain exception instead of the RemoteMemError that costs only this request.
     client.checkUsable();
     bool const streamOrdered = client.streamOrdered();
+    size_t const chunkCapPages = std::max<size_t>(1, kRemoteHotChunkBytes / coldPageBytes);
+    bool const pipelineChunks = streamOrdered && numPages > chunkCapPages;
+    std::optional<CachedCudaEvent> entryEvent;
+    if (pipelineChunks)
+    {
+        entryEvent.emplace(reinterpret_cast<CudaStream>(stream));
+    }
+    std::vector<CachedCudaEvent> chunkDoneEvents;
     std::vector<RemoteIo> ios;
     while (remaining > 0)
     {
-        size_t const maxStagingBytes = remaining > std::numeric_limits<size_t>::max() / coldPageBytes
-            ? std::numeric_limits<size_t>::max()
-            : coldPageBytes * remaining;
+        size_t const maxBatchPages = std::min(remaining, chunkCapPages);
+        size_t const maxStagingBytes = maxBatchPages > std::numeric_limits<size_t>::max() / coldPageBytes
+            ? std::numeric_limits<size_t>::max() - (std::numeric_limits<size_t>::max() % coldPageBytes)
+            : coldPageBytes * maxBatchPages;
+        std::optional<TemporaryCudaStream> chunkTempStream;
+        CUstream chunkStream = stream;
+        if (pipelineChunks)
+        {
+            chunkTempStream.emplace(std::vector<CUevent>{entryEvent->handle()});
+            chunkStream = chunkTempStream->get();
+        }
         ios.clear();
         if (srcIsHot)
         {
             // Hot -> remote: encode into staging on the stream, then WRITE once the encode is done.
             auto staging = std::make_unique<StagingBuffer>(*mPageStagingManager, coldPageBytes, maxStagingBytes,
-                coldPageBytes, 16, std::optional<CUstream>{stream});
+                coldPageBytes, 16, std::optional<CUstream>{chunkStream});
             MemAddress const base = staging->address();
             size_t const batchSize = std::min(remaining, staging->size() / coldPageBytes);
             stagingPageIndices.resize(batchSize);
@@ -1168,7 +1187,7 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
                 stagingPageIndices[index] = PageIndexPair{static_cast<int32_t>(index), pageIndices[offset + index].src};
             }
             TLLM_CHECK_WITH_INFO(
-                encodeBatch(reinterpret_cast<void*>(base), stagingPageIndices.data(), batchSize, stream),
+                encodeBatch(reinterpret_cast<void*>(base), stagingPageIndices.data(), batchSize, chunkStream),
                 "Cold-page codec rejected a migration batch");
             for (size_t index = 0; index < batchSize; ++index)
             {
@@ -1179,9 +1198,17 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
             // it; on the host, it waits for the encode.
             if (!streamOrdered)
             {
-                cuCheck(cuStreamSynchronize(stream));
+                cuCheck(cuStreamSynchronize(chunkStream));
             }
-            runRemoteTransfer(client, /*write=*/true, ios, coldPageBytes, stream, staging);
+            runRemoteTransfer(client, /*write=*/true, ios, coldPageBytes, chunkStream, staging);
+            staging.reset();
+            if (chunkTempStream.has_value())
+            {
+                {
+                    auto scope = chunkTempStream->enter();
+                }
+                chunkDoneEvents.push_back(chunkTempStream->takeFinishEvent());
+            }
             offset += batchSize;
             remaining -= batchSize;
         }
@@ -1191,7 +1218,7 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
             // stream's from the start and the READ begins when the stream reaches it; on the host, the lease is
             // host-synchronous and moves to the stream only after the READ has finished.
             auto staging = std::make_unique<StagingBuffer>(*mPageStagingManager, coldPageBytes, maxStagingBytes,
-                coldPageBytes, 16, streamOrdered ? std::optional<CUstream>{stream} : std::nullopt);
+                coldPageBytes, 16, streamOrdered ? std::optional<CUstream>{chunkStream} : std::nullopt);
             MemAddress const base = staging->address();
             size_t const batchSize = std::min(remaining, staging->size() / coldPageBytes);
             for (size_t index = 0; index < batchSize; ++index)
@@ -1199,10 +1226,10 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
                 auto const [donor, remoteAddr] = range.locate(toSlotId(pageIndices[offset + index].src));
                 ios.push_back(RemoteIo{base + index * coldPageBytes, donor, remoteAddr});
             }
-            runRemoteTransfer(client, /*write=*/false, ios, coldPageBytes, stream, staging);
+            runRemoteTransfer(client, /*write=*/false, ios, coldPageBytes, chunkStream, staging);
             if (!streamOrdered)
             {
-                staging->setStream(stream);
+                staging->setStream(chunkStream);
             }
             stagingPageIndices.resize(batchSize);
             for (size_t index = 0; index < batchSize; ++index)
@@ -1210,11 +1237,29 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
                 stagingPageIndices[index] = PageIndexPair{pageIndices[offset + index].dst, static_cast<int32_t>(index)};
             }
             TLLM_CHECK_WITH_INFO(
-                decodeBatch(reinterpret_cast<void const*>(base), stagingPageIndices.data(), batchSize, stream),
+                decodeBatch(reinterpret_cast<void const*>(base), stagingPageIndices.data(), batchSize, chunkStream),
                 "Cold-page codec rejected a migration batch");
+            staging.reset();
+            if (chunkTempStream.has_value())
+            {
+                {
+                    auto scope = chunkTempStream->enter();
+                }
+                chunkDoneEvents.push_back(chunkTempStream->takeFinishEvent());
+            }
             offset += batchSize;
             remaining -= batchSize;
         }
+    }
+    if (!chunkDoneEvents.empty())
+    {
+        std::vector<CUevent> handles;
+        handles.reserve(chunkDoneEvents.size());
+        for (auto const& ev : chunkDoneEvents)
+        {
+            handles.push_back(ev.handle());
+        }
+        streamWaitEvents(reinterpret_cast<CudaStream>(stream), std::move(handles));
     }
     trimRetainedPageIndices(stagingPageIndices);
 }
@@ -1279,9 +1324,11 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
         std::vector<Task<MemAddress, MemAddress>> tasks;
         std::vector<CopyTask> diskTasks;
         std::vector<CachedCudaEvent> chunkDoneEvents;
-        bool const pipelineDiskChunks = touchesDisk && streamOrdered && numPages > chunkCapPages;
+        bool const pipelineChunks = streamOrdered && numPages > chunkCapPages;
+        bool const unfencedRemoteToDisk = srcRange != nullptr && dstIsDisk && streamOrdered && mUnfencedDiskWrites;
+        bool const useChunkStreams = pipelineChunks || unfencedRemoteToDisk;
         std::optional<CachedCudaEvent> entryEvent;
-        if (pipelineDiskChunks)
+        if (useChunkStreams)
         {
             entryEvent.emplace(reinterpret_cast<CudaStream>(stream));
         }
@@ -1293,12 +1340,12 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
             size_t const maxStagingBytes = maxBatchPages > std::numeric_limits<size_t>::max() / pageBytes
                 ? std::numeric_limits<size_t>::max() - (std::numeric_limits<size_t>::max() % pageBytes)
                 : pageBytes * maxBatchPages;
-            // When pipelining multiple Remote <-> Disk chunks, give each chunk its own TemporaryCudaStream chained
-            // after `stream`'s entry state so chunk N+1's Fabric copy + DiskIoEngine activation run concurrently
-            // with chunk N's NVMe I/O instead of serializing behind chunk N's cuStreamWaitValue32.
+            // Give pipelined chunks (and unfenced Remote -> Disk reserve writes) their own TemporaryCudaStream chained
+            // after `stream`'s entry state so Host <-> Remote overlaps C2C with Fabric DMA, Remote <-> Disk overlaps
+            // Fabric with NVMe I/O, and unfenced Remote -> Disk never chains NVMe wait fences onto `stream`.
             std::optional<TemporaryCudaStream> chunkTempStream;
             CUstream chunkStream = stream;
-            if (pipelineDiskChunks)
+            if (useChunkStreams)
             {
                 chunkTempStream.emplace(std::vector<CUevent>{entryEvent->handle()});
                 chunkStream = chunkTempStream->get();
@@ -1320,6 +1367,14 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                     ios.push_back(RemoteIo{base + index * pageBytes, donor, remoteAddr});
                 }
                 runRemoteTransfer(srcRange->client(), /*write=*/false, ios, pageBytes, chunkStream, staging);
+                if (unfencedRemoteToDisk)
+                {
+                    // For unfenced Remote -> Disk reserve writes, the Remote source slots are no longer read once
+                    // Fabric READ into staging finishes. Ordering `stream` on this event (instead of post-NVMe
+                    // chunkStream completion) prevents NVMe write fences from chaining into later Remote/Host work,
+                    // while staging retirement on chunkStream keeps the staging buffer pinned until DiskIoEngine ends.
+                    chunkDoneEvents.emplace_back(reinterpret_cast<CudaStream>(chunkStream));
+                }
             }
             else if (srcIsDisk)
             {
@@ -1401,7 +1456,7 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                 cuCheck(copyHostToDevice(tasks, static_cast<ssize_t>(pageBytes), chunkStream));
             }
             staging.reset();
-            if (chunkTempStream.has_value())
+            if (chunkTempStream.has_value() && !unfencedRemoteToDisk)
             {
                 {
                     auto scope = chunkTempStream->enter();
@@ -2042,16 +2097,15 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
 
     TypedVec<PoolGroupIndex, SlotCount> numToEvict(numPoolGroups(lvlId), 0);
     PagesByLifeCycle heldPages(numLifeCycles());
+    bool const dropDroppableAtDisk = isLast && cacheTier(lvlId) == CacheTier::DISK && !mUnfencedDiskWrites
+        && mDiskIo != nullptr && mMaxPendingWriteBytes > 0
+        && mDiskIo->engine().pendingWriteBytes() >= mMaxPendingWriteBytes;
 
     for (PoolGroupIndex pgIdx{0}; pgIdx < numToEvict.size(); ++pgIdx)
     {
         SlotCount const goal = goals.at(lvlId).at(pgIdx);
-        SlotCount const fallen = countPages(pgIdx, fallenPages);
         SlotCount const oldFree = isFailed ? 0 : storage.numFreeSlots(pgIdx);
         SlotCount const evictableCount = isFailed ? 0 : ctrl.numEvictablePages(pgIdx);
-        SlotCount const required = goal + fallen;
-        SlotCount const shortage = required > oldFree ? required - oldFree : 0;
-        numToEvict.at(pgIdx) = std::min(shortage, evictableCount);
 
         SlotCount fallenHeld = 0;
         if (isLast)
@@ -2077,6 +2131,11 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                     "Too many held pages falling to last-level cache for group " + std::to_string(pgIdx.value()));
             }
         }
+
+        SlotCount const fallen = dropDroppableAtDisk ? fallenHeld : (fallenHeld + countPages(pgIdx, fallenPages));
+        SlotCount const required = goal + fallen;
+        SlotCount const shortage = required > oldFree ? required - oldFree : 0;
+        numToEvict.at(pgIdx) = std::min(shortage, evictableCount);
 
         if (oldFree + evictableCount < fallenHeld + goal)
         {
@@ -2157,7 +2216,9 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         SlotCount const availableAfterGoal = freeAfterEviction > goal ? freeAfterEviction - goal : 0;
         SlotCount const numHeld = isLast ? countPages(pgIdx, heldPages) : SlotCount{0};
         TLLM_CHECK_DEBUG(numHeld <= availableAfterGoal);
-        SlotCount const numAccepted = std::min(availableAfterGoal - numHeld, countPages(pgIdx, fallenPages));
+        SlotCount const numAccepted = dropDroppableAtDisk
+            ? SlotCount{0}
+            : std::min(availableAfterGoal - numHeld, countPages(pgIdx, fallenPages));
         acceptFallenPages(pgIdx, numAccepted);
 
         if (isLast)
@@ -2370,11 +2431,13 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         bool const touchesDisk = srcIsDisk || dstIsDisk;
         bool const retainSrcCopy
             = updateSrc && !defrag && dstLevel < srcLevel && srcIsDisk && mKeepCopyAfterRestoreAt.at(srcLevel) != 0;
-        // Host/disk transfers in the background scopes leave every stream free to run ahead: a stream
+        // Host/disk and remote/disk transfers in the background scopes leave every stream free to run ahead: a stream
         // parked on disk I/O would stall the streams sharing its hardware connection.
         bool const unfenced = updateSrc && !defrag
             && ((srcIsDisk && cacheTier(dstLevel) == CacheTier::HOST_MEM && mUnfencedDiskReads)
-                || (dstIsDisk && cacheTier(srcLevel) == CacheTier::HOST_MEM && mUnfencedDiskWrites));
+                || (dstIsDisk
+                    && (cacheTier(srcLevel) == CacheTier::HOST_MEM || cacheTier(srcLevel) == CacheTier::REMOTE)
+                    && mUnfencedDiskWrites));
 
         thread_local std::vector<PageIndexPair> pageIndices;
         pageIndices.clear();
@@ -3067,11 +3130,27 @@ void StorageManager::maintainHostReserve()
     for (CacheLevel level{1}; level + 1 < numCacheLevels(); ++level)
     {
         CacheTier const tier = cacheTier(level);
-        if ((tier != CacheTier::HOST_MEM && tier != CacheTier::REMOTE) || cacheTier(level + 1) != CacheTier::DISK)
+        if (tier != CacheTier::HOST_MEM && tier != CacheTier::REMOTE)
         {
             continue;
         }
         if (remoteLevelFailed(level))
+        {
+            continue;
+        }
+        CacheTier const nextTier = cacheTier(level + 1);
+        bool const nextIsLiveRemote = nextTier == CacheTier::REMOTE && !remoteLevelFailed(level + 1);
+        std::optional<CacheLevel> diskLevelOpt;
+        if (nextTier == CacheTier::DISK)
+        {
+            diskLevelOpt = level + 1;
+        }
+        else if (tier == CacheTier::HOST_MEM && nextTier == CacheTier::REMOTE && remoteLevelFailed(level + 1)
+            && level + 2 < numCacheLevels() && cacheTier(level + 2) == CacheTier::DISK)
+        {
+            diskLevelOpt = level + 2;
+        }
+        if (!nextIsLiveRemote && !diskLevelOpt.has_value())
         {
             continue;
         }
@@ -3098,9 +3177,70 @@ void StorageManager::maintainHostReserve()
         {
             continue;
         }
-        // Queued writes stay within maxPendingWriteBytes. Pages that already retain a disk copy at level + 1
-        // cost zero write bytes and free their host slots immediately even when queued writes are at the cap.
-        CacheLevel const diskLevel = level + 1;
+        if (nextIsLiveRemote)
+        {
+            // Keep L1 Host topped up ahead of GPU evictions and Disk onboards by moving cold Host pages into
+            // already-free slots on the live Remote tier (never cascading into Remote -> Disk here, which the
+            // next iteration maintains under the disk pendingWriteBytes budget).
+            auto const& remoteStorage = *mLevels.at(level + 1).storage;
+            anyShortfall = false;
+            uint64_t totalBytes = 0;
+            TypedVec<PoolGroupIndex, uint64_t> pageBytesByGroup(shortfall.size(), 0);
+            for (PoolGroupIndex pgIdx{0}; pgIdx < shortfall.size(); ++pgIdx)
+            {
+                if (shortfall[pgIdx] == 0)
+                {
+                    continue;
+                }
+                auto const lifeCycles = poolGroupMapping(level).lifeCycles(pgIdx);
+                SlotCount const remoteFree = lifeCycles.empty()
+                    ? SlotCount{0}
+                    : remoteStorage.numFreeSlots(getPoolGroupIndex(level + 1, lifeCycles.front()));
+                shortfall[pgIdx] = std::min(shortfall[pgIdx], remoteFree);
+                auto const& sizes = slotSize(level, pgIdx);
+                uint64_t const pageBytes = std::accumulate(sizes.begin(), sizes.end(), uint64_t{0});
+                pageBytesByGroup[pgIdx] = pageBytes;
+                totalBytes += static_cast<uint64_t>(shortfall[pgIdx]) * pageBytes;
+                anyShortfall = anyShortfall || shortfall[pgIdx] > 0;
+            }
+            if (anyShortfall && totalBytes > kMaxHostToRemoteReserveBytes)
+            {
+                anyShortfall = false;
+                for (PoolGroupIndex pgIdx{0}; pgIdx < shortfall.size(); ++pgIdx)
+                {
+                    if (shortfall[pgIdx] == 0)
+                    {
+                        continue;
+                    }
+                    SlotCount allowed = static_cast<SlotCount>(std::floor(static_cast<double>(shortfall[pgIdx])
+                        * static_cast<double>(kMaxHostToRemoteReserveBytes) / static_cast<double>(totalBytes)));
+                    if (pageBytesByGroup[pgIdx] > 0 && allowed == 0)
+                    {
+                        allowed = SlotCount{1};
+                    }
+                    shortfall[pgIdx] = allowed;
+                    anyShortfall = anyShortfall || allowed > 0;
+                }
+            }
+            if (anyShortfall)
+            {
+                try
+                {
+                    evictForHostReserve(level, shortfall);
+                }
+                catch (OutOfPagesError const&)
+                {
+                }
+                catch (RemoteMemError const&)
+                {
+                    dropPagesOfFailedRemoteLevels();
+                }
+            }
+            continue;
+        }
+        // Queued writes stay within maxPendingWriteBytes. Pages that already retain a disk copy at diskLevel
+        // cost zero write bytes and free their slots immediately even when queued writes are at the cap.
+        CacheLevel const diskLevel = *diskLevelOpt;
         bool const checkRetained = numRetainedCopies(diskLevel) > 0;
         uint64_t const pendingBytes = mDiskIo->engine().pendingWriteBytes();
         uint64_t const budget = mMaxPendingWriteBytes > pendingBytes ? mMaxPendingWriteBytes - pendingBytes : 0;

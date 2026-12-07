@@ -636,14 +636,14 @@ def test_path1b_ready_onboard_re_evicted_back_to_disk_reenters_async_onboard():
 
 
 def test_path1b_ready_onboards_are_bounded_and_cleaned_on_cancel_and_reset():
-    """Ready caches stay bounded at 2 * disk_prefetch_num_reqs and never leak on cancel/reset/shutdown."""
+    """Ready caches stay bounded at disk_prefetch_num_reqs and never leak on cancel/reset/shutdown."""
     caches = [_FakeKvCache([DiskIoStatus.PENDING, DiskIoStatus.OK]) for _ in range(3)]
-    manager = _manager(*caches, prefetch_limit=1)
+    manager = _manager(*caches, prefetch_limit=2)
     for idx in range(3):
         assert manager.start_context_onboard(_request(100 + idx))
         assert len(manager.poll_context_onboards()) == 1
 
-    # limit=1 -> max ready = 2, so the oldest (caches[0]) was closed on inserting caches[2].
+    # limit=2 -> max ready = 2, so the oldest (caches[0]) was closed on inserting caches[2].
     assert caches[0].closed
     assert not caches[1].closed
     assert not caches[2].closed
@@ -772,3 +772,192 @@ def test_path2b_escape_valve_releases_unscheduled_ready_holds_before_bypassing()
     assert ready_req.py_kv_onboard_pending is True
     assert not manager.is_context_onboard_bypassed(62)
     assert not retry_ok_cache.closed
+
+
+def test_dynamic_host_reserve_onboard_byte_budget_scales_without_hardcoded_constants(monkeypatch):
+    """Onboard byte budget scales automatically with host_cache_size * host_reserve_fraction."""
+    gib = 1 << 30
+    monkeypatch.delenv("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB", raising=False)
+    monkeypatch.delenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", raising=False)
+    manager = _manager(prefetch_limit=4)
+
+    # 300 GiB host * default 0.10 reserve -> 30 GiB
+    manager._host_cache_quota = 300 * gib
+    assert manager.host_reserve_fraction == pytest.approx(0.10)
+    assert manager.context_onboard_byte_budget == 30 * gib
+
+    # 250 GiB Slurm 26.05.5 host * default 0.10 reserve -> 25 GiB
+    manager._host_cache_quota = 250 * gib
+    assert manager.context_onboard_byte_budget == 25 * gib
+
+    # Explicit tier reserve fraction (e.g. 0.15 on 250 GiB -> 37.5 GiB)
+    manager._host_reserve_fraction = 0.15
+    assert manager.context_onboard_byte_budget == int(250 * gib * 0.15)
+
+    # Env override of host reserve fraction (including 0.0 to disable)
+    monkeypatch.setenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", "0.08")
+    assert manager.context_onboard_byte_budget == int(250 * gib * 0.08)
+    monkeypatch.setenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", "0.0")
+    assert manager.context_onboard_byte_budget == 0
+
+
+def test_dynamic_onboard_byte_budget_gates_concurrent_burst_without_bypass(monkeypatch):
+    """Dynamic reserve budget (250 GiB * 0.10 = 25 GiB) stops mid-burst prefetching cleanly."""
+    gib = 1 << 30
+    monkeypatch.delenv("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB", raising=False)
+    monkeypatch.delenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", raising=False)
+    caches = [_FakeKvCache([DiskIoStatus.PENDING, DiskIoStatus.OK]) for _ in range(4)]
+    manager = _manager(*caches, prefetch_limit=4)
+    manager._host_cache_quota = 250 * gib
+    # 14 GiB/req -> 2 requests = 28 GiB >= 25 GiB budget -> 3rd & 4th defer without sync bypass.
+    manager.get_cache_bytes_per_token = lambda: 14 * gib // 1024
+    manager.impl.has_disk_resident_prefix.return_value = True
+
+    reqs = [
+        _context_request(200 + i, lora_task_id=None, cache_salt=None, prompt_len=1024)
+        for i in range(4)
+    ]
+    executor = _executor(manager, reqs)
+
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert manager.context_onboard_byte_budget == 25 * gib
+    assert manager.num_context_onboards == 2
+    assert manager.inflight_and_ready_onboard_bytes == 28 * gib
+    assert all(r.py_kv_onboard_pending for r in reqs)
+    assert not any(manager.is_context_onboard_bypassed(r.py_request_id) for r in reqs)
+
+    # First two finish and stay held in _ready_context_onboards (28 GiB >= 25 GiB),
+    # so 3rd & 4th still wait until ready caches are consumed.
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert manager.num_context_onboards == 0
+    assert manager.num_ready_context_onboards == 2
+    assert not reqs[0].py_kv_onboard_pending
+    assert not reqs[1].py_kv_onboard_pending
+    assert reqs[2].py_kv_onboard_pending
+    assert reqs[3].py_kv_onboard_pending
+
+    # Releasing both ready holds frees host reserve budget -> 3rd & 4th launch cleanly.
+    manager.release_ready_context_onboard(200)
+    manager.release_ready_context_onboard(201)
+    executor.active_requests = reqs[2:]
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert manager.num_context_onboards == 2
+
+
+def test_dynamic_onboard_byte_budget_allows_single_giant_request_deadlock_free(monkeypatch):
+    """A single prompt exceeding host_reserve_bytes always starts when no other onboard is active."""
+    gib = 1 << 30
+    monkeypatch.delenv("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB", raising=False)
+    monkeypatch.delenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", raising=False)
+    giant_cache = _FakeKvCache([DiskIoStatus.PENDING, DiskIoStatus.OK])
+    second_cache = _FakeKvCache([DiskIoStatus.PENDING, DiskIoStatus.OK])
+    manager = _manager(giant_cache, second_cache, prefetch_limit=4)
+    manager._host_cache_quota = 250 * gib
+    manager.get_cache_bytes_per_token = lambda: 45 * gib // 1024
+    manager.impl.has_disk_resident_prefix.return_value = True
+
+    giant = _context_request(301, lora_task_id=None, cache_salt=None, prompt_len=1024)
+    second = _context_request(302, lora_task_id=None, cache_salt=None, prompt_len=1024)
+    executor = _executor(manager, [giant, second])
+
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert manager.num_context_onboards == 1
+    assert manager.is_context_onboard_inflight(301)
+    assert not manager.is_context_onboard_inflight(302)
+    assert giant.py_kv_onboard_pending
+    assert second.py_kv_onboard_pending
+    assert not manager.is_context_onboard_bypassed(301)
+
+
+def test_jit_guard_respects_dynamic_onboard_byte_budget(monkeypatch):
+    """JIT pre-admission guard defers without launching over dynamic reserve cap."""
+    gib = 1 << 30
+    monkeypatch.delenv("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB", raising=False)
+    monkeypatch.delenv("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION", raising=False)
+    c1 = _FakeKvCache([DiskIoStatus.PENDING, DiskIoStatus.OK])
+    c2 = _FakeKvCache([DiskIoStatus.PENDING, DiskIoStatus.OK])
+    manager = _manager(c1, c2, prefetch_limit=4)
+    manager._host_cache_quota = 250 * gib
+    manager.get_cache_bytes_per_token = lambda: 30 * gib // 1024
+    manager.impl.has_disk_resident_prefix.return_value = True
+
+    req1 = _context_request(401, lora_task_id=None, cache_salt=None, prompt_len=1024)
+    req2 = _context_request(402, lora_task_id=None, cache_salt=None, prompt_len=1024)
+    assert manager.start_context_onboard(req1)
+    assert manager.inflight_and_ready_onboard_bytes == 30 * gib
+
+    assert manager.should_defer_context_for_disk_onboard(req2) is True
+    assert req2.py_kv_onboard_pending is True
+    assert manager.num_context_onboards == 1
+    assert not manager.is_context_onboard_inflight(402)
+
+
+def test_drain_routing_disk_io_kb_preserves_iter_and_log_windows():
+    """Physical disk feedback drain reports read + 2*requiredWrite in KiB without stealing stats."""
+    manager = _manager(prefetch_limit=2)
+    manager._disk_io_stats_window = {}
+    manager._disk_io_log_window = {}
+    manager._iter_onboarded_requests = 0
+    manager._iter_onboard_failures = 0
+    manager._iter_onboard_wait_s = 0.0
+    io_sample = SimpleNamespace(
+        read_bytes=10 * (1 << 20),  # 10 MiB = 10240 KiB
+        write_bytes=4 * (1 << 20),
+        required_write_bytes=3 * (1 << 20),  # 3 MiB -> 2*3 MiB = 6144 KiB
+        read_ops=1,
+        write_ops=1,
+        read_busy_ns=0,
+        write_busy_ns=0,
+        read_errors=0,
+        write_errors=0,
+        read_batches=1,
+        read_batch_latency_ns_sum=0,
+        read_batch_latency_ns_max=0,
+        queued_read_ops=0,
+        queued_write_ops=0,
+        peak_queued_read_ops=0,
+        peak_queued_write_ops=0,
+        pending_write_bytes=0,
+        peak_pending_write_bytes=0,
+        reserve_evicted_pages=0,
+        reserve_deferred_pages=0,
+        last_level_dropped_pages=0,
+        failed_pages=0,
+        retained_copies_current=0,
+        retained_copies_created=0,
+        retained_copies_reused=0,
+        retained_copies_reclaimed=0,
+        retained_copies_dropped=0,
+    )
+    zero_sample = SimpleNamespace(**{k: 0 for k in vars(io_sample)})
+    manager.impl.get_and_reset_disk_io_stats.side_effect = [io_sample, zero_sample]
+
+    assert manager.drain_routing_disk_io_kb() == 10_240 + 6_144
+    # Stats and log windows still contain the full sample!
+    assert manager._disk_io_stats_window["readBytes"] == 10 * (1 << 20)
+    assert manager._disk_io_stats_window["requiredWriteBytes"] == 3 * (1 << 20)
+    assert manager._disk_io_log_window["readBytes"] == 10 * (1 << 20)
+    # Second drain returns 0.
+    assert manager.drain_routing_disk_io_kb() == 0
+
+    # PyExecutor._sample_physical_feedback updates EWMA cleanly and returns None when disabled.
+    exec_off = SimpleNamespace(
+        adp_router=SimpleNamespace(needs_physical_feedback=False),
+        _is_kv_manager_v2=True,
+        kv_cache_manager=manager,
+    )
+    assert PyExecutor._sample_physical_feedback(exec_off) is None
+
+    manager.impl.get_and_reset_disk_io_stats.side_effect = [io_sample, zero_sample]
+    exec_on = SimpleNamespace(
+        adp_router=SimpleNamespace(needs_physical_feedback=True),
+        _is_kv_manager_v2=True,
+        kv_cache_manager=manager,
+        _phys_feedback_ewma_decay=0.5,
+        _phys_disk_io_kb_ewma=0.0,
+        _phys_uncached_tokens_ewma=0.0,
+        _pending_phys_uncached_tokens=1000,
+    )
+    assert PyExecutor._sample_physical_feedback(exec_on) == (16_384, 1000)
+    assert exec_on._pending_phys_uncached_tokens == 0
+    assert PyExecutor._sample_physical_feedback(exec_on) == (8_192, 500)

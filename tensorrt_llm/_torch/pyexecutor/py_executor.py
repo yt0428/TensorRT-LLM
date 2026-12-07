@@ -52,6 +52,7 @@ from tensorrt_llm.llmapi.utils import \
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import OutOfPagesError
+from tensorrt_llm.runtime.working_set_routing import resolve_phys_ewma_decay
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import \
     host_profiler_context
 
@@ -901,6 +902,10 @@ class PyExecutor:
             cuda_graph_batch_sizes=_resolve_adp_cuda_graph_batch_sizes(
                 model_engine, self.llm_args),
         )
+        self._phys_feedback_ewma_decay: float = resolve_phys_ewma_decay()
+        self._phys_disk_io_kb_ewma: float = 0.0
+        self._phys_uncached_tokens_ewma: float = 0.0
+        self._pending_phys_uncached_tokens: int = 0
 
         self.previous_batch: Optional[BatchState] = None
         self.has_previous_draft_tokens = False
@@ -4376,7 +4381,22 @@ class PyExecutor:
                             or scheduler.is_request_in_schedulable_state(req)):
                         schedulable_ready += 1
         budget = min(max(0, limit - num_inflight),
-                     max(0, 2 * limit - num_inflight - schedulable_ready))
+                     max(0, limit - num_inflight - schedulable_ready))
+        byte_budget = getattr(kv_cache_manager, "context_onboard_byte_budget",
+                              0)
+        if not isinstance(byte_budget, int) or byte_budget < 0:
+            byte_budget = 0
+
+        def _over_onboard_byte_budget() -> bool:
+            if byte_budget <= 0:
+                return False
+            held_bytes = getattr(kv_cache_manager,
+                                 "inflight_and_ready_onboard_bytes", 0)
+            return isinstance(held_bytes, int) and held_bytes >= byte_budget
+
+        if (num_inflight > 0
+                or schedulable_ready > 0) and _over_onboard_byte_budget():
+            budget = 0
 
         head_rechecks_left = limit
         for req in self.active_requests:
@@ -4402,6 +4422,8 @@ class PyExecutor:
                     kv_cache_manager, req)
                 if status == ContextOnboardStatus.STARTED:
                     budget -= 1
+                    if _over_onboard_byte_budget():
+                        budget = 0
                     req.py_kv_onboard_pending = gate
                     inflight_ids.add(req_id)
                     host_verified_at.pop(req_id, None)
@@ -4424,6 +4446,8 @@ class PyExecutor:
                             kv_cache_manager, req)
                         if status == ContextOnboardStatus.STARTED:
                             budget -= 1
+                            if _over_onboard_byte_budget():
+                                budget = 0
                             req.py_kv_onboard_pending = True
                             inflight_ids.add(req_id)
                             host_verified_at.pop(req_id, None)
@@ -4438,10 +4462,25 @@ class PyExecutor:
                 continue
 
             if budget > 0:
+                # In 4-tier (GPU -> Host -> Remote -> Disk), skip try_start_context_onboard for
+                # requests with no disk-resident prefix so prefetch(CACHE_LEVEL1) does not wastefully
+                # migrate Remote -> Host (polluting L1 Host) only to close the transient handle; those
+                # requests read Remote -> GPU directly on resume via double-buffered Fabric staging.
+                has_remote_fn = getattr(kv_cache_manager,
+                                        "has_remote_cache_level", None)
+                has_disk_fn = getattr(kv_cache_manager,
+                                      "has_disk_prefix_to_onboard", None)
+                if (callable(has_remote_fn) and has_remote_fn()
+                        and callable(has_disk_fn) and not has_disk_fn(req)):
+                    req.py_kv_onboard_pending = False
+                    host_verified_at[req_id] = now
+                    continue
                 status = PyExecutor._try_start_context_onboard(
                     kv_cache_manager, req)
                 if status == ContextOnboardStatus.STARTED:
                     budget -= 1
+                    if _over_onboard_byte_budget():
+                        budget = 0
                     req.py_kv_onboard_pending = gate
                     inflight_ids.add(req_id)
                 elif status == ContextOnboardStatus.NO_DISK_WORK:
@@ -4464,6 +4503,29 @@ class PyExecutor:
             PyExecutor._maybe_release_oom_context_onboard(
                 self, kv_cache_manager, deferred_oom_reqs, inflight_ids,
                 host_verified_at, now)
+
+    def _sample_physical_feedback(self) -> Optional[Tuple[int, int]]:
+        """Update and return this rank's EWMA physical routing feedback when enabled."""
+        adp_router = getattr(self, "adp_router", None)
+        if not getattr(adp_router, "needs_physical_feedback", False):
+            return None
+        decay = getattr(self, "_phys_feedback_ewma_decay", 0.998)
+        disk_delta_kb = 0
+        if getattr(self, "_is_kv_manager_v2", False):
+            drain_fn = getattr(getattr(self, "kv_cache_manager", None),
+                               "drain_routing_disk_io_kb", None)
+            if callable(drain_fn):
+                disk_delta_kb = max(0, int(drain_fn()))
+        unc_delta = max(0, int(getattr(self, "_pending_phys_uncached_tokens",
+                                       0)))
+        self._pending_phys_uncached_tokens = 0
+        self._phys_disk_io_kb_ewma = (
+            getattr(self, "_phys_disk_io_kb_ewma", 0.0) * decay + disk_delta_kb)
+        self._phys_uncached_tokens_ewma = (
+            getattr(self, "_phys_uncached_tokens_ewma", 0.0) * decay +
+            unc_delta)
+        return (int(round(self._phys_disk_io_kb_ewma)),
+                int(round(self._phys_uncached_tokens_ewma)))
 
     def _commit_kv_cache_stats(self,
                                scheduled_batch: ScheduledRequests) -> None:
@@ -7040,6 +7102,10 @@ class PyExecutor:
                     "totalKvBlocks"]
                 iter_stats_payload.kv_load_timestamp_ns = load_sample[
                     "timestampUnixNanos"]
+            phys_feedback = self._sample_physical_feedback()
+            gather_extra_kwargs = ({
+                "physical_feedback": phys_feedback
+            } if phys_feedback is not None else {})
             if getattr(self, "_enable_remote_tail_adp", False):
                 context_ids, generation_ids = self._snapshot_remote_tail_phase_work(
                     active_requests)
@@ -7047,14 +7113,16 @@ class PyExecutor:
                     active_requests,
                     iter_stats_payload=iter_stats_payload,
                     forward_work=(len(context_ids), len(generation_ids)),
-                    include_kv_cache_load=self._kv_load_tracker.enabled)
+                    include_kv_cache_load=self._kv_load_tracker.enabled,
+                    **gather_extra_kwargs)
                 self._select_remote_tail_phase(all_rank_states, context_ids,
                                                generation_ids)
             else:
                 all_rank_states = self.adp_router.gather_all_rank_states(
                     active_requests,
                     iter_stats_payload=iter_stats_payload,
-                    include_kv_cache_load=self._kv_load_tracker.enabled)
+                    include_kv_cache_load=self._kv_load_tracker.enabled,
+                    **gather_extra_kwargs)
             if self._kv_load_tracker.enabled and self.dist.rank == 0:
                 self._kv_load_tracker.record_rank_states(all_rank_states)
             if self.enable_iter_perf_stats:
@@ -8794,6 +8862,11 @@ class PyExecutor:
             self._compute_adp_dummy_tokens(scheduled_requests)
         self._iter_adp_dummy_ctx_tokens += adp_dummy_ctx_tokens
         self._iter_adp_dummy_gen_tokens += adp_dummy_gen_tokens
+        if getattr(getattr(self, "adp_router", None), "needs_physical_feedback",
+                   False):
+            self._pending_phys_uncached_tokens = (
+                getattr(self, "_pending_phys_uncached_tokens", 0) +
+                max(0, num_ctx_tokens - adp_dummy_ctx_tokens))
 
         @nvtx_range(
             f"[Executor] _forward_step {self.iter_counter}: {scheduled_requests.num_context_requests} ctx reqs, {num_ctx_tokens} ctx tokens, {scheduled_requests.num_generation_requests} gen reqs"

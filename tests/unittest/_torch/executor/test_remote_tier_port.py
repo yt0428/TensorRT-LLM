@@ -212,3 +212,57 @@ class TestRemoteTierRuntimeHelpers(unittest.TestCase):
         mgr.impl.any_remote_level_failed = True
         with self.assertRaises(RemoteMemError):
             sched_lockstep._raise_if_lockstep_remote_level_failed()
+
+    def test_prefetch_skips_remote_only_requests_in_4tier(self):
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+        req_remote_only = types.SimpleNamespace(
+            py_request_id=101,
+            is_first_context_chunk=True,
+            is_dummy=False,
+            is_disagg_generation_init_state=False,
+            py_kv_onboard_pending=False,
+        )
+        req_disk = types.SimpleNamespace(
+            py_request_id=102,
+            is_first_context_chunk=True,
+            is_dummy=False,
+            is_disagg_generation_init_state=False,
+            py_kv_onboard_pending=False,
+        )
+
+        started: list[int] = []
+        kv_mgr = mock.MagicMock()
+        kv_mgr.enable_block_reuse = True
+        kv_mgr.disk_prefetch_num_reqs = 4
+        kv_mgr.can_gate_context_onboards = True
+        kv_mgr.kv_cache_map = {}
+        kv_mgr.num_context_onboards = 0
+        kv_mgr.context_onboard_byte_budget = 0
+        kv_mgr.inflight_and_ready_onboard_bytes = 0
+        kv_mgr.poll_context_onboards.return_value = []
+        kv_mgr.refresh_ready_context_onboards.return_value = ([], [])
+        kv_mgr.is_context_onboard_inflight.return_value = False
+        kv_mgr.is_context_onboard_ready.return_value = False
+        kv_mgr.is_context_onboard_bypassed.return_value = False
+        kv_mgr.has_remote_cache_level.return_value = True
+        kv_mgr.has_disk_prefix_to_onboard.side_effect = lambda req: req.py_request_id == 102
+
+        def _fake_try_start(req):
+            started.append(req.py_request_id)
+            return ContextOnboardStatus.STARTED
+
+        kv_mgr.try_start_context_onboard.side_effect = _fake_try_start
+
+        executor = object.__new__(PyExecutor)
+        executor._is_kv_manager_v2 = True
+        executor.kv_cache_manager = kv_mgr
+        executor.active_requests = [req_remote_only, req_disk]
+        executor.scheduler = None
+
+        PyExecutor._prefetch_for_context_requests(executor)
+
+        self.assertEqual(started, [102])
+        self.assertFalse(req_remote_only.py_kv_onboard_pending)
+        self.assertTrue(req_disk.py_kv_onboard_pending)
+        self.assertIn(101, executor._host_verified_at)

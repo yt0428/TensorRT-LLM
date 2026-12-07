@@ -360,6 +360,7 @@ class _ContextOnboard:
     request: LlmRequest
     kv_cache: _KVCache
     start_time: float
+    estimated_bytes: int = 0
 
 
 @dataclass(slots=True)
@@ -1825,6 +1826,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # Reduce the rank-local auto quota to the fleet minimum; see
             # _sync_host_tier_quota for why divergence wedges collectives.
             host_quota = _sync_host_tier_quota(host_quota, mapping)
+        self._host_cache_quota = int(host_quota) if host_quota > 0 else 0
         if host_quota > 0:
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
             logger.info(
@@ -1839,12 +1841,19 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._report_unstarted_donation(error)
         disk_cache_size = kv_cache_config.disk_cache_size
         self._disk_tier_enabled = disk_cache_size is not None and disk_cache_size > 0
+        self._host_reserve_fraction: float | None = None
         if self._disk_tier_enabled:
             disk_cache_path = kv_cache_config.disk_cache_path
             assert disk_cache_path is not None
-            cache_tiers.append(
-                DiskCacheTierConfig(quota=int(disk_cache_size), path=disk_cache_path)
-            )
+            disk_tier_cfg = DiskCacheTierConfig(quota=int(disk_cache_size), path=disk_cache_path)
+            cache_tiers.append(disk_tier_cfg)
+            raw_reserve_frac = getattr(disk_tier_cfg, "host_reserve_fraction", None)
+            if (
+                isinstance(raw_reserve_frac, (int, float))
+                and not isinstance(raw_reserve_frac, bool)
+                and 0.0 <= float(raw_reserve_frac) <= 1.0
+            ):
+                self._host_reserve_fraction = float(raw_reserve_frac)
             logger.info(
                 f"KV cache manager v2 disk cache quota set to {disk_cache_size / (1 << 30):.2f}GiB at {disk_cache_path}"
             )
@@ -1962,7 +1971,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # the transient cache that holds the matched blocks until the reads land.
         self._context_onboards: dict[int, _ContextOnboard] = {}
         # Completed async disk-to-host onboards held until prepare_context_cache() consumes them or
-        # the request terminates, bounded by 2 * disk_prefetch_num_reqs.
+        # the request terminates, bounded by disk_prefetch_num_reqs.
         self._ready_context_onboards: dict[int, _ContextOnboard] = {}
         # Requests explicitly allowed to bypass async disk onboarding when host memory cannot fit
         # them and no other work can make progress.
@@ -1975,6 +1984,8 @@ class KVCacheManagerV2(BaseResourceManager):
         self._disk_io_stats_window: dict[str, float] = {}
         self._disk_io_log_window: dict[str, float] = {}
         self._disk_io_log_start = time.monotonic()
+        self._disk_io_routing_read_bytes = 0
+        self._disk_io_routing_required_write_bytes = 0
 
         # Lazily built map of layer-group id -> sliding window size, restricted
         # to groups that are actually windowed. Only used by the debug-level
@@ -5690,6 +5701,23 @@ class KVCacheManagerV2(BaseResourceManager):
         self._iter_onboard_wait_s = 0.0
         _merge_disk_io_sample(self._disk_io_stats_window, sample)
         _merge_disk_io_sample(self._disk_io_log_window, sample)
+        self._disk_io_routing_read_bytes = getattr(self, "_disk_io_routing_read_bytes", 0) + int(
+            io.read_bytes
+        )
+        self._disk_io_routing_required_write_bytes = getattr(
+            self, "_disk_io_routing_required_write_bytes", 0
+        ) + int(io.required_write_bytes)
+
+    def drain_routing_disk_io_kb(self) -> int:
+        """Return and reset weighted disk I/O pressure (read + 2*required_write) in KiB."""
+        if not getattr(self, "_disk_tier_enabled", False):
+            return 0
+        self._collect_disk_io_stats()
+        read_bytes = getattr(self, "_disk_io_routing_read_bytes", 0)
+        req_write_bytes = getattr(self, "_disk_io_routing_required_write_bytes", 0)
+        self._disk_io_routing_read_bytes = 0
+        self._disk_io_routing_required_write_bytes = 0
+        return int((read_bytes + 2 * req_write_bytes) >> 10)
 
     def _maybe_log_disk_io(self) -> None:
         """Log this rank's disk tier activity once per ``_DISK_IO_LOG_INTERVAL_S``."""
@@ -7142,6 +7170,99 @@ class KVCacheManagerV2(BaseResourceManager):
         ready = getattr(self, "_ready_context_onboards", None)
         return len(ready) if ready is not None else 0
 
+    def _resolve_host_cache_quota(self) -> int:
+        host_quota = getattr(self, "_host_cache_quota", 0)
+        if isinstance(host_quota, int) and not isinstance(host_quota, bool) and host_quota > 0:
+            return host_quota
+        py_cfg = getattr(self, "kv_cache_manager_py_config", None)
+        tiers = getattr(py_cfg, "cache_tiers", None)
+        if tiers:
+            for tier in tiers:
+                if isinstance(tier, HostCacheTierConfig):
+                    q = getattr(tier, "quota", 0)
+                    if isinstance(q, int) and not isinstance(q, bool) and q > 0:
+                        return q
+        return 0
+
+    @property
+    def host_reserve_fraction(self) -> float:
+        """Fraction of the host tier reserved ahead of demand by the disk tier."""
+        env_frac = os.environ.get("TLLM_KV_ONBOARD_HOST_RESERVE_FRACTION")
+        if env_frac is not None and env_frac.strip() != "":
+            try:
+                val = float(env_frac)
+            except ValueError:
+                pass
+            else:
+                if 0.0 <= val <= 1.0:
+                    return val
+        explicit = getattr(self, "_host_reserve_fraction", None)
+        if (
+            isinstance(explicit, (int, float))
+            and not isinstance(explicit, bool)
+            and 0.0 <= float(explicit) <= 1.0
+        ):
+            return float(explicit)
+        py_cfg = getattr(self, "kv_cache_manager_py_config", None)
+        tiers = getattr(py_cfg, "cache_tiers", None)
+        if tiers:
+            for tier in tiers:
+                if isinstance(tier, DiskCacheTierConfig):
+                    frac = getattr(tier, "host_reserve_fraction", None)
+                    if (
+                        isinstance(frac, (int, float))
+                        and not isinstance(frac, bool)
+                        and 0.0 <= float(frac) <= 1.0
+                    ):
+                        return float(frac)
+        return 0.1
+
+    @property
+    def context_onboard_byte_budget(self) -> int:
+        """Dynamic host-reserve byte budget for concurrent inflight + ready context onboards."""
+        explicit = getattr(self, "_context_onboard_byte_budget", None)
+        if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit >= 0:
+            return explicit
+        env_gib = os.environ.get("TLLM_KV_ONBOARD_BYTE_BUDGET_GIB")
+        if env_gib:
+            try:
+                val = float(env_gib)
+                if val > 0:
+                    return int(val * (1 << 30))
+            except ValueError:
+                pass
+        host_quota = self._resolve_host_cache_quota()
+        reserve_fraction = self.host_reserve_fraction
+        if host_quota > 0 and reserve_fraction > 0.0:
+            return int(host_quota * reserve_fraction)
+        return 0
+
+    @property
+    def inflight_and_ready_onboard_bytes(self) -> int:
+        ready = getattr(self, "_ready_context_onboards", None) or {}
+        return sum(o.estimated_bytes for o in self._context_onboards.values()) + sum(
+            o.estimated_bytes for o in ready.values()
+        )
+
+    def _estimate_onboard_bytes(self, req: LlmRequest, kv_cache: Optional[_KVCache] = None) -> int:
+        bytes_per_token = 0
+        fn = getattr(self, "get_cache_bytes_per_token", None)
+        if callable(fn):
+            try:
+                val = fn()
+                if isinstance(val, int) and val > 0:
+                    bytes_per_token = val
+            except Exception:
+                bytes_per_token = 0
+        if bytes_per_token <= 0:
+            return 0
+        matched = getattr(kv_cache, "num_committed_tokens", None) if kv_cache is not None else None
+        if not isinstance(matched, int) or matched <= 0:
+            matched = getattr(req, "prompt_len", 0)
+            if not isinstance(matched, int) or matched <= 0:
+                matched = len(self._context_reuse_tokens(req))
+        return max(0, int(matched) * bytes_per_token)
+
     def is_context_onboard_inflight(self, request_id: int) -> bool:
         return request_id in self._context_onboards
 
@@ -7175,7 +7296,7 @@ class KVCacheManagerV2(BaseResourceManager):
         return ready
 
     def _store_ready_context_onboard(self, request_id: int, onboard: _ContextOnboard) -> None:
-        max_ready = max(0, getattr(self, "disk_prefetch_num_reqs", 0) * 2)
+        max_ready = max(0, getattr(self, "disk_prefetch_num_reqs", 0))
         kv_cache_map = getattr(self, "kv_cache_map", None)
         if max_ready <= 0 or (kv_cache_map is not None and request_id in kv_cache_map):
             onboard.kv_cache.close()
@@ -7251,7 +7372,11 @@ class KVCacheManagerV2(BaseResourceManager):
             if status == DiskIoStatus.PENDING:
                 ready.pop(req_id, None)
                 self._context_onboards[req_id] = _ContextOnboard(
-                    request=req, kv_cache=onboard.kv_cache, start_time=time.monotonic()
+                    request=req,
+                    kv_cache=onboard.kv_cache,
+                    start_time=time.monotonic(),
+                    estimated_bytes=onboard.estimated_bytes
+                    or self._estimate_onboard_bytes(req, onboard.kv_cache),
                 )
                 return ContextOnboardStatus.STARTED
             if status == DiskIoStatus.FAILED:
@@ -7279,7 +7404,10 @@ class KVCacheManagerV2(BaseResourceManager):
                 return ContextOnboardStatus.OUT_OF_PAGES
             if kv_cache.poll_disk_reads() == DiskIoStatus.PENDING:
                 self._context_onboards[req_id] = _ContextOnboard(
-                    request=req, kv_cache=kv_cache, start_time=time.monotonic()
+                    request=req,
+                    kv_cache=kv_cache,
+                    start_time=time.monotonic(),
+                    estimated_bytes=self._estimate_onboard_bytes(req, kv_cache),
                 )
                 kv_cache = None
                 return ContextOnboardStatus.STARTED
@@ -7376,6 +7504,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     request=onboard.request,
                     kv_cache=onboard.kv_cache,
                     start_time=time.monotonic(),
+                    estimated_bytes=onboard.estimated_bytes,
                 )
                 re_onboarded.append(onboard.request)
             elif status == DiskIoStatus.FAILED:
@@ -7430,7 +7559,16 @@ class KVCacheManagerV2(BaseResourceManager):
             return True
         if not self.has_disk_prefix_to_onboard(req):
             return False
-        if len(self._context_onboards) < self.disk_prefetch_num_reqs:
+        byte_budget = self.context_onboard_byte_budget
+        has_active_onboards = bool(self._context_onboards) or bool(
+            getattr(self, "_ready_context_onboards", None)
+        )
+        under_byte_cap = (
+            byte_budget <= 0
+            or not has_active_onboards
+            or self.inflight_and_ready_onboard_bytes < byte_budget
+        )
+        if len(self._context_onboards) < self.disk_prefetch_num_reqs and under_byte_cap:
             status = self.try_start_context_onboard(req)
             if status == ContextOnboardStatus.NO_DISK_WORK:
                 return False
