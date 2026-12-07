@@ -57,6 +57,8 @@ public:
 private:
     struct Deleter
     {
+        size_t mmapSize = 0;
+
         void operator()(void* ptr) const noexcept;
     };
 
