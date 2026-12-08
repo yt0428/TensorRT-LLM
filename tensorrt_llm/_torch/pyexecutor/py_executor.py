@@ -4462,6 +4462,19 @@ class PyExecutor:
                 continue
 
             if budget > 0:
+                # In 4-tier (GPU -> Host -> Remote -> Disk), skip try_start_context_onboard for
+                # requests with no disk-resident prefix: Remote (50 GB/s Fabric) restores directly
+                # into GPU in one hop on resume() without L1 Host eviction or fenced prepareFreeSlots
+                # cascades, whereas Disk (1.5 GB/s CPU I/O) still onboards asynchronously to Host.
+                has_remote = bool(
+                    getattr(kv_cache_manager, "has_remote_cache_level", False))
+                has_disk_fn = getattr(kv_cache_manager,
+                                      "has_disk_prefix_to_onboard", None)
+                if has_remote and callable(
+                        has_disk_fn) and not has_disk_fn(req):
+                    req.py_kv_onboard_pending = False
+                    host_verified_at[req_id] = now
+                    continue
                 status = PyExecutor._try_start_context_onboard(
                     kv_cache_manager, req)
                 if status == ContextOnboardStatus.STARTED:

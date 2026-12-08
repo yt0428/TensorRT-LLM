@@ -213,7 +213,7 @@ class TestRemoteTierRuntimeHelpers(unittest.TestCase):
         with self.assertRaises(RemoteMemError):
             sched_lockstep._raise_if_lockstep_remote_level_failed()
 
-    def test_prefetch_onboards_remote_and_disk_requests_in_4tier(self):
+    def test_prefetch_skips_remote_only_requests_in_4tier(self):
         from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
         req_remote_only = types.SimpleNamespace(
@@ -246,7 +246,7 @@ class TestRemoteTierRuntimeHelpers(unittest.TestCase):
         kv_mgr.is_context_onboard_ready.return_value = False
         kv_mgr.is_context_onboard_bypassed.return_value = False
         kv_mgr.has_remote_cache_level = True
-        kv_mgr.has_disk_prefix_to_onboard.return_value = True
+        kv_mgr.has_disk_prefix_to_onboard.side_effect = lambda req: req.py_request_id == 102
 
         def _fake_try_start(req):
             started.append(req.py_request_id)
@@ -262,44 +262,12 @@ class TestRemoteTierRuntimeHelpers(unittest.TestCase):
 
         PyExecutor._prefetch_for_context_requests(executor)
 
-        self.assertEqual(started, [101, 102])
-        self.assertTrue(req_remote_only.py_kv_onboard_pending)
+        self.assertEqual(started, [102])
+        self.assertFalse(req_remote_only.py_kv_onboard_pending)
         self.assertTrue(req_disk.py_kv_onboard_pending)
+        self.assertIn(101, executor._host_verified_at)
 
-    def test_try_start_context_onboard_pins_fast_remote_hit_in_ready_cache(self):
-        from tensorrt_llm.runtime.kv_cache_manager_v2 import DiskIoStatus
-
-        mgr = object.__new__(KVCacheManagerV2)
-        mgr.enable_block_reuse = True
-        mgr._disk_tier_enabled = True
-        mgr.disk_prefetch_num_reqs = 4
-        mgr._context_onboards = {}
-        mgr._ready_context_onboards = {}
-        mgr._iter_onboard_failures = 0
-        mgr._context_reuse_tokens = lambda req: [1, 2, 3, 4]
-        mgr._derive_reuse_salt = lambda salt: 0
-        mgr._estimate_onboard_bytes = lambda req, kv_cache: 4096
-
-        transient = mock.MagicMock()
-        transient.cached_tokens_by_level = [0, 0, 128, 0]
-        transient.prefetch.return_value = True
-        transient.poll_disk_reads.return_value = DiskIoStatus.OK
-        mgr.impl = mock.MagicMock()
-        mgr.impl.cache_tier_list = [
-            CacheTier.GPU_MEM,
-            CacheTier.HOST_MEM,
-            CacheTier.REMOTE,
-            CacheTier.DISK,
-        ]
-        mgr.impl.create_kv_cache.return_value = transient
-
-        req = types.SimpleNamespace(py_request_id=77, lora_task_id=None, cache_salt=None)
-        status = mgr.try_start_context_onboard(req)
-        self.assertEqual(status, ContextOnboardStatus.NO_DISK_WORK)
-        self.assertIn(77, mgr._ready_context_onboards)
-        transient.close.assert_not_called()
-
-    def test_has_disk_prefix_to_onboard_uses_cold_prefix_in_4tier(self):
+    def test_has_disk_prefix_to_onboard_stays_disk_only_in_4tier(self):
         mgr = object.__new__(KVCacheManagerV2)
         mgr.enable_block_reuse = True
         mgr._disk_tier_enabled = True
@@ -317,6 +285,6 @@ class TestRemoteTierRuntimeHelpers(unittest.TestCase):
         mgr.impl.has_disk_resident_prefix.return_value = False
 
         req = types.SimpleNamespace(py_request_id=88, lora_task_id=None, cache_salt=None)
-        self.assertTrue(mgr.has_disk_prefix_to_onboard(req))
-        mgr.impl.has_cold_resident_prefix.assert_called_once()
-        mgr.impl.has_disk_resident_prefix.assert_not_called()
+        self.assertFalse(mgr.has_disk_prefix_to_onboard(req))
+        mgr.impl.has_disk_resident_prefix.assert_called_once()
+        mgr.impl.has_cold_resident_prefix.assert_not_called()
