@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import difflib
 import re
+import shlex
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
@@ -27,6 +28,8 @@ POOL_ROLES: tuple[str, ...] = ("bench", "dev", "any")
 STORAGE_MODES: tuple[str, ...] = ("node_local", "shared_fs")
 StorageMode = Literal["node_local", "shared_fs"]
 DEFAULT_CONTAINER_REPO_PATH: str = "/workspace/TensorRT-LLM"
+DEFAULT_ACCESS_POLL_INTERVAL_S: float = 15.0
+DEFAULT_ACCESS_TRANSIENT_RETRIES: int = 3
 LEASE_PROVIDERS: tuple[str, ...] = ("native_slurm", "slurm_ssh", "custom")
 LEASE_PROVIDER_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 AGENT_BACKENDS: tuple[str, ...] = ("devin", "claude-code", "codex")
@@ -64,8 +67,19 @@ ENVIRONMENT_KEYS: tuple[str, ...] = (
     "spool",
     "sessions",
     "lease",
+    "access",
     "gpus_per_node",
     "session_wait",
+)
+ACCESS_KEYS: tuple[str, ...] = (
+    "skill",
+    "helper_cmd",
+    "check_cmd",
+    "reconnect_cmd",
+    "auth_hint_cmd",
+    "mount_map",
+    "poll_interval_s",
+    "transient_retries",
 )
 SESSION_POOL_KEYS: tuple[str, ...] = (
     "name",
@@ -318,6 +332,49 @@ class LeaseSpec:
 
 
 @dataclass(frozen=True)
+class AccessSpec:
+    """Cluster connectivity, helper CLI, mount mapping, and polling/retry policy."""
+
+    skill: str = ""
+    helper_cmd: tuple[str, ...] = ()
+    check_cmd: tuple[str, ...] = ()
+    reconnect_cmd: tuple[str, ...] = ()
+    auth_hint_cmd: tuple[str, ...] = ()
+    mount_map: dict[str, str] = field(default_factory=dict)
+    poll_interval_s: float = DEFAULT_ACCESS_POLL_INTERVAL_S
+    transient_retries: int = DEFAULT_ACCESS_TRANSIENT_RETRIES
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "poll_interval_s": self.poll_interval_s,
+            "transient_retries": self.transient_retries,
+        }
+        if self.skill:
+            out["skill"] = self.skill
+        if self.helper_cmd:
+            out["helper_cmd"] = list(self.helper_cmd)
+        if self.check_cmd:
+            out["check_cmd"] = list(self.check_cmd)
+        if self.reconnect_cmd:
+            out["reconnect_cmd"] = list(self.reconnect_cmd)
+        if self.auth_hint_cmd:
+            out["auth_hint_cmd"] = list(self.auth_hint_cmd)
+        if self.mount_map:
+            out["mount_map"] = dict(self.mount_map)
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AccessSpec:
+        """Validate and construct an :class:`AccessSpec` from a plain mapping."""
+        errors: list[str] = []
+        parsed = validate_access_block(data, errors, where="access")
+        if errors or parsed is None:
+            bullet_list = "\n  - ".join(errors or ["'access' must be a mapping"])
+            raise SiteSchemaError(f"invalid access spec:\n  - {bullet_list}")
+        return parsed
+
+
+@dataclass(frozen=True)
 class EnvironmentSpec:
     """Cluster runtime environment, persistent caches, pools, and optional lease."""
 
@@ -338,6 +395,7 @@ class EnvironmentSpec:
     lease: LeaseSpec | None = None
     gpus_per_node: int | None = None
     session_wait: str | None = None
+    access: AccessSpec | None = None
 
     def bench_sessions(self) -> tuple[SessionPoolSpec, ...]:
         """Sessions eligible for exclusive benchmark / L2 milestone runs."""
@@ -434,6 +492,8 @@ class EnvironmentSpec:
             out["sessions"] = [s.to_dict() for s in self.sessions]
         if self.lease is not None:
             out["lease"] = self.lease.to_dict()
+        if self.access is not None:
+            out["access"] = self.access.to_dict()
         if self.gpus_per_node is not None:
             out["gpus_per_node"] = self.gpus_per_node
         if self.session_wait is not None:
@@ -731,6 +791,102 @@ def _validate_lease(block: Any, errors: list[str], *, where: str) -> LeaseSpec |
     )
 
 
+def _check_cmd_list(value: Any, where: str, errors: list[str]) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return ()
+        try:
+            tokens = shlex.split(cleaned)
+        except ValueError as exc:
+            errors.append(f"'{where}' has invalid shell quoting: {exc}")
+            return ()
+        return tuple(tokens)
+    if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
+        errors.append(f"'{where}' must be a command string or list of command argument strings")
+        return ()
+    if value and not value[0].strip():
+        errors.append(f"'{where}[0]' must be a non-empty executable or command token")
+        return ()
+    return tuple(value)
+
+
+def validate_access_block(
+    block: Any, errors: list[str], *, where: str = "environment.access"
+) -> AccessSpec | None:
+    """Validate an ``environment.access`` mapping and return an :class:`AccessSpec`."""
+    if block is None:
+        return None
+    if not isinstance(block, Mapping):
+        errors.append(f"'{where}' must be a mapping")
+        return None
+    reject_unknown_keys(block, ACCESS_KEYS, errors, where=where)
+
+    raw_skill = block.get("skill", "")
+    if raw_skill is None:
+        skill = ""
+    elif not isinstance(raw_skill, str):
+        errors.append(f"'{where}.skill' must be a string")
+        skill = ""
+    else:
+        skill = raw_skill.strip()
+
+    helper_cmd = _check_cmd_list(block.get("helper_cmd"), f"{where}.helper_cmd", errors)
+    check_cmd = _check_cmd_list(block.get("check_cmd"), f"{where}.check_cmd", errors)
+    reconnect_cmd = _check_cmd_list(block.get("reconnect_cmd"), f"{where}.reconnect_cmd", errors)
+    auth_hint_cmd = _check_cmd_list(block.get("auth_hint_cmd"), f"{where}.auth_hint_cmd", errors)
+
+    mount_map: dict[str, str] = {}
+    raw_mount_map = block.get("mount_map")
+    if raw_mount_map is not None:
+        if not isinstance(raw_mount_map, Mapping):
+            errors.append(f"'{where}.mount_map' must be a mapping of absolute POSIX paths")
+        else:
+            for rk, rv in raw_mount_map.items():
+                if not isinstance(rk, str) or not rk.strip().startswith("/"):
+                    errors.append(
+                        f"'{where}.mount_map' key {rk!r} must be an absolute remote POSIX path"
+                    )
+                    continue
+                if not isinstance(rv, str) or not rv.strip().startswith("/"):
+                    errors.append(
+                        f"'{where}.mount_map[{rk!r}]' must be an absolute local POSIX path"
+                    )
+                    continue
+                mount_map[rk.strip()] = rv.strip()
+
+    raw_poll = block.get("poll_interval_s", DEFAULT_ACCESS_POLL_INTERVAL_S)
+    if raw_poll is None:
+        poll_interval_s = DEFAULT_ACCESS_POLL_INTERVAL_S
+    elif not _is_number(raw_poll) or float(raw_poll) <= 0:
+        errors.append(f"'{where}.poll_interval_s' must be a positive number")
+        poll_interval_s = DEFAULT_ACCESS_POLL_INTERVAL_S
+    else:
+        poll_interval_s = float(raw_poll)
+
+    raw_retries = block.get("transient_retries", DEFAULT_ACCESS_TRANSIENT_RETRIES)
+    if raw_retries is None:
+        transient_retries = DEFAULT_ACCESS_TRANSIENT_RETRIES
+    elif not _is_int(raw_retries) or int(raw_retries) < 0:
+        errors.append(f"'{where}.transient_retries' must be an integer >= 0")
+        transient_retries = DEFAULT_ACCESS_TRANSIENT_RETRIES
+    else:
+        transient_retries = int(raw_retries)
+
+    return AccessSpec(
+        skill=skill,
+        helper_cmd=helper_cmd,
+        check_cmd=check_cmd,
+        reconnect_cmd=reconnect_cmd,
+        auth_hint_cmd=auth_hint_cmd,
+        mount_map=mount_map,
+        poll_interval_s=poll_interval_s,
+        transient_retries=transient_retries,
+    )
+
+
 def validate_environment_block(
     block: Any, errors: list[str], *, where: str = "environment"
 ) -> EnvironmentSpec | None:
@@ -840,6 +996,7 @@ def validate_environment_block(
 
     raw_lease = block.get("lease")
     lease = _validate_lease(raw_lease, errors, where=f"{where}.lease")
+    access = validate_access_block(block.get("access"), errors, where=f"{where}.access")
     if lease is not None:
         lease_sm_explicit = (
             isinstance(raw_lease, Mapping) and raw_lease.get("storage_mode") is not None
@@ -888,6 +1045,7 @@ def validate_environment_block(
         lease=lease,
         gpus_per_node=gpn_val,
         session_wait=None if session_wait is None else str(session_wait),
+        access=access,
     )
 
 
@@ -1029,6 +1187,18 @@ def merge_site_into_task(
                 task_env.get("lease"), Mapping
             ):
                 combined["lease"] = {**dict(base_env["lease"]), **dict(task_env["lease"])}
+            if isinstance(base_env.get("access"), Mapping) and isinstance(
+                task_env.get("access"), Mapping
+            ):
+                merged_access = {**dict(base_env["access"]), **dict(task_env["access"])}
+                if isinstance(base_env["access"].get("mount_map"), Mapping) and isinstance(
+                    task_env["access"].get("mount_map"), Mapping
+                ):
+                    merged_access["mount_map"] = {
+                        **dict(base_env["access"]["mount_map"]),
+                        **dict(task_env["access"]["mount_map"]),
+                    }
+                combined["access"] = merged_access
             if (
                 "storage_mode" in task_env
                 and isinstance(combined.get("lease"), dict)
@@ -1072,10 +1242,14 @@ def merge_site_into_task(
 
 
 __all__ = [
+    "ACCESS_KEYS",
     "AGENT_BACKENDS",
     "AGENT_ENTRY_KEYS",
     "AGENTS_TOP_KEYS",
     "ARCH_PATTERN",
+    "AccessSpec",
+    "DEFAULT_ACCESS_POLL_INTERVAL_S",
+    "DEFAULT_ACCESS_TRANSIENT_RETRIES",
     "DEFAULT_CONTAINER_REPO_PATH",
     "DEVICE_KEYS",
     "DeviceSpec",
@@ -1099,6 +1273,7 @@ __all__ = [
     "merge_site_into_task",
     "normalize_autotuner_cache_path",
     "reject_unknown_keys",
+    "validate_access_block",
     "validate_agents_block",
     "validate_device_block",
     "validate_environment_block",

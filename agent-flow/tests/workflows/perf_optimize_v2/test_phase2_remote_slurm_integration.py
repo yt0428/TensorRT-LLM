@@ -12,9 +12,12 @@ from pathlib import Path
 import yaml
 
 from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
+    CommandOutput,
     LeaseSpec,
     render_slurm_lease_sbatch,
+    run_access_preflight,
 )
+from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import RemoteSpoolConfig
 from agent_flow.workflows.perf_optimize_v2.execution.runner_bootstrap import (
     REQUIRED_RUNNER_SCRIPTS,
     validate_runner_dir,
@@ -232,3 +235,152 @@ def test_phase2_remote_slurm_end_to_end_preflight_runner_spool_and_lease(
     assert "LD_PRELOAD=/opt/nccl/lib/libnccl.so.2" in sbatch_text
     assert "/raid/tmp/perf-opt-v2/cache/autotuner/cache.json" in sbatch_text
     assert sys.executable  # keep import used cleanly
+
+
+def test_phase2_access_spec_seed_config_and_runner_loopback_end_to_end(tmp_path: Path) -> None:
+    """Unite site.environment.access + seed_configs + access preflight + runner/session/remote wiring."""
+    repo = tmp_path / "trtllm"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Perf Tester")
+    _git(repo, "config", "user.email", "perf@example.com")
+    _git(repo, "config", "commit.gpgsign", "false")
+    (repo / "README.md").write_text("integration\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-s", "-m", "init")
+
+    mounted_local = tmp_path / "mounted_cluster"
+    mounted_local.mkdir()
+    site_path = tmp_path / "site.yaml"
+    site_path.write_text(
+        yaml.safe_dump(
+            {
+                "trtllm_repo_path": str(repo),
+                "device": {"arch": "sm_100", "gpu_name": "GPU-X", "gpus_per_node": 4},
+                "environment": {
+                    "kind": "slurm_lease_spool",
+                    "python": "/opt/isolated-venv/bin/python",
+                    "container_image": "/raid/tmp/perf-opt-v2/runtime.sqsh",
+                    "mounts": [
+                        "/raid/tmp/models:/mnt/checkpoint:ro",
+                        "/raid/tmp/perf-opt-v2/src:/workspace/TensorRT-LLM",
+                    ],
+                    "setup": ["ulimit -s 65536"],
+                    "gpus_per_node": 4,
+                    "sessions": [
+                        {
+                            "name": "bench-1n",
+                            "spool": "/raid/tmp/perf-opt-v2/spools/bench",
+                            "pool": "bench",
+                            "exclusive": True,
+                            "nodes": 1,
+                            "gpus_per_node": 4,
+                        }
+                    ],
+                    "lease": {
+                        "provider": "cluster-a",
+                        "partition": "gpu-part",
+                        "account": "perf-acct",
+                    },
+                    "access": {
+                        "skill": "cluster-workflow",
+                        "helper_cmd": ["/opt/venv/bin/python", "/opt/slurm_helper.py"],
+                        "check_cmd": ["/opt/venv/bin/python", "/opt/slurm_helper.py", "check"],
+                        "reconnect_cmd": [
+                            "/opt/venv/bin/python",
+                            "/opt/slurm_helper.py",
+                            "reconnect",
+                        ],
+                        "auth_hint_cmd": ["/opt/venv/bin/python", "/opt/slurm_helper.py", "login"],
+                        "mount_map": {"/raid/tmp": str(mounted_local)},
+                        "poll_interval_s": 20.0,
+                        "transient_retries": 3,
+                    },
+                },
+                "agents": {
+                    "defaults": {
+                        "backend": "devin",
+                        "model": "gemini-4-neon-xhigh",
+                        "reasoning_effort": "high",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    task_path = tmp_path / "task.yaml"
+    task_path.write_text(
+        yaml.safe_dump(
+            {
+                "identity": {
+                    "checkpoint_path": "/mnt/checkpoint",
+                    "arch": "sm_100",
+                    "base_ref": "HEAD",
+                },
+                "scenario": {
+                    "harness": "trtllm_bench",
+                    "harness_config": {"isl": 4096, "osl": 512, "num_requests": 8},
+                    "metric_policy": {
+                        "x_axis": "interactivity_tok_s_user",
+                        "y_axis": "throughput_tok_s_gpu",
+                        "count_cached_tokens": False,
+                    },
+                },
+                "search_space": {
+                    "deployments": ["agg"],
+                    "approaches": ["config"],
+                    "seed_configs": [
+                        {
+                            "name": "seed_tp4",
+                            "max_batch_size": 16,
+                            "kv_cache_config": {"dtype": "fp8"},
+                        }
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    spec = load_and_validate_task_yaml(task_path, site_path=site_path)
+    assert spec.environment is not None and spec.environment.access is not None
+
+    # 1. Access preflight verifies mount + check_cmd cleanly.
+    access_res = run_access_preflight(
+        spec.environment.access,
+        command_runner=lambda argv: CommandOutput(0, stdout="ok"),
+    )
+    assert access_res.ok is True
+    assert access_res.checked_mounts == (str(mounted_local),)
+
+    # 2. LeaseSpec + RemoteSpoolConfig inherit access + seed_configs + mounts.
+    lease_spec = LeaseSpec.from_task_spec(spec, session_name="bench-1n")
+    assert lease_spec.helper_python == "/opt/venv/bin/python"
+    assert lease_spec.helper_script == "/opt/slurm_helper.py"
+
+    remote_cfg = RemoteSpoolConfig.from_task_spec(spec, lease_job_id="551234")
+    assert remote_cfg.poll_interval_s == 20.0
+    assert remote_cfg.transient_retries == 3
+    assert remote_cfg.active_src_remote_dir == "/raid/tmp/perf-opt-v2/src"
+    assert remote_cfg.setup == ("ulimit -s 65536",)
+    assert yaml.safe_load(remote_cfg.base_serving_config_yaml)["max_batch_size"] == 16
+
+    # 3. Session scripts prepend isolated venv PATH; runner scripts pass bash -n with loopback + --random-ids.
+    rendered = render_session_scripts(spec, "bench-1n")
+    assert 'export PATH=/opt/isolated-venv/bin:"$PATH"' in rendered.env_script
+    assert 'export PATH=/opt/isolated-venv/bin:"$PATH"' in rendered.entry_script
+
+    ws = tmp_path / "ws"
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        access_command_runner=lambda argv: CommandOutput(0, stdout="ok"),
+    )
+    wf.preflight()
+    launch_txt = (ws / "runner" / "launch_server.sh").read_text(encoding="utf-8")
+    bench_txt = (ws / "runner" / "run_bench.sh").read_text(encoding="utf-8")
+    _bash_syntax_ok(launch_txt, tmp_path, "launch_e2e.sh")
+    _bash_syntax_ok(bench_txt, tmp_path, "bench_e2e.sh")
+    assert "-u MASTER_ADDR -u MASTER_PORT -u RANK -u LOCAL_RANK -u WORLD_SIZE" in launch_txt
+    assert "127.0.0.1" in launch_txt
+    assert "--random-ids" in bench_txt

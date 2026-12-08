@@ -895,3 +895,347 @@ def test_rebase_conflict_requeues_optimizer_with_exact_conflict_files(tmp_path: 
     assert opt_contexts[1] is not None
     assert opt_contexts[1]["conflicts"] == ["models/fast_op.py"]
     assert opt_contexts[1]["base"] == "abc12345"
+
+
+def test_control_pause_keeps_inflight_alive_blocks_new_dispatches_and_resumes(
+    tmp_path: Path,
+) -> None:
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import (
+        MILESTONES_FILENAME,
+        request_pause,
+        request_resume,
+    )
+
+    ws = tmp_path / "ws_pause"
+    t1_started = threading.Event()
+    release_t1 = threading.Event()
+    t2_started = threading.Event()
+    order: list[str] = []
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "t1 then t2",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="t1", kind="optimize", goal="in-flight task"),
+                        PerfTask(
+                            id="t2", kind="optimize", goal="downstream task", depends_on=["t1"]
+                        ),
+                    ]
+                ),
+            )
+        return PlannerAnswer("DONE", "all tasks completed")
+
+    def run_task(task: PerfTask, _resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        if task.id == "t1":
+            t1_started.set()
+            release_t1.wait(timeout=5.0)
+            order.append("t1")
+            return WorkerOutcome("CANDIDATE_READY", summary="t1 done")
+        if task.id == "t2":
+            t2_started.set()
+            order.append("t2")
+            return WorkerOutcome("CANDIDATE_READY", summary="t2 done")
+        raise AssertionError(task.id)
+
+    def _controller() -> None:
+        assert t1_started.wait(timeout=5.0)
+        request_pause(ws, reason="operator inspection")
+        # Wait until PAUSED milestone is written, then let t1 finish cleanly while paused.
+        ms_path = ws / MILESTONES_FILENAME
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if ms_path.is_file() and '"PAUSED"' in ms_path.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.01)
+        release_t1.set()
+        time.sleep(0.08)
+        # While paused, t2 MUST NOT have started!
+        assert not t2_started.is_set()
+        assert request_resume(ws) is True
+
+    ctrl = threading.Thread(target=_controller, daemon=True)
+    ctrl.start()
+    orch = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan, run_task_fn=run_task),
+        ws,
+        poll_s=0.01,
+        event_window_s=0.0,
+    )
+    assert orch.run() == "done"
+    ctrl.join(timeout=5.0)
+    assert order == ["t1", "t2"]
+    events = [
+        json.loads(line)["event"]
+        for line in (ws / MILESTONES_FILENAME).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert "PAUSED" in events
+    assert "RESUMED" in events
+
+
+def test_control_stop_graceful_and_force_returns_stopped(tmp_path: Path) -> None:
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import (
+        MILESTONES_FILENAME,
+        request_stop,
+    )
+
+    # 1. Graceful stop waits for in-flight t1, does not start t2, emits STOPPED, returns 'stopped'.
+    ws_grace = tmp_path / "ws_stop_grace"
+    t1_started = threading.Event()
+    t1_finished = threading.Event()
+    t2_started = threading.Event()
+
+    def plan_grace(turn: PlannerTurn) -> PlannerAnswer:
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "t1 then t2",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="t1", kind="optimize", goal="first"),
+                        PerfTask(id="t2", kind="optimize", goal="second", depends_on=["t1"]),
+                    ]
+                ),
+            )
+        return PlannerAnswer("DONE", "done")
+
+    def run_grace(task: PerfTask, _ctx: Mapping[str, Any] | None) -> WorkerOutcome:
+        if task.id == "t1":
+            t1_started.set()
+            time.sleep(0.05)
+            t1_finished.set()
+            return WorkerOutcome("CANDIDATE_READY", summary="t1 done")
+        t2_started.set()
+        return WorkerOutcome("CANDIDATE_READY", summary="t2 done")
+
+    def _stop_grace() -> None:
+        assert t1_started.wait(timeout=5.0)
+        request_stop(ws_grace, force=False, reason="graceful shutdown")
+
+    threading.Thread(target=_stop_grace, daemon=True).start()
+    orch_g = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan_grace, run_task_fn=run_grace),
+        ws_grace,
+        poll_s=0.01,
+        event_window_s=0.0,
+    )
+    assert orch_g.run() == "stopped"
+    assert t1_finished.is_set()
+    assert not t2_started.is_set()
+    ms_grace = [
+        json.loads(line)
+        for line in (ws_grace / MILESTONES_FILENAME).read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(m["event"] == "STOPPED" and m.get("force") is False for m in ms_grace)
+
+    # 2. Force stop returns 'stopped' immediately even while t1 is blocked.
+    ws_force = tmp_path / "ws_stop_force"
+    f_started = threading.Event()
+    f_release = threading.Event()
+
+    def run_force(task: PerfTask, _ctx: Mapping[str, Any] | None) -> WorkerOutcome:
+        f_started.set()
+        f_release.wait(timeout=5.0)
+        return WorkerOutcome("CANDIDATE_READY", summary="late")
+
+    def _stop_force() -> None:
+        assert f_started.wait(timeout=5.0)
+        request_stop(ws_force, force=True, reason="urgent stop")
+
+    threading.Thread(target=_stop_force, daemon=True).start()
+    start_ts = time.monotonic()
+    orch_f = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan_grace, run_task_fn=run_force),
+        ws_force,
+        poll_s=0.01,
+        event_window_s=0.0,
+    )
+    verdict_f = orch_f.run()
+    elapsed = time.monotonic() - start_ts
+    f_release.set()
+    assert verdict_f == "stopped"
+    assert elapsed < 2.0
+    ms_force = [
+        json.loads(line)
+        for line in (ws_force / MILESTONES_FILENAME).read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(m["event"] == "STOPPED" and m.get("force") is True for m in ms_force)
+
+
+def test_waiting_approval_runs_independent_tasks_and_enters_natural_paused_without_stalling(
+    tmp_path: Path,
+) -> None:
+    """Verify independent tasks keep running while approval-blocked work enters natural PAUSED.
+
+    When all remaining tasks depend on waiting_approval, the orchestrator enters
+    PAUSED(reason='waiting_approval') at 0 LLM tokens without burning revision_cap,
+    then resumes automatically on grant or reject.
+    """
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import (
+        MILESTONES_FILENAME,
+        record_approval_decision,
+        write_pending_approval,
+    )
+
+    ws = tmp_path / "ws_approval_pause"
+    planner_calls = 0
+    indep_done = threading.Event()
+    grant_resume_ctx: list[dict[str, Any]] = []
+    land_calls = 0
+    post_ran = threading.Event()
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        nonlocal planner_calls
+        planner_calls += 1
+        if planner_calls == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "parallel independent work + approval-gated branch",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="land-h2", kind="verify_and_land", goal="land shared core"),
+                        PerfTask(
+                            id="post-h2",
+                            kind="optimize",
+                            goal="depends on land-h2",
+                            depends_on=["land-h2"],
+                        ),
+                        PerfTask(id="indep-b", kind="optimize", goal="independent parallel task"),
+                    ]
+                ),
+            )
+        return PlannerAnswer("DONE", "all tasks completed after approval")
+
+    def run_task(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        nonlocal land_calls
+        if task.id == "land-h2":
+            land_calls += 1
+            if land_calls == 1:
+                write_pending_approval(
+                    ws,
+                    "apr-h2-1",
+                    {
+                        "task_id": "land-h2",
+                        "approval_required_paths": ["cpp/core.cu"],
+                    },
+                )
+                return WorkerOutcome(
+                    "WAITING_APPROVAL",
+                    summary="needs operator signoff",
+                    payload={
+                        "approval_id": "apr-h2-1",
+                        "target_task_id": "land-h2",
+                        "approval_required_paths": ["cpp/core.cu"],
+                    },
+                )
+            assert resume_context is not None
+            grant_resume_ctx.append(dict(resume_context))
+            return WorkerOutcome("DONE", summary="merged after grant", landed=True)
+        if task.id == "indep-b":
+            time.sleep(0.03)
+            indep_done.set()
+            return WorkerOutcome("CANDIDATE_READY", summary="indep finished while land-h2 waited")
+        if task.id == "post-h2":
+            post_ran.set()
+            return WorkerOutcome("CANDIDATE_READY", summary="downstream done")
+        raise AssertionError(task.id)
+
+    def _approver() -> None:
+        # Independent task must finish even before approval is granted!
+        assert indep_done.wait(timeout=5.0)
+        ms_path = ws / MILESTONES_FILENAME
+        deadline = time.monotonic() + 5.0
+        saw_natural_pause = False
+        while time.monotonic() < deadline:
+            if ms_path.is_file():
+                lines = [
+                    json.loads(line)
+                    for line in ms_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                if any(
+                    m.get("event") == "PAUSED" and m.get("reason") == "waiting_approval"
+                    for m in lines
+                ):
+                    saw_natural_pause = True
+                    break
+            time.sleep(0.01)
+        assert saw_natural_pause, "expected natural PAUSED(reason='waiting_approval')"
+        # Stay paused briefly to confirm 0 extra planner turns and no false planner-stalled!
+        time.sleep(0.08)
+        assert planner_calls == 1
+        assert not post_ran.is_set()
+        record_approval_decision(ws, "apr-h2-1", granted=True, note="approved in test")
+
+    t = threading.Thread(target=_approver, daemon=True)
+    t.start()
+    orch = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan, run_task_fn=run_task),
+        ws,
+        revision_cap=1,  # Tight cap proves natural PAUSED never burns revision_cap!
+        poll_s=0.01,
+        event_window_s=60.0,
+    )
+    assert orch.run() == "done"
+    t.join(timeout=5.0)
+    assert post_ran.is_set()
+    assert len(grant_resume_ctx) == 1
+    assert grant_resume_ctx[0]["approval_granted"] is True
+    assert grant_resume_ctx[0]["approved_paths"] == ["cpp/core.cu"]
+    assert planner_calls == 2  # 1 initial plan + 1 final DONE (0 wasted turns while waiting!)
+
+    # Also test rejection path: wakes planner immediately and marks waiting task failed.
+    ws_rej = tmp_path / "ws_approval_reject"
+    rej_planner_events: list[list[str]] = []
+
+    def plan_rej(turn: PlannerTurn) -> PlannerAnswer:
+        rej_planner_events.append(list(turn.event_texts))
+        if len(rej_planner_events) == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "task requiring approval",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="land-rej", kind="verify_and_land", goal="land risky patch"),
+                    ]
+                ),
+            )
+        return PlannerAnswer("ESCALATE", "replanning after rejection")
+
+    def run_rej(task: PerfTask, _ctx: Mapping[str, Any] | None) -> WorkerOutcome:
+        write_pending_approval(
+            ws_rej,
+            "apr-rej-1",
+            {"task_id": task.id, "approval_required_paths": ["cpp/core.cu"]},
+        )
+        return WorkerOutcome(
+            "WAITING_APPROVAL",
+            summary="waiting approval",
+            payload={"approval_id": "apr-rej-1", "approval_required_paths": ["cpp/core.cu"]},
+        )
+
+    def _rejector() -> None:
+        ms_path = ws_rej / MILESTONES_FILENAME
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if ms_path.is_file() and '"waiting_approval"' in ms_path.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.01)
+        record_approval_decision(ws_rej, "apr-rej-1", granted=False, note="too risky")
+
+    tr = threading.Thread(target=_rejector, daemon=True)
+    tr.start()
+    orch_r = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan_rej, run_task_fn=run_rej),
+        ws_rej,
+        revision_cap=2,
+        poll_s=0.01,
+        event_window_s=0.0,
+    )
+    assert orch_r.run() == "escalated"
+    tr.join(timeout=5.0)
+    assert any("REJECTED" in txt for txt in rej_planner_events[-1])
+    assert PerfGraph.load(ws_rej / GRAPH_FILENAME).by_id()["land-rej"].status == "failed"

@@ -573,3 +573,115 @@ def test_default_pre_integrate_gate_rejects_worktree_and_forged_receipt_and_acce
         repo, ws, code_policy=policy, pre_integrate_gate=trusted_gate
     ).integrate("opt-hmac")
     assert res_ok.merged is True, res_ok.detail
+
+
+def test_operating_point_from_dict_accepts_point_id_and_preserves_multiple_points() -> None:
+    """O#7: OperatingPoint.from_dict() prefers 'id' and falls back to 'point_id' without clobbering."""
+    p_explicit = OperatingPoint.from_dict(
+        {"id": "explicit-pt", "point_id": "ignored-pt", "x_value": 100.0, "y_value": 50.0}
+    )
+    assert p_explicit.id == "explicit-pt"
+
+    p_empty_id = OperatingPoint.from_dict(
+        {"id": "", "point_id": "agg_tp4_c1", "x_value": 392.4, "y_value": 87.7}
+    )
+    assert p_empty_id.id == "agg_tp4_c1"
+
+    frontier = FrontierState()
+    for raw in (
+        {
+            "point_id": "agg_tp4_c1",
+            "regime": "low_c",
+            "gpus": 4,
+            "concurrency": 1,
+            "x_value": 392.4,
+            "y_value": 87.7,
+        },
+        {
+            "point_id": "agg_tp4_c4",
+            "regime": "mid_c",
+            "gpus": 4,
+            "concurrency": 4,
+            "x_value": 283.5,
+            "y_value": 224.0,
+        },
+        {
+            "point_id": "agg_tp4_c16",
+            "regime": "high_c",
+            "gpus": 4,
+            "concurrency": 16,
+            "x_value": 145.3,
+            "y_value": 411.0,
+        },
+    ):
+        frontier.upsert_point(OperatingPoint.from_dict(raw))
+
+    assert [p.id for p in frontier.points] == ["agg_tp4_c1", "agg_tp4_c4", "agg_tp4_c16"]
+    assert frontier.recompute_pareto_front() == ["agg_tp4_c16", "agg_tp4_c4", "agg_tp4_c1"]
+
+
+def test_waiting_approval_status_roundtrip_and_apply_revision_protection(tmp_path: Path) -> None:
+    from agent_flow.workflows.perf_optimize_v2.run.graph import STATUSES, TASK_STATUSES
+
+    assert "waiting_approval" in STATUSES
+    assert "waiting_approval" in TASK_STATUSES
+
+    current = PerfGraph(
+        tasks=[
+            PerfTask(
+                id="land-h2",
+                kind="verify_and_land",
+                goal="verify shared core patch",
+                status="waiting_approval",
+                waiting_approval_id="h2-land-h2-a1",
+            ),
+            PerfTask(
+                id="land-h2-b",
+                kind="verify_and_land",
+                goal="second pending approval",
+                status="waiting_approval",
+                waiting_approval_id="h2-land-h2-b-a1",
+            ),
+            PerfTask(
+                id="after-h2",
+                kind="optimize",
+                goal="follow up",
+                depends_on=["land-h2"],
+            ),
+        ]
+    )
+    assert validate_graph(current) == []
+    assert ready_tasks(current) == []
+
+    # Round-trip save/load preserves waiting_approval and waiting_approval_id.
+    saved = current.save(tmp_path / "graph.yaml")
+    reloaded = PerfGraph.load(saved)
+    assert reloaded.by_id()["land-h2"].status == "waiting_approval"
+    assert reloaded.by_id()["land-h2"].waiting_approval_id == "h2-land-h2-a1"
+
+    # Planner proposal trying to overwrite land-h2 -> pending, drop land-h2-b, and inject new
+    # task with waiting_approval must be sanitized/protected by apply_revision!
+    proposed = PerfGraph(
+        tasks=[
+            PerfTask(
+                id="land-h2",
+                kind="verify_and_land",
+                goal="verify shared core patch",
+                status="pending",
+            ),
+            PerfTask(
+                id="new-task",
+                kind="optimize",
+                goal="new independent work",
+                status="waiting_approval",
+            ),
+        ]
+    )
+    adopted, errors = apply_revision(current, proposed, "add independent task")
+    assert errors == []
+    by_id = adopted.by_id()
+    assert by_id["land-h2"].status == "waiting_approval"
+    assert by_id["land-h2"].waiting_approval_id == "h2-land-h2-a1"
+    assert "land-h2-b" in by_id and by_id["land-h2-b"].status == "waiting_approval"
+    assert by_id["land-h2-b"].waiting_approval_id == "h2-land-h2-b-a1"
+    assert by_id["new-task"].status == "pending"

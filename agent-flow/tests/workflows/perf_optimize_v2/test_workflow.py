@@ -1836,3 +1836,559 @@ def test_workflow_matches_exact_slurm_remote_spool_executor_signatures(tmp_path:
     assert ms_out.decision == "DONE", ms_out.summary
     assert seen_calls["milestone"][0] == "ms-x" and seen_calls["milestone"][2] is True
     assert wf.blackboard.provisional_owed_count() == 0
+
+
+def test_workflow_access_preflight_fail_fast_with_guidance_and_skip_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """preflight() checks environment.access before spending tokens/GPUs and fails fast with skill + auth_hint_cmd."""
+    from types import SimpleNamespace
+
+    from agent_flow.workflows.perf_optimize_v2.execution import lease_bridge as lb_mod
+
+    repo = _make_signed_repo(tmp_path)
+    site_yaml, task_yaml = _write_site_and_task(
+        tmp_path,
+        repo,
+        spool_dir=tmp_path / "spool",
+        env_kind="slurm_lease_spool",
+    )
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+    spec.raw["environment"]["access"] = SimpleNamespace(
+        skill="cluster-access-workflow",
+        check_cmd="cluster-check --ping",
+        reconnect_cmd="cluster-reconnect",
+        auth_hint_cmd="cluster-auth login --mfa",
+    )
+
+    # 1. When lease_bridge.run_access_preflight returns ok=False (with tuple auth_hint_cmd),
+    # preflight() raises RuntimeError with readable skill + shlex-joined auth_hint_cmd guidance.
+    monkeypatch.setattr(
+        lb_mod,
+        "run_access_preflight",
+        lambda _access, **_kw: SimpleNamespace(
+            ok=False,
+            detail="SSH ControlMaster socket expired",
+            skill="cluster-access-workflow",
+            auth_hint_cmd=("cluster-auth", "login", "--mfa"),
+        ),
+        raising=False,
+    )
+    ws_fail = tmp_path / "ws_access_fail"
+    wf_fail = PerfOptimizeV2Workflow(spec, ws_fail)
+    with pytest.raises(RuntimeError) as exc_info:
+        wf_fail.preflight()
+    msg = str(exc_info.value)
+    assert "cluster-access-workflow" in msg
+    assert "cluster-auth login --mfa" in msg
+    assert not (ws_fail / MANIFEST_FILENAME).exists()
+
+    # 2. skip_access_check=True bypasses the access check for offline validation.
+    ws_skip = tmp_path / "ws_access_skip"
+    wf_skip = PerfOptimizeV2Workflow(spec, ws_skip, skip_access_check=True)
+    pf = wf_skip.preflight()
+    assert pf.manifest_path.is_file()
+
+    # 3. Passing run_access_preflight allows preflight() to succeed.
+    monkeypatch.setattr(
+        lb_mod,
+        "run_access_preflight",
+        lambda _access, **_kw: SimpleNamespace(ok=True, detail="connected"),
+        raising=False,
+    )
+    ws_ok = tmp_path / "ws_access_ok"
+    wf_ok = PerfOptimizeV2Workflow(spec, ws_ok)
+    assert wf_ok.preflight().manifest_path.is_file()
+
+
+def test_workflow_unattended_auto_approves_gate_h2_on_challenger_ok_and_audits_ledger_and_report(
+    tmp_path: Path,
+) -> None:
+    """Default autonomy='unattended' auto-approves Gate H2 when Challenger returns OK + valid HMAC receipt."""
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_unattended_h2"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+    assert spec.autonomy == "unattended"
+
+    state: dict[str, Any] = {"planner_turns": 0, "challenger_called": False}
+
+    def _bench_candidate(
+        *, task_id: str, commit_sha: str, paired_ab: bool = False
+    ) -> dict[str, Any]:
+        del commit_sha, paired_ab
+        out = _write_agentx_json(tmp_path / f"{task_id}_win.json", x_value=120.0, y_value=120000.0)
+        return {
+            "harness_output_path": str(out),
+            "point_id": "c64",
+            "regime": "mid",
+            "gpus": 8,
+            "concurrency": 64,
+            "logits_check_ok": True,
+        }
+
+    def _agent(meta: dict[str, Any], prompt: str) -> str:
+        role = meta["role"]
+        dec_path = _extract_decision_path(prompt)
+        if role == "planner":
+            state["planner_turns"] += 1
+            if state["planner_turns"] == 1:
+                gp = _extract_proposed_graph_path(prompt)
+                gp.write_text(
+                    yaml.safe_dump(
+                        {
+                            "tasks": [
+                                {
+                                    "id": "opt-core",
+                                    "kind": "optimize",
+                                    "goal": "Optimize shared cpp/core.cu",
+                                },
+                                {
+                                    "id": "land-core",
+                                    "kind": "verify_and_land",
+                                    "goal": "Verify and land opt-core",
+                                    "depends_on": ["opt-core"],
+                                    "ref": "opt-core",
+                                },
+                                {
+                                    "id": "ms-l2",
+                                    "kind": "milestone_reconcile",
+                                    "goal": "Reconcile at L2",
+                                    "depends_on": ["land-core"],
+                                },
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "GRAPH_UPDATED",
+                            "summary": "run shared-core opt + L2 reconcile",
+                            "graph_path": str(gp),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "planned"
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {"decision": "DONE", "summary": "shared core auto-approved and verified"}
+                ),
+                encoding="utf-8",
+            )
+            return "done"
+
+        if role == "optimizer":
+            wt = Path(meta["cwd"])
+            (wt / "cpp" / "core.cu").write_text("// optimized shared kernel\n", encoding="utf-8")
+            _git(wt, "add", "cpp/core.cu")
+            _git(wt, "commit", "-s", "-m", "optimize shared core kernel")
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "CANDIDATE_READY", "summary": "shared core patched"}),
+                encoding="utf-8",
+            )
+            return "ready"
+
+        if role == "challenger":
+            state["challenger_called"] = True
+            assert meta["fork_from"] is None
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "OK",
+                        "summary": "Clean shared core optimization; HMAC receipt + L1 verified.",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "ok"
+
+        raise AssertionError(role)
+
+    class _L2Stub:
+        def run_milestone_reconcile(
+            self, task: Any, *, commit_sha: str, **_kw: Any
+        ) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "commit_sha": commit_sha,
+                "bench_passed": True,
+                "accuracy_passed": True,
+                "accuracy_scores": {"gsm8k": 94.0},
+            }
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_agent),
+        bench_candidate_fn=_bench_candidate,
+        spool_executor=_L2Stub(),
+        poll_s=0.01,
+        event_window_s=0.0,
+        planner_retry_s=0.01,
+    )
+    wf.preflight()
+    wf.blackboard.upsert_point(
+        OperatingPoint(
+            id="c64",
+            regime="mid",
+            deployment="agg",
+            topology="tp8",
+            gpus=8,
+            concurrency=64,
+            config_hash="base",
+            status="baseline",
+            x_value=100.0,
+            y_value=100000.0,
+        )
+    )
+    res = wf.run()
+    assert res.verdict == "done"
+    assert state["challenger_called"] is True
+    assert "optimized shared kernel" in (repo / "cpp" / "core.cu").read_text(encoding="utf-8")
+
+    # Audit trail MUST exist in ledger.yaml, optimization_report.md, and milestones.jsonl!
+    ledger_raw = yaml.safe_load((ws / "blackboard" / "ledger.yaml").read_text(encoding="utf-8"))
+    assert len(ledger_raw["items"]) == 1
+    assert ledger_raw["items"][0]["auto_approved_unattended"] is True
+
+    report_text = (ws / REPORT_FILENAME).read_text(encoding="utf-8")
+    assert "auto_approved_unattended: true" in report_text
+
+    ms_events = [
+        json.loads(line)["event"]
+        for line in (ws / "milestones.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert "AUTO_APPROVED_UNATTENDED" in ms_events
+
+
+def test_workflow_unattended_hard_redlines_never_bypassed(tmp_path: Path) -> None:
+    """Hard redlines (denied_paths, locked_invariants, failing receipt) are unbypassable."""
+    repo = _make_signed_repo(tmp_path)
+    (repo / "secrets").mkdir()
+    (repo / "secrets" / "policy.py").write_text("SECRET = 1\n", encoding="utf-8")
+    _git(repo, "add", "secrets/policy.py")
+    _git(repo, "commit", "-s", "-m", "add denied path file")
+
+    ws = tmp_path / "ws_redlines"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    raw_task = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+    raw_task["search_space"]["code_policy"]["denied_paths"] = ["secrets/"]
+    task_yaml.write_text(yaml.safe_dump(raw_task), encoding="utf-8")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    challenger_calls = 0
+
+    def _always_ok_agent(meta: dict[str, Any], prompt: str) -> str:
+        nonlocal challenger_calls
+        dec_path = _extract_decision_path(prompt)
+        if meta["role"] == "challenger":
+            challenger_calls += 1
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "OK", "summary": "would approve"}),
+                encoding="utf-8",
+            )
+            return "ok"
+        raise AssertionError(meta["role"])
+
+    def _bench_loss(*, task_id: str, commit_sha: str, paired_ab: bool = False) -> dict[str, Any]:
+        del commit_sha, paired_ab
+        out = _write_agentx_json(tmp_path / f"{task_id}_loss.json", x_value=80.0, y_value=80000.0)
+        return {
+            "harness_output_path": str(out),
+            "point_id": "c64",
+            "regime": "mid",
+            "gpus": 8,
+            "concurrency": 64,
+            "logits_check_ok": True,
+        }
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_always_ok_agent),
+        bench_candidate_fn=_bench_loss,
+        autonomy_override="unattended",
+    )
+    wf.preflight()
+    wf.blackboard.upsert_point(
+        OperatingPoint(
+            id="c64",
+            regime="mid",
+            deployment="agg",
+            topology="tp8",
+            gpus=8,
+            concurrency=64,
+            config_hash="base",
+            status="baseline",
+            x_value=100.0,
+            y_value=100000.0,
+        )
+    )
+    assert wf.integrator is not None
+
+    # 1. denied_paths -> hard rejected even in unattended mode; challenger never approves it.
+    wt_denied = wf.integrator.open("opt-denied")
+    (wt_denied / "secrets" / "policy.py").write_text("SECRET = 2\n", encoding="utf-8")
+    _git(wt_denied, "add", "secrets/policy.py")
+    _git(wt_denied, "commit", "-s", "-m", "modify denied path")
+    out_denied = wf._run_verify_and_land(
+        PerfTask(id="land-denied", kind="verify_and_land", goal="land denied", ref="opt-denied")
+    )
+    assert out_denied.decision == "GATE_REJECTED"
+    assert "SECRET = 1" in (repo / "secrets" / "policy.py").read_text(encoding="utf-8")
+
+    # 2. locked_invariants override in candidate_overlay.yaml -> hard rejected!
+    wt_inv = wf.integrator.open("opt-inv")
+    (wt_inv / "candidate_overlay.yaml").write_text(
+        yaml.safe_dump({"serving_config_patch": {"max_seq_len": 2048}}),
+        encoding="utf-8",
+    )
+    _git(wt_inv, "add", "candidate_overlay.yaml")
+    _git(wt_inv, "commit", "-s", "-m", "violate locked invariant")
+    out_inv = wf._run_verify_and_land(
+        PerfTask(id="land-inv", kind="verify_and_land", goal="land inv", ref="opt-inv")
+    )
+    assert out_inv.decision == "GATE_REJECTED"
+
+    # 3. approval_required_paths with LOSS_FAST BenchReceipt -> hard rejected BEFORE challenger!
+    wt_loss = wf.integrator.open("opt-h2-loss")
+    (wt_loss / "cpp" / "core.cu").write_text("// regressed kernel\n", encoding="utf-8")
+    _git(wt_loss, "add", "cpp/core.cu")
+    _git(wt_loss, "commit", "-s", "-m", "regressed shared core")
+    out_loss = wf._run_verify_and_land(
+        PerfTask(id="land-h2-loss", kind="verify_and_land", goal="land loss", ref="opt-h2-loss")
+    )
+    assert out_loss.decision == "GATE_REJECTED"
+    assert challenger_calls == 0
+    assert "baseline kernel" in (repo / "cpp" / "core.cu").read_text(encoding="utf-8")
+
+
+def test_workflow_supervised_gate_h2_waits_for_approve_grant_then_replays_merge(
+    tmp_path: Path,
+) -> None:
+    """Verify supervised Gate H2 pauses cleanly and replays merge upon approve --grant.
+
+    Writes pending approval + APPROVAL_NEEDED, enters natural PAUSED, then replays
+    integration with approved_paths upon ``perf-opt-v2 approve --grant``.
+    """
+    import threading
+    import time
+
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_supervised_h2"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    raw_task = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+    raw_task["autonomy"] = "supervised"
+    task_yaml.write_text(yaml.safe_dump(raw_task), encoding="utf-8")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+    assert spec.autonomy == "supervised"
+
+    state: dict[str, Any] = {"planner_turns": 0, "challenger_called": False}
+
+    def _bench_win(*, task_id: str, commit_sha: str, paired_ab: bool = False) -> dict[str, Any]:
+        del commit_sha, paired_ab
+        out = _write_agentx_json(
+            tmp_path / f"{task_id}_sup_win.json", x_value=118.0, y_value=118000.0
+        )
+        return {
+            "harness_output_path": str(out),
+            "point_id": "c64",
+            "regime": "mid",
+            "gpus": 8,
+            "concurrency": 64,
+            "logits_check_ok": True,
+        }
+
+    def _agent(meta: dict[str, Any], prompt: str) -> str:
+        role = meta["role"]
+        dec_path = _extract_decision_path(prompt)
+        if role == "planner":
+            state["planner_turns"] += 1
+            if state["planner_turns"] == 1:
+                gp = _extract_proposed_graph_path(prompt)
+                gp.write_text(
+                    yaml.safe_dump(
+                        {
+                            "tasks": [
+                                {
+                                    "id": "opt-sup",
+                                    "kind": "optimize",
+                                    "goal": "Optimize cpp/core.cu under supervised mode",
+                                },
+                                {
+                                    "id": "land-sup",
+                                    "kind": "verify_and_land",
+                                    "goal": "Verify and await approval for opt-sup",
+                                    "depends_on": ["opt-sup"],
+                                    "ref": "opt-sup",
+                                },
+                                {
+                                    "id": "ms-sup",
+                                    "kind": "milestone_reconcile",
+                                    "goal": "L2 reconcile after human grant",
+                                    "depends_on": ["land-sup"],
+                                },
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "GRAPH_UPDATED",
+                            "summary": "run supervised shared-core optimization",
+                            "graph_path": str(gp),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "planned"
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "DONE", "summary": "human-approved patch landed"}),
+                encoding="utf-8",
+            )
+            return "done"
+
+        if role == "optimizer":
+            wt = Path(meta["cwd"])
+            (wt / "cpp" / "core.cu").write_text("// supervised approved kernel\n", encoding="utf-8")
+            _git(wt, "add", "cpp/core.cu")
+            _git(wt, "commit", "-s", "-m", "supervised shared core patch")
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "CANDIDATE_READY", "summary": "ready for Gate H2"}),
+                encoding="utf-8",
+            )
+            return "ready"
+
+        if role == "challenger":
+            state["challenger_called"] = True
+            if "L2 Milestone" in prompt:
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "OK",
+                            "summary": "L2 milestone accuracy and benchmarks verified.",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "ok"
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "ESCALATE_HUMAN",
+                        "summary": "Shared core patch looks clean; awaiting human sign-off.",
+                        "gate": "Gate H2",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "escalate"
+
+        raise AssertionError(role)
+
+    class _L2Stub:
+        def run_milestone_reconcile(
+            self, task: Any, *, commit_sha: str, **_kw: Any
+        ) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "commit_sha": commit_sha,
+                "bench_passed": True,
+                "accuracy_passed": True,
+                "accuracy_scores": {"gsm8k": 94.5},
+            }
+
+    seen_pending: list[dict[str, Any]] = []
+
+    def _external_operator() -> None:
+        pending_dir = ws / "approvals" / "pending"
+        ms_path = ws / "milestones.jsonl"
+        deadline = time.monotonic() + 10.0
+        approval_file: Path | None = None
+        while time.monotonic() < deadline:
+            if pending_dir.is_dir():
+                files = sorted(pending_dir.glob("*.json"))
+                if (
+                    files
+                    and ms_path.is_file()
+                    and '"waiting_approval"' in ms_path.read_text(encoding="utf-8")
+                ):
+                    approval_file = files[0]
+                    break
+            time.sleep(0.02)
+        assert approval_file is not None, "pending approval ticket was never written"
+        payload = json.loads(approval_file.read_text(encoding="utf-8"))
+        seen_pending.append(payload)
+        assert payload["task_id"] == "land-sup"
+        assert payload["approval_required_paths"] == ["cpp/core.cu"]
+        assert payload["challenger"]["decision"] == "ESCALATE_HUMAN"
+        assert payload["bench_metrics"]["verdict"] == "WIN_FAST"
+        assert "cpp/core.cu" in payload["diff_summary"]
+
+        rc = run_cli(
+            [
+                "approve",
+                "--workspace",
+                str(ws),
+                "--id",
+                payload["approval_id"],
+                "--grant",
+                "--note",
+                "maintainer approved",
+            ]
+        )
+        assert rc == 0
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_agent),
+        bench_candidate_fn=_bench_win,
+        spool_executor=_L2Stub(),
+        revision_cap=2,
+        poll_s=0.01,
+        event_window_s=600.0,
+        planner_retry_s=0.01,
+    )
+    wf.preflight()
+    wf.blackboard.upsert_point(
+        OperatingPoint(
+            id="c64",
+            regime="mid",
+            deployment="agg",
+            topology="tp8",
+            gpus=8,
+            concurrency=64,
+            config_hash="base",
+            status="baseline",
+            x_value=100.0,
+            y_value=100000.0,
+        )
+    )
+
+    op_thread = threading.Thread(target=_external_operator, daemon=True)
+    op_thread.start()
+    res = wf.run()
+    op_thread.join(timeout=10.0)
+
+    assert res.verdict == "done"
+    assert state["challenger_called"] is True
+    assert len(seen_pending) == 1
+    assert "supervised approved kernel" in (repo / "cpp" / "core.cu").read_text(encoding="utf-8")
+
+    ms_events = [
+        json.loads(line)["event"]
+        for line in (ws / "milestones.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert "APPROVAL_NEEDED" in ms_events
+    assert "PAUSED" in ms_events
+    assert "APPROVAL_DECIDED" in ms_events
+    assert "RESUMED" in ms_events

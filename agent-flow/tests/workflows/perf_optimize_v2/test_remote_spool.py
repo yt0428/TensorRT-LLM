@@ -622,7 +622,7 @@ def test_submit_job_poll_job_and_workflow_spool_executor_compat(tmp_path: Path) 
         calls.append(cmd)
         if cmd[0] == "srun" and "STATE=DONE" in cmd[-1]:
             return next(poll_responses)
-        if cmd[0] == "sh":
+        if cmd[0] == "bash":
             return CommandOutput(0, stdout="98765\n")
         return CommandOutput(0, stdout="ok")
 
@@ -662,11 +662,12 @@ def test_submit_job_poll_job_and_workflow_spool_executor_compat(tmp_path: Path) 
     assert f"RC_PATH={handle.rc_path}" in wrapper
     assert f"LOG_PATH={handle.log_path}" in wrapper
 
-    # Verify detached SSH launcher syntax and container flags.
+    # Verify detached SSH launcher uses bash + setsid + nohup and passes container flags.
     launch_cmd = calls[1]
-    assert launch_cmd[0] == "sh"
-    _check_shell_syntax(launch_cmd[-1], tmp_path, "launch_detached.sh", shell="sh")
-    assert "nohup sh -c" in launch_cmd[-1]
+    assert launch_cmd[0] == "bash"
+    _check_shell_syntax(launch_cmd[-1], tmp_path, "launch_detached.sh", shell="bash")
+    assert "setsid" in launch_cmd[-1]
+    assert "nohup bash -c" in launch_cmd[-1]
     assert "</dev/null >/dev/null 2>&1 & echo $!" in launch_cmd[-1]
     assert "--gres=gpu:4" in launch_cmd[-1]
     assert "--gres=none" not in launch_cmd[-1]
@@ -784,8 +785,9 @@ def test_fetch_artifacts_safe_extraction_and_validation(tmp_path: Path) -> None:
     # Temporary staging tarball cleaned up by default.
     assert list(nfs_stage.glob("artifacts-*.tar.gz")) == []
 
+    assert recorded[0][0] == "bash"
     login_shell = recorded[0][-1]
-    _check_shell_syntax(login_shell, tmp_path, "fetch_artifacts.sh", shell="sh")
+    _check_shell_syntax(login_shell, tmp_path, "fetch_artifacts.sh", shell="bash")
     assert "--jobid=3529060" in login_shell
     assert "--nodes=1 --ntasks=1" in login_shell
     assert "--gres=none" not in login_shell
@@ -1052,7 +1054,7 @@ def test_shared_fs_mode_stdin_tar_watcher_dispatch_poll_and_stdout_fetch(tmp_pat
     staged_dir = executor.stage_source_commit(repo, full_sha)
     assert staged_dir == f"/shared/fs/perf-opt-v2/src/{short_sha}"
     stage_cmd, stage_stdin = recorded[-1]
-    assert stage_cmd[0] == "sh"
+    assert stage_cmd[0] == "bash"
     assert "sbcast" not in stage_cmd[-1]
     assert "tar -xzf - -C" in stage_cmd[-1]
     assert stage_stdin is not None and len(stage_stdin) > 0
@@ -1063,14 +1065,14 @@ def test_shared_fs_mode_stdin_tar_watcher_dispatch_poll_and_stdout_fetch(tmp_pat
     assert "spoolctl" in handle.launch_command
     assert "launch" in handle.launch_command
     submit_cmd, _ = recorded[-1]
-    assert submit_cmd[0] == "sh"
+    assert submit_cmd[0] == "bash"
     assert "srun" not in submit_cmd[0]
 
     # 3. poll_job queries login node directly (zero srun --overlap!).
     polled = executor.poll_job(None, "shared-job-1")
     assert polled.done is True and polled.rc == 0
     poll_cmd, _ = recorded[-1]
-    assert poll_cmd[0] == "sh"
+    assert poll_cmd[0] == "bash"
 
     # 4. fetch_artifacts streams base64 tar over stdout directly from login node (zero srun, zero NFS!).
     local_dest = tmp_path / "shared_artifacts"
@@ -1078,7 +1080,7 @@ def test_shared_fs_mode_stdin_tar_watcher_dispatch_poll_and_stdout_fetch(tmp_pat
     assert fetched == local_dest
     assert (local_dest / "bench_result.json").is_file()
     fetch_cmd, _ = recorded[-1]
-    assert fetch_cmd[0] == "sh"
+    assert fetch_cmd[0] == "bash"
     assert "srun" not in fetch_cmd[-1]
 
 
@@ -1677,3 +1679,495 @@ def test_cli_auto_dispatches_mounted_shared_spool_executor(
     assert rc3 == 0
     assert isinstance(captured[-1], SlurmRemoteSpoolExecutor)
     assert captured[-1].config.lease_job_id == "22002"
+
+
+def test_remote_spool_base_config_server_nsys_wall_s_setup_and_active_src(tmp_path: Path) -> None:
+    """Verify --base-config, --ready-timeout 900, server-side nsys, wall_s, setup, and active_src."""
+    repo = tmp_path / "repo"
+    full_sha = _init_git_repo(repo)
+    local_mount = tmp_path / "local_mount"
+    local_mount.mkdir()
+    remote_prefix = "/cluster/shared/acct"
+    remote_root = f"{remote_prefix}/perf-opt-v2"
+    remote_spool = f"{remote_root}/spools/bench"
+
+    site_path = tmp_path / "site.yaml"
+    site_path.write_text(
+        yaml.safe_dump(
+            {
+                "trtllm_repo_path": str(repo),
+                "device": {"arch": "sm_100", "gpu_name": "GPU-X", "gpus_per_node": 4},
+                "environment": {
+                    "kind": "slurm_lease_spool",
+                    "storage_mode": "shared_fs",
+                    "python": "/opt/venv/bin/python",
+                    "container_image": f"{remote_root}/runtime.sqsh",
+                    "mounts": [
+                        f"{remote_prefix}/models:/mnt/checkpoint:ro",
+                        f"{remote_root}/src:/workspace/TensorRT-LLM",
+                        f"{remote_root}/work:{remote_root}/work",
+                    ],
+                    "setup": [
+                        "ulimit -s 65536",
+                        "unset UCX_CUDA_IPC_ENABLE_MNNVL",
+                    ],
+                    "gpus_per_node": 4,
+                    "sessions": [
+                        {
+                            "name": "bench-1n",
+                            "spool": remote_spool,
+                            "pool": "bench",
+                            "exclusive": True,
+                            "nodes": 1,
+                            "gpus_per_node": 4,
+                        }
+                    ],
+                    "lease": {
+                        "provider": "slurm_broker",
+                        "partition": "gpu-part",
+                        "account": "perf-acct",
+                        "storage_mode": "shared_fs",
+                    },
+                    "access": {
+                        "helper_cmd": ["/opt/bin/slurm-broker", "--agent", "runner"],
+                        "mount_map": {remote_prefix: str(local_mount)},
+                        "poll_interval_s": 22.0,
+                        "transient_retries": 4,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    task_path = tmp_path / "task.yaml"
+    task_path.write_text(
+        yaml.safe_dump(
+            {
+                "identity": {
+                    "checkpoint_path": "/mnt/checkpoint",
+                    "arch": "sm_100",
+                    "trtllm_repo_path": str(repo),
+                    "base_ref": "HEAD",
+                },
+                "scenario": {
+                    "harness": "trtllm_bench",
+                    "harness_config": {"isl": 4096, "osl": 512, "num_requests": 8},
+                    "metric_policy": {
+                        "x_axis": "interactivity_tok_s_user",
+                        "y_axis": "throughput_tok_s_gpu",
+                        "count_cached_tokens": False,
+                    },
+                },
+                "search_space": {
+                    "deployments": ["agg"],
+                    "approaches": ["config"],
+                    "seed_configs": [
+                        {
+                            "name": "agg_tp4_seed",
+                            "checkpoint_format": "custom",
+                            "modeling_v2": "require",
+                            "max_batch_size": 20,
+                            "kv_cache_config": {"dtype": "fp8", "enable_block_reuse": False},
+                        }
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec = load_and_validate_task_yaml(task_path, site_path=site_path)
+    cfg = RemoteSpoolConfig.from_task_spec(spec, lease_job_id="778899")
+
+    # Verify access block, active_src_remote_dir aligned to mounts, and seed_config materialization.
+    assert cfg.helper_cmd == ("/opt/bin/slurm-broker", "--agent", "runner")
+    assert cfg.mount_map == {remote_prefix: str(local_mount)}
+    assert cfg.poll_interval_s == 22.0
+    assert cfg.transient_retries == 4
+    assert cfg.active_src_remote_dir == f"{remote_root}/src"
+    assert cfg.setup == ("ulimit -s 65536", "unset UCX_CUDA_IPC_ENABLE_MNNVL")
+    parsed_seed = yaml.safe_load(cfg.base_serving_config_yaml)
+    assert "name" not in parsed_seed
+    assert parsed_seed["checkpoint_format"] == "custom"
+    assert parsed_seed["max_batch_size"] == 20
+
+    # MountedSharedSpoolExecutor auto-adopts config.mount_map, poll_interval_s, and active_src_remote_dir!
+    default_exec = MountedSharedSpoolExecutor(cfg)
+    assert default_exec.poll_interval_s == 22.0
+    assert default_exec.active_src_remote_dir == f"{remote_root}/src"
+    assert default_exec.mount_map.to_local(remote_spool) == local_mount / "perf-opt-v2/spools/bench"
+
+    executor = MountedSharedSpoolExecutor(cfg, poll_interval_s=0.01, job_timeout_s=10.0)
+    local_spool = executor.mount_map.to_local(remote_spool)
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    for name in ("launch_server.sh", "run_bench.sh", "run_profile.sh", "run_accuracy.sh"):
+        p = runner_dir / name
+        p.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    captured_scripts: dict[str, str] = {}
+    stop_ev = threading.Event()
+
+    def _watcher() -> None:
+        pdir = local_spool / "pending"
+        ddir = local_spool / "done"
+        ldir = local_spool / "logs"
+        while not stop_ev.is_set():
+            if pdir.is_dir():
+                for sp in sorted(pdir.glob("*.sh")):
+                    jname = sp.stem
+                    txt = sp.read_text(encoding="utf-8")
+                    prefix = jname.split("-", 1)[0]
+                    captured_scripts[prefix] = txt
+                    tok_m = re.search(r"token=([0-9a-f]+)", txt)
+                    tok = tok_m.group(1) if tok_m else ""
+                    sp.unlink(missing_ok=True)
+                    m_out = re.search(r"mkdir -p '?([^\s']+)'?", txt)
+                    assert m_out is not None
+                    l_out = executor.mount_map.to_local(m_out.group(1))
+                    l_out.mkdir(parents=True, exist_ok=True)
+                    (l_out / "provenance.json").write_text(
+                        json.dumps({"ok": True}), encoding="utf-8"
+                    )
+                    (l_out / "bench_result.json").write_text(
+                        '{"output_throughput": 100.0}\n', encoding="utf-8"
+                    )
+                    ldir.mkdir(parents=True, exist_ok=True)
+                    ddir.mkdir(parents=True, exist_ok=True)
+                    (ldir / f"{jname}.log").write_text("ok\n", encoding="utf-8")
+                    (ddir / f"{jname}.json").write_text(
+                        json.dumps({"rc": 0, "token": tok, "reason": "exit"}), encoding="utf-8"
+                    )
+                    (ddir / f"{jname}.rc").write_text("0\n", encoding="utf-8")
+            time.sleep(0.01)
+
+    t = threading.Thread(target=_watcher, daemon=True)
+    t.start()
+    try:
+        # 1. run_profile_capture: server-side nsys wrapping launch_server.sh, --base-config, wall=1500.
+        prof = executor.run_profile_capture(
+            {"id": "p1"},
+            runner_dir=runner_dir,
+            out_dir=tmp_path / "out_prof",
+        )
+        assert prof["ok"] is True
+        prof_sh = captured_scripts["profile"]
+        assert "#spool:" in prof_sh and "wall=1500" in prof_sh
+        assert "ulimit -s 65536" in prof_sh
+        assert "unset UCX_CUDA_IPC_ENABLE_MNNVL" in prof_sh
+        assert "--base-config" in prof_sh and "config/base_serving_config.yaml" in prof_sh
+        assert "--ready-timeout 900" in prof_sh
+        # Server-side profiling invariant: run_profile.sh wraps launch_server.sh (not run_bench.sh).
+        idx_prof = prof_sh.index("runner/run_profile.sh")
+        idx_srv = prof_sh.index("runner/launch_server.sh")
+        idx_bench = prof_sh.index("runner/run_bench.sh")
+        assert idx_prof < idx_srv < idx_bench
+        assert "--wait-cmd" in prof_sh[idx_srv:idx_bench]
+        staged_base = yaml.safe_load(
+            (tmp_path / "out_prof" / "base_serving_config.yaml").read_text()
+        )
+        assert staged_base["checkpoint_format"] == "custom"
+        assert "name" not in staged_base
+
+        # 2. run_bench_candidate with explicit base_config_path, ready_timeout_s=1200, wall_s=900.
+        custom_cfg = tmp_path / "custom_base.yaml"
+        custom_cfg.write_text("max_batch_size: 64\n", encoding="utf-8")
+        bench = executor.run_bench_candidate(
+            {"id": "b1"},
+            commit_sha=full_sha,
+            runner_dir=runner_dir,
+            overlay_path=None,
+            out_dir=tmp_path / "out_bench",
+            base_config_path=custom_cfg,
+            ready_timeout_s=1200,
+            wall_s=900,
+        )
+        assert bench["ok"] is True
+        bench_sh = captured_scripts["bench"]
+        assert "wall=900" in bench_sh
+        assert "--ready-timeout 1200" in bench_sh
+        assert "--base-config" in bench_sh
+        # Source mount aligns with configured /workspace/TensorRT-LLM rather than fabricated src/<sha10>.
+        assert f"src/{full_sha[:10]}" not in bench_sh
+        assert yaml.safe_load(
+            (tmp_path / "out_bench" / "base_serving_config.yaml").read_text()
+        ) == {"max_batch_size": 64}
+
+        # 3. run_sweep_plan & run_milestone_reconcile both pass --base-config, --ready-timeout, and wall=<N>.
+        sweep = executor.run_sweep_plan(
+            {"id": "s1", "est_minutes": 20},
+            sweep_points=[{"point_id": "c1", "concurrency": 1}],
+            runner_dir=runner_dir,
+            out_dir=tmp_path / "out_sweep",
+        )
+        assert sweep["ok"] is True
+        assert "wall=1200" in captured_scripts["sweep"]
+        assert "--base-config" in captured_scripts["sweep"]
+        assert "--ready-timeout 900" in captured_scripts["sweep"]
+
+        mile = executor.run_milestone_reconcile(
+            {"id": "m1"},
+            commit_sha=full_sha,
+            runner_dir=runner_dir,
+            out_dir=tmp_path / "out_mile",
+        )
+        assert mile["ok"] is True
+        assert "wall=1500" in captured_scripts["milestone"]
+        assert "--base-config" in captured_scripts["milestone"]
+        assert "--ready-timeout 900" in captured_scripts["milestone"]
+    finally:
+        stop_ev.set()
+        t.join(timeout=2.0)
+
+
+def test_remote_spool_transient_retries_exponential_backoff_and_poll_interval_15s(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify default poll_interval_s=15.0 and exponential backoff on transient SSH drops."""
+    cfg = RemoteSpoolConfig(
+        lease_job_id="3529999",
+        remote_root=DEFAULT_REMOTE_ROOT,
+        storage_mode="shared_fs",
+    )
+    assert cfg.poll_interval_s == 15.0
+    assert cfg.transient_retries == 3
+
+    sleep_delays: list[float] = []
+    monkeypatch.setattr(time, "sleep", lambda s: sleep_delays.append(float(s)))
+
+    # 1. _run_remote retries kex_exchange_identification / Connection closed / Broken pipe up to 3x.
+    attempts = [0]
+    transient_errs = [
+        CommandOutput(255, stderr="kex_exchange_identification: Connection closed by remote host"),
+        CommandOutput(255, stderr="Connection reset by peer"),
+        CommandOutput(255, stderr="Write failed: Broken pipe"),
+        CommandOutput(0, stdout="STATE=DONE\nRC=0\n"),
+    ]
+
+    def _flaky_poll_runner(argv: Sequence[str], *, timeout_s: int | None = None) -> CommandOutput:
+        del argv, timeout_s
+        idx = attempts[0]
+        attempts[0] += 1
+        return transient_errs[idx]
+
+    executor = SlurmRemoteSpoolExecutor(cfg, command_runner=_flaky_poll_runner)
+    assert executor.poll_interval_s == 15.0
+    assert executor.transient_retries == 3
+
+    polled = executor.poll_job(None, "job-flaky")
+    assert polled.done is True
+    assert polled.rc == 0
+    assert attempts[0] == 4
+    assert sleep_delays == [2.0, 4.0, 8.0]
+
+    # 2. fetch_artifacts uses bash -c and retries transient kex drop transparently.
+    sleep_delays.clear()
+    fetch_calls: list[tuple[str, ...]] = []
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        payload = b'{"ok": true}\n'
+        info = tarfile.TarInfo(name="metrics.json")
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    tar_b64 = base64.b64encode(tar_buf.getvalue()).decode("ascii")
+
+    def _flaky_fetch_runner(argv: Sequence[str], *, timeout_s: int | None = None) -> CommandOutput:
+        del timeout_s
+        fetch_calls.append(tuple(argv))
+        if len(fetch_calls) < 3:
+            return CommandOutput(255, stderr="kex_exchange_identification: banner exchange")
+        return CommandOutput(0, stdout=tar_b64 + "\n")
+
+    fetch_exec = SlurmRemoteSpoolExecutor(cfg, command_runner=_flaky_fetch_runner)
+    fetched = fetch_exec.fetch_artifacts(f"{DEFAULT_REMOTE_ROOT}/runs/r-kex", tmp_path / "fetched")
+    assert (fetched / "metrics.json").is_file()
+    assert len(fetch_calls) == 3
+    assert all(cmd[0] == "bash" for cmd in fetch_calls)
+    assert sleep_delays == [2.0, 4.0]
+
+    # 3. Non-idempotent submit_job detached launch retries pre-auth kex drop, NOT post-auth Broken pipe.
+    sleep_delays.clear()
+    launch_attempts = [0]
+
+    def _kex_then_ok_launch(argv: Sequence[str], *, timeout_s: int | None = None) -> CommandOutput:
+        del timeout_s
+        if "setsid" in argv[-1]:
+            launch_attempts[0] += 1
+            if launch_attempts[0] == 1:
+                return CommandOutput(255, stderr="kex_exchange_identification: Connection closed")
+            return CommandOutput(0, stdout="12345\n")
+        return CommandOutput(0, stdout="ok\n")
+
+    nl_cfg = RemoteSpoolConfig(
+        lease_job_id="3529998",
+        remote_root=DEFAULT_REMOTE_ROOT,
+        container_image=_SAMPLE_IMAGE,
+        storage_mode="node_local",
+        setup=("ulimit -s 65536",),
+    )
+    nl_exec = SlurmRemoteSpoolExecutor(nl_cfg, command_runner=_kex_then_ok_launch)
+    handle = nl_exec.submit_job("job-kex-launch", "echo ok", gpus=4)
+    assert handle.job_id == "job-kex-launch"
+    assert launch_attempts[0] == 2
+    assert sleep_delays == [2.0]
+
+    sleep_delays.clear()
+    postauth_attempts = [0]
+
+    def _postauth_fail_launch(
+        argv: Sequence[str], *, timeout_s: int | None = None
+    ) -> CommandOutput:
+        del timeout_s
+        if "setsid" in argv[-1]:
+            postauth_attempts[0] += 1
+            return CommandOutput(255, stderr="Write failed: Broken pipe")
+        return CommandOutput(0, stdout="ok\n")
+
+    nl_exec2 = SlurmRemoteSpoolExecutor(nl_cfg, command_runner=_postauth_fail_launch)
+    with pytest.raises(RuntimeError, match="Broken pipe"):
+        nl_exec2.submit_job("job-postauth", "echo ok", gpus=4)
+    assert postauth_attempts[0] == 1
+    assert sleep_delays == []
+
+
+def test_mounted_preflight_container_paths_skip_sqsh_and_official_metadata_44_files(
+    tmp_path: Path,
+) -> None:
+    """Verify container mount resolution, host .sqsh skip, and 44-file metadata verification."""
+    local_mount = tmp_path / "mnt"
+    local_mount.mkdir()
+    remote_prefix = "/cluster/shared/acct"
+    remote_root = f"{remote_prefix}/perf-opt-v2"
+    remote_spool = f"{remote_root}/spools/bench"
+    host_models_dir = f"{remote_prefix}/models"
+    host_sqsh = f"{remote_prefix}/images/runtime.sqsh"
+
+    # 44 official files: 41 normal, 1 lfs.size, 1 nested subdir file, 1 zero-byte file.
+    meta_path = tmp_path / "official_metadata.json"
+    siblings: list[dict[str, Any]] = [
+        {"rfilename": f"shard-{i:02d}.safetensors", "size": 100} for i in range(41)
+    ]
+    siblings.append({"rfilename": "tokenizer.model", "lfs": {"size": 256}})
+    siblings.append({"rfilename": "draft/model.safetensors", "size": 512})
+    siblings.append({"rfilename": ".gitattributes", "size": 0})
+    assert len(siblings) == 44
+    meta_path.write_text(json.dumps({"siblings": siblings}), encoding="utf-8")
+
+    cfg = RemoteSpoolConfig(
+        lease_job_id="1700999",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        container_image=host_sqsh,
+        models_dir_remote=host_models_dir,
+        checkpoint_mount="/mnt/checkpoint",
+        official_metadata_nfs=str(meta_path),
+        mounts=(
+            f"{host_models_dir}:/mnt/checkpoint:ro",
+            f"{remote_root}:{remote_root}",
+        ),
+        storage_mode="shared_fs",
+        use_gres=False,
+        gpus_per_node=4,
+    )
+    executor = MountedSharedSpoolExecutor(
+        cfg,
+        mount_map={remote_prefix: str(local_mount)},
+        poll_interval_s=0.01,
+        job_timeout_s=10.0,
+    )
+    local_spool = executor.mount_map.to_local(remote_spool)
+    seen_probe_script: list[str] = []
+    stop_ev = threading.Event()
+
+    def _watcher() -> None:
+        pdir = local_spool / "pending"
+        ddir = local_spool / "done"
+        ldir = local_spool / "logs"
+        while not stop_ev.is_set():
+            if pdir.is_dir():
+                for sp in sorted(pdir.glob("preflight-*.sh")):
+                    txt = sp.read_text(encoding="utf-8")
+                    seen_probe_script.append(txt)
+                    tok_m = re.search(r"token=([0-9a-f]+)", txt)
+                    tok = tok_m.group(1) if tok_m else ""
+                    jname = sp.stem
+                    sp.unlink(missing_ok=True)
+                    ldir.mkdir(parents=True, exist_ok=True)
+                    ddir.mkdir(parents=True, exist_ok=True)
+                    (ldir / f"{jname}.log").write_text(
+                        "HOSTNAME=ctr-node-01\n"
+                        "GPU_COUNT=4\n"
+                        "MODEL_SHARDS_EXPECTED=44\n"
+                        "MODEL_SHARDS_PRESENT=44\n"
+                        "CONTAINER_IMAGE_PRESENT=1\n",
+                        encoding="utf-8",
+                    )
+                    (ddir / f"{jname}.json").write_text(
+                        json.dumps({"rc": 0, "token": tok, "reason": "exit"}), encoding="utf-8"
+                    )
+                    (ddir / f"{jname}.rc").write_text("0\n", encoding="utf-8")
+            time.sleep(0.01)
+
+    t = threading.Thread(target=_watcher, daemon=True)
+    t.start()
+    try:
+        report = executor.preflight_node(gpus=4, stage_caches=False)
+    finally:
+        stop_ev.set()
+        t.join(timeout=2.0)
+
+    assert report.ok is True
+    assert report.models_dir == "/mnt/checkpoint"
+    assert report.model_shards_expected == 44
+    assert report.model_shards_present == 44
+    assert report.container_image_present is True
+    assert seen_probe_script
+    probe_txt = seen_probe_script[0]
+    assert "wall=180" in probe_txt
+    assert "/mnt/checkpoint/draft/model.safetensors" in probe_txt
+    assert "/mnt/checkpoint/.gitattributes" in probe_txt
+    assert "stat -L -c %s" in probe_txt
+    assert host_models_dir not in probe_txt
+    assert f"[ -s {host_sqsh}" not in probe_txt
+    assert "CONTAINER_IMAGE_PRESENT=1" in probe_txt
+
+    # Behaviorally verify the fallback find -L counter counts all 44 files (root + subdir + symlink)
+    # while ignoring .git/ and .cache/.
+    ckpt_dir = tmp_path / "ckpt_44"
+    ckpt_dir.mkdir()
+    for i in range(42):
+        (ckpt_dir / f"w-{i:02d}.safetensors").write_text("x", encoding="utf-8")
+    (ckpt_dir / "draft").mkdir()
+    (ckpt_dir / "draft" / "model.safetensors").write_text("y", encoding="utf-8")
+    ext_tok = tmp_path / "tokenizer.json"
+    ext_tok.write_text("{}", encoding="utf-8")
+    (ckpt_dir / "tokenizer.json").symlink_to(ext_tok)
+    (ckpt_dir / ".git").mkdir()
+    (ckpt_dir / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (ckpt_dir / ".cache").mkdir()
+    (ckpt_dir / ".cache" / "tmp.lock").write_text("lock", encoding="utf-8")
+
+    fallback_cfg = RemoteSpoolConfig(
+        lease_job_id="1701000",
+        remote_root=str(tmp_path / "rroot"),
+        models_dir_remote=str(ckpt_dir),
+    )
+    fallback_exec = SlurmRemoteSpoolExecutor(
+        fallback_cfg, command_runner=lambda _: CommandOutput(0)
+    )
+    fallback_script = fallback_exec._render_preflight_script((), 0)
+    # Extract just the model counting lines and run in real bash!
+    count_lines = [
+        line
+        for line in fallback_script.splitlines()
+        if "find -L" in line or "MODEL_SHARDS_PRESENT=" in line
+    ]
+    run_cnt = subprocess.run(
+        ["bash", "-c", "\n".join(["set -euo pipefail", *count_lines])],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run_cnt.returncode == 0, run_cnt.stderr
+    assert "MODEL_SHARDS_PRESENT=44" in run_cnt.stdout

@@ -843,3 +843,270 @@ def test_launch_server_mpirun_extra_args_optional_env(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_launch_server_unsets_slurm_rendezvous_exports_loopback_and_prepends_venv_path(
+    tmp_path: Path,
+) -> None:
+    """Verify loopback rendezvous, env -u cleanup, OMPI_MCA_pml default, and venv PATH prepend."""
+    task, site = _sample_task_and_site(tmp_path)
+    venv_bin = tmp_path / "isolated_venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_py = venv_bin / "python"
+    fake_py.write_text(f'#!/usr/bin/env bash\nexec {sys.executable!r} "$@"\n', encoding="utf-8")
+    fake_py.chmod(0o755)
+
+    sys_bin = tmp_path / "sys_bin"
+    sys_bin.mkdir()
+    mpirun_env_dump = tmp_path / "mpirun_env.json"
+    rank_env_dump = tmp_path / "rank_env.json"
+
+    # System binary that should be shadowed by isolated_venv/bin/trtllm-llmapi-launch.
+    sys_launch = sys_bin / "trtllm-llmapi-launch"
+    sys_launch.write_text(
+        "#!/usr/bin/env bash\necho WRONG_SYSTEM_BIN >&2\nexit 99\n", encoding="utf-8"
+    )
+    sys_launch.chmod(0o755)
+
+    # Venv binary that records resolved rank environment and sleeps until reaped.
+    venv_launch = venv_bin / "trtllm-llmapi-launch"
+    venv_launch.write_text(
+        "#!/usr/bin/env bash\n"
+        f"{sys.executable!r} - {str(rank_env_dump)!r} <<'PY'\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "Path(sys.argv[1]).write_text(json.dumps({\n"
+        "  'MASTER_ADDR': os.environ.get('MASTER_ADDR'),\n"
+        "  'MASTER_PORT': os.environ.get('MASTER_PORT'),\n"
+        "  'RANK': os.environ.get('RANK'),\n"
+        "  'LOCAL_RANK': os.environ.get('LOCAL_RANK'),\n"
+        "  'WORLD_SIZE': os.environ.get('WORLD_SIZE'),\n"
+        "  'OMPI_MCA_pml': os.environ.get('OMPI_MCA_pml'),\n"
+        "  'PATH': os.environ.get('PATH', ''),\n"
+        "  'TLLM_AUTOTUNER_CACHE_PATH': os.environ.get('TLLM_AUTOTUNER_CACHE_PATH'),\n"
+        "  'LAUNCH_BIN': 'venv',\n"
+        "}), encoding='utf-8')\n"
+        "PY\n"
+        "sleep 60\n",
+        encoding="utf-8",
+    )
+    venv_launch.chmod(0o755)
+
+    # Stub mpirun: records pre-rank env (proving env -u cleared Slurm vars) then executes the
+    # rank_cache_shim subcommand with OMPI_COMM_WORLD_RANK=2 & OMPI_COMM_WORLD_SIZE=4.
+    fake_mpirun = sys_bin / "mpirun"
+    fake_mpirun.write_text(
+        "#!/usr/bin/env bash\n"
+        f"{sys.executable!r} - {str(mpirun_env_dump)!r} <<'PY'\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "Path(sys.argv[1]).write_text(json.dumps({\n"
+        "  'MASTER_ADDR': os.environ.get('MASTER_ADDR'),\n"
+        "  'MASTER_PORT': os.environ.get('MASTER_PORT'),\n"
+        "  'RANK': os.environ.get('RANK'),\n"
+        "  'LOCAL_RANK': os.environ.get('LOCAL_RANK'),\n"
+        "  'WORLD_SIZE': os.environ.get('WORLD_SIZE'),\n"
+        "  'SLURM_PROCID': os.environ.get('SLURM_PROCID'),\n"
+        "  'OMPI_MCA_pml': os.environ.get('OMPI_MCA_pml'),\n"
+        "}), encoding='utf-8')\n"
+        "PY\n"
+        'while [[ $# -gt 0 && "$1" != "bash" ]]; do shift; done\n'
+        'OMPI_COMM_WORLD_RANK="${TEST_MPI_RANK:-2}" OMPI_COMM_WORLD_SIZE=4 exec "$@"\n',
+        encoding="utf-8",
+    )
+    fake_mpirun.chmod(0o755)
+
+    site["environment"]["python"] = str(fake_py)
+    site["environment"]["autotuner_cache_dir"] = str(tmp_path / "at_cache")
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+
+    launch_script = runner_dir / "launch_server.sh"
+    launch_txt = launch_script.read_text(encoding="utf-8")
+    assert subprocess.run(["bash", "-n", str(launch_script)], check=False).returncode == 0
+    assert "-u MASTER_ADDR -u MASTER_PORT -u RANK -u LOCAL_RANK -u WORLD_SIZE" in launch_txt
+    assert "127.0.0.1" in launch_txt
+    assert "OMPI_MCA_pml" in launch_txt
+    assert "READY_TIMEOUT=900" in launch_txt
+
+    class _HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200 if self.path == "/health" else 404)
+            self.end_headers()
+            if self.path == "/health":
+                self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Inject poisoned Slurm single-task rendezvous env (like 1-task srun step).
+        env = {
+            **os.environ,
+            "PATH": f"{sys_bin}:{os.environ.get('PATH', '')}",
+            "PYTHON_BIN": str(fake_py),
+            "MASTER_ADDR": "bad-node-hostname",
+            "MASTER_PORT": "64289",
+            "RANK": "0",
+            "LOCAL_RANK": "0",
+            "WORLD_SIZE": "1",
+            "SLURM_PROCID": "0",
+        }
+        env.pop("OMPI_MCA_pml", None)
+        wait_for_dump = f"for _ in $(seq 1 50); do [ -f {str(rank_env_dump)!r} ] && exit 0; sleep 0.1; done; exit 1"
+        res = subprocess.run(
+            [
+                str(launch_script),
+                "--port",
+                str(port),
+                "--tp",
+                "4",
+                "--out-dir",
+                str(tmp_path / "out_mpirun"),
+                "--ready-timeout",
+                "10",
+                "--wait-cmd",
+                wait_for_dump,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        mpirun_env = json.loads(mpirun_env_dump.read_text(encoding="utf-8"))
+        for cleared in (
+            "MASTER_ADDR",
+            "MASTER_PORT",
+            "RANK",
+            "LOCAL_RANK",
+            "WORLD_SIZE",
+            "SLURM_PROCID",
+        ):
+            assert mpirun_env[cleared] is None, f"{cleared} must be unset before mpirun"
+        assert mpirun_env["OMPI_MCA_pml"] == "ob1"
+
+        rank_env = json.loads(rank_env_dump.read_text(encoding="utf-8"))
+        assert rank_env["LAUNCH_BIN"] == "venv"
+        assert rank_env["PATH"].startswith(f"{venv_bin}:")
+        assert rank_env["MASTER_ADDR"] == "127.0.0.1"
+        assert rank_env["MASTER_PORT"] == "29500"
+        assert rank_env["RANK"] == "2"
+        assert rank_env["LOCAL_RANK"] == "2"
+        assert rank_env["WORLD_SIZE"] == "4"
+        assert rank_env["OMPI_MCA_pml"] == "ob1"
+        assert rank_env["TLLM_AUTOTUNER_CACHE_PATH"].endswith("rank-2.json")
+
+        # Verify custom PERFOPT_MASTER_PORT and OMPI_MCA_pml overrides are honored.
+        rank_env_dump.unlink()
+        res_ovr = subprocess.run(
+            [
+                str(launch_script),
+                "--port",
+                str(port),
+                "--tp",
+                "4",
+                "--out-dir",
+                str(tmp_path / "out_override"),
+                "--ready-timeout",
+                "10",
+                "--wait-cmd",
+                wait_for_dump,
+            ],
+            env={
+                **env,
+                "PERFOPT_MASTER_ADDR": "127.0.0.2",
+                "PERFOPT_MASTER_PORT": "29517",
+                "OMPI_MCA_pml": "ucx",
+            },
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert res_ovr.returncode == 0, res_ovr.stderr
+        ovr_env = json.loads(rank_env_dump.read_text(encoding="utf-8"))
+        assert ovr_env["MASTER_ADDR"] == "127.0.0.2"
+        assert ovr_env["MASTER_PORT"] == "29517"
+        assert ovr_env["OMPI_MCA_pml"] == "ucx"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_run_bench_auto_appends_random_ids_without_duplicating(tmp_path: Path) -> None:
+    """Verify --random-ids is auto-appended for --dataset-name random unless already provided."""
+    task, site = _sample_task_and_site(tmp_path)
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+
+    args_dump = tmp_path / "args.json"
+    stub_bench = tmp_path / "stub_bench.py"
+    stub_bench.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(args_dump)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    base_env = {
+        **os.environ,
+        "PYTHON_BIN": sys.executable,
+        "IDLE_SETTLE_S": "0",
+        "TRTLLM_BENCH_SERVING_SCRIPT": str(stub_bench),
+    }
+
+    # 1. Default random dataset -> --random-ids automatically appended once.
+    r1 = subprocess.run(
+        [str(runner_dir / "run_bench.sh"), "--out-dir", str(tmp_path / "b1")],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r1.returncode == 0, r1.stderr
+    a1 = json.loads(args_dump.read_text(encoding="utf-8"))
+    assert "--dataset-name" in a1 and a1[a1.index("--dataset-name") + 1] == "random"
+    assert a1.count("--random-ids") == 1
+
+    # 2. Explicit --random-ids in extra args -> NOT duplicated.
+    r2 = subprocess.run(
+        [
+            str(runner_dir / "run_bench.sh"),
+            "--out-dir",
+            str(tmp_path / "b2"),
+            "--",
+            "--random-ids",
+            "--ignore-eos",
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r2.returncode == 0, r2.stderr
+    a2 = json.loads(args_dump.read_text(encoding="utf-8"))
+    assert a2.count("--random-ids") == 1
+
+    # 3. Explicit --dataset-path -> --random-ids NOT appended.
+    r3 = subprocess.run(
+        [
+            str(runner_dir / "run_bench.sh"),
+            "--out-dir",
+            str(tmp_path / "b3"),
+            "--",
+            "--dataset-path",
+            "/datasets/custom.json",
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r3.returncode == 0, r3.stderr
+    a3 = json.loads(args_dump.read_text(encoding="utf-8"))
+    assert "--random-ids" not in a3

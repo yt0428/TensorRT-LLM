@@ -713,3 +713,36 @@ def test_stage_compute_runtime_and_self_contained_session_scripts(tmp_path: Path
     assert (install_dir / "_compute" / "scheduler.py").is_file()
     assert (install_dir / "_compute" / "files.py").is_file()
     assert (install_dir / "_compute" / "resolvehook" / "sitecustomize.py").is_file()
+
+
+def test_session_scripts_prepend_isolated_venv_python_bin_to_path(tmp_path: Path) -> None:
+    """Verify absolute venv environment.python prepends bin dir to PATH in session scripts."""
+    site_dict = _sample_site_dict(tmp_path)
+    site_dict["environment"]["python"] = "/opt/custom-venv/bin/python"
+
+    rendered = render_session_scripts(site_dict, "dev-vr200")
+    assert 'export PATH=/opt/custom-venv/bin:"$PATH"' in rendered.env_script
+    assert 'export PATH=/opt/custom-venv/bin:"$PATH"' in rendered.entry_script
+
+    for fname, content in (
+        ("venv_env.sh", rendered.env_script),
+        ("venv_entry.sh", rendered.entry_script),
+    ):
+        p = tmp_path / fname
+        p.write_text(content, encoding="utf-8")
+        assert subprocess.run(["bash", "-n", str(p)], check=False).returncode == 0
+
+    # Preserves existing custom PATH entries while placing venv bin first.
+    site_with_path = _sample_site_dict(tmp_path)
+    site_with_path["environment"]["python"] = "/opt/custom-venv/bin/python"
+    site_with_path["environment"]["env"]["PATH"] = "/opt/extra/bin"
+    rendered_merged = render_session_scripts(site_with_path, "dev-vr200")
+    assert 'export PATH=/opt/custom-venv/bin:/opt/extra/bin:"$PATH"' in rendered_merged.env_script
+    assert 'export PATH=/opt/custom-venv/bin:/opt/extra/bin:"$PATH"' in rendered_merged.entry_script
+
+    # System /usr/bin/python3 does NOT demote /usr/local/bin ahead of system PATH.
+    sys_site = _sample_site_dict(tmp_path)
+    sys_site["environment"]["python"] = "/usr/bin/python3"
+    rendered_sys = render_session_scripts(sys_site, "dev-vr200")
+    assert "export PATH=/usr/bin:" not in rendered_sys.env_script
+    assert "export PATH=/usr/bin:" not in rendered_sys.entry_script

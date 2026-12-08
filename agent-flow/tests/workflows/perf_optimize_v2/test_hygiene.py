@@ -619,3 +619,92 @@ def test_public_dead_code_strict_mode_and_exemptions(tmp_path: Path) -> None:
     report_strict = run_static_hygiene_gate(repo, base_ref="main", fail_on_public_dead_code=True)
     assert report_strict.passed is False
     assert all(v.severity == "error" for v in report_strict.violations if v.rule == "dead_code")
+
+
+def test_candidate_overlay_exempt_from_boundary_outside_allowed_and_validated_strictly(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "cand/overlay-only")
+
+    # Root candidate_overlay.yaml MUST NOT trigger boundary_outside_allowed even when
+    # auto_allowed_paths is tightly scoped to model directories.
+    (repo / "candidate_overlay.yaml").write_text(
+        "build_required: false\n"
+        "env:\n"
+        "  TRTLLM_SERVER_DISABLE_GC: '1'\n"
+        "serving_config_patch:\n"
+        "  num_postprocess_workers: 8\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "candidate_overlay.yaml")
+    _git(repo, "commit", "-s", "-m", "tune runtime overlay")
+
+    report = run_static_hygiene_gate(
+        repo,
+        base_ref="main",
+        auto_allowed_paths=("tensorrt_llm/ops/",),
+        approval_required_paths=("tensorrt_llm/core/",),
+        denied_paths=("cpp/third_party/",),
+        locked_invariants={"max_seq_len": 1048576},
+    )
+    assert report.passed is True, [v.render() for v in report.violations]
+    assert report.auto_land_allowed is True
+    assert not any(v.rule == "boundary_outside_allowed" for v in report.violations)
+    assert report.metrics["added_ops_or_modules"] == 0
+
+    # Explicit normalized './candidate_overlay.yaml' is also exempt.
+    report_dot = run_static_hygiene_gate(
+        repo,
+        base_ref="main",
+        touched_paths=("./candidate_overlay.yaml",),
+        auto_allowed_paths=("tensorrt_llm/ops/",),
+        locked_invariants={"max_seq_len": 1048576},
+    )
+    assert report_dot.passed is True, [v.render() for v in report_dot.violations]
+
+    # CodePolicySpec.classify_path matches hygiene exemption while keeping denied precedence.
+    policy = CodePolicySpec(
+        auto_allowed_paths=("tensorrt_llm/ops/",),
+        denied_paths=("secrets/",),
+    )
+    assert policy.classify_path("candidate_overlay.yaml") == "auto_allowed"
+    assert policy.classify_path("./candidate_overlay.yaml") == "auto_allowed"
+    assert policy.classify_path("nested/candidate_overlay.yaml") == "outside"
+    denied_policy = CodePolicySpec(
+        auto_allowed_paths=("tensorrt_llm/ops/",),
+        denied_paths=("candidate_overlay.yaml",),
+    )
+    assert denied_policy.classify_path("candidate_overlay.yaml") == "denied"
+
+    # Nested candidate_overlay.yaml MUST still fail boundary_outside_allowed.
+    (repo / "nested").mkdir()
+    (repo / "nested" / "candidate_overlay.yaml").write_text(
+        "build_required: false\n", encoding="utf-8"
+    )
+    report_nested = run_static_hygiene_gate(
+        repo,
+        base_ref="main",
+        touched_paths=("nested/candidate_overlay.yaml",),
+        auto_allowed_paths=("tensorrt_llm/ops/",),
+    )
+    assert report_nested.passed is False
+    assert any(
+        v.rule == "boundary_outside_allowed" and v.path == "nested/candidate_overlay.yaml"
+        for v in report_nested.violations
+    )
+
+    # Invalid root candidate_overlay.yaml MUST still be strictly rejected by overlay.py!
+    (repo / "candidate_overlay.yaml").write_text(
+        "env:\n  CUDA_VISIBLE_DEVICES: '0'\nserving_config_patch:\n  max_seq_len: 4096\n",
+        encoding="utf-8",
+    )
+    report_bad_ov = run_static_hygiene_gate(
+        repo,
+        base_ref="main",
+        touched_paths=("candidate_overlay.yaml",),
+        auto_allowed_paths=("tensorrt_llm/ops/",),
+        locked_invariants={"max_seq_len": 1048576},
+    )
+    assert report_bad_ov.passed is False
+    assert any(v.rule == "invalid_candidate_overlay" for v in report_bad_ov.violations)
