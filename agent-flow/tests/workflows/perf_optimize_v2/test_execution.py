@@ -131,8 +131,8 @@ def test_overlay_rejects_unknown_keys_client_params_hooks_and_invariants() -> No
         )
 
 
-def test_overlay_closes_all_b4_invariant_and_injection_bypasses() -> None:
-    """Regression suite for all 4 [B-4] overlay bypasses."""
+def test_overlay_closes_invariant_and_injection_bypasses() -> None:
+    """Regression suite for nested invariant, env, and shell injection overlay bypasses."""
     locked = {
         "max_seq_len": 1048576,
         "kv_cache_dtype": "fp8_ds_mla",

@@ -1160,7 +1160,7 @@ def _check_dead_code(
 
 
 @dataclass(frozen=True)
-class _D27ImportAliases:
+class _SourceInspectionImportAliases:
     inspect_modules: frozenset[str]
     getsource_funcs: frozenset[str]
     getfile_funcs: frozenset[str]
@@ -1174,7 +1174,7 @@ class _D27ImportAliases:
     re_search_funcs: frozenset[str]
 
 
-def _extract_d27_import_aliases(tree: ast.AST) -> _D27ImportAliases:
+def _extract_source_inspection_import_aliases(tree: ast.AST) -> _SourceInspectionImportAliases:
     inspect_modules: set[str] = {"inspect"}
     getsource_funcs: set[str] = {"getsource", "getsourcelines"}
     getfile_funcs: set[str] = set()
@@ -1224,7 +1224,7 @@ def _extract_d27_import_aliases(tree: ast.AST) -> _D27ImportAliases:
                 ):
                     re_search_funcs.add(local)
 
-    return _D27ImportAliases(
+    return _SourceInspectionImportAliases(
         inspect_modules=frozenset(inspect_modules),
         getsource_funcs=frozenset(getsource_funcs),
         getfile_funcs=frozenset(getfile_funcs),
@@ -1262,7 +1262,7 @@ def _is_write_open_mode(call: ast.Call, mode_pos_index: int) -> bool:
 
 def _extract_open_target(
     call: ast.Call,
-    aliases: _D27ImportAliases,
+    aliases: _SourceInspectionImportAliases,
 ) -> tuple[bool, ast.AST | None, bool]:
     """Return ``(is_read_open, path_expr, is_explicit_source_api)`` for a file-open call."""
     func = call.func
@@ -1298,7 +1298,7 @@ def _extract_open_target(
     return False, None, False
 
 
-def _collect_written_vars(func_node: ast.AST, aliases: _D27ImportAliases) -> set[str]:
+def _collect_written_vars(func_node: ast.AST, aliases: _SourceInspectionImportAliases) -> set[str]:
     written: set[str] = set()
     for sub in ast.walk(func_node):
         if not isinstance(sub, ast.Call):
@@ -1337,7 +1337,7 @@ def _collect_written_vars(func_node: ast.AST, aliases: _D27ImportAliases) -> set
 def _expr_targets_source_file(
     node: ast.AST,
     source_path_vars: set[str],
-    aliases: _D27ImportAliases,
+    aliases: _SourceInspectionImportAliases,
 ) -> bool:
     for sub in ast.walk(node):
         if isinstance(sub, ast.Name) and (sub.id == "__file__" or sub.id in source_path_vars):
@@ -1381,7 +1381,7 @@ def _expr_references_temp_or_data(
     written_vars: set[str],
     fixture_vars: set[str],
     source_path_vars: set[str],
-    aliases: _D27ImportAliases,
+    aliases: _SourceInspectionImportAliases,
 ) -> bool:
     """Return True if ``node`` looks like a temp fixture, test-written file, or non-source data path."""
     if _expr_targets_source_file(node, source_path_vars, aliases):
@@ -1404,7 +1404,7 @@ def _is_source_read_expr(
     written_vars: set[str],
     fixture_vars: set[str],
     source_path_vars: set[str],
-    aliases: _D27ImportAliases,
+    aliases: _SourceInspectionImportAliases,
 ) -> bool:
     """Detect source-reading calls on repository source files.
 
@@ -1462,7 +1462,7 @@ def _is_source_read_expr(
     return False
 
 
-def _is_regex_search_call(node: ast.AST, aliases: _D27ImportAliases) -> bool:
+def _is_regex_search_call(node: ast.AST, aliases: _SourceInspectionImportAliases) -> bool:
     if not isinstance(node, ast.Call):
         return False
     func = node.func
@@ -1492,7 +1492,7 @@ def _node_uses_tainted(
     written_vars: set[str],
     fixture_vars: set[str],
     source_path_vars: set[str],
-    aliases: _D27ImportAliases,
+    aliases: _SourceInspectionImportAliases,
 ) -> bool:
     for sub in ast.walk(node):
         if isinstance(sub, ast.Name) and (sub.id in tainted_vars or sub.id in open_source_handles):
@@ -1510,7 +1510,7 @@ def _node_uses_tainted(
     return False
 
 
-def _expr_is_d27_assertion(
+def _expr_is_source_text_assertion(
     expr: ast.AST,
     tainted_vars: set[str],
     regex_result_vars: set[str],
@@ -1519,13 +1519,13 @@ def _expr_is_d27_assertion(
     written_vars: set[str],
     fixture_vars: set[str],
     source_path_vars: set[str],
-    aliases: _D27ImportAliases,
+    aliases: _SourceInspectionImportAliases,
 ) -> bool:
     """Return True if ``expr`` asserts over source code strings/bytes/regexes."""
     if isinstance(expr, ast.Name) and expr.id in regex_result_vars:
         return True
     if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
-        return _expr_is_d27_assertion(
+        return _expr_is_source_text_assertion(
             expr.operand,
             tainted_vars,
             regex_result_vars,
@@ -1538,7 +1538,7 @@ def _expr_is_d27_assertion(
         )
     if isinstance(expr, ast.BoolOp):
         return any(
-            _expr_is_d27_assertion(
+            _expr_is_source_text_assertion(
                 v,
                 tainted_vars,
                 regex_result_vars,
@@ -1612,7 +1612,7 @@ def _expr_is_d27_assertion(
                         aliases,
                     ):
                         comp_tainted.update(_assign_target_names(gen.target))
-                if _expr_is_d27_assertion(
+                if _expr_is_source_text_assertion(
                     arg0.elt,
                     comp_tainted,
                     regex_result_vars,
@@ -1626,7 +1626,7 @@ def _expr_is_d27_assertion(
                     return True
                 for gen in arg0.generators:
                     if any(
-                        _expr_is_d27_assertion(
+                        _expr_is_source_text_assertion(
                             if_clause,
                             comp_tainted,
                             regex_result_vars,
@@ -1641,7 +1641,7 @@ def _expr_is_d27_assertion(
                     ):
                         return True
         if isinstance(expr.func, ast.Name) and expr.func.id == "bool" and expr.args:
-            return _expr_is_d27_assertion(
+            return _expr_is_source_text_assertion(
                 expr.args[0],
                 tainted_vars,
                 regex_result_vars,
@@ -1694,14 +1694,14 @@ def _function_fixture_params(node: ast.FunctionDef | ast.AsyncFunctionDef) -> se
     return params
 
 
-def _check_anti_d27_in_test_file(
+def _check_source_text_assertions_in_test_file(
     rel_path: str,
     tree: ast.AST,
     *,
     added_line_numbers: set[int] | None,
 ) -> list[HygieneViolation]:
     violations: list[HygieneViolation] = []
-    aliases = _extract_d27_import_aliases(tree)
+    aliases = _extract_source_inspection_import_aliases(tree)
 
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1841,7 +1841,7 @@ def _check_anti_d27_in_test_file(
             if isinstance(stmt, ast.Assert):
                 if added_line_numbers is not None and stmt.lineno not in added_line_numbers:
                     continue
-                if _expr_is_d27_assertion(
+                if _expr_is_source_text_assertion(
                     stmt.test,
                     tainted_vars,
                     regex_result_vars,
@@ -1854,13 +1854,13 @@ def _check_anti_d27_in_test_file(
                 ):
                     violations.append(
                         HygieneViolation(
-                            rule="anti_d27_source_assertion",
+                            rule="source_text_assertion_test",
                             severity="error",
                             path=rel_path,
                             line=stmt.lineno,
                             detail=(
-                                f"Test {node.name!r} asserts against raw source file text "
-                                "(D27 fake unit test); assert runtime behavior instead."
+                                f"Test {node.name!r} asserts against raw source file text; "
+                                "assert runtime behavior instead."
                             ),
                         )
                     )
@@ -1886,13 +1886,13 @@ def _check_anti_d27_in_test_file(
                 ):
                     violations.append(
                         HygieneViolation(
-                            rule="anti_d27_source_assertion",
+                            rule="source_text_assertion_test",
                             severity="error",
                             path=rel_path,
                             line=stmt.lineno,
                             detail=(
-                                f"Test {node.name!r} uses {stmt.func.attr} against raw source text "
-                                "(D27 fake unit test); assert runtime behavior instead."
+                                f"Test {node.name!r} uses {stmt.func.attr} against raw source text; "
+                                "assert runtime behavior instead."
                             ),
                         )
                     )
@@ -2022,7 +2022,7 @@ def run_static_hygiene_gate(
       2. Code boundary & approval tier classification (denied > approval > auto).
       3. AST environment variable discipline (hot-path reads, registration, temp toggles).
       4. AST dead-code detection on newly added private/local and unreferenced public helpers.
-      5. Anti-D27 source-text-assertion fake test detection & test bloat ratio.
+      5. Source-text-assertion fake test detection & test bloat ratio.
       6. Commit hygiene (DCO sign-off, no Co-authored-by, no symlinks/placeholders/debug paths).
       7. Optional sibling-kernel pattern scan for challenger sweeps.
     """
@@ -2197,7 +2197,7 @@ def run_static_hygiene_gate(
             violations.extend(env_viols)
         else:
             violations.extend(
-                _check_anti_d27_in_test_file(
+                _check_source_text_assertions_in_test_file(
                     rel_path,
                     tree,
                     added_line_numbers=added_nums,

@@ -514,7 +514,7 @@ def make_default_pre_integrate_gate(
     """Build a deterministic pre-integration gate wiring ``gates.hygiene`` + ``gates.receipt``.
 
     Enforces two mandatory checks before any branch is rebased onto integration ``HEAD``:
-    1. 30s CPU static engineering-debt check (D27 fake tests, dead code, hot-path/unregistered
+    1. 30s CPU static engineering-debt check (source-text-assertion fake tests, dead code, hot-path/unregistered
        env vars, path policy & Gate H2 shared-core boundary);
     2. HMAC-verified machine-readable ``BenchReceipt`` check strictly outside the worker worktree
        (and inside ``trusted_receipts_dir`` when configured), matching branch tip commit, frozen

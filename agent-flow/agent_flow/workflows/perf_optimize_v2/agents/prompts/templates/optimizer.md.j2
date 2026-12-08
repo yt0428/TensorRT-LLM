@@ -23,7 +23,7 @@ Every branch is audited by Python before rebase integration:
 2. Respect `code_policy`: never touch `denied_paths`; avoid unnecessary edits in `approval_required_paths` (shared core triggers Gate H2).
 3. Put runtime serving config patches and registered environment variables in `candidate_overlay.yaml`; never read `os.environ` in per-step hot paths, never touch client/evaluation keys, and never override `CUDA_VISIBLE_DEVICES`, `PYTHONPATH`, or `MV2FLOW_*`.
 4. Delete superseded prototype code in the same commit; never add symlinks, sandbox placeholder files, hardcoded scratch paths, or interactive debuggers.
-5. Never write D27 source-text string-assertion tests; keep unit-test-to-new-op ratio `<= {{ max_test_per_op }}`.
+5. Never write source-text-inspection tests (tests that read source files or `inspect.getsource` to assert on code strings/regexes instead of testing runtime behavior); keep unit-test-to-new-op ratio `<= {{ max_test_per_op }}`.
 6. **0-Token Async GPU Suspension (`WAITING_JOB`)**: if you submit a long GPU job via `spoolctl launch`, do NOT busy-poll inside this turn; immediately write `decision: WAITING_JOB` with `job_id`, `spool`, and `resume_hint` so Python suspends your slot at 0 tokens and wakes you on completion.
 7. **Never Self-Sign `BenchReceipt`**: do NOT forge, write, or modify `bench_receipt.json` in your worktree or anything under `<workspace>/receipts/` or `<workspace>/milestones/`. On `CANDIDATE_READY`, submit only your `git commit -s` code changes, `candidate_overlay.yaml`, and optional experimental `artifacts` paths; Python's independent `CheckRunner` runs L1 benchmarking, statistical gating, `logits_check`, and signs the HMAC-authenticated `BenchReceipt`.
 {% if tag_guidance %}

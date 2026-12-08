@@ -289,9 +289,9 @@ def test_dead_code_cross_file_and_dunder_all_and_standalone_dir(tmp_path: Path) 
     assert report.violations == ()
 
 
-def test_anti_d27_fake_unit_tests_and_test_bloat_ratio(tmp_path: Path) -> None:
+def test_source_text_assertion_fake_unit_tests_and_test_bloat_ratio(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
-    _git(repo, "checkout", "-b", "cand/d27")
+    _git(repo, "checkout", "-b", "cand/source-text-tests")
 
     (repo / "tensorrt_llm" / "ops" / "single_op.py").write_text(
         "def my_op(x):\n    return x + 1\n",
@@ -301,16 +301,16 @@ def test_anti_d27_fake_unit_tests_and_test_bloat_ratio(tmp_path: Path) -> None:
         "import inspect\n"
         "import re\n"
         "from pathlib import Path\n\n"
-        "def test_d27_read_text():\n"
+        "def test_src_read_text():\n"
         "    src = Path('tensorrt_llm/ops/single_op.py').read_text()\n"
         "    assert 'def my_op' in src\n\n"
-        "def test_d27_open_regex():\n"
+        "def test_src_open_regex():\n"
         "    with open('tensorrt_llm/ops/single_op.py') as fh:\n"
         "        body = fh.read()\n"
         "    matched = re.search(r'return x \\+ 1', body)\n"
         "    assert matched is not None\n\n"
-        "def test_d27_inspect_source():\n"
-        "    src = inspect.getsource(test_d27_open_regex)\n"
+        "def test_src_inspect_source():\n"
+        "    src = inspect.getsource(test_src_open_regex)\n"
         "    assert 're.search' in src\n\n"
         "def test_real_one():\n"
         "    assert 1 + 1 == 2\n\n"
@@ -319,12 +319,13 @@ def test_anti_d27_fake_unit_tests_and_test_bloat_ratio(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     _git(repo, "add", "tensorrt_llm/ops/single_op.py", "tests/test_single_op.py")
-    _git(repo, "commit", "-s", "-m", "add d27 fake tests")
+    _git(repo, "commit", "-s", "-m", "add source-text assertion fake tests")
 
     report = run_static_hygiene_gate(repo, base_ref="main", max_test_per_op=3.0)
     assert report.passed is False
-    d27_viols = [v for v in report.violations if v.rule == "anti_d27_source_assertion"]
-    assert len(d27_viols) == 3
+    src_viols = [v for v in report.violations if v.rule == "source_text_assertion_test"]
+    assert len(src_viols) == 3
+    assert all("D27" not in v.detail for v in src_viols)
     bloat_viols = [v for v in report.violations if v.rule == "test_bloat_ratio"]
     assert len(bloat_viols) == 1
     assert report.metrics["added_test_functions"] == 5
@@ -451,17 +452,17 @@ def test_boundary_precedence_matches_code_policy_spec(tmp_path: Path) -> None:
     )
 
 
-def test_anti_d27_hardened_read_bytes_tokenize_linecache_and_fixture_safety(
+def test_source_text_assertion_hardened_read_bytes_tokenize_linecache_and_fixture_safety(
     tmp_path: Path,
 ) -> None:
     repo = _init_repo(tmp_path)
-    _git(repo, "checkout", "-b", "cand/d27-hardened")
+    _git(repo, "checkout", "-b", "cand/source-text-hardened")
 
     (repo / "tensorrt_llm" / "ops" / "kernel_op.py").write_text(
         "__all__ = ['kernel_op']\n\ndef kernel_op(x):\n    return x * 2\n",
         encoding="utf-8",
     )
-    (repo / "tests" / "test_kernel_op_d27.py").write_text(
+    (repo / "tests" / "test_kernel_op_source_text.py").write_text(
         "import inspect\n"
         "from inspect import getsource as gs\n"
         "import linecache\n"
@@ -469,27 +470,27 @@ def test_anti_d27_hardened_read_bytes_tokenize_linecache_and_fixture_safety(
         "import tokenize\n"
         "from tokenize import open as tok_open\n"
         "from pathlib import Path\n\n"
-        "def test_d27_read_bytes_decode():\n"
+        "def test_src_read_bytes_decode():\n"
         "    text = Path('tensorrt_llm/ops/kernel_op.py').read_bytes().decode('utf-8')\n"
         "    assert 'def kernel_op' in text\n\n"
-        "def test_d27_read_bytes_raw():\n"
+        "def test_src_read_bytes_raw():\n"
         "    raw = Path('tensorrt_llm/ops/kernel_op.py').read_bytes()\n"
         "    assert b'def kernel_op' in raw\n\n"
-        "def test_d27_tokenize_open_with():\n"
+        "def test_src_tokenize_open_with():\n"
         "    with tokenize.open('tensorrt_llm/ops/kernel_op.py') as fh:\n"
         "        body = fh.read()\n"
         "    assert 'return x * 2' in body\n\n"
-        "def test_d27_tokenize_open_alias_regex():\n"
+        "def test_src_tokenize_open_alias_regex():\n"
         "    assert re.search(r'kernel_op', tok_open('tensorrt_llm/ops/kernel_op.py').read())\n\n"
-        "def test_d27_linecache_any():\n"
+        "def test_src_linecache_any():\n"
         "    lines = linecache.getlines('tensorrt_llm/ops/kernel_op.py')\n"
         "    assert any('def kernel_op' in line for line in lines)\n\n"
-        "def test_d27_inspect_alias_regex():\n"
-        "    assert re.search(r'x \\* 2', gs(test_d27_read_bytes_raw))\n\n"
-        "def test_d27_inspect_getsourcelines():\n"
-        "    lines, _ = inspect.getsourcelines(test_d27_read_bytes_raw)\n"
+        "def test_src_inspect_alias_regex():\n"
+        "    assert re.search(r'x \\* 2', gs(test_src_read_bytes_raw))\n\n"
+        "def test_src_inspect_getsourcelines():\n"
+        "    lines, _ = inspect.getsourcelines(test_src_read_bytes_raw)\n"
         "    assert any('read_bytes' in line for line in lines)\n\n"
-        "def test_d27_fixture_with_source_suffix(repo_root):\n"
+        "def test_src_fixture_with_source_suffix(repo_root):\n"
         "    ops_dir = repo_root / 'tensorrt_llm' / 'ops'\n"
         "    assert 'kernel_op' in (ops_dir / 'kernel_op.py').read_text()\n\n"
         "def test_legit_custom_fixture_data(custom_workspace):\n"
@@ -504,22 +505,22 @@ def test_anti_d27_hardened_read_bytes_tokenize_linecache_and_fixture_safety(
         "    assert 'X = 1' in gen.read_text()\n",
         encoding="utf-8",
     )
-    _git(repo, "add", "tensorrt_llm/ops/kernel_op.py", "tests/test_kernel_op_d27.py")
-    _git(repo, "commit", "-s", "-m", "test hardened d27 patterns")
+    _git(repo, "add", "tensorrt_llm/ops/kernel_op.py", "tests/test_kernel_op_source_text.py")
+    _git(repo, "commit", "-s", "-m", "test hardened source-text assertion patterns")
 
     report = run_static_hygiene_gate(repo, base_ref="main", max_test_per_op=20.0)
     assert report.passed is False
-    d27_viols = [v for v in report.violations if v.rule == "anti_d27_source_assertion"]
-    flagged_tests = {v.detail.split("'")[1] for v in d27_viols}
+    src_viols = [v for v in report.violations if v.rule == "source_text_assertion_test"]
+    flagged_tests = {v.detail.split("'")[1] for v in src_viols}
     assert flagged_tests == {
-        "test_d27_read_bytes_decode",
-        "test_d27_read_bytes_raw",
-        "test_d27_tokenize_open_with",
-        "test_d27_tokenize_open_alias_regex",
-        "test_d27_linecache_any",
-        "test_d27_inspect_alias_regex",
-        "test_d27_inspect_getsourcelines",
-        "test_d27_fixture_with_source_suffix",
+        "test_src_read_bytes_decode",
+        "test_src_read_bytes_raw",
+        "test_src_tokenize_open_with",
+        "test_src_tokenize_open_alias_regex",
+        "test_src_linecache_any",
+        "test_src_inspect_alias_regex",
+        "test_src_inspect_getsourcelines",
+        "test_src_fixture_with_source_suffix",
     }
 
 
