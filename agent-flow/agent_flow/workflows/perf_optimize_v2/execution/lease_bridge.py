@@ -1,21 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Outer DLCluster / Slurm lease bridge over inner ``session_spool`` schedulers.
+"""Outer Slurm lease bridge over inner ``session_spool`` schedulers.
 
-Implements the two-layer compute orchestration model from ``$slurm-driver-lease`` and
-``$dlcluster-vm-workflow/references/vr200-lease-best-practices.md``:
+Implements a two-layer Slurm compute orchestration model:
 
 - :class:`LeaseSpec` / :class:`LeaseState`: explicit allocation contract and crash-safe
   ``lease_state.json`` ledger (persisting ``attempt_id`` before any ``sbatch`` mutation).
-- :func:`render_dlcluster_lease_sbatch`: generates Pyxis/Enroot ``sbatch`` scripts with
-  explicit ``--gres=gpu:<N>`` and ``--time``, mount validation for
-  ``/home/scratch.tayuan_coreai`` and persistent AutoTuner/Triton/FlashInfer caches,
-  ``session_entry.sh`` launch inside the container (plus optional multi-node
-  ``session_lead.sh`` outside), inherited ``CUDA_VISIBLE_DEVICES`` preservation, and
-  stop-marker graceful exit.
+- :func:`render_slurm_lease_sbatch`: generates Pyxis/Enroot ``sbatch`` scripts with
+  explicit ``--gres=gpu:<N>`` and ``--time``, optional mount validation for shared scratch
+  storage (configured via ``LeaseSpec.scratch_mount`` or ``PERFOPT_SCRATCH_MOUNT``) and
+  persistent AutoTuner/Triton/FlashInfer caches, ``session_entry.sh`` launch inside the
+  container (plus optional multi-node ``session_lead.sh`` outside), inherited
+  ``CUDA_VISIBLE_DEVICES`` preservation, and stop-marker graceful exit.
 - :class:`LeaseSupervisor`: pure decision engine with injectable command runner (defaulting
-  to the ``dlcluster.py`` SSH helper) that inspects Slurm state + :func:`check_session_ending`
-  and decides ``NOOP | SUBMIT_SUCCESSOR | RECOVER_STALE | RELEASE_EXPIRED``.
+  to an optional ``PERFOPT_SLURM_HELPER`` SSH wrapper or direct local Slurm commands) that
+  inspects Slurm state + :func:`check_session_ending` and decides
+  ``NOOP | SUBMIT_SUCCESSOR | RECOVER_STALE | RELEASE_EXPIRED``.
 """
 
 from __future__ import annotations
@@ -53,12 +53,26 @@ TERMINAL_SLURM_STATES: frozenset[str] = frozenset(
     }
 )
 
-DEFAULT_SCRATCH_MOUNT = "/home/scratch.tayuan_coreai"
-DEFAULT_DLCLUSTER_HELPER = Path(
-    "/home/tayuan/.agents/skills/dlcluster-vm-workflow/scripts/dlcluster.py"
-)
-DEFAULT_DLCLUSTER_PYTHON = Path("/home/scratch.tayuan_coreai/.workspace-venv/bin/python")
+ENV_SLURM_HELPER = "PERFOPT_SLURM_HELPER"
+ENV_SLURM_PYTHON = "PERFOPT_SLURM_PYTHON"
+ENV_SCRATCH_MOUNT = "PERFOPT_SCRATCH_MOUNT"
+DEFAULT_SCRATCH_MOUNT = ""
 LEASE_STATE_FILENAME = "lease_state.json"
+
+
+def default_slurm_helper() -> str:
+    """Return the configured Slurm SSH helper script path from ``PERFOPT_SLURM_HELPER``."""
+    return os.environ.get(ENV_SLURM_HELPER, "").strip()
+
+
+def default_slurm_python() -> str:
+    """Return the Python binary for ``PERFOPT_SLURM_HELPER`` (default ``python3``)."""
+    return os.environ.get(ENV_SLURM_PYTHON, "").strip() or "python3"
+
+
+def default_scratch_mount() -> str:
+    """Return the default shared scratch mount from ``PERFOPT_SCRATCH_MOUNT`` (default empty)."""
+    return os.environ.get(ENV_SCRATCH_MOUNT, "").strip()
 
 
 def _utc_now_iso() -> str:
@@ -102,9 +116,9 @@ def _mount_covers(existing_mounts: Sequence[str], target_path: str) -> bool:
 
 @dataclass(frozen=True)
 class LeaseSpec:
-    """Static allocation contract for an outer DLCluster / Slurm compute lease."""
+    """Static allocation contract for an outer Slurm compute lease."""
 
-    cluster: str = "dlcluster"
+    cluster: str = "slurm"
     role: LeaseRole = "bench"
     spool: str = ""
     nodes: int = 1
@@ -222,9 +236,10 @@ class LeaseSpec:
     ) -> LeaseSpec:
         """Build a :class:`LeaseSpec` from a validated ``TaskSpec`` (with merged ``site.yaml``).
 
-        When container ``mounts`` target node-local storage (e.g., ``/raid/tmp/...`` on DLCluster
-        ``vrnvl72`` where compute nodes do not mount ``/home/scratch.tayuan_coreai``),
-        ``scratch_mount`` is left empty unless explicitly listed in ``mounts``.
+        When container ``mounts`` target node-local storage (e.g., ``/raid/tmp/...`` on
+        compute nodes that do not mount shared scratch storage), ``scratch_mount`` is left
+        empty unless explicitly covered by ``mounts`` or configured via
+        ``PERFOPT_SCRATCH_MOUNT`` with no conflicting node-local mount list.
         """
         raw = task_spec.to_dict() if hasattr(task_spec, "to_dict") else dict(task_spec)
         env_cfg = raw.get("environment") or {}
@@ -249,8 +264,10 @@ class LeaseSpec:
             else ("dev" if raw_pool in ("dev", "work") else "any")
         )
         mounts = tuple(str(m) for m in (env_cfg.get("mounts") or ()))
-        uses_node_local_only = bool(mounts) and not any(
-            m.split(":", 1)[0].strip().startswith(DEFAULT_SCRATCH_MOUNT) for m in mounts
+        env_scratch = default_scratch_mount()
+        uses_node_local_only = bool(mounts) and (
+            not env_scratch
+            or not any(m.split(":", 1)[0].strip().startswith(env_scratch) for m in mounts)
         )
         raw_extra = tuple(
             str(a).strip() for a in (lease_cfg.get("extra_args") or ()) if str(a).strip()
@@ -282,7 +299,7 @@ class LeaseSpec:
             **{str(k): str(v) for k, v in (chosen.get("env") or {}).items()},
         }
         return cls(
-            cluster=str(lease_cfg.get("provider") or "dlcluster"),
+            cluster=str(lease_cfg.get("provider") or "slurm"),
             role=role,
             spool=str(chosen.get("spool") or env_cfg.get("spool") or ""),
             nodes=int(chosen.get("nodes") or lease_cfg.get("max_nodes") or 1),
@@ -297,7 +314,7 @@ class LeaseSpec:
             autotuner_cache_dir=str(env_cfg.get("autotuner_cache_dir") or ""),
             triton_cache_dir=str(env_cfg.get("triton_cache_dir") or ""),
             flashinfer_cache_dir=str(env_cfg.get("flashinfer_cache_dir") or ""),
-            scratch_mount="" if uses_node_local_only else DEFAULT_SCRATCH_MOUNT,
+            scratch_mount="" if uses_node_local_only else env_scratch,
             exclude_nodes=tuple(exclude_nodes),
             exclusive=chosen.get("exclusive") if "exclusive" in chosen else (role == "bench"),
             cpus_per_task=cpus_per_task,
@@ -397,7 +414,7 @@ class LeaseState:
         if role not in VALID_LEASE_ROLES:
             raise ValueError(f"invalid lease role in state: {role!r}")
         return cls(
-            cluster=str(data.get("cluster", "dlcluster")),
+            cluster=str(data.get("cluster", "slurm")),
             job_id=str(data.get("job_id", "")),
             role=role,  # type: ignore[arg-type]
             spool=str(data.get("spool", "")),
@@ -434,19 +451,19 @@ class LeaseState:
         return cls.from_dict(raw)
 
 
-def render_dlcluster_lease_sbatch(
+def render_slurm_lease_sbatch(
     spec: LeaseSpec,
     session_entry_script: str | Path,
     *,
     lead_script: str | Path | None = None,
 ) -> str:
-    """Render a DLCluster VR200 Pyxis/Enroot ``sbatch`` script hosting ``session_entry.sh``.
+    """Render a Pyxis/Enroot Slurm ``sbatch`` script hosting ``session_entry.sh``.
 
-    Follows DLCluster VR200 best practices:
+    Follows Slurm container lease best practices:
     - Explicit ``--gres=gpu:<N>`` and ``--time`` (avoids implicit exclusive mode and ``DefaultTime``).
-    - Mounts ``/home/scratch.tayuan_coreai`` and persistent AutoTuner/Triton/FlashInfer caches,
-      with runtime host-path verification so missing compute-node mounts warn instead of aborting
-      Pyxis after image unpack.
+    - Mounts optional shared scratch storage (when configured) and persistent
+      AutoTuner/Triton/FlashInfer caches, with runtime host-path verification so missing
+      compute-node mounts warn instead of aborting Pyxis after image unpack.
     - Preserves Slurm-assigned ``CUDA_VISIBLE_DEVICES`` (never overwrites with fixed index ``0``).
     - Launches ``session_entry.sh`` inside the container (and optional ``lead_script`` once on
       the batch host outside the container for multi-node leases).
@@ -653,31 +670,37 @@ class CommandOutput:
 LeaseCommandRunner = Callable[[Sequence[str]], CommandOutput]
 
 
-def make_dlcluster_runner(
+def make_slurm_runner(
     *,
-    helper_path: str | Path = DEFAULT_DLCLUSTER_HELPER,
+    helper_path: str | Path | None = None,
     python_bin: str | Path | None = None,
     target: str = "login",
     timeout_seconds: int = 30,
 ) -> LeaseCommandRunner:
-    """Create a :data:`LeaseCommandRunner` delegating to the ``dlcluster.py`` helper."""
-    py = str(
-        python_bin or (DEFAULT_DLCLUSTER_PYTHON if DEFAULT_DLCLUSTER_PYTHON.exists() else "python3")
-    )
-    helper = str(helper_path)
+    """Create a :data:`LeaseCommandRunner` via an optional SSH helper or local Slurm CLI.
+
+    When ``helper_path`` (or ``PERFOPT_SLURM_HELPER``) is configured, commands are
+    delegated to ``<python> <helper> exec --target <target> --timeout-seconds <N> -- <argv...>``.
+    Otherwise ``<argv...>`` runs directly on the local Slurm host.
+    """
+    helper = str(helper_path).strip() if helper_path is not None else default_slurm_helper()
+    py = str(python_bin).strip() if python_bin is not None else default_slurm_python()
 
     def _run(remote_argv: Sequence[str]) -> CommandOutput:
-        cmd = [
-            py,
-            helper,
-            "exec",
-            "--target",
-            target,
-            "--timeout-seconds",
-            str(int(timeout_seconds)),
-            "--",
-            *(str(a) for a in remote_argv),
-        ]
+        if helper:
+            cmd = [
+                py,
+                helper,
+                "exec",
+                "--target",
+                target,
+                "--timeout-seconds",
+                str(int(timeout_seconds)),
+                "--",
+                *(str(a) for a in remote_argv),
+            ]
+        else:
+            cmd = [str(a) for a in remote_argv]
         try:
             proc = subprocess.run(
                 cmd,
@@ -692,7 +715,7 @@ def make_dlcluster_runner(
                 stderr=proc.stderr,
             )
         except subprocess.TimeoutExpired:
-            return CommandOutput(returncode=124, stdout="", stderr="dlcluster helper timed out")
+            return CommandOutput(returncode=124, stdout="", stderr="slurm command timed out")
         except OSError as exc:
             return CommandOutput(returncode=2, stdout="", stderr=str(exc))
 
@@ -774,7 +797,7 @@ class LeaseSupervisor:
         self.sbatch_dir = (
             Path(sbatch_dir) if sbatch_dir is not None else Path(spec.spool) / "lease-scripts"
         )
-        self.runner: LeaseCommandRunner = runner or make_dlcluster_runner()
+        self.runner: LeaseCommandRunner = runner or make_slurm_runner()
         self.stale_s = float(stale_s)
         self.ending_threshold_s = ending_threshold_s
 
@@ -797,7 +820,7 @@ class LeaseSupervisor:
         if sq.returncode == 0 and sq.stdout.strip():
             return _normalize_slurm_state(sq.stdout)
         if sq.returncode == 124:
-            # Query timed out: never assume the job is dead (slurm-driver-lease rule).
+            # Query timed out: never assume the job is dead.
             return "UNKNOWN"
 
         sa = self.runner(["sacct", "-nP", "-j", str(job_id), "-o", "JobIDRaw,State"])
@@ -840,7 +863,7 @@ class LeaseSupervisor:
         )
 
     def _submit_sbatch_for_attempt(self, attempt_id: str) -> tuple[str, Path]:
-        script_text = render_dlcluster_lease_sbatch(
+        script_text = render_slurm_lease_sbatch(
             self.spec,
             self.session_entry_script,
             lead_script=self.lead_script,
@@ -1037,7 +1060,7 @@ class LeaseSupervisor:
                         if state.job_id
                         else state.previous_job_ids
                     )
-                    # Persist attempt_id BEFORE submitting sbatch (slurm-driver-lease invariant).
+                    # Persist attempt_id BEFORE submitting sbatch (crash-recovery invariant).
                     pre_state = replace(
                         state,
                         attempt_id=attempt_id,
@@ -1161,9 +1184,10 @@ class LeaseSupervisor:
 
 __all__ = [
     "ACTIVE_SLURM_STATES",
-    "DEFAULT_DLCLUSTER_HELPER",
-    "DEFAULT_DLCLUSTER_PYTHON",
     "DEFAULT_SCRATCH_MOUNT",
+    "ENV_SCRATCH_MOUNT",
+    "ENV_SLURM_HELPER",
+    "ENV_SLURM_PYTHON",
     "LEASE_STATE_FILENAME",
     "QUEUED_SLURM_STATES",
     "TERMINAL_SLURM_STATES",
@@ -1176,6 +1200,9 @@ __all__ = [
     "LeaseSpec",
     "LeaseState",
     "LeaseSupervisor",
-    "make_dlcluster_runner",
-    "render_dlcluster_lease_sbatch",
+    "default_scratch_mount",
+    "default_slurm_helper",
+    "default_slurm_python",
+    "make_slurm_runner",
+    "render_slurm_lease_sbatch",
 ]

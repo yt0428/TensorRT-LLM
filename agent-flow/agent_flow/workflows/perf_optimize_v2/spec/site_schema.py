@@ -24,7 +24,8 @@ import yaml
 
 ENVIRONMENT_KINDS: tuple[str, ...] = ("local", "session_spool", "slurm_lease_spool")
 POOL_ROLES: tuple[str, ...] = ("bench", "dev", "any")
-LEASE_PROVIDERS: tuple[str, ...] = ("dlcluster", "mars", "hecate", "native_slurm")
+LEASE_PROVIDERS: tuple[str, ...] = ("native_slurm", "slurm_ssh", "custom")
+LEASE_PROVIDER_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 AGENT_BACKENDS: tuple[str, ...] = ("devin", "claude-code", "codex")
 
 ARCH_PATTERN = re.compile(r"^sm_\d+$")
@@ -569,11 +570,15 @@ def _validate_lease(block: Any, errors: list[str], *, where: str) -> LeaseSpec |
     reject_unknown_keys(block, LEASE_KEYS, errors, where=where)
 
     provider = block.get("provider")
-    if not isinstance(provider, str) or provider not in LEASE_PROVIDERS:
-        errors.append(f"'{where}.provider' must be one of {LEASE_PROVIDERS}; got {provider!r}")
+    if not isinstance(provider, str) or not LEASE_PROVIDER_PATTERN.match(provider.strip()):
+        errors.append(
+            f"'{where}.provider' must be a non-empty slug matching "
+            f"{LEASE_PROVIDER_PATTERN.pattern} (standard values: {LEASE_PROVIDERS}); "
+            f"got {provider!r}"
+        )
         provider_str = ""
     else:
-        provider_str = provider
+        provider_str = provider.strip()
 
     partition = block.get("partition", "")
     if partition is None:
@@ -905,6 +910,7 @@ __all__ = [
     "ENVIRONMENT_KINDS",
     "EnvironmentSpec",
     "LEASE_KEYS",
+    "LEASE_PROVIDER_PATTERN",
     "LEASE_PROVIDERS",
     "LeaseSpec",
     "POOL_ROLES",

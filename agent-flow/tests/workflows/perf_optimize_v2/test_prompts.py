@@ -41,7 +41,7 @@ from agent_flow.workflows.perf_optimize_v2.spec.task_schema import TaskSpec, val
 def _make_task_spec(repo: Path) -> TaskSpec:
     raw = {
         "identity": {
-            "checkpoint_path": "/models/ml4",
+            "checkpoint_path": "/data/models/sample",
             "arch": "sm_107",
             "trtllm_repo_path": str(repo),
             "base_ref": "upstream/main",
@@ -75,9 +75,9 @@ def _make_task_spec(repo: Path) -> TaskSpec:
                 {"name": "dev-pool", "spool": "/shared/spools/dev", "pool": "dev"},
             ],
             "lease": {
-                "provider": "dlcluster",
-                "partition": "vr200",
-                "account": "coreai",
+                "provider": "slurm_ssh",
+                "partition": "gpu-part",
+                "account": "perf-acct",
                 "max_nodes": 4,
             },
         },

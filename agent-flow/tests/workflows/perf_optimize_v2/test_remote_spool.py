@@ -1,0 +1,877 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Pure-CPU unit tests for perf_optimize_v2.execution.remote_spool."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+from typing import Any, Sequence
+
+import pytest
+import yaml
+
+from agent_flow.workflows.perf_optimize_v2.execution import (
+    DEFAULT_CHECKPOINT_MOUNT,
+    DEFAULT_REMOTE_ROOT,
+    ENV_NCCL_LD_PRELOAD,
+    ENV_SLURM_HELPER,
+    ENV_SLURM_PYTHON,
+    CommandOutput,
+    NodePreflightReport,
+    RemoteCommandResult,
+    RemoteJobHandle,
+    RemoteSpoolConfig,
+    SlurmRemoteSpoolExecutor,
+    make_slurm_remote_runner,
+)
+from agent_flow.workflows.perf_optimize_v2.run.orchestrator import JobPollResult
+from agent_flow.workflows.perf_optimize_v2.run.workflow import PerfOptimizeV2Workflow
+from agent_flow.workflows.perf_optimize_v2.spec.task_schema import load_and_validate_task_yaml
+
+_SAMPLE_IMAGE = "/raid/tmp/shared-cache/runtime.sqsh"
+_SAMPLE_GOLDEN_SQSH_NFS = "/nfs/shared/images/runtime.sqsh"
+_SAMPLE_MODELS_DIR = "/raid/tmp/shared-cache/models"
+_SAMPLE_CPM_CACHE_NFS = "/nfs/shared/stage/CPM_0.40.0.cmake"
+_SAMPLE_WARM_CACHE_NFS = "/nfs/shared/stage/warm-cache.tar.gz"
+_SAMPLE_LD_PRELOAD = "/opt/nccl/lib/libnccl.so.2"
+_SAMPLE_FORBIDDEN_COMPUTE = ("/nfs/unmounted",)
+_SAMPLE_FORBIDDEN_STAGE = ("/home/quota-limited",)
+
+
+def _check_shell_syntax(script: str, tmp_path: Path, name: str, *, shell: str = "bash") -> None:
+    path = tmp_path / name
+    path.write_text(script, encoding="utf-8")
+    done = subprocess.run([shell, "-n", str(path)], capture_output=True, text=True, check=False)
+    assert done.returncode == 0, f"{shell} -n failed for {name}: {done.stderr}\n---\n{script}"
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _init_git_repo(repo: Path) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Perf Tester")
+    _git(repo, "config", "user.email", "perf@example.com")
+    _git(repo, "config", "commit.gpgsign", "false")
+    (repo / "README.md").write_text("remote spool smoke\n", encoding="utf-8")
+    (repo / "tensorrt_llm").mkdir(exist_ok=True)
+    (repo / "tensorrt_llm" / "__init__.py").write_text(
+        "__version__ = '0.0.test'\n", encoding="utf-8"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-s", "-m", "initial commit")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _make_tar_gz(path: Path, files: dict[str, bytes]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(path, "w:gz") as tf:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return path
+
+
+def _make_config(
+    *,
+    lease_job_id: str = "3529001",
+    official_metadata_nfs: str = "",
+    expected_model_shards: int = 44,
+    cuda_architectures: str = "100",
+) -> RemoteSpoolConfig:
+    return RemoteSpoolConfig(
+        lease_job_id=lease_job_id,
+        remote_root=DEFAULT_REMOTE_ROOT,
+        container_image=_SAMPLE_IMAGE,
+        golden_sqsh_nfs=_SAMPLE_GOLDEN_SQSH_NFS,
+        golden_sqsh_sha256="a" * 64,
+        models_dir_remote=_SAMPLE_MODELS_DIR,
+        official_metadata_nfs=official_metadata_nfs,
+        cpm_cache_nfs=_SAMPLE_CPM_CACHE_NFS,
+        cpm_cache_md5="b" * 32,
+        warm_cache_nfs=_SAMPLE_WARM_CACHE_NFS,
+        ld_preload=_SAMPLE_LD_PRELOAD,
+        expected_model_shards=expected_model_shards,
+        protected_remote_paths=(_SAMPLE_MODELS_DIR, _SAMPLE_IMAGE),
+        forbidden_compute_mount_prefixes=_SAMPLE_FORBIDDEN_COMPUTE,
+        forbidden_stage_prefixes=_SAMPLE_FORBIDDEN_STAGE,
+        cuda_architectures=cuda_architectures,
+    )
+
+
+def test_no_eager_import_of_modeling_v2_or_claude_sdk() -> None:
+    """Importing remote_spool must not eagerly import trtllm_modeling_v2 or agent SDKs."""
+    code = (
+        "import sys; "
+        "import agent_flow.workflows.perf_optimize_v2.execution as ex; "
+        "import agent_flow.workflows.perf_optimize_v2.execution.remote_spool as rs; "
+        "bad = [m for m in sys.modules if 'trtllm_modeling_v2' in m "
+        "or 'claude_agent_sdk' in m or 'openai_codex' in m]; "
+        "assert not bad, f'unexpected eager imports: {bad}'; "
+        "assert hasattr(ex, 'SlurmRemoteSpoolExecutor') and hasattr(rs, 'RemoteSpoolConfig')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_config_defaults_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(ENV_NCCL_LD_PRELOAD, raising=False)
+    bare = RemoteSpoolConfig(lease_job_id="3529100")
+    assert bare.remote_root == DEFAULT_REMOTE_ROOT
+    assert bare.container_image == ""
+    assert bare.golden_sqsh_nfs == ""
+    assert bare.models_dir_remote == ""
+    assert bare.checkpoint_mount == DEFAULT_CHECKPOINT_MOUNT
+    assert "LD_PRELOAD" not in bare.env
+
+    # effective_env preserves configured LD_PRELOAD even if custom env omits it.
+    minimal = RemoteSpoolConfig(
+        lease_job_id="3529100",
+        env={"FOO": "1"},
+        ld_preload=_SAMPLE_LD_PRELOAD,
+    )
+    eff = minimal.effective_env({"BAR": "2"})
+    assert eff["LD_PRELOAD"] == _SAMPLE_LD_PRELOAD
+    assert eff["FOO"] == "1"
+    assert eff["BAR"] == "2"
+
+    # Rejects blank lease_job_id.
+    with pytest.raises(ValueError, match="lease_job_id"):
+        RemoteSpoolConfig(lease_job_id="   ")
+
+    # Rejects forbidden compute-node mount prefix.
+    with pytest.raises(ValueError, match="/nfs/unmounted"):
+        RemoteSpoolConfig(
+            lease_job_id="3529100",
+            mounts=("/nfs/unmounted/code:/workspace/code",),
+            forbidden_compute_mount_prefixes=_SAMPLE_FORBIDDEN_COMPUTE,
+        )
+
+    # Rejects forbidden compute-node container_image or remote_root.
+    with pytest.raises(ValueError, match="/nfs/unmounted"):
+        RemoteSpoolConfig(
+            lease_job_id="3529100",
+            container_image="/nfs/unmounted/runtime.sqsh",
+            forbidden_compute_mount_prefixes=_SAMPLE_FORBIDDEN_COMPUTE,
+        )
+    with pytest.raises(ValueError, match="/nfs/unmounted"):
+        RemoteSpoolConfig(
+            lease_job_id="3529100",
+            remote_root="/nfs/unmounted/tmp",
+            forbidden_compute_mount_prefixes=_SAMPLE_FORBIDDEN_COMPUTE,
+        )
+
+    # Rejects overlapping protected node-local paths.
+    with pytest.raises(ValueError, match="protected"):
+        RemoteSpoolConfig(
+            lease_job_id="3529100",
+            remote_root="/raid/tmp/shared-cache",
+            models_dir_remote=_SAMPLE_MODELS_DIR,
+            container_image=_SAMPLE_IMAGE,
+        )
+    with pytest.raises(ValueError, match="protected"):
+        RemoteSpoolConfig(
+            lease_job_id="3529100",
+            remote_root=_SAMPLE_MODELS_DIR,
+            models_dir_remote=_SAMPLE_MODELS_DIR,
+        )
+
+    # Rejects hardcoded CUDA_VISIBLE_DEVICES.
+    with pytest.raises(ValueError, match="CUDA_VISIBLE_DEVICES"):
+        RemoteSpoolConfig(lease_job_id="3529100", env={"CUDA_VISIBLE_DEVICES": "0"})
+
+    # Rejects forbidden staging prefix as remote_root.
+    with pytest.raises(ValueError, match="/home/quota-limited"):
+        RemoteSpoolConfig(
+            lease_job_id="3529100",
+            remote_root="/home/quota-limited/perf-opt-v2",
+            forbidden_stage_prefixes=_SAMPLE_FORBIDDEN_STAGE,
+        )
+
+    # from_task_spec maps site.yaml fields cleanly.
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    site_path = tmp_path / "site.yaml"
+    site_path.write_text(
+        yaml.safe_dump(
+            {
+                "trtllm_repo_path": str(repo),
+                "device": {"arch": "sm_100", "gpu_name": "B200", "gpus_per_node": 4},
+                "environment": {
+                    "kind": "slurm_lease_spool",
+                    "python": "/usr/bin/python3",
+                    "container_image": _SAMPLE_IMAGE,
+                    "mounts": [
+                        f"{_SAMPLE_MODELS_DIR}:/mnt/checkpoint:ro",
+                        f"{DEFAULT_REMOTE_ROOT}/cache:{DEFAULT_REMOTE_ROOT}/cache",
+                    ],
+                    "env": {"LD_PRELOAD": _SAMPLE_LD_PRELOAD, "TRTLLM_MODELING_V2": "require"},
+                    "gpus_per_node": 4,
+                    "spool": f"{DEFAULT_REMOTE_ROOT}/spools/bench",
+                    "lease": {
+                        "provider": "cluster-a",
+                        "partition": "gpu-part",
+                        "account": "perf-acct",
+                        "max_nodes": 1,
+                        "time_limit": "02:00:00",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    task_path = tmp_path / "task.yaml"
+    task_path.write_text(
+        yaml.safe_dump(
+            {
+                "identity": {
+                    "checkpoint_path": "/mnt/checkpoint",
+                    "arch": "sm_100",
+                    "trtllm_repo_path": str(repo),
+                    "base_ref": "HEAD",
+                },
+                "scenario": {
+                    "harness": "trtllm_bench",
+                    "harness_config": {"isl": 8192, "osl": 1024, "num_requests": 8},
+                    "metric_policy": {
+                        "x_axis": "interactivity_tok_s_user",
+                        "y_axis": "throughput_tok_s_gpu",
+                        "count_cached_tokens": False,
+                    },
+                    "invariants": {"max_seq_len": 1048576},
+                },
+                "objective": {"mode": "full_pareto"},
+                "search_space": {
+                    "deployments": ["agg"],
+                    "approaches": ["config"],
+                    "bans": ["no_lossy_quant"],
+                    "code_policy": {"auto_allowed_paths": ["tensorrt_llm/"]},
+                },
+                "gates": {
+                    "noise": {"rule": "3se", "min_rel_pct": 1.0, "gray_zone_pct": 2.5},
+                    "accuracy": {
+                        "l1_fast": {"logits_kl_max": 0.05},
+                        "l2_milestone": {"benchmark": "gsm8k", "reference": 91.9},
+                    },
+                    "hygiene": {"static_debt": True},
+                },
+                "budget": {"max_gpu_hours": 8.0, "low_roi_action": "notify"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec = load_and_validate_task_yaml(task_path, site_path=site_path)
+    from_spec = RemoteSpoolConfig.from_task_spec(
+        spec,
+        lease_job_id="3529111",
+        models_dir_remote=_SAMPLE_MODELS_DIR,
+        forbidden_compute_mount_prefixes=_SAMPLE_FORBIDDEN_COMPUTE,
+    )
+    assert from_spec.lease_job_id == "3529111"
+    assert from_spec.gpus_per_node == 4
+    assert from_spec.cuda_architectures == "100"
+    assert from_spec.env["LD_PRELOAD"] == _SAMPLE_LD_PRELOAD
+    assert all("/nfs/unmounted" not in m for m in from_spec.resolved_mounts())
+
+
+def test_command_builders_enforce_gres_and_protected_paths() -> None:
+    executor = SlurmRemoteSpoolExecutor(
+        _make_config(lease_job_id="3529002"),
+        command_runner=lambda argv: CommandOutput(0),
+    )
+
+    prefix = executor.build_srun_prefix(
+        gpus=4,
+        container=True,
+        workdir="/workspace/TensorRT-LLM",
+        src_remote_dir="/raid/tmp/perf-opt-v2/src/12e427e9b0",
+    )
+    assert prefix[:4] == ["srun", "--jobid=3529002", "--overlap", "--nodes=1"]
+    assert "--gres=gpu:4" in prefix
+    assert "--gres=none" not in prefix
+    assert f"--container-image={_SAMPLE_IMAGE}" in prefix
+    assert "--container-workdir=/workspace/TensorRT-LLM" in prefix
+    assert "--input=none" in prefix
+    mount_arg = next(a for a in prefix if a.startswith("--container-mounts="))
+    assert "/nfs/unmounted" not in mount_arg
+    assert "/raid/tmp/perf-opt-v2/src/12e427e9b0:/workspace/TensorRT-LLM" in mount_arg
+    assert f"{_SAMPLE_MODELS_DIR}:/mnt/checkpoint:ro" in mount_arg
+
+    with pytest.raises(ValueError, match="gpus must be >= 1"):
+        executor.build_srun_prefix(gpus=0, container=True)
+
+    # sbcast --force must refuse overwriting protected node-local paths.
+    with pytest.raises(ValueError, match="protected"):
+        executor.build_sbcast_command("/tmp/a", _SAMPLE_IMAGE, force=True)
+    with pytest.raises(ValueError, match="protected"):
+        executor.build_sbcast_command("/tmp/a", f"{_SAMPLE_MODELS_DIR}/x", force=True)
+
+
+def test_preflight_node_cached_image_and_warm_caches(tmp_path: Path) -> None:
+    meta_path = tmp_path / "official-hf-metadata.json"
+    siblings = [{"rfilename": f"shard-{i:02d}.safetensors", "size": 1024} for i in range(44)]
+    meta_path.write_text(json.dumps({"siblings": siblings}), encoding="utf-8")
+
+    calls: list[tuple[tuple[str, ...], int | None]] = []
+
+    def _runner(argv: Sequence[str], *, timeout_s: int | None = None) -> CommandOutput:
+        cmd = tuple(argv)
+        calls.append((cmd, timeout_s))
+        if cmd[0] == "srun":
+            stdout = "\n".join(
+                [
+                    "HOSTNAME=node-01",
+                    "GPU_LINE=0, NVIDIA B200, 196608 MiB, 0000:01:00.0",
+                    "GPU_LINE=1, NVIDIA B200, 196608 MiB, 0000:02:00.0",
+                    "GPU_LINE=2, NVIDIA B200, 196608 MiB, 0000:03:00.0",
+                    "GPU_LINE=3, NVIDIA B200, 196608 MiB, 0000:04:00.0",
+                    "GPU_COUNT=4",
+                    "MODEL_SHARDS_EXPECTED=44",
+                    "MODEL_SHARDS_PRESENT=44",
+                    "CONTAINER_IMAGE_PRESENT=1",
+                ]
+            )
+            return CommandOutput(0, stdout=stdout)
+        if cmd[0] == "sbcast":
+            return CommandOutput(0, stdout="ok")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    executor = SlurmRemoteSpoolExecutor(
+        _make_config(lease_job_id="3529010", official_metadata_nfs=str(meta_path)),
+        command_runner=_runner,
+    )
+    report = executor.preflight_node()
+
+    assert isinstance(report, NodePreflightReport)
+    assert report.ok is True
+    assert report.hostname == "node-01"
+    assert report.gpu_count == 4
+    assert len(report.gpu_lines) == 4
+    assert report.model_shards_present == 44
+    assert report.model_shards_expected == 44
+    assert report.container_image == _SAMPLE_IMAGE
+    assert report.container_image_present is True
+    assert report.container_image_staged is False
+    assert report.warm_cache_staged_path == f"{DEFAULT_REMOTE_ROOT}/stage/warm-cache.tar.gz"
+    assert report.cpm_cache_staged_path == f"{DEFAULT_REMOTE_ROOT}/stage/CPM_0.40.0.cmake"
+    assert report.errors == ()
+
+    # Verify exact commands: 1 probe srun with --gres=gpu:4 + 2 sbcasts (warm cache & CPM).
+    assert len(calls) == 3
+    probe_cmd = calls[0][0]
+    assert "--jobid=3529010" in probe_cmd
+    assert "--overlap" in probe_cmd
+    assert "--gres=gpu:4" in probe_cmd
+    assert "--gres=none" not in probe_cmd
+    _check_shell_syntax(probe_cmd[-1], tmp_path, "preflight_probe.sh")
+    assert "nvidia-smi" in probe_cmd[-1]
+    assert "shard-43.safetensors" in probe_cmd[-1]
+
+    sbcast_cmds = [c[0] for c in calls[1:]]
+    assert all(cmd[0] == "sbcast" and "--jobid=3529010" in cmd for cmd in sbcast_cmds)
+    assert sbcast_cmds[0][-2:] == (
+        _SAMPLE_WARM_CACHE_NFS,
+        f"{DEFAULT_REMOTE_ROOT}/stage/warm-cache.tar.gz",
+    )
+    assert sbcast_cmds[1][-2:] == (
+        _SAMPLE_CPM_CACHE_NFS,
+        f"{DEFAULT_REMOTE_ROOT}/stage/CPM_0.40.0.cmake",
+    )
+
+
+def test_preflight_node_stages_missing_sqsh_and_flags_missing_shards(tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def _runner_missing_sqsh(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(argv)
+        calls.append(cmd)
+        if cmd[0] == "srun" and "--gres=gpu:4" in cmd:
+            return CommandOutput(
+                0,
+                stdout="\n".join(
+                    [
+                        "HOSTNAME=node-02",
+                        "GPU_COUNT=4",
+                        "MODEL_SHARDS_EXPECTED=44",
+                        "MODEL_SHARDS_PRESENT=44",
+                        "CONTAINER_IMAGE_PRESENT=0",
+                    ]
+                ),
+            )
+        return CommandOutput(0, stdout="ok")
+
+    executor = SlurmRemoteSpoolExecutor(
+        _make_config(lease_job_id="3529020"),
+        command_runner=_runner_missing_sqsh,
+    )
+    report = executor.preflight_node()
+
+    assert report.ok is True
+    assert report.container_image_present is True
+    assert report.container_image_staged is True
+    assert report.container_image.startswith(f"{DEFAULT_REMOTE_ROOT}/stage/sqsh-")
+    assert report.container_image.endswith("/runtime.sqsh")
+    assert executor.active_container_image == report.container_image
+
+    # Ensure sqsh sbcast did NOT use --force and did NOT overwrite the protected image.
+    sqsh_cast = next(c for c in calls if c[0] == "sbcast" and _SAMPLE_GOLDEN_SQSH_NFS in c)
+    assert "--force" not in sqsh_cast
+    assert "--size=16777216" in sqsh_cast
+    assert sqsh_cast[-1] != _SAMPLE_IMAGE
+    assert all("--gres=none" not in c for c in calls)
+
+    # Missing shards case fails preflight cleanly.
+    def _runner_incomplete(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(argv)
+        if cmd[0] == "srun" and "--gres=gpu:4" in cmd:
+            return CommandOutput(
+                0,
+                stdout="\n".join(
+                    [
+                        "HOSTNAME=node-03",
+                        "GPU_COUNT=4",
+                        "MODEL_SHARDS_EXPECTED=44",
+                        "MODEL_SHARDS_PRESENT=42",
+                        "MODEL_MISSING=consolidated-00031-of-00032.safetensors",
+                        "MODEL_MISSING=consolidated-00032-of-00032.safetensors",
+                        "CONTAINER_IMAGE_PRESENT=1",
+                    ]
+                ),
+            )
+        return CommandOutput(0)
+
+    bad_exec = SlurmRemoteSpoolExecutor(
+        _make_config(lease_job_id="3529021"),
+        command_runner=_runner_incomplete,
+    )
+    bad_report = bad_exec.preflight_node(stage_caches=False)
+    assert bad_report.ok is False
+    assert bad_report.model_shards_present == 42
+    assert len(bad_report.missing_model_files) == 2
+    assert any("incomplete model checkpoint" in err for err in bad_report.errors)
+
+
+def test_stage_source_commit_archives_sbcasts_and_protects_caches(tmp_path: Path) -> None:
+    repo = tmp_path / "sample-exp"
+    full_sha = _init_git_repo(repo)
+    short_sha = full_sha[:10]
+    nfs_stage = tmp_path / "nfs-stage"
+
+    calls: list[tuple[str, ...]] = []
+
+    def _runner(argv: Sequence[str]) -> CommandOutput:
+        calls.append(tuple(argv))
+        return CommandOutput(0, stdout="ok")
+
+    executor = SlurmRemoteSpoolExecutor(
+        _make_config(lease_job_id="3529030"),
+        command_runner=_runner,
+    )
+    remote_src = executor.stage_source_commit(repo, full_sha, nfs_stage_dir=nfs_stage)
+
+    assert remote_src == f"{DEFAULT_REMOTE_ROOT}/src/{short_sha}"
+    assert executor.active_src_remote_dir == remote_src
+
+    local_tar = nfs_stage / f"src-{short_sha}.tar.gz"
+    assert local_tar.is_file() and local_tar.stat().st_size > 0
+    with tarfile.open(local_tar, "r:gz") as tf:
+        names = set(tf.getnames())
+    assert "README.md" in names
+    assert "tensorrt_llm/__init__.py" in names
+
+    # Inspect remote calls: mkdir stage -> sbcast --force -> sha256sum + unpack.
+    assert len(calls) == 3
+    sbcast_cmd = calls[1]
+    assert sbcast_cmd[0] == "sbcast"
+    assert "--jobid=3529030" in sbcast_cmd
+    assert "--force" in sbcast_cmd
+    assert sbcast_cmd[-2:] == (
+        str(local_tar),
+        f"{DEFAULT_REMOTE_ROOT}/stage/src-{short_sha}.tar.gz",
+    )
+
+    unpack_script = calls[2][-1]
+    _check_shell_syntax(unpack_script, tmp_path, "unpack_src.sh")
+    assert "sha256sum -c" in unpack_script
+    assert f"tar -xzf {DEFAULT_REMOTE_ROOT}/stage/src-{short_sha}.tar.gz -C {remote_src}" in (
+        unpack_script
+    )
+    assert "shared-cache" not in unpack_script
+    assert all("--gres=none" not in c for c in calls)
+
+    # Rejects staging under forbidden staging prefix.
+    with pytest.raises(ValueError, match="/home/quota-limited"):
+        executor.stage_source_commit(
+            repo, full_sha, nfs_stage_dir=Path("/home/quota-limited/bad-stage")
+        )
+
+
+def test_build_release_flags_mounts_and_artifact_checks(tmp_path: Path) -> None:
+    calls: list[tuple[tuple[str, ...], int | None]] = []
+
+    def _runner(argv: Sequence[str], *, timeout_s: int | None = None) -> CommandOutput:
+        calls.append((tuple(argv), timeout_s))
+        return CommandOutput(
+            0,
+            stdout=(
+                "EDITABLE_IMPORT_OK=/workspace/TensorRT-LLM/tensorrt_llm/__init__.py\n"
+                "BUILD_VERIFIED_SO=/workspace/TensorRT-LLM/tensorrt_llm/libs/libtensorrt_llm.so\n"
+            ),
+        )
+
+    executor = SlurmRemoteSpoolExecutor(
+        _make_config(lease_job_id="3529040", cuda_architectures="100"),
+        command_runner=_runner,
+    )
+    src_dir = f"{DEFAULT_REMOTE_ROOT}/src/12e427e9b0"
+    res = executor.build_release(src_dir, gpus=1, timeout_s=2400)
+
+    assert isinstance(res, RemoteCommandResult)
+    assert res.ok is True
+    assert res.artifacts["build_root"] == f"{DEFAULT_REMOTE_ROOT}/build/sm100-release"
+    assert res.artifacts["libtensorrt_llm"].endswith("tensorrt_llm/libs/libtensorrt_llm.so")
+    assert res.artifacts["libth_common"].endswith("tensorrt_llm/libs/libth_common.so")
+
+    cmd, passed_timeout = calls[0]
+    assert passed_timeout == 2400
+    assert cmd[0] == "srun"
+    assert "--jobid=3529040" in cmd
+    assert "--overlap" in cmd
+    assert "--gres=gpu:1" in cmd
+    assert "--gres=none" not in cmd
+    assert f"--container-image={_SAMPLE_IMAGE}" in cmd
+    assert "--container-workdir=/workspace/TensorRT-LLM" in cmd
+
+    mount_arg = next(a for a in cmd if a.startswith("--container-mounts="))
+    assert "/nfs/unmounted" not in mount_arg
+    assert f"{src_dir}:/workspace/TensorRT-LLM" in mount_arg
+    assert f"{DEFAULT_REMOTE_ROOT}/stage/CPM_0.40.0.cmake:/mnt/cpm/CPM_0.40.0.cmake:ro" in mount_arg
+    assert f"{DEFAULT_REMOTE_ROOT}/build:{DEFAULT_REMOTE_ROOT}/build" in mount_arg
+
+    build_script = cmd[-1]
+    _check_shell_syntax(build_script, tmp_path, "build_release.sh")
+    assert f"export LD_PRELOAD={_SAMPLE_LD_PRELOAD}" in build_script
+    assert "CUDA_VISIBLE_DEVICES=" not in build_script
+    assert "--build_type Release" in build_script
+    assert "--cuda_architectures 100" in build_script
+    assert "FAST_BUILD=OFF" in build_script
+    assert "CMAKE_CXX_FLAGS_RELEASE=-O3" in build_script
+    assert "--fast_build" not in build_script
+    assert f"--build_root {DEFAULT_REMOTE_ROOT}/build/sm100-release" in build_script
+    assert "CPM_0.40.0.cmake" in build_script
+    assert "libtensorrt_llm.so" in build_script
+    assert "EDITABLE_IMPORT_OK=" in build_script
+
+    with pytest.raises(ValueError, match="gpus >= 1"):
+        executor.build_release(src_dir, gpus=0)
+
+    # Non-zero build exit returns ok=False without swallowing error details.
+    fail_exec = SlurmRemoteSpoolExecutor(
+        _make_config(lease_job_id="3529041"),
+        command_runner=lambda argv: CommandOutput(2, stderr="nvcc error"),
+    )
+    fail_res = fail_exec.build_release(src_dir)
+    assert fail_res.ok is False
+    assert fail_res.returncode == 2
+    assert "nvcc error" in fail_res.detail
+
+
+def test_submit_job_poll_job_and_workflow_spool_executor_compat(tmp_path: Path) -> None:
+    calls: list[tuple[str, ...]] = []
+    poll_responses = iter(
+        [
+            CommandOutput(0, stdout="STATE=PENDING\n"),
+            CommandOutput(0, stdout="STATE=RUNNING\n"),
+            CommandOutput(124, stderr="ssh timeout"),
+            CommandOutput(0, stdout="STATE=DONE\nRC=0\n"),
+            CommandOutput(0, stdout="STATE=DONE\nRC=137\n"),
+        ]
+    )
+
+    def _runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(argv)
+        calls.append(cmd)
+        if cmd[0] == "srun" and "STATE=DONE" in cmd[-1]:
+            return next(poll_responses)
+        if cmd[0] == "sh":
+            return CommandOutput(0, stdout="98765\n")
+        return CommandOutput(0, stdout="ok")
+
+    executor = SlurmRemoteSpoolExecutor(
+        _make_config(lease_job_id="3529050"),
+        command_runner=_runner,
+    )
+    executor.active_src_remote_dir = f"{DEFAULT_REMOTE_ROOT}/src/12e427e9b0"
+
+    handle = executor.submit_job(
+        "bench-sample-c16",
+        "bash /workspace/TensorRT-LLM/run_bench.sh --concurrency 16",
+        gpus=4,
+        workdir="/workspace/TensorRT-LLM",
+        extra_env={"TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "1.772"},
+    )
+    assert isinstance(handle, RemoteJobHandle)
+    assert handle.job_id == "bench-sample-c16"
+    assert handle.script_path == f"{DEFAULT_REMOTE_ROOT}/spools/jobs/bench-sample-c16.sh"
+    assert handle.log_path == f"{DEFAULT_REMOTE_ROOT}/spools/logs/bench-sample-c16.log"
+    assert handle.rc_path == f"{DEFAULT_REMOTE_ROOT}/spools/done/bench-sample-c16.rc"
+    assert "--gres=gpu:4" in handle.launch_command
+    assert "--gres=none" not in handle.launch_command
+    assert f"--container-image={_SAMPLE_IMAGE}" in handle.launch_command
+
+    # Decode and syntax-check the node-local wrapper script.
+    stage_script = calls[0][-1]
+    _check_shell_syntax(stage_script, tmp_path, "stage_job_wrapper.sh")
+    match = re.search(r"printf '%s' ([A-Za-z0-9+/=]+) \| base64 -d", stage_script)
+    assert match is not None
+    wrapper = base64.b64decode(match.group(1)).decode("utf-8")
+    _check_shell_syntax(wrapper, tmp_path, "job_wrapper.sh")
+    assert f"export LD_PRELOAD={_SAMPLE_LD_PRELOAD}" in wrapper
+    assert "export TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772" in wrapper
+    assert "CUDA_VISIBLE_DEVICES=" not in wrapper
+    assert 'mv -f "$tmp" "$RC_PATH"' in wrapper
+    assert f"RC_PATH={handle.rc_path}" in wrapper
+    assert f"LOG_PATH={handle.log_path}" in wrapper
+
+    # Verify detached SSH launcher syntax and container flags.
+    launch_cmd = calls[1]
+    assert launch_cmd[0] == "sh"
+    _check_shell_syntax(launch_cmd[-1], tmp_path, "launch_detached.sh", shell="sh")
+    assert "nohup sh -c" in launch_cmd[-1]
+    assert "</dev/null >/dev/null 2>&1 & echo $!" in launch_cmd[-1]
+    assert "--gres=gpu:4" in launch_cmd[-1]
+    assert "--gres=none" not in launch_cmd[-1]
+    assert "/nfs/unmounted" not in launch_cmd[-1]
+
+    # Poll lifecycle transitions.
+    r1 = executor.poll_job(None, "bench-sample-c16")
+    assert isinstance(r1, JobPollResult) and r1.done is False and "pending" in r1.detail
+    r2 = executor.poll_job(None, "bench-sample-c16")
+    assert r2.done is False and "running" in r2.detail
+    r3 = executor.poll_job(None, "bench-sample-c16")
+    assert r3.done is False and "transient" in r3.detail
+
+    # Directly verify compatibility with PerfOptimizeV2Workflow(spool_executor=executor).
+    repo = tmp_path / "wf-repo"
+    _init_git_repo(repo)
+    task_path = tmp_path / "wf-task.yaml"
+    task_path.write_text(
+        yaml.safe_dump(
+            {
+                "identity": {
+                    "checkpoint_path": "/mnt/checkpoint",
+                    "arch": "sm_100",
+                    "trtllm_repo_path": str(repo),
+                    "base_ref": "HEAD",
+                },
+                "scenario": {
+                    "harness": "trtllm_bench",
+                    "harness_config": {"isl": 8192, "osl": 1024, "num_requests": 8},
+                    "metric_policy": {
+                        "x_axis": "interactivity_tok_s_user",
+                        "y_axis": "throughput_tok_s_gpu",
+                        "count_cached_tokens": False,
+                    },
+                    "invariants": {"max_seq_len": 1048576},
+                },
+                "objective": {"mode": "full_pareto"},
+                "search_space": {
+                    "deployments": ["agg"],
+                    "approaches": ["config"],
+                    "bans": ["no_lossy_quant"],
+                    "code_policy": {"auto_allowed_paths": ["tensorrt_llm/"]},
+                },
+                "gates": {
+                    "noise": {"rule": "3se", "min_rel_pct": 1.0, "gray_zone_pct": 2.5},
+                    "accuracy": {
+                        "l1_fast": {"logits_kl_max": 0.05},
+                        "l2_milestone": {"benchmark": "gsm8k", "reference": 91.9},
+                    },
+                    "hygiene": {"static_debt": True},
+                },
+                "budget": {"max_gpu_hours": 8.0, "low_roi_action": "notify"},
+                "agents": {
+                    "defaults": {
+                        "backend": "devin",
+                        "model": "gemini-4-neon-xhigh",
+                        "reasoning_effort": "high",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec = load_and_validate_task_yaml(task_path)
+    wf = PerfOptimizeV2Workflow(spec, tmp_path / "ws", spool_executor=executor)
+    assert wf._free_gpus() == 4
+    snap = wf._resource_snapshot()
+    assert snap["lease_job_id"] == "3529050"
+
+    r4 = wf._poll_job(None, "bench-sample-c16", "")  # type: ignore[arg-type]
+    assert isinstance(r4, JobPollResult)
+    assert r4.done is True and r4.rc == 0
+
+    r5 = wf._poll_job(None, "bench-sample-c16", "")  # type: ignore[arg-type]
+    assert isinstance(r5, JobPollResult)
+    assert r5.done is True and r5.rc == 137
+
+    with pytest.raises(ValueError, match="invalid job_id"):
+        executor.submit_job("../evil", "echo hi")
+
+
+def test_fetch_artifacts_safe_extraction_and_validation(tmp_path: Path) -> None:
+    nfs_stage = tmp_path / "nfs-stage"
+    local_out = tmp_path / "fetched"
+    recorded: list[tuple[str, ...]] = []
+
+    def _runner_ok(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(argv)
+        recorded.append(cmd)
+        match = re.search(r"mv -f \S+ (\S+)$", cmd[-1])
+        assert match is not None
+        stage_tar = Path(match.group(1))
+        _make_tar_gz(
+            stage_tar,
+            {
+                "bench_result.json": b'{"throughput_tok_s_gpu": 12345.6}\n',
+                "sub/metrics.txt": b"ok\n",
+            },
+        )
+        return CommandOutput(0)
+
+    executor = SlurmRemoteSpoolExecutor(
+        _make_config(lease_job_id="3529060"),
+        command_runner=_runner_ok,
+    )
+    dest = executor.fetch_artifacts(
+        f"{DEFAULT_REMOTE_ROOT}/runs/run-1",
+        local_out,
+        nfs_stage_dir=nfs_stage,
+    )
+
+    assert dest == local_out
+    assert (local_out / "bench_result.json").read_text(encoding="utf-8").strip().startswith("{")
+    assert (local_out / "sub" / "metrics.txt").read_text(encoding="utf-8") == "ok\n"
+    # Temporary staging tarball cleaned up by default.
+    assert list(nfs_stage.glob("artifacts-*.tar.gz")) == []
+
+    login_shell = recorded[0][-1]
+    _check_shell_syntax(login_shell, tmp_path, "fetch_artifacts.sh", shell="sh")
+    assert "--jobid=3529060" in login_shell
+    assert "--nodes=1 --ntasks=1" in login_shell
+    assert "--gres=none" not in login_shell
+
+    # Rejects archive containing only empty files.
+    def _runner_empty_files(argv: Sequence[str]) -> CommandOutput:
+        match = re.search(r"mv -f \S+ (\S+)$", argv[-1])
+        assert match is not None
+        _make_tar_gz(Path(match.group(1)), {"empty.txt": b""})
+        return CommandOutput(0)
+
+    empty_exec = SlurmRemoteSpoolExecutor(
+        _make_config(lease_job_id="3529061"),
+        command_runner=_runner_empty_files,
+    )
+    with pytest.raises(RuntimeError, match="no non-empty files"):
+        empty_exec.fetch_artifacts(
+            f"{DEFAULT_REMOTE_ROOT}/runs/empty",
+            tmp_path / "out-empty",
+            nfs_stage_dir=nfs_stage,
+        )
+
+    # Rejects path-traversal archive member.
+    def _runner_traversal(argv: Sequence[str]) -> CommandOutput:
+        match = re.search(r"mv -f \S+ (\S+)$", argv[-1])
+        assert match is not None
+        _make_tar_gz(Path(match.group(1)), {"../escape.txt": b"bad"})
+        return CommandOutput(0)
+
+    trav_exec = SlurmRemoteSpoolExecutor(
+        _make_config(lease_job_id="3529062"),
+        command_runner=_runner_traversal,
+    )
+    with pytest.raises(ValueError, match="unsafe archive member"):
+        trav_exec.fetch_artifacts(
+            f"{DEFAULT_REMOTE_ROOT}/runs/trav",
+            tmp_path / "out-trav",
+            nfs_stage_dir=nfs_stage,
+        )
+
+    # Rejects forbidden staging prefix.
+    with pytest.raises(ValueError, match="/home/quota-limited"):
+        executor.fetch_artifacts(
+            f"{DEFAULT_REMOTE_ROOT}/runs/run-1",
+            local_out,
+            nfs_stage_dir=Path("/home/quota-limited/stage"),
+        )
+
+
+def test_make_slurm_remote_runner_command_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append({"cmd": cmd, "kwargs": kwargs})
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.delenv(ENV_SLURM_HELPER, raising=False)
+    monkeypatch.delenv(ENV_SLURM_PYTHON, raising=False)
+
+    # Native Slurm execution when no helper is configured.
+    native_runner = make_slurm_remote_runner(default_timeout_s=90)
+    assert native_runner(["squeue", "--me"], timeout_s=30) == CommandOutput(
+        0, stdout="ok\n", stderr=""
+    )
+    assert seen[-1]["cmd"] == ["squeue", "--me"]
+    assert seen[-1]["kwargs"]["timeout"] == 40
+
+    # SSH helper execution when helper_path or PERFOPT_SLURM_HELPER is provided.
+    runner = make_slurm_remote_runner(
+        helper_path="/opt/slurm_helper.py",
+        python_bin="/usr/bin/python3",
+        target="login",
+        default_timeout_s=90,
+    )
+    out = runner(["squeue", "--me"], timeout_s=2400)
+    assert out == CommandOutput(0, stdout="ok\n", stderr="")
+    assert seen[-1]["cmd"] == [
+        "/usr/bin/python3",
+        "/opt/slurm_helper.py",
+        "exec",
+        "--target",
+        "login",
+        "--timeout-seconds",
+        "2400",
+        "--",
+        "squeue",
+        "--me",
+    ]
+    assert seen[-1]["kwargs"]["timeout"] == 2410
+
+    def _fake_timeout(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", _fake_timeout)
+    timed_out = runner(["srun", "sleep", "999"], timeout_s=10)
+    assert timed_out.returncode == 124
+    assert "timed out" in timed_out.stderr

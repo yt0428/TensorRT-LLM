@@ -463,7 +463,7 @@ def test_workflow_e2e_fake_devin_full_loop_and_report(tmp_path: Path) -> None:
         raise AssertionError(f"unexpected role: {role}")
 
     class _FakeSpoolExecutor:
-        """Simulates Track [M] spool_adapter hook writing signed L2 MilestoneReceipt."""
+        """Simulates spool_adapter hook writing signed L2 MilestoneReceipt."""
 
         def free_gpus(self) -> int:
             return 8

@@ -321,7 +321,7 @@ def test_commit_hygiene_signoff_coauthor_symlink_placeholder_and_debug(tmp_path:
     (repo / ".mcp.json").write_text("{}\n", encoding="utf-8")
     os.symlink("base_op.py", repo / "tensorrt_llm" / "ops" / "link_op.py")
     (repo / "tensorrt_llm" / "ops" / "debug_op.py").write_text(
-        "# DEBUG: inspect /home/scratch.alice/worktrees/foo\n"
+        "# DEBUG: inspect /home/user/scratch/worktrees/foo\n"
         "def run_debug(x):\n"
         "    breakpoint()\n"
         "    return x\n",

@@ -112,9 +112,9 @@ def _site_dict() -> dict:
                 },
             ],
             "lease": {
-                "provider": "dlcluster",
-                "partition": "vr200",
-                "account": "coreai",
+                "provider": "slurm_ssh",
+                "partition": "gpu-part",
+                "account": "perf-acct",
                 "max_nodes": 4,
             },
         },
@@ -151,7 +151,23 @@ def test_site_yaml_validates_pools_caches_and_lease(tmp_path: Path) -> None:
     assert eff_env["NCCL_DEBUG"] == "WARN"
     assert "spoolctl submit" in site.environment.describe()
     assert site.environment.lease is not None
-    assert site.environment.lease.provider == "dlcluster"
+    assert site.environment.lease.provider == "slurm_ssh"
+
+    # Custom site-defined slug providers are also accepted; malformed slugs are rejected.
+    custom_raw = _site_dict()
+    custom_raw["environment"]["lease"]["provider"] = "cluster-a"
+    custom_file = tmp_path / "custom_site.yaml"
+    custom_file.write_text(yaml.safe_dump(custom_raw), encoding="utf-8")
+    custom_site = load_and_validate_site_yaml(custom_file)
+    assert custom_site.environment is not None and custom_site.environment.lease is not None
+    assert custom_site.environment.lease.provider == "cluster-a"
+
+    bad_provider = _site_dict()
+    bad_provider["environment"]["lease"]["provider"] = "Bad Provider!"
+    bad_provider_file = tmp_path / "bad_provider.yaml"
+    bad_provider_file.write_text(yaml.safe_dump(bad_provider), encoding="utf-8")
+    with pytest.raises(SiteSchemaError, match="provider"):
+        load_and_validate_site_yaml(bad_provider_file)
 
 
 def test_site_yaml_rejects_unknown_key_with_hint(tmp_path: Path) -> None:

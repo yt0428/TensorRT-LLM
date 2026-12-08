@@ -64,7 +64,8 @@ _HARDCODED_DEBUG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "hardcoded scratch/workspace path",
         re.compile(
-            r"(?:/home/scratch\.|/home/[A-Za-z0-9_.-]+/(?:worktrees|workspace|tmp)/|/Users/[A-Za-z0-9_.-]+/)"
+            r"(?:/home/(?:[A-Za-z0-9_.-]+/(?:worktrees|workspace|tmp|scratch)"
+            r"|[A-Za-z0-9_.-]+\.[A-Za-z0-9_.-]+)/|/Users/[A-Za-z0-9_.-]+/)"
         ),
     ),
     (

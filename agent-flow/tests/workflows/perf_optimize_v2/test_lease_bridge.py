@@ -8,38 +8,44 @@ import json
 import subprocess
 import time
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import pytest
 
 from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
+    ENV_SCRATCH_MOUNT,
+    ENV_SLURM_HELPER,
+    ENV_SLURM_PYTHON,
     CommandOutput,
     LeaseSpec,
     LeaseState,
     LeaseSupervisor,
-    render_dlcluster_lease_sbatch,
+    default_scratch_mount,
+    make_slurm_runner,
+    render_slurm_lease_sbatch,
 )
 
 
-def _vr200_spec(tmp_path: Path, *, nodes: int = 1, role: str = "bench") -> LeaseSpec:
+def _sample_lease_spec(tmp_path: Path, *, nodes: int = 1, role: str = "bench") -> LeaseSpec:
     spool = tmp_path / f"spool-{role}"
     return LeaseSpec(
-        cluster="dlcluster",
+        cluster="cluster-a",
         role=role,  # type: ignore[arg-type]
         spool=str(spool),
         nodes=nodes,
         gpus_per_node=4,
-        partition="general",
-        account="trt-llm-priority",
-        qos="trt-llm-priority",
-        constraint="vrnvl72",
+        partition="gpu-part",
+        account="perf-acct",
+        qos="perf-qos",
+        constraint="gpu-4x",
         wall_time="04:00:00",
-        container_image="/raid/images/trtllm-vr200.sqsh",
-        mounts=("/models:/models:ro",),
-        autotuner_cache_dir="/home/scratch.tayuan_coreai/caches/autotuner/cache.json",
-        triton_cache_dir="/home/scratch.tayuan_coreai/caches/triton",
-        flashinfer_cache_dir="/home/scratch.tayuan_coreai/caches/flashinfer",
-        exclude_nodes=("ts3-rtf-bad01",),
+        container_image="/raid/images/trtllm.sqsh",
+        mounts=("/data/models/sample:/mnt/checkpoint:ro",),
+        scratch_mount="/shared/scratch",
+        autotuner_cache_dir="/shared/scratch/caches/autotuner/cache.json",
+        triton_cache_dir="/shared/scratch/caches/triton",
+        flashinfer_cache_dir="/shared/scratch/caches/flashinfer",
+        exclude_nodes=("node-01",),
         exclusive=(role == "bench"),
     )
 
@@ -60,7 +66,7 @@ def _write_watcher(
         json.dumps(
             {
                 "watcher": watcher,
-                "session": "bench-vr200",
+                "session": "bench-pool",
                 "slurm_job": slurm_job,
                 "alive_epoch": alive_epoch,
                 "ends_at_epoch": ends_at_epoch,
@@ -74,40 +80,40 @@ def _write_watcher(
     return path
 
 
-def test_render_dlcluster_vr200_lease_sbatch_and_bash_syntax(tmp_path: Path) -> None:
-    spec = _vr200_spec(tmp_path, nodes=2, role="bench")
+def test_render_slurm_lease_sbatch_and_bash_syntax(tmp_path: Path) -> None:
+    spec = _sample_lease_spec(tmp_path, nodes=2, role="bench")
     entry = tmp_path / "spool-bench" / "session_entry.sh"
     lead = tmp_path / "spool-bench" / "session_lead.sh"
 
-    sbatch = render_dlcluster_lease_sbatch(spec, entry, lead_script=lead)
+    sbatch = render_slurm_lease_sbatch(spec, entry, lead_script=lead)
 
-    # Required SLURM directives for DLCluster VR200.
+    # Required SLURM directives for Pyxis/Enroot container leases.
     assert "#SBATCH --nodes=2" in sbatch
     assert "#SBATCH --ntasks-per-node=1" in sbatch
     assert "#SBATCH --gres=gpu:4" in sbatch
     assert "#SBATCH --time=04:00:00" in sbatch
-    assert "#SBATCH --partition=general" in sbatch
-    assert "#SBATCH --account=trt-llm-priority" in sbatch
-    assert "#SBATCH --qos=trt-llm-priority" in sbatch
-    assert "#SBATCH --constraint=vrnvl72" in sbatch
-    assert "#SBATCH --exclude=ts3-rtf-bad01" in sbatch
+    assert "#SBATCH --partition=gpu-part" in sbatch
+    assert "#SBATCH --account=perf-acct" in sbatch
+    assert "#SBATCH --qos=perf-qos" in sbatch
+    assert "#SBATCH --constraint=gpu-4x" in sbatch
+    assert "#SBATCH --exclude=node-01" in sbatch
     assert "#SBATCH --exclusive" in sbatch
 
     # Pyxis/Enroot image + scratch mount + AutoTuner cache + session_entry & lead + stop marker.
     assert "--container-image=" in sbatch
-    assert "/raid/images/trtllm-vr200.sqsh" in sbatch
-    assert "/home/scratch.tayuan_coreai:/home/scratch.tayuan_coreai" in sbatch
-    assert "/models:/models:ro" in sbatch
+    assert "/raid/images/trtllm.sqsh" in sbatch
+    assert "/shared/scratch:/shared/scratch" in sbatch
+    assert "/data/models/sample:/mnt/checkpoint:ro" in sbatch
     assert "TLLM_AUTOTUNER_CACHE_PATH=" in sbatch
-    assert "/home/scratch.tayuan_coreai/caches/autotuner/cache.json" in sbatch
+    assert "/shared/scratch/caches/autotuner/cache.json" in sbatch
     assert str(entry) in sbatch
     assert str(lead) in sbatch
     assert "lease.stop" in sbatch
-    # Must NEVER hardcode CUDA_VISIBLE_DEVICES=0 (VR200 partial-node rule).
+    # Must NEVER hardcode CUDA_VISIBLE_DEVICES=0 (preserve Slurm-assigned GPU indices).
     assert "CUDA_VISIBLE_DEVICES=0" not in sbatch
 
     # Rendered sbatch passes `bash -n` syntax validation.
-    sbatch_file = tmp_path / "vr200.sbatch"
+    sbatch_file = tmp_path / "lease.sbatch"
     sbatch_file.write_text(sbatch, encoding="utf-8")
     syntax = subprocess.run(
         ["bash", "-n", str(sbatch_file)],
@@ -118,8 +124,55 @@ def test_render_dlcluster_vr200_lease_sbatch_and_bash_syntax(tmp_path: Path) -> 
     assert syntax.returncode == 0, syntax.stderr
 
 
+def test_lease_spec_defaults_and_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(ENV_SCRATCH_MOUNT, raising=False)
+    monkeypatch.delenv(ENV_SLURM_HELPER, raising=False)
+    monkeypatch.delenv(ENV_SLURM_PYTHON, raising=False)
+
+    spec = LeaseSpec(spool="/raid/tmp/perf-opt-v2/spools/bench")
+    assert spec.cluster == "slurm"
+    assert spec.scratch_mount == ""
+    assert default_scratch_mount() == ""
+    assert spec.resolved_mounts() == (
+        "/raid/tmp/perf-opt-v2/spools/bench:/raid/tmp/perf-opt-v2/spools/bench",
+    )
+
+    monkeypatch.setenv(ENV_SCRATCH_MOUNT, "/shared/scratch")
+    assert default_scratch_mount() == "/shared/scratch"
+
+    # make_slurm_runner uses helper when PERFOPT_SLURM_HELPER is set, else runs directly.
+    seen: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    native_runner = make_slurm_runner()
+    assert native_runner(["squeue", "--me"]).returncode == 0
+    assert seen[-1] == ["squeue", "--me"]
+
+    monkeypatch.setenv(ENV_SLURM_HELPER, "/opt/slurm_helper.py")
+    monkeypatch.setenv(ENV_SLURM_PYTHON, "/opt/venv/bin/python")
+    helper_runner = make_slurm_runner(target="login", timeout_seconds=45)
+    assert helper_runner(["squeue", "--me"]).returncode == 0
+    assert seen[-1] == [
+        "/opt/venv/bin/python",
+        "/opt/slurm_helper.py",
+        "exec",
+        "--target",
+        "login",
+        "--timeout-seconds",
+        "45",
+        "--",
+        "squeue",
+        "--me",
+    ]
+
+
 def test_lease_state_serialization_and_validation(tmp_path: Path) -> None:
-    spec = _vr200_spec(tmp_path, role="dev")
+    spec = _sample_lease_spec(tmp_path, role="dev")
     state = LeaseState.from_spec(spec, job_id="77001", status="RUNNING", attempt_id="att-1")
     path = tmp_path / "lease_state.json"
     state.save(path)
@@ -163,7 +216,7 @@ class _FakeSlurmCluster:
             jid = str(self.next_id)
             self.next_id += 1
             self.jobs[jid] = "PENDING"
-            return CommandOutput(returncode=0, stdout=f"{jid};dlcluster\n")
+            return CommandOutput(returncode=0, stdout=f"{jid};cluster-a\n")
         if prog == "scancel":
             jid = cmd[1]
             self.jobs[jid] = "CANCELLED"
@@ -173,7 +226,7 @@ class _FakeSlurmCluster:
 
 def test_lease_supervisor_full_handover_lifecycle(tmp_path: Path) -> None:
     """Test IDLE -> RECOVER_STALE -> PENDING -> RUNNING -> SUBMIT_SUCCESSOR -> RELEASE_EXPIRED."""
-    spec = _vr200_spec(tmp_path, nodes=1, role="bench")
+    spec = _sample_lease_spec(tmp_path, nodes=1, role="bench")
     spool = Path(spec.spool)
     spool.mkdir(parents=True)
     entry = spool / "session_entry.sh"
@@ -277,7 +330,7 @@ def test_lease_supervisor_full_handover_lifecycle(tmp_path: Path) -> None:
 
 
 def test_lease_supervisor_stale_recovery_expired_release_and_timeout_safety(tmp_path: Path) -> None:
-    spec = _vr200_spec(tmp_path, nodes=1, role="dev")
+    spec = _sample_lease_spec(tmp_path, nodes=1, role="dev")
     spool = Path(spec.spool)
     spool.mkdir(parents=True)
     entry = spool / "session_entry.sh"

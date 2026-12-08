@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""End-to-end Phase 1 integration tests uniting Track [I] + [J] + [K]."""
+"""End-to-end Phase 1 integration tests for perf_optimize_v2."""
 
 from __future__ import annotations
 
@@ -186,7 +186,7 @@ def test_phase1_e2e_cli_gates_integration_and_ledger(
         yaml.safe_dump(
             {
                 "serving_config_patch": {"kv_cache_config": {"enable_block_reuse": True}},
-                "env": {"TRTLLM_ML4_FAST_PATH": "1"},
+                "env": {"TRTLLM_SAMPLE_FAST_PATH": "1"},
             }
         ),
         encoding="utf-8",
@@ -195,9 +195,9 @@ def test_phase1_e2e_cli_gates_integration_and_ledger(
     merged = merge_server_runtime(
         {"max_seq_len": 1048576}, {}, overlay, locked_invariants={"max_seq_len": 1048576}
     )
-    assert merged.env["TRTLLM_ML4_FAST_PATH"] == "1"
+    assert merged.env["TRTLLM_SAMPLE_FAST_PATH"] == "1"
 
-    # 3. Wire PerfIntegration with [K]'s default hygiene + BenchReceipt gate.
+    # 3. Wire PerfIntegration with the default hygiene + BenchReceipt gate.
     receipt_dir = ws / "receipts"
     receipt_dir.mkdir(parents=True, exist_ok=True)
     integrator = PerfIntegration(
@@ -513,7 +513,7 @@ def test_phase1_e2e_cli_gates_integration_and_ledger(
 async def test_devin_backend_drives_decision_file_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify Track [I] DevinBackend integrates cleanly with file-based decision YAML."""
+    """Verify DevinBackend integrates cleanly with file-based decision YAML."""
     decision_file = tmp_path / "decision.yaml"
     fake_acp = tmp_path / "fake_acp.py"
     fake_acp.write_text(
