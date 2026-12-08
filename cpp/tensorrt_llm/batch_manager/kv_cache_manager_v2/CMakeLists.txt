@@ -49,7 +49,6 @@ set(KV_CACHE_MANAGER_V2_SRCS
     kv_cache_manager_v2/utils/hostMem.cpp
     kv_cache_manager_v2/utils/hostMemBacking.cpp
     kv_cache_manager_v2/utils/staticHostMem.cpp
-    kv_cache_manager_v2/utils/hostCopyChannel.cpp
     kv_cache_manager_v2/utils/poison.cpp
     kv_cache_manager_v2/cudaVirtMem.cpp
     kv_cache_manager_v2/storage/config.cpp

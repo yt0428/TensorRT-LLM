@@ -47,7 +47,6 @@ class Page;
 class KvCache;
 class CopyEngine;
 class DiskIoChannel;
-class HostCopyChannel;
 class StagingBuffer;
 class StagingBufferManager;
 
@@ -673,7 +672,6 @@ private:
     double mHostReserveFraction = 0.0;
     size_t mMaxPendingWriteBytes = 0;
     TypedVec<PoolGroupIndex, uint8_t> mHostToRemoteRefilling;
-    std::unique_ptr<HostCopyChannel> mHostCopyChannel;
     uint64_t mReserveEvictedPages = 0;
     uint64_t mReserveDeferredPages = 0;
     uint64_t mLastLevelDroppedPages = 0;

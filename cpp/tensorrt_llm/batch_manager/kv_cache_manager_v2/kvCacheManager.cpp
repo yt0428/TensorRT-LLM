@@ -394,7 +394,7 @@ bool KvCacheManager::hasColdResidentPrefix(ReuseScope reuseScope, TokenSpan inpu
             {
                 return true;
             }
-            if (hasRemote && tier == CacheTier::HOST_MEM && !page->readyEvent.isClosed()
+            if (hasRemote && tier == CacheTier::HOST_MEM && page->remoteOnboardPending && !page->readyEvent.isClosed()
                 && !page->readyEvent.queryComplete())
             {
                 return true;

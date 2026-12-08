@@ -27,7 +27,6 @@
 #include "kv_cache_manager_v2/stagingBuffer.h"
 #include "kv_cache_manager_v2/storage/remoteMem.h"
 #include "kv_cache_manager_v2/utils/funcGuard.h"
-#include "kv_cache_manager_v2/utils/hostCopyChannel.h"
 #include "kv_cache_manager_v2/utils/hostMem.h"
 #include "kv_cache_manager_v2/utils/math.h"
 #include "tensorrt_llm/batch_manager/kvCacheManagerV2Utils.h"
@@ -544,6 +543,33 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         return normalizeToRatio(weights);
     };
 
+    // Allocate pinned host staging rings BEFORE cold HostMemBacking pools so each rank's small
+    // staging rings (128-512 MiB) always claim local gpu_numa physical memory ahead of large
+    // multi-hundred-GiB host caches.
+    auto const* diskConfig = findDiskTierConfig(config);
+    if (needsPageStaging)
+    {
+        size_t const effectivePageStagingBytes = mHasRemoteLevel
+            ? std::max({pageStagingBytes, kRemoteHotStagingBytes, kPageStagingDepth * maxColdPageBytes})
+            : pageStagingBytes;
+        mPageStagingManager
+            = std::make_unique<StagingBufferManager>(effectivePageStagingBytes, StagingBufferMemory::kPinnedHost);
+    }
+
+    if (mHasRemoteLevel)
+    {
+        size_t const remoteColdStagingBytes = std::max(kRemoteColdStagingBytes, kPageStagingDepth * maxColdPageBytes);
+        mRemoteColdStagingManager
+            = std::make_unique<StagingBufferManager>(remoteColdStagingBytes, StagingBufferMemory::kPinnedHost);
+        if (diskConfig != nullptr)
+        {
+            size_t const remoteDiskStagingBytes
+                = std::max(kRemoteDiskStagingBytes, kPageStagingDepth * maxColdPageBytes);
+            mRemoteDiskStagingManager
+                = std::make_unique<StagingBufferManager>(remoteDiskStagingBytes, StagingBufferMemory::kPinnedHost);
+        }
+    }
+
     for (CacheLevel level{1}; level < config.cacheTiers.size(); ++level)
     {
         TLLM_CHECK(appendLevelSlotDescList(coldSlotDescList) == level);
@@ -565,24 +591,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         TLLM_CHECK_DEBUG(numPoolGroups(level) == poolGroupMapping(level).numPoolGroups());
     }
 
-    if (needsPageStaging)
-    {
-        size_t const effectivePageStagingBytes = mHasRemoteLevel
-            ? std::max({pageStagingBytes, kRemoteHotStagingBytes, kPageStagingDepth * maxColdPageBytes})
-            : pageStagingBytes;
-        mPageStagingManager
-            = std::make_unique<StagingBufferManager>(effectivePageStagingBytes, StagingBufferMemory::kPinnedHost);
-    }
-
-    if (mHasRemoteLevel)
-    {
-        size_t const remoteColdStagingBytes = std::max(kRemoteColdStagingBytes, kPageStagingDepth * maxColdPageBytes);
-        mRemoteColdStagingManager
-            = std::make_unique<StagingBufferManager>(remoteColdStagingBytes, StagingBufferMemory::kPinnedHost);
-        mHostCopyChannel = std::make_unique<HostCopyChannel>();
-    }
-
-    if (auto const* diskConfig = findDiskTierConfig(config))
+    if (diskConfig != nullptr)
     {
         DiskIoEngine::Options options;
         options.numThreads = diskConfig->numIoThreads;
@@ -591,13 +600,6 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         mDiskIo = std::make_unique<DiskIoChannel>(options);
         mHostReserveFraction = diskConfig->hostReserveFraction;
         mMaxPendingWriteBytes = diskConfig->maxPendingWriteBytes;
-        if (mHasRemoteLevel)
-        {
-            size_t const remoteDiskStagingBytes
-                = std::max(kRemoteDiskStagingBytes, kPageStagingDepth * maxColdPageBytes);
-            mRemoteDiskStagingManager
-                = std::make_unique<StagingBufferManager>(remoteDiskStagingBytes, StagingBufferMemory::kPinnedHost);
-        }
     }
 
     mCopyEngine = std::make_unique<CopyEngine>(mPageStagingManager.get(), mDiskIo.get());
@@ -792,13 +794,6 @@ void StorageManager::destroy()
     for (auto const& client : mRemoteClients)
     {
         client->drain();
-    }
-    if (mHostCopyChannel)
-    {
-        mHostCopyChannel->destroy();
-    }
-    for (auto const& client : mRemoteClients)
-    {
         client->deregisterLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
         if (mRemoteColdStagingManager != nullptr)
         {
@@ -813,7 +808,6 @@ void StorageManager::destroy()
     // Gone before releasing retained/deferred slots and destroying levels: no I/O remains in flight,
     // and CopyEngine borrows the channel.
     mCopyEngine.reset();
-    mHostCopyChannel.reset();
     mDiskIo.reset();
     releaseAllRetainedCopies(/*level=*/std::nullopt);
     for (auto& release : mDeferredReleases)
@@ -1331,7 +1325,9 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
         size_t const chunkBytes = touchesDisk ? kRemoteDiskChunkBytes : kRemoteColdChunkBytes;
         size_t const chunkCapPages = std::max<size_t>(1, chunkBytes / pageBytes);
         std::vector<RemoteIo> ios;
-        std::vector<Task<MemAddress, MemAddress>> tasks;
+        std::vector<CUdeviceptr> copyDsts;
+        std::vector<CUdeviceptr> copySrcs;
+        std::vector<size_t> copySizes;
         std::vector<CopyTask> diskTasks;
         std::vector<CachedCudaEvent> chunkDoneEvents;
         bool const pipelineChunks = streamOrdered && numPages > chunkCapPages;
@@ -1405,47 +1401,28 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
             }
             else
             {
-                bool const useHostCopy
-                    = mHostCopyChannel != nullptr && (!streamOrdered || mHostCopyChannel->usesStreamMemOps());
-                if (useHostCopy)
+                // Zero-SM async Copy Engine batch DMA (no GPU SM kernel, no cuStreamWaitValue32 HW-queue stall).
+                copyDsts.clear();
+                copySrcs.clear();
+                copyDsts.reserve(batchSize);
+                copySrcs.reserve(batchSize);
+                copySizes.assign(batchSize, pageBytes);
+                for (size_t index = 0; index < batchSize; ++index)
                 {
-                    std::vector<HostCopyChannel::CopyPair> hostPairs;
-                    hostPairs.reserve(batchSize);
-                    for (size_t index = 0; index < batchSize; ++index)
-                    {
-                        auto const srcAddr = std::get<MemAddress>(
-                            srcGroup.slotAddress(toSlotId(pageIndices[offset + index].src)).at(poolIdx));
-                        hostPairs.push_back(HostCopyChannel::CopyPair{
-                            reinterpret_cast<void*>(static_cast<uintptr_t>(base + index * pageBytes)),
-                            reinterpret_cast<void const*>(static_cast<uintptr_t>(srcAddr))});
-                    }
-                    if (!streamOrdered)
-                    {
-                        cuCheck(cuStreamSynchronize(chunkStream));
-                    }
-                    else
-                    {
-                        staging->setStream(chunkStream);
-                    }
-                    mHostCopyChannel->enqueue(chunkStream, std::move(hostPairs), pageBytes, streamOrdered);
+                    copyDsts.push_back(static_cast<CUdeviceptr>(base + index * pageBytes));
+                    copySrcs.push_back(static_cast<CUdeviceptr>(std::get<MemAddress>(
+                        srcGroup.slotAddress(toSlotId(pageIndices[offset + index].src)).at(poolIdx))));
                 }
-                else
+                CUmemcpyAttributes attributes{};
+                attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+                attributes.flags = CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE;
+                size_t firstCopy = 0;
+                staging->setStream(chunkStream);
+                cuCheck(cuMemcpyBatchAsync(copyDsts.data(), copySrcs.data(), copySizes.data(), batchSize, &attributes,
+                    &firstCopy, 1, chunkStream));
+                if (!streamOrdered)
                 {
-                    tasks.clear();
-                    for (size_t index = 0; index < batchSize; ++index)
-                    {
-                        tasks.push_back({base + index * pageBytes,
-                            std::get<MemAddress>(
-                                srcGroup.slotAddress(toSlotId(pageIndices[offset + index].src)).at(poolIdx))});
-                    }
-                    // The stream already waits for the source pages' writers; the copy kernel reads host memory over
-                    // C2C.
-                    staging->setStream(chunkStream);
-                    cuCheck(copyHostToDevice(tasks, static_cast<ssize_t>(pageBytes), chunkStream));
-                    if (!streamOrdered)
-                    {
-                        cuCheck(cuStreamSynchronize(chunkStream));
-                    }
+                    cuCheck(cuStreamSynchronize(chunkStream));
                 }
             }
 
@@ -1481,42 +1458,25 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
             }
             else
             {
-                bool const useHostCopy
-                    = mHostCopyChannel != nullptr && (!streamOrdered || mHostCopyChannel->usesStreamMemOps());
-                if (useHostCopy)
+                // Zero-SM async Copy Engine batch DMA (no GPU SM kernel, no cuStreamWaitValue32 HW-queue stall).
+                copyDsts.clear();
+                copySrcs.clear();
+                copyDsts.reserve(batchSize);
+                copySrcs.reserve(batchSize);
+                copySizes.assign(batchSize, pageBytes);
+                for (size_t index = 0; index < batchSize; ++index)
                 {
-                    std::vector<HostCopyChannel::CopyPair> hostPairs;
-                    hostPairs.reserve(batchSize);
-                    for (size_t index = 0; index < batchSize; ++index)
-                    {
-                        auto const dstAddr = std::get<MemAddress>(
-                            dstGroup.slotAddress(toSlotId(pageIndices[offset + index].dst)).at(poolIdx));
-                        hostPairs.push_back(
-                            HostCopyChannel::CopyPair{reinterpret_cast<void*>(static_cast<uintptr_t>(dstAddr)),
-                                reinterpret_cast<void const*>(static_cast<uintptr_t>(base + index * pageBytes))});
-                    }
-                    if (streamOrdered)
-                    {
-                        staging->setStream(chunkStream);
-                    }
-                    mHostCopyChannel->enqueue(chunkStream, std::move(hostPairs), pageBytes, streamOrdered);
+                    copyDsts.push_back(static_cast<CUdeviceptr>(std::get<MemAddress>(
+                        dstGroup.slotAddress(toSlotId(pageIndices[offset + index].dst)).at(poolIdx))));
+                    copySrcs.push_back(static_cast<CUdeviceptr>(base + index * pageBytes));
                 }
-                else
-                {
-                    tasks.clear();
-                    for (size_t index = 0; index < batchSize; ++index)
-                    {
-                        tasks.push_back(
-                            {std::get<MemAddress>(
-                                 dstGroup.slotAddress(toSlotId(pageIndices[offset + index].dst)).at(poolIdx)),
-                                base + index * pageBytes});
-                    }
-                    // On the host: the READ above has finished, so handing the lease to the stream needs no
-                    // synchronization. Stream-ordered: the lease is the stream's already, and the copy waits for the
-                    // READ.
-                    staging->setStream(chunkStream);
-                    cuCheck(copyHostToDevice(tasks, static_cast<ssize_t>(pageBytes), chunkStream));
-                }
+                CUmemcpyAttributes attributes{};
+                attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+                attributes.flags = CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE;
+                size_t firstCopy = 0;
+                staging->setStream(chunkStream);
+                cuCheck(cuMemcpyBatchAsync(copyDsts.data(), copySrcs.data(), copySizes.data(), batchSize, &attributes,
+                    &firstCopy, 1, chunkStream));
             }
             staging.reset();
             if (chunkTempStream.has_value() && !unfencedRemoteToDisk)
@@ -2576,6 +2536,8 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 // an unfenced transfer, or kept as a retained disk copy.
                 Slot srcSlot = srcPages.at(i)->exchangeSlot(std::move(dstSlots.at(i)));
                 srcPages.at(i)->cacheLevel = dstLevel;
+                srcPages.at(i)->remoteOnboardPending
+                    = (cacheTier(dstLevel) == CacheTier::HOST_MEM && cacheTier(srcLevel) == CacheTier::REMOTE);
                 if (reusedCopy.at(i))
                 {
                     --unusedTakenCopies;

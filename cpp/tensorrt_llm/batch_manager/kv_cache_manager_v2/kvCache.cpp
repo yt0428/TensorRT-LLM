@@ -1002,14 +1002,22 @@ DiskIoStatus KvCache::pollDiskReads(bool wait)
                 return DiskIoStatus::kFailed;
             }
         }
-        if (checkRemoteEvents && storageMgr.cacheTier(page->cacheLevel) == CacheTier::HOST_MEM
-            && !page->readyEvent.isClosed())
+        if (checkRemoteEvents && page->remoteOnboardPending)
         {
-            if (wait)
+            if (storageMgr.cacheTier(page->cacheLevel) != CacheTier::HOST_MEM || page->readyEvent.isClosed())
+            {
+                page->remoteOnboardPending = false;
+            }
+            else if (wait)
             {
                 page->readyEvent.synchronize();
+                page->remoteOnboardPending = false;
             }
-            else if (!page->readyEvent.queryComplete())
+            else if (page->readyEvent.queryComplete())
+            {
+                page->remoteOnboardPending = false;
+            }
+            else
             {
                 pending = true;
             }

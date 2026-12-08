@@ -60,7 +60,8 @@ void* allocMmapBoundAndRegistered(size_t size, int gpuNode, size_t& mappedSizeOu
     if (mask != nullptr)
     {
         numa_bitmask_setbit(mask.get(), static_cast<unsigned>(gpuNode));
-        if (::mbind(ptr, mappedSize, MPOL_PREFERRED, mask->maskp, mask->size + 1, 0) != 0)
+        if (::mbind(ptr, mappedSize, MPOL_BIND, mask->maskp, mask->size + 1, 0) != 0
+            && ::mbind(ptr, mappedSize, MPOL_PREFERRED, mask->maskp, mask->size + 1, 0) != 0)
         {
             TLLM_LOG_WARNING("KVCM2 static host staging: mbind to NUMA node %d failed (errno=%d)", gpuNode, errno);
         }
@@ -123,10 +124,19 @@ StaticHostMem::StaticHostMem(size_t size)
         if (mask != nullptr)
         {
             numa_bitmask_setbit(mask.get(), static_cast<unsigned>(gpuNode));
-            policySet = (::set_mempolicy(MPOL_PREFERRED, mask->maskp, mask->size + 1) == 0);
+            policySet = (::set_mempolicy(MPOL_BIND, mask->maskp, mask->size + 1) == 0);
+            if (!policySet)
+            {
+                policySet = (::set_mempolicy(MPOL_PREFERRED, mask->maskp, mask->size + 1) == 0);
+            }
         }
         void* ptr = nullptr;
-        CUresult const allocRes = cuMemHostAlloc(&ptr, size, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP);
+        CUresult allocRes = cuMemHostAlloc(&ptr, size, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP);
+        if (allocRes != CUDA_SUCCESS && mask != nullptr)
+        {
+            policySet = (::set_mempolicy(MPOL_PREFERRED, mask->maskp, mask->size + 1) == 0);
+            allocRes = cuMemHostAlloc(&ptr, size, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP);
+        }
         if (allocRes == CUDA_SUCCESS)
         {
             std::memset(ptr, 0, size);
