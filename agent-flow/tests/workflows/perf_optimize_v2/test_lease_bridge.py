@@ -21,6 +21,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     ENV_SLURM_HELPER,
     ENV_SLURM_HELPER_ARGS,
     ENV_SLURM_PYTHON,
+    AccessPreflightResult,
     BrokerLeaseBackend,
     CommandOutput,
     LeaseSpec,
@@ -32,6 +33,13 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     make_slurm_runner,
     normalize_enroot_image,
     render_slurm_lease_sbatch,
+    run_access_preflight,
+)
+from agent_flow.workflows.perf_optimize_v2.spec.site_schema import (
+    AccessSpec,
+    SiteSchemaError,
+    merge_site_into_task,
+    validate_site_dict,
 )
 
 
@@ -206,7 +214,7 @@ class _FakeSlurmCluster:
 
     def _is_sbatch_call(self, cmd: tuple[str, ...]) -> bool:
         return cmd[0] == "sbatch" or (
-            cmd[0] == "sh" and len(cmd) >= 3 and "sbatch --parsable" in cmd[2]
+            cmd[0] in ("sh", "bash") and len(cmd) >= 3 and "sbatch --parsable" in cmd[2]
         )
 
     def sbatch_count(self) -> int:
@@ -216,7 +224,7 @@ class _FakeSlurmCluster:
         cmd = tuple(str(a) for a in argv)
         self.calls.append(cmd)
         prog = cmd[0]
-        if prog == "sh" and len(cmd) >= 3 and cmd[1] == "-c":
+        if prog in ("sh", "bash") and len(cmd) >= 3 and cmd[1] == "-c":
             script = cmd[2]
             if "JOB_STATE:" in script:
                 if self.next_query_error is not None:
@@ -827,3 +835,278 @@ def test_broker_lease_backend_submit_flags_docker_uri_and_rc7_recovery(
     assert released.status == "RELEASED"
     assert broker_jobs["55001"] == "CANCELLED"
     assert (local_spool / "lease.stop.55001").is_file()
+
+
+def test_access_spec_schema_validation_roundtrip_and_site_merge() -> None:
+    """Verify environment.access closed-key validation, to_dict/from_dict, and backward compat."""
+    raw_access = {
+        "skill": "cluster-access-workflow",
+        "helper_cmd": ["/opt/venv/bin/python", "/opt/cluster_helper.py"],
+        "check_cmd": ["/opt/venv/bin/python", "/opt/cluster_helper.py", "check"],
+        "reconnect_cmd": ["/opt/venv/bin/python", "/opt/cluster_helper.py", "reconnect"],
+        "auth_hint_cmd": ["/opt/venv/bin/python", "/opt/cluster_helper.py", "login", "--mfa"],
+        "mount_map": {"/remote/shared": "/mnt/local-shared"},
+        "poll_interval_s": 20.0,
+        "transient_retries": 4,
+    }
+    parsed = AccessSpec.from_dict(raw_access)
+    assert parsed.skill == "cluster-access-workflow"
+    assert parsed.helper_cmd == ("/opt/venv/bin/python", "/opt/cluster_helper.py")
+    assert parsed.mount_map == {"/remote/shared": "/mnt/local-shared"}
+    assert parsed.poll_interval_s == 20.0
+    assert parsed.transient_retries == 4
+    assert AccessSpec.from_dict(parsed.to_dict()) == parsed
+
+    # Site validation + round-trip + merge_site_into_task deep-merges access & mount_map.
+    site_dict = {
+        "environment": {
+            "kind": "slurm_lease_spool",
+            "spool": "/remote/shared/spools/bench",
+            "lease": {"provider": "cluster-a", "partition": "gpu-part"},
+            "access": raw_access,
+        }
+    }
+    site_spec, errors = validate_site_dict(site_dict)
+    assert errors == []
+    assert site_spec is not None and site_spec.environment is not None
+    assert site_spec.environment.access == parsed
+    re_spec, re_errors = validate_site_dict(site_spec.to_dict())
+    assert re_errors == []
+    assert re_spec is not None and re_spec.environment is not None
+    assert re_spec.environment.access == parsed
+
+    merged = merge_site_into_task(
+        site_spec,
+        {
+            "environment": {
+                "access": {
+                    "poll_interval_s": 30.0,
+                    "mount_map": {"/remote/models": "/mnt/local-models"},
+                }
+            }
+        },
+    )
+    assert merged["environment"]["access"]["poll_interval_s"] == 30.0
+    assert merged["environment"]["access"]["skill"] == "cluster-access-workflow"
+    assert merged["environment"]["access"]["mount_map"] == {
+        "/remote/shared": "/mnt/local-shared",
+        "/remote/models": "/mnt/local-models",
+    }
+
+    # Backward compatibility: omitting access leaves access=None and omits 'access' key in to_dict().
+    legacy_site, legacy_errors = validate_site_dict(
+        {
+            "environment": {
+                "kind": "session_spool",
+                "spool": "/shared/spools/bench",
+            }
+        }
+    )
+    assert legacy_errors == []
+    assert legacy_site is not None and legacy_site.environment is not None
+    assert legacy_site.environment.access is None
+    assert "access" not in legacy_site.to_dict()["environment"]
+
+    # Closed-key and strict field validation failures.
+    with pytest.raises(SiteSchemaError, match="unknown key 'access.poll_intervl_s'"):
+        AccessSpec.from_dict({"poll_intervl_s": 10.0})
+    with pytest.raises(SiteSchemaError, match="positive number"):
+        AccessSpec.from_dict({"poll_interval_s": 0})
+    with pytest.raises(SiteSchemaError, match="integer >= 0"):
+        AccessSpec.from_dict({"transient_retries": -1})
+    with pytest.raises(SiteSchemaError, match="absolute local POSIX path"):
+        AccessSpec.from_dict({"mount_map": {"/remote/a": "relative/local"}})
+    parsed_str_cmd = AccessSpec.from_dict({"check_cmd": "ssh host true"})
+    assert parsed_str_cmd.check_cmd == ("ssh", "host", "true")
+    with pytest.raises(SiteSchemaError, match="command string or list of command argument strings"):
+        AccessSpec.from_dict({"check_cmd": 12345})
+
+
+def test_run_access_preflight_mounts_check_reconnect_fail_fast_and_secret_scrub(
+    tmp_path: Path,
+) -> None:
+    """Verify run_access_preflight ordering: mounts -> check -> 1x reconnect -> recheck -> fail-fast."""
+    # 0. None spec -> no-op ok.
+    none_res = run_access_preflight(None)
+    assert isinstance(none_res, AccessPreflightResult)
+    assert none_res.ok is True and none_res.reconnected is False
+
+    mounted_dir = tmp_path / "mounted_shared"
+    mounted_dir.mkdir()
+    missing_dir = tmp_path / "unmounted_shared"
+
+    # 1. Healthy mount + check_cmd succeeds on first attempt.
+    calls: list[tuple[str, ...]] = []
+
+    def _ok_runner(argv: Sequence[str]) -> CommandOutput:
+        calls.append(tuple(argv))
+        return CommandOutput(0, stdout="connected\n")
+
+    spec_ok = AccessSpec(
+        skill="cluster-connect",
+        check_cmd=("/opt/helper", "check"),
+        reconnect_cmd=("/opt/helper", "reconnect"),
+        auth_hint_cmd=("/opt/helper", "login", "--mfa"),
+        mount_map={"/remote/shared": str(mounted_dir)},
+    )
+    res_ok = run_access_preflight(spec_ok, command_runner=_ok_runner)
+    assert res_ok.ok is True
+    assert res_ok.reconnected is False
+    assert res_ok.checked_mounts == (str(mounted_dir),)
+    assert calls == [("/opt/helper", "check")]
+
+    # 2. Missing mount fails fast BEFORE running check_cmd and attaches skill + auth_hint_cmd.
+    calls.clear()
+    spec_missing_mount = AccessSpec(
+        skill="cluster-connect",
+        check_cmd=("/opt/helper", "check"),
+        auth_hint_cmd=("/opt/helper", "mount"),
+        mount_map={"/remote/shared": str(missing_dir)},
+    )
+    res_mount_fail = run_access_preflight(spec_missing_mount, command_runner=_ok_runner)
+    assert res_mount_fail.ok is False
+    assert res_mount_fail.reconnected is False
+    assert calls == []
+    assert res_mount_fail.skill == "cluster-connect"
+    assert res_mount_fail.auth_hint_cmd == ("/opt/helper", "mount")
+    assert "cluster-connect" in res_mount_fail.detail
+    assert "/opt/helper mount" in res_mount_fail.detail
+
+    # 3. check_cmd fails -> 1x reconnect_cmd succeeds -> second check_cmd succeeds -> reconnected=True.
+    recon_calls: list[tuple[str, ...]] = []
+    check_attempts = [0]
+
+    def _reconnect_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(argv)
+        recon_calls.append(cmd)
+        if cmd[-1] == "check":
+            check_attempts[0] += 1
+            return CommandOutput(0 if check_attempts[0] >= 2 else 3, stderr="session expired")
+        if cmd[-1] == "reconnect":
+            return CommandOutput(0, stdout="reconnected\n")
+        return CommandOutput(1, stderr="unexpected")
+
+    res_recon = run_access_preflight(spec_ok, command_runner=_reconnect_runner)
+    assert res_recon.ok is True
+    assert res_recon.reconnected is True
+    assert recon_calls == [
+        ("/opt/helper", "check"),
+        ("/opt/helper", "reconnect"),
+        ("/opt/helper", "check"),
+    ]
+
+    # 4. Persistent failure scrubs tokens/secrets while exposing skill & auth_hint_cmd guidance.
+    def _fail_with_secret_runner(argv: Sequence[str]) -> CommandOutput:
+        del argv
+        return CommandOutput(
+            3,
+            stderr=(
+                "MFA expired; Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig "
+                "HF_TOKEN=hf_supersecret999"
+            ),
+        )
+
+    res_fail = run_access_preflight(spec_ok, command_runner=_fail_with_secret_runner)
+    assert res_fail.ok is False
+    assert res_fail.reconnected is False
+    assert res_fail.skill == "cluster-connect"
+    assert res_fail.auth_hint_cmd == ("/opt/helper", "login", "--mfa")
+    assert "cluster-connect" in res_fail.detail
+    assert "/opt/helper login --mfa" in res_fail.detail
+    assert "hf_supersecret999" not in res_fail.detail
+    assert "eyJhbGciOiJIUzI1NiJ9" not in res_fail.detail
+
+
+def test_lease_spec_from_task_spec_reads_access_helper_cmd_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify LeaseSpec, LeaseSupervisor, and BrokerLeaseBackend consume environment.access.helper_cmd."""
+    monkeypatch.delenv(ENV_SLURM_HELPER, raising=False)
+    monkeypatch.delenv(ENV_SLURM_PYTHON, raising=False)
+    monkeypatch.delenv(ENV_SLURM_HELPER_ARGS, raising=False)
+    monkeypatch.delenv(ENV_BROKER_CLI, raising=False)
+
+    # 1. SSH helper_cmd -> helper_python + helper_script fallback.
+    ssh_task = {
+        "environment": {
+            "kind": "slurm_lease_spool",
+            "spool": str(tmp_path / "spool-ssh"),
+            "lease": {
+                "provider": "cluster-a",
+                "partition": "gpu-part",
+                "account": "perf-acct",
+            },
+            "access": {
+                "helper_cmd": [
+                    "/opt/venv/bin/python",
+                    "/opt/slurm_helper.py",
+                    "--target",
+                    "login-01",
+                ],
+            },
+        }
+    }
+    ssh_spec = LeaseSpec.from_task_spec(ssh_task)
+    assert ssh_spec.helper_cmd == (
+        "/opt/venv/bin/python",
+        "/opt/slurm_helper.py",
+        "--target",
+        "login-01",
+    )
+    assert ssh_spec.helper_python == "/opt/venv/bin/python"
+    assert ssh_spec.helper_script == "/opt/slurm_helper.py"
+    assert ssh_spec.helper_extra_args == ("--target", "login-01")
+
+    seen_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: (
+            seen_cmds.append(list(cmd))
+            or subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        ),
+    )
+    sup = LeaseSupervisor(ssh_spec, str(tmp_path / "spool-ssh" / "session_entry.sh"))
+    sup.runner(["squeue", "--me"])
+    assert seen_cmds[-1] == [
+        "/opt/venv/bin/python",
+        "/opt/slurm_helper.py",
+        "exec",
+        "--target",
+        "login-01",
+        "--timeout-seconds",
+        str(DEFAULT_SLURM_TIMEOUT_S),
+        "--",
+        "squeue",
+        "--me",
+    ]
+
+    # 2. Broker helper_cmd fallback when PERFOPT_BROKER_CLI is unset.
+    broker_task = {
+        "environment": {
+            "kind": "slurm_lease_spool",
+            "spool": str(tmp_path / "spool-broker"),
+            "lease": {
+                "provider": "slurm_broker",
+                "partition": "batch",
+                "helper_extra_args": ["--cluster", "cluster-b"],
+            },
+            "access": {
+                "helper_cmd": ["/opt/bin/custom-broker", "--agent", "worker"],
+            },
+        }
+    }
+    broker_spec = LeaseSpec.from_task_spec(broker_task)
+    assert broker_spec.helper_script == "/opt/bin/custom-broker"
+    broker_backend = BrokerLeaseBackend(
+        spec=broker_spec,
+        command_runner=lambda argv: CommandOutput(0, stdout='{"job_id": "9901"}\n'),
+    )
+    argv = broker_backend.build_submit_argv(
+        broker_spec,
+        "/shared/spools/bench/session_entry.sh",
+        job_name="job-1",
+        container_name="ctr-1",
+    )
+    assert argv[:6] == ["/opt/bin/custom-broker", "--agent", "worker", "job", "submit", "cluster-b"]

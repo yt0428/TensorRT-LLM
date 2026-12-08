@@ -981,11 +981,17 @@ def render_launch_server_sh(ctx: RunnerTemplateContext) -> str:
     cache_block = "\n".join(cache_exports) if cache_exports else "# No static cache defaults baked"
     health_py = "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=3)"
     rank_cache_shim = (
-        'r="${OMPI_COMM_WORLD_RANK:-${SLURM_PROCID:-0}}"; '
+        '_RANK="${OMPI_COMM_WORLD_RANK:-${PMIX_RANK:-${SLURM_PROCID:-0}}}"; '
+        '_WS="${OMPI_COMM_WORLD_SIZE:-${PMIX_SIZE:-${PERFOPT_WORLD_SIZE:-1}}}"; '
+        'export MASTER_ADDR="${PERFOPT_MASTER_ADDR:-127.0.0.1}"; '
+        'export MASTER_PORT="${PERFOPT_MASTER_PORT:-29500}"; '
+        'export RANK="$_RANK"; '
+        'export LOCAL_RANK="$_RANK"; '
+        'export WORLD_SIZE="$_WS"; '
         'if [[ -n "${TLLM_AUTOTUNER_CACHE_DIR:-}" ]]; then '
         '  _at_dir="${TLLM_AUTOTUNER_CACHE_DIR%/}"; '
         '  mkdir -p "$_at_dir"; '
-        '  _rank_file="${_at_dir}/rank-${r}.json"; '
+        '  _rank_file="${_at_dir}/rank-${_RANK}.json"; '
         '  if [[ ! -f "$_rank_file" && -f "${_at_dir}/cache.json" ]]; then '
         '    cp -n "${_at_dir}/cache.json" "$_rank_file" 2>/dev/null || true; '
         "  fi; "
@@ -993,7 +999,7 @@ def render_launch_server_sh(ctx: RunnerTemplateContext) -> str:
         'elif [[ -n "${TLLM_AUTOTUNER_CACHE_PATH:-}" ]]; then '
         '  _at_dir="$(dirname "$TLLM_AUTOTUNER_CACHE_PATH")"; '
         '  mkdir -p "$_at_dir"; '
-        '  export TLLM_AUTOTUNER_CACHE_PATH="${_at_dir}/rank-${r}.json"; '
+        '  export TLLM_AUTOTUNER_CACHE_PATH="${_at_dir}/rank-${_RANK}.json"; '
         "fi; "
         'exec "$@"'
     )
@@ -1005,6 +1011,23 @@ def render_launch_server_sh(ctx: RunnerTemplateContext) -> str:
 set -euo pipefail
 
 PYTHON_BIN="${{PYTHON_BIN:-{ctx.python}}}"
+if [[ "$PYTHON_BIN" == */* ]]; then
+  _PERFOPT_PY_DIR="$(dirname "$PYTHON_BIN")"
+  case "$_PERFOPT_PY_DIR" in
+    ""|/bin|/usr/bin|/sbin|/usr/sbin|/usr/local/bin)
+      case ":${{PATH:-}}:" in
+        *":${{_PERFOPT_PY_DIR}}:"*) ;;
+        *) export PATH="${{_PERFOPT_PY_DIR}}${{PATH:+:${{PATH}}}}" ;;
+      esac
+      ;;
+    *)
+      case ":${{PATH:-}}:" in
+        ":${{_PERFOPT_PY_DIR}}:"*) ;;
+        *) export PATH="${{_PERFOPT_PY_DIR}}${{PATH:+:${{PATH}}}}" ;;
+      esac
+      ;;
+  esac
+fi
 MODEL_PATH={shlex.quote(ctx.checkpoint_path)}
 HOST={shlex.quote(ctx.default_host)}
 PORT={int(ctx.default_port)}
@@ -1015,7 +1038,7 @@ WORLD_SIZE=""
 BASE_CONFIG=""
 OVERLAY_YAML=""
 OUT_DIR="./server_out"
-READY_TIMEOUT=600
+READY_TIMEOUT=900
 NO_WAIT=0
 WAIT_CMD=""
 EXTRA_SERVE_ARGS=()
@@ -1109,6 +1132,7 @@ if [[ "$WORLD_SIZE" -le 1 ]]; then
   export TLLM_WORKER_USE_SINGLE_PROCESS="${{TLLM_WORKER_USE_SINGLE_PROCESS:-1}}"
   LAUNCH_CMD=("${{SERVE_CMD[@]}}")
 else
+  export OMPI_MCA_pml="${{OMPI_MCA_pml:-ob1}}"
   MPIRUN_CMD=(mpirun --allow-run-as-root --oversubscribe)
   if [[ -n "${{MPIRUN_EXTRA_ARGS:-}}" ]]; then
     read -r -a MPIRUN_EXTRA_ARR <<< "$MPIRUN_EXTRA_ARGS"
@@ -1117,7 +1141,10 @@ else
     fi
   fi
   LAUNCH_CMD=(
-    env -u SLURM_PROCID -u SLURM_LOCALID -u SLURM_NTASKS -u SLURM_STEP_ID -u SLURM_STEP_NUM_TASKS
+    env
+    -u SLURM_PROCID -u SLURM_LOCALID -u SLURM_NTASKS -u SLURM_STEP_ID -u SLURM_STEP_NUM_TASKS
+    -u MASTER_ADDR -u MASTER_PORT -u RANK -u LOCAL_RANK -u WORLD_SIZE
+    PERFOPT_WORLD_SIZE="$WORLD_SIZE"
     "${{MPIRUN_CMD[@]}}" -n "$WORLD_SIZE"
     bash -c {shlex.quote(rank_cache_shim)} _
     trtllm-llmapi-launch "${{SERVE_CMD[@]}}"
@@ -1253,10 +1280,20 @@ case "$HARNESS" in
     fi
 
     HAS_BACKEND=0
+    HAS_RANDOM_IDS=0
+    HAS_DATASET_PATH=0
     for _arg in "${{EXTRA_ARGS[@]+"${{EXTRA_ARGS[@]}}"}}"; do
       if [[ "$_arg" == "--backend" || "$_arg" == --backend=* ]]; then
         HAS_BACKEND=1
-        break
+      fi
+      if [[ "$_arg" == "--random-ids" ]]; then
+        HAS_RANDOM_IDS=1
+      fi
+      if [[ "$_arg" == "--dataset-path" || "$_arg" == --dataset-path=* ]]; then
+        HAS_DATASET_PATH=1
+      fi
+      if [[ "$_arg" == "--download-path" || "$_arg" == --download-path=* ]]; then
+        HAS_DATASET_PATH=1
       fi
     done
 
@@ -1275,6 +1312,9 @@ case "$HARNESS" in
       --result-dir "$OUT_DIR"
       --result-filename "bench_result.json"
     )
+    if [[ "$HAS_RANDOM_IDS" -eq 0 && "$HAS_DATASET_PATH" -eq 0 ]]; then
+      CMD+=(--random-ids)
+    fi
     if [[ -n "$CONCURRENCY" ]]; then
       CMD+=(--max-concurrency "$CONCURRENCY")
     fi

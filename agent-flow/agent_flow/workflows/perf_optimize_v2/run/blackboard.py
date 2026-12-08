@@ -102,8 +102,12 @@ class OperatingPoint:
     def from_dict(cls, data: Mapping[str, Any]) -> OperatingPoint:
         x_raw = data.get("x_value")
         y_raw = data.get("y_value")
+        raw_id = data.get("id")
+        if raw_id is None or not str(raw_id).strip():
+            raw_id = data.get("point_id")
+        point_id = "" if raw_id is None else str(raw_id).strip()
         return cls(
-            id=str(data.get("id", "")),
+            id=point_id,
             regime=str(data.get("regime", "")),
             deployment=str(data.get("deployment", "agg")),
             topology=str(data.get("topology", "")),

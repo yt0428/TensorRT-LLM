@@ -21,31 +21,43 @@ from __future__ import annotations
 import argparse
 import fcntl
 import importlib
+import inspect
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import IO, Any, Callable
+from typing import IO, Any, Callable, Mapping
 
 from .agents.roles import AgentConfigError, resolve_role_agents
 from .run.blackboard import BlackboardStore, read_json
 from .run.graph import GRAPH_FILENAME, MAX_ATTEMPTS, PerfGraph
 from .run.orchestrator import (
+    APPROVALS_DIRNAME,
     DEFAULT_EVENT_WINDOW_S,
     DEFAULT_MAX_PARALLEL_TASKS,
     DEFAULT_REVISION_CAP,
     EVENTS_FILENAME,
     INBOX_MAX_CHARS,
+    MILESTONES_FILENAME,
+    is_paused,
+    is_stop_requested,
+    list_pending_approvals,
     post_feedback,
+    record_approval_decision,
+    request_pause,
+    request_resume,
+    request_stop,
 )
 from .spec.site_schema import SiteSchemaError
 from .spec.task_schema import (
+    AutonomyMode,
     TaskSchemaError,
     TaskSpec,
     build_run_manifest,
@@ -645,21 +657,152 @@ def _read_orchestrator_state(workspace: Path, now: float | None = None) -> tuple
     return "unknown", "no orchestrator heartbeat"
 
 
+def _subcmd_approve(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="perf-opt-v2 approve",
+        description="List or resolve pending Gate H2 approval tickets under <workspace>/approvals/.",
+    )
+    parser.add_argument("--workspace", type=Path, required=True, help="Campaign workspace.")
+    parser.add_argument(
+        "--list",
+        dest="list_pending",
+        action="store_true",
+        help="List all pending approval tickets.",
+    )
+    parser.add_argument("--id", dest="approval_id", default=None, help="Approval ticket ID.")
+    decision = parser.add_mutually_exclusive_group()
+    decision.add_argument(
+        "--grant", action="store_true", help="Grant approval and replay integration."
+    )
+    decision.add_argument("--reject", action="store_true", help="Reject approval and wake planner.")
+    parser.add_argument(
+        "--note",
+        "--reason",
+        dest="note",
+        default="",
+        help="Optional audit note explaining the approval decision.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    ws = args.workspace.resolve()
+    if args.list_pending:
+        pending = list_pending_approvals(ws)
+        if args.json:
+            print(json.dumps(pending, indent=2, sort_keys=True))
+        elif not pending:
+            print("no pending approvals")
+        else:
+            for item in pending:
+                aid = item.get("approval_id", "?")
+                tid = item.get("task_id", "")
+                paths = ", ".join(str(p) for p in (item.get("approval_required_paths") or ()))
+                summary = str(item.get("summary") or "")
+                print(f"- {aid} (task={tid}, paths=[{paths}]): {summary}")
+        return 0
+
+    if not args.approval_id:
+        parser.error("either --list or --id <approval_id> with --grant/--reject is required")
+    if not (args.grant or args.reject):
+        parser.error("--id requires either --grant or --reject")
+
+    try:
+        path = record_approval_decision(
+            ws,
+            args.approval_id,
+            granted=bool(args.grant),
+            note=args.note,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    verdict_word = "granted" if args.grant else "rejected"
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "approval_id": args.approval_id,
+                    "granted": bool(args.grant),
+                    "decision": verdict_word,
+                    "note": args.note,
+                    "path": str(path),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    else:
+        print(f"recorded approval {args.approval_id} ({verdict_word}): {path}")
+    return 0
+
+
+def _subcmd_pause(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="perf-opt-v2 pause",
+        description="Pause new task dispatches gracefully without killing in-flight work.",
+    )
+    parser.add_argument("--workspace", type=Path, required=True, help="Campaign workspace.")
+    parser.add_argument("--reason", default="", help="Optional reason for pausing.")
+    args = parser.parse_args(argv)
+    path = request_pause(args.workspace.resolve(), reason=args.reason)
+    print(f"paused campaign dispatches: {path}")
+    return 0
+
+
+def _subcmd_resume(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="perf-opt-v2 resume",
+        description="Resume a paused perf-opt-v2 campaign.",
+    )
+    parser.add_argument("--workspace", type=Path, required=True, help="Campaign workspace.")
+    args = parser.parse_args(argv)
+    cleared = request_resume(args.workspace.resolve())
+    if cleared:
+        print("resumed campaign dispatches (cleared control.pause)")
+    else:
+        print("campaign was not paused (no control.pause found)")
+    return 0
+
+
+def _subcmd_stop(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="perf-opt-v2 stop",
+        description="Request graceful (or --force immediate) shutdown of a running campaign.",
+    )
+    parser.add_argument("--workspace", type=Path, required=True, help="Campaign workspace.")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Stop immediately without waiting for in-flight tasks to drain.",
+    )
+    parser.add_argument("--reason", default="", help="Optional stop reason.")
+    args = parser.parse_args(argv)
+    path = request_stop(args.workspace.resolve(), force=bool(args.force), reason=args.reason)
+    mode_lbl = "force" if args.force else "graceful"
+    print(f"requested {mode_lbl} campaign stop: {path}")
+    return 0
+
+
 def _subcmd_monitor(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="perf-opt-v2 monitor",
         description="Inspect orchestrator liveness, frontier progress, and provisional debt.",
     )
-    parser.add_argument("--workspace", type=Path, required=True, help="Campaign workspace.")
+    parser.add_argument("--workspace", type=Path, default=None, help="Campaign workspace.")
     sub = parser.add_subparsers(dest="action", required=True)
     show = sub.add_parser("status", help="Print current orchestrator and frontier status.")
+    show.add_argument("--workspace", dest="sub_workspace", type=Path, default=None)
     show.add_argument("--json", action="store_true", help="Emit JSON output.")
     wait_cmd = sub.add_parser("wait", help="Poll until orchestrator exits or timeout elapses.")
+    wait_cmd.add_argument("--workspace", dest="sub_workspace", type=Path, default=None)
     wait_cmd.add_argument("--timeout", type=float, default=60.0)
     wait_cmd.add_argument("--poll", type=float, default=5.0)
     args = parser.parse_args(argv)
 
-    ws = args.workspace.resolve()
+    ws_arg = args.sub_workspace or args.workspace
+    if ws_arg is None:
+        parser.error("the following arguments are required: --workspace")
+    ws = ws_arg.resolve()
     if args.action == "wait":
         deadline = time.monotonic() + max(0.0, args.timeout)
         while True:
@@ -676,9 +819,20 @@ def _subcmd_monitor(argv: list[str]) -> int:
     store = BlackboardStore(ws)
     frontier = store.load_frontier()
     state, detail = _read_orchestrator_state(ws)
+    paused, pause_reason = is_paused(ws)
+    stop_req, stop_force, stop_reason = is_stop_requested(ws)
+    pending = list_pending_approvals(ws)
+    if state == "running" and paused:
+        state = "paused"
     payload = {
         "workspace": str(ws),
         "orchestrator": {"state": state, "detail": detail},
+        "paused": paused,
+        "pause_reason": pause_reason,
+        "stop_requested": stop_req,
+        "stop_force": stop_force,
+        "stop_reason": stop_reason,
+        "pending_approvals": [item.get("approval_id", "") for item in pending],
         "frontier_version": frontier.version,
         "operating_points": len(frontier.points),
         "pareto_front_ids": frontier.pareto_front_ids,
@@ -688,6 +842,10 @@ def _subcmd_monitor(argv: list[str]) -> int:
         print(json.dumps(payload, indent=2))
     else:
         print(f"orchestrator: {state} ({detail})")
+        if paused:
+            print(f"pause_reason: {pause_reason or 'manual pause'}")
+        if pending:
+            print(f"pending_approvals: {payload['pending_approvals']}")
         print(
             f"frontier: v{frontier.version}, points={len(frontier.points)}, "
             f"pareto={frontier.pareto_front_ids}, e2e_reconcile_owed={payload['e2e_reconcile_owed']}"
@@ -739,6 +897,10 @@ SUBCOMMANDS: dict[str, Callable[[list[str]], int]] = {
     "monitor": _subcmd_monitor,
     "feedback": _subcmd_feedback,
     "metrics": _subcmd_metrics,
+    "approve": _subcmd_approve,
+    "pause": _subcmd_pause,
+    "resume": _subcmd_resume,
+    "stop": _subcmd_stop,
 }
 
 
@@ -820,7 +982,201 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable read-only background role primers before/during campaign execution.",
     )
+    autonomy_group = parser.add_mutually_exclusive_group()
+    autonomy_group.add_argument(
+        "--supervised",
+        action="store_true",
+        help="Override task.yaml autonomy to 'supervised' (Gate H2 waits for perf-opt-v2 approve).",
+    )
+    autonomy_group.add_argument(
+        "--unattended",
+        action="store_true",
+        help="Override task.yaml autonomy to 'unattended' (default; Challenger OK auto-approves Gate H2).",
+    )
+    parser.add_argument(
+        "--skip-access-check",
+        action="store_true",
+        help="Skip environment.access connectivity/authentication preflight check.",
+    )
+    parser.add_argument(
+        "--spawn-monitor",
+        action="store_true",
+        help=(
+            "Attach a read-only Devin Desktop sidebar Monitor Companion via `devin-orch spawn` "
+            "(gracefully skipped when devin-orch is unavailable)."
+        ),
+    )
     return parser
+
+
+def _resolve_primary_spool_dir(env_spec: Any) -> str | None:
+    """Resolve primary spool directory from ``environment.sessions`` (bench/first) or ``spool``."""
+    if env_spec is None:
+        return None
+    sessions = tuple(getattr(env_spec, "sessions", ()) or ())
+    bench_sess = next(
+        (
+            s
+            for s in sessions
+            if str(getattr(s, "pool", "") or "").strip().lower() in ("bench", "gates")
+            and str(getattr(s, "spool", "") or "").strip()
+        ),
+        None,
+    )
+    chosen = bench_sess or next(
+        (s for s in sessions if str(getattr(s, "spool", "") or "").strip()),
+        None,
+    )
+    if chosen is not None:
+        return str(getattr(chosen, "spool")).strip().rstrip("/")
+    raw_spool = str(getattr(env_spec, "spool", "") or "").strip().rstrip("/")
+    return raw_spool or None
+
+
+def _get_environment_access(task_spec: TaskSpec) -> Any | None:
+    if task_spec.environment is not None:
+        access = getattr(task_spec.environment, "access", None)
+        if access is not None:
+            return access
+    if isinstance(task_spec.raw, Mapping):
+        raw_env = task_spec.raw.get("environment")
+        if isinstance(raw_env, Mapping):
+            return raw_env.get("access")
+    return None
+
+
+def _access_field(access: Any, name: str, default: Any = None) -> Any:
+    if access is None:
+        return default
+    if isinstance(access, Mapping):
+        return access.get(name, default)
+    return getattr(access, name, default)
+
+
+def _parse_access_mount_map(raw_map: Any, mount_mapper_cls: Any) -> Any:
+    if raw_map is None:
+        return mount_mapper_cls()
+    if isinstance(raw_map, mount_mapper_cls):
+        return raw_map
+    if isinstance(raw_map, str):
+        return mount_mapper_cls.parse(raw_map) if raw_map.strip() else mount_mapper_cls()
+    if isinstance(raw_map, Mapping):
+        entries = tuple(
+            (str(remote).strip(), str(local).strip())
+            for remote, local in raw_map.items()
+            if str(remote).strip() and str(local).strip()
+        )
+        return mount_mapper_cls(entries)
+    if isinstance(raw_map, (list, tuple)):
+        pairs: list[tuple[str, str]] = []
+        for item in raw_map:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                r, loc = str(item[0]).strip(), str(item[1]).strip()
+                if r and loc:
+                    pairs.append((r, loc))
+            elif isinstance(item, str) and item.strip():
+                cleaned = item.strip()
+                if "=" in cleaned:
+                    r, loc = cleaned.split("=", 1)
+                elif ":" in cleaned:
+                    r, loc = cleaned.split(":", 1)
+                else:
+                    raise ValueError(
+                        f"invalid environment.access.mount_map entry {item!r}; "
+                        "expected '<remote>=<local>'"
+                    )
+                pairs.append((r.strip(), loc.strip()))
+        return mount_mapper_cls(tuple(pairs))
+    return mount_mapper_cls()
+
+
+def _build_access_command_runner(
+    helper_cmd: Any,
+    *,
+    helper_extra_args: tuple[str, ...],
+    make_runner_fn: Callable[..., Any],
+) -> Any | None:
+    if not helper_cmd:
+        return None
+    if isinstance(helper_cmd, str):
+        tokens = shlex.split(helper_cmd.strip())
+    elif isinstance(helper_cmd, (list, tuple)):
+        tokens = [str(tok).strip() for tok in helper_cmd if str(tok).strip()]
+    else:
+        return None
+    if not tokens:
+        return None
+
+    sig_params = inspect.signature(make_runner_fn).parameters
+    if "helper_cmd" in sig_params:
+        return make_runner_fn(
+            helper_cmd=tuple(tokens),
+            helper_extra_args=helper_extra_args or None,
+        )
+
+    first_name = Path(tokens[0]).name.lower()
+    if first_name.startswith("python") and len(tokens) >= 2:
+        merged_extra = (*tokens[2:], *helper_extra_args)
+        return make_runner_fn(
+            helper_path=tokens[1],
+            python_bin=tokens[0],
+            helper_extra_args=merged_extra or None,
+        )
+    if tokens[0].endswith(".py"):
+        merged_extra = (*tokens[1:], *helper_extra_args)
+        return make_runner_fn(
+            helper_path=tokens[0],
+            helper_extra_args=merged_extra or None,
+        )
+
+    from .execution.lease_bridge import CommandOutput
+
+    prefix_cmd = [*tokens, *helper_extra_args]
+
+    def _run_direct(
+        remote_argv: Any,
+        *,
+        timeout_s: int | None = None,
+        stdin_bytes: bytes | None = None,
+    ) -> CommandOutput:
+        eff_timeout = max(5, int(120 if timeout_s is None else timeout_s))
+        cmd = [*prefix_cmd, *(str(arg) for arg in remote_argv)]
+        try:
+            if stdin_bytes is not None:
+                proc_bin = subprocess.run(
+                    cmd,
+                    input=stdin_bytes,
+                    capture_output=True,
+                    timeout=eff_timeout + 10,
+                    check=False,
+                )
+                return CommandOutput(
+                    returncode=proc_bin.returncode,
+                    stdout=proc_bin.stdout.decode("utf-8", errors="replace"),
+                    stderr=proc_bin.stderr.decode("utf-8", errors="replace"),
+                )
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout + 10,
+                check=False,
+            )
+            return CommandOutput(
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return CommandOutput(
+                returncode=124,
+                stdout=(exc.stdout or "") if isinstance(exc.stdout, str) else "",
+                stderr=f"helper_cmd timed out after {eff_timeout}s",
+            )
+        except OSError as exc:
+            return CommandOutput(returncode=127, stdout="", stderr=str(exc))
+
+    return _run_direct
 
 
 def _build_spool_executor(
@@ -831,40 +1187,146 @@ def _build_spool_executor(
     """Build the live spool executor for ``slurm_lease_spool`` environments."""
     if task_spec.environment is None or task_spec.environment.kind != "slurm_lease_spool":
         return None
+    from .execution.lease_bridge import ENV_SLURM_HELPER
     from .execution.remote_spool import (
         ENV_MOUNT_MAP,
         MountedSharedSpoolExecutor,
         MountPathMapper,
         RemoteSpoolConfig,
         SlurmRemoteSpoolExecutor,
+        make_slurm_remote_runner,
     )
 
+    access = _get_environment_access(task_spec)
+    access_mount_map = _access_field(access, "mount_map", None)
+    access_helper_cmd = _access_field(access, "helper_cmd", None)
+    access_poll_s = _access_field(access, "poll_interval_s", None)
+    access_retries = _access_field(access, "transient_retries", None)
+
     mount_map_raw = os.environ.get(ENV_MOUNT_MAP, "").strip()
+    mapper = (
+        MountPathMapper.parse(mount_map_raw)
+        if mount_map_raw
+        else _parse_access_mount_map(access_mount_map, MountPathMapper)
+    )
     lease_provider = (
         task_spec.environment.lease.provider if task_spec.environment.lease is not None else ""
     )
     resolved_job_id = str(lease_job_id or os.environ.get(ENV_LEASE_JOB_ID, "")).strip()
-    if mount_map_raw or lease_provider == "slurm_broker":
+    spool_dir = _resolve_primary_spool_dir(task_spec.environment)
+
+    if bool(mapper) or lease_provider == "slurm_broker":
         remote_cfg = RemoteSpoolConfig.from_task_spec(
             task_spec,
             lease_job_id=resolved_job_id or "mounted-spool",
             storage_mode="shared_fs",
         )
-        mapper = MountPathMapper.parse(mount_map_raw) if mount_map_raw else MountPathMapper()
-        return MountedSharedSpoolExecutor(remote_cfg, mount_map=mapper)
+        mounted_kwargs: dict[str, Any] = {
+            "mount_map": mapper,
+            "spool_dir": spool_dir,
+        }
+        if isinstance(access_poll_s, (int, float)) and not isinstance(access_poll_s, bool):
+            mounted_kwargs["poll_interval_s"] = float(access_poll_s)
+        return MountedSharedSpoolExecutor(remote_cfg, **mounted_kwargs)
+
     if resolved_job_id:
         remote_cfg = RemoteSpoolConfig.from_task_spec(
             task_spec,
             lease_job_id=resolved_job_id,
         )
-        return SlurmRemoteSpoolExecutor(remote_cfg)
+        remote_kwargs: dict[str, Any] = {}
+        env_helper = os.environ.get(ENV_SLURM_HELPER, "").strip()
+        if not env_helper and access_helper_cmd:
+            runner = _build_access_command_runner(
+                access_helper_cmd,
+                helper_extra_args=remote_cfg.helper_extra_args,
+                make_runner_fn=make_slurm_remote_runner,
+            )
+            if runner is not None:
+                remote_kwargs["command_runner"] = runner
+        if isinstance(access_poll_s, (int, float)) and not isinstance(access_poll_s, bool):
+            remote_kwargs["poll_interval_s"] = float(access_poll_s)
+        if (
+            isinstance(access_retries, int)
+            and not isinstance(access_retries, bool)
+            and "transient_retries"
+            in inspect.signature(SlurmRemoteSpoolExecutor.__init__).parameters
+        ):
+            remote_kwargs["transient_retries"] = access_retries
+        return SlurmRemoteSpoolExecutor(remote_cfg, **remote_kwargs)
     return None
+
+
+def _render_monitor_companion_prompt(workspace: Path) -> str:
+    ws_str = str(workspace.resolve())
+    return (
+        f"You are the read-only Monitor Companion for the perf-opt-v2 campaign in `{ws_str}`.\n\n"
+        "Operating rules:\n"
+        f"1. Run `perf-opt-v2 monitor status --workspace {ws_str}` once, then attach a detached "
+        "`devin-orch watch` polling `milestones.jsonl`, `approvals/pending/`, and "
+        "`dispatch/orchestrator.exit` at 0 LLM tokens.\n"
+        "2. Stay strictly read-only: NEVER edit repository files or workspace state files directly.\n"
+        "3. On wakeups or user questions, read disk state under the workspace (`blackboard/`, "
+        "`graph.yaml`, `milestones.jsonl`, `approvals/pending/`, `tasks/*/turns/`, "
+        "`optimization_report.md`) and summarize concisely.\n"
+        "4. Only forward operator control commands (`perf-opt-v2 approve|pause|resume|stop|feedback`) "
+        "after explicit user confirmation.\n"
+    )
+
+
+def _spawn_monitor_companion(workspace: Path) -> bool:
+    """Attach a read-only Monitor Companion sidebar session via ``devin-orch spawn``."""
+    devin_orch = shutil.which("devin-orch")
+    if not devin_orch:
+        print(
+            "note: --spawn-monitor skipped because 'devin-orch' was not found on PATH",
+            file=sys.stderr,
+        )
+        return False
+    ws = workspace.resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        devin_orch,
+        "spawn",
+        "--title",
+        f"Monitor: {ws.name}",
+        "--cwd",
+        str(ws),
+        "--no-reply",
+        "--prompt",
+        _render_monitor_companion_prompt(ws),
+    ]
+    try:
+        done = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(
+            f"warning: --spawn-monitor failed to invoke devin-orch: {exc}",
+            file=sys.stderr,
+        )
+        return False
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or f"exit {done.returncode}").strip()
+        print(
+            f"warning: --spawn-monitor devin-orch spawn exited {done.returncode}: {detail}",
+            file=sys.stderr,
+        )
+        return False
+    if done.stdout.strip():
+        print(f"spawned monitor companion: {done.stdout.strip()}", flush=True)
+    return True
 
 
 def _clean_workspace(workspace: Path) -> None:
     for name in (
         GRAPH_FILENAME,
         EVENTS_FILENAME,
+        MILESTONES_FILENAME,
         "run_manifest.json",
         "runner_manifest.json",
         ".receipt_hmac.key",
@@ -879,6 +1341,7 @@ def _clean_workspace(workspace: Path) -> None:
         "milestones",
         "inbox",
         "primers",
+        APPROVALS_DIRNAME,
         DISPATCH_DIRNAME,
     ):
         target = workspace / dirname
@@ -901,8 +1364,15 @@ def run_cli(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    effective_autonomy: AutonomyMode = (
+        "supervised"
+        if args.supervised
+        else ("unattended" if args.unattended else task_spec.autonomy)
+    )
+    effective_task_spec = replace(task_spec, autonomy=effective_autonomy)
+
     try:
-        role_agents = resolve_role_agents(task_spec.raw)
+        role_agents = resolve_role_agents(effective_task_spec.raw)
     except AgentConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -910,7 +1380,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     identity: CommitIdentity | None = None
     if not args.skip_commit_check:
         try:
-            identity = _commit_identity(task_spec)
+            identity = _commit_identity(effective_task_spec)
         except CommitPolicyError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -921,13 +1391,14 @@ def run_cli(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 3
 
-    manifest = build_run_manifest(task_spec)
+    manifest = build_run_manifest(effective_task_spec)
 
     if args.dry_run:
         preview: dict[str, Any] = {
             "mode": "dry-run",
+            "autonomy": effective_autonomy,
             "workspace": str(args.workspace.resolve()),
-            "scenario_sha1": task_spec.scenario.scenario_sha1,
+            "scenario_sha1": effective_task_spec.scenario.scenario_sha1,
             "commit_identity": identity.render() if identity is not None else None,
             "roles": {role: cfg.to_dict() for role, cfg in role_agents.items()},
             "manifest": manifest,
@@ -953,7 +1424,7 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     try:
         spool_executor = _build_spool_executor(
-            task_spec,
+            effective_task_spec,
             lease_job_id=str(args.lease_job_id or ""),
         )
     except ValueError as exc:
@@ -966,13 +1437,18 @@ def run_cli(argv: list[str] | None = None) -> int:
                 _HELD_LOCKS.remove(lock_handle)
         return 2
 
+    if args.spawn_monitor:
+        _spawn_monitor_companion(args.workspace)
+
     try:
         workflow = PerfOptimizeV2Workflow(
-            task_spec,
+            effective_task_spec,
             args.workspace,
             role_agents=role_agents,
             spool_executor=spool_executor,
             enable_primers=args.enable_primers,
+            autonomy_override=effective_autonomy,
+            skip_access_check=args.skip_access_check,
             max_parallel=args.max_parallel_tasks,
             revision_cap=args.revision_cap,
             max_attempts=args.max_attempts,
@@ -994,7 +1470,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         f"e2e_reconcile_owed={result.e2e_reconcile_owed}, "
         f"report={result.report_path})"
     )
-    return 0 if result.verdict in ("done", "escalated") else 1
+    return 0 if result.verdict in ("done", "escalated", "stopped") else 1
 
 
 def main(argv: list[str] | None = None) -> None:

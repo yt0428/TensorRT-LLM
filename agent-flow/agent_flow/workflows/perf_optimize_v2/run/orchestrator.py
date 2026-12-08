@@ -40,11 +40,27 @@ from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 from ..agents import decisions as decision_mod
 from . import graph as graph_mod
-from .blackboard import BlackboardStore, FalsifiedEntry, FrontierState, write_text_atomic
+from .blackboard import (
+    BlackboardStore,
+    FalsifiedEntry,
+    FrontierState,
+    read_json,
+    utc_now,
+    write_json_atomic,
+    write_text_atomic,
+)
 
 EVENTS_FILENAME = "planner_events.json"
 TASKS_DIRNAME = "tasks"
 MILESTONES_FILENAME = "milestones.jsonl"
+DISPATCH_DIRNAME = "dispatch"
+PAUSE_CONTROL_FILENAME = "control.pause"
+STOP_CONTROL_FILENAME = "control.stop"
+APPROVALS_DIRNAME = "approvals"
+APPROVALS_PENDING_DIRNAME = "pending"
+APPROVALS_DECISIONS_DIRNAME = "decisions"
+APPROVALS_TAKEN_DIRNAME = "taken"
+APPROVALS_RESOLVED_DIRNAME = "resolved"
 INBOX_DIRNAME = "inbox"
 INBOX_TAKEN_DIRNAME = "taken"
 OPERATOR_PREFIX = "message from the operator"
@@ -80,6 +96,7 @@ _BLOCKED_ENV_RE = re.compile(r"\bblocked_reason\s*[:=]?\s*environment\b", re.IGN
 
 FINISHING_DECISIONS: frozenset[str] = decision_mod.finishing_decisions() | {"DONE", "CHECKED"}
 SUSPENDING_DECISIONS: frozenset[str] = decision_mod.suspending_decisions()
+APPROVAL_WAITING_DECISIONS: frozenset[str] = frozenset({"WAITING_APPROVAL"})
 URGENT_DECISIONS: frozenset[str] = decision_mod.urgent_decisions() | {
     "ANALYSIS_READY",
     "GATE_REJECTED",
@@ -159,6 +176,222 @@ def take_feedback(
         prefix = URGENT_OPERATOR_PREFIX if urgent else OPERATOR_PREFIX
         messages.append((f"{prefix} ({name}): {text}", urgent))
     return messages
+
+
+def _validate_approval_id(approval_id: str) -> str:
+    cleaned = str(approval_id).strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned or cleaned in (".",):
+        raise ValueError(f"invalid approval_id {approval_id!r}")
+    return cleaned
+
+
+def append_campaign_milestone(
+    workspace: str | Path,
+    event: str,
+    *,
+    reason: str = "",
+    task_id: str = "",
+    approval_id: str = "",
+    extra: Mapping[str, Any] | None = None,
+) -> Path:
+    """Append one structured JSONL event to ``<workspace>/milestones.jsonl``."""
+    ws = Path(workspace)
+    ws.mkdir(parents=True, exist_ok=True)
+    path = ws / MILESTONES_FILENAME
+    record: dict[str, Any] = {
+        "at": utc_now(),
+        "event": str(event).strip(),
+    }
+    if reason.strip():
+        record["reason"] = reason.strip()
+    if task_id.strip():
+        record["task_id"] = task_id.strip()
+    if approval_id.strip():
+        record["approval_id"] = approval_id.strip()
+    if isinstance(extra, Mapping):
+        for key, val in extra.items():
+            record[str(key)] = val
+    line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(line)
+        handle.flush()
+    return path
+
+
+def request_pause(workspace: str | Path, reason: str = "") -> Path:
+    """Atomically write ``<workspace>/dispatch/control.pause`` to pause new dispatches."""
+    path = Path(workspace) / DISPATCH_DIRNAME / PAUSE_CONTROL_FILENAME
+    write_json_atomic(
+        path,
+        {
+            "at": utc_now(),
+            "pid": os.getpid(),
+            "reason": str(reason or "").strip(),
+        },
+    )
+    return path
+
+
+def request_resume(workspace: str | Path) -> bool:
+    """Remove ``<workspace>/dispatch/control.pause``; returns True if it existed."""
+    path = Path(workspace) / DISPATCH_DIRNAME / PAUSE_CONTROL_FILENAME
+    if not path.exists():
+        return False
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def is_paused(workspace: str | Path) -> tuple[bool, str]:
+    """Return ``(paused, reason)`` from ``<workspace>/dispatch/control.pause``."""
+    path = Path(workspace) / DISPATCH_DIRNAME / PAUSE_CONTROL_FILENAME
+    if not path.is_file():
+        return False, ""
+    data = read_json(path)
+    if data is not None:
+        return True, str(data.get("reason") or "").strip()
+    try:
+        return True, path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return True, ""
+
+
+def request_stop(
+    workspace: str | Path,
+    *,
+    force: bool = False,
+    reason: str = "",
+) -> Path:
+    """Atomically write ``<workspace>/dispatch/control.stop`` to stop the orchestrator."""
+    path = Path(workspace) / DISPATCH_DIRNAME / STOP_CONTROL_FILENAME
+    write_json_atomic(
+        path,
+        {
+            "at": utc_now(),
+            "pid": os.getpid(),
+            "force": bool(force),
+            "reason": str(reason or "").strip(),
+        },
+    )
+    return path
+
+
+def is_stop_requested(workspace: str | Path) -> tuple[bool, bool, str]:
+    """Return ``(requested, force, reason)`` from ``<workspace>/dispatch/control.stop``."""
+    path = Path(workspace) / DISPATCH_DIRNAME / STOP_CONTROL_FILENAME
+    if not path.is_file():
+        return False, False, ""
+    data = read_json(path)
+    if data is not None:
+        return True, bool(data.get("force", False)), str(data.get("reason") or "").strip()
+    try:
+        return True, False, path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return True, False, ""
+
+
+def write_pending_approval(
+    workspace: str | Path,
+    approval_id: str,
+    payload: Mapping[str, Any],
+) -> Path:
+    """Atomically write ``<workspace>/approvals/pending/<approval_id>.json``."""
+    clean_id = _validate_approval_id(approval_id)
+    path = Path(workspace) / APPROVALS_DIRNAME / APPROVALS_PENDING_DIRNAME / f"{clean_id}.json"
+    record: dict[str, Any] = {
+        "approval_id": clean_id,
+        "created_at": utc_now(),
+        **copy.deepcopy(dict(payload)),
+    }
+    record["approval_id"] = clean_id
+    write_json_atomic(path, record)
+    return path
+
+
+def list_pending_approvals(workspace: str | Path) -> list[dict[str, Any]]:
+    """Return all pending approval payloads under ``<workspace>/approvals/pending/``."""
+    pending_dir = Path(workspace) / APPROVALS_DIRNAME / APPROVALS_PENDING_DIRNAME
+    if not pending_dir.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for path in sorted(pending_dir.glob("*.json")):
+        data = read_json(path)
+        if data is None:
+            continue
+        data.setdefault("approval_id", path.stem)
+        out.append(data)
+    return out
+
+
+def record_approval_decision(
+    workspace: str | Path,
+    approval_id: str,
+    *,
+    granted: bool,
+    note: str = "",
+) -> Path:
+    """Atomically write an operator decision into ``<workspace>/approvals/decisions/``."""
+    clean_id = _validate_approval_id(approval_id)
+    ws = Path(workspace)
+    pending_path = ws / APPROVALS_DIRNAME / APPROVALS_PENDING_DIRNAME / f"{clean_id}.json"
+    pending_data = read_json(pending_path) if pending_path.is_file() else None
+
+    decision_record: dict[str, Any] = {
+        "approval_id": clean_id,
+        "granted": bool(granted),
+        "decision": "granted" if granted else "rejected",
+        "note": str(note or "").strip(),
+        "decided_at": utc_now(),
+        "pid": os.getpid(),
+    }
+    if pending_data is not None:
+        for key in ("task_id", "target_task_id", "approval_required_paths", "gate"):
+            if key in pending_data and key not in decision_record:
+                decision_record[key] = copy.deepcopy(pending_data[key])
+
+    decision_path = ws / APPROVALS_DIRNAME / APPROVALS_DECISIONS_DIRNAME / f"{clean_id}.json"
+    write_json_atomic(decision_path, decision_record)
+
+    if pending_path.is_file():
+        resolved_dir = ws / APPROVALS_DIRNAME / APPROVALS_RESOLVED_DIRNAME
+        resolved_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.replace(pending_path, resolved_dir / pending_path.name)
+        except OSError:
+            pending_path.unlink(missing_ok=True)
+    return decision_path
+
+
+def drain_approval_decisions(workspace: str | Path) -> list[dict[str, Any]]:
+    """Consume pending decisions from ``<workspace>/approvals/decisions/`` atomically."""
+    ws = Path(workspace)
+    decisions_dir = ws / APPROVALS_DIRNAME / APPROVALS_DECISIONS_DIRNAME
+    if not decisions_dir.is_dir():
+        return []
+    waiting = sorted(decisions_dir.glob("*.json"))
+    if not waiting:
+        return []
+
+    taken_dir = decisions_dir / APPROVALS_TAKEN_DIRNAME
+    pending_dir = ws / APPROVALS_DIRNAME / APPROVALS_PENDING_DIRNAME
+    drained: list[dict[str, Any]] = []
+    for path in waiting:
+        data = read_json(path)
+        try:
+            taken_dir.mkdir(parents=True, exist_ok=True)
+            os.replace(path, taken_dir / path.name)
+        except OSError:
+            continue
+        if data is None:
+            continue
+        approval_id = str(data.get("approval_id") or path.stem).strip()
+        data["approval_id"] = approval_id
+        pending_file = pending_dir / f"{approval_id}.json"
+        pending_file.unlink(missing_ok=True)
+        drained.append(data)
+    return drained
 
 
 @dataclass(frozen=True)
@@ -524,6 +757,11 @@ class PerfGraphOrchestrator:
             for k, v in (saved.get("resume_contexts") or {}).items()
             if isinstance(v, Mapping)
         }
+        self._approval_contexts: dict[str, dict[str, Any]] = {
+            str(k): dict(v)
+            for k, v in (saved.get("approval_contexts") or {}).items()
+            if isinstance(v, Mapping)
+        }
         self._resumed |= {
             tid
             for tid in self._resume_contexts
@@ -542,6 +780,9 @@ class PerfGraphOrchestrator:
         self._loop_started_mono: float = time.monotonic()
         self._task_started_at: dict[str, tuple[float, int]] = {}
         self._budget_stop_logged: bool = False
+        self._paused_state: str | None = None
+        self._stop_logged: bool = False
+        self._force_stopped: bool = False
 
         self._planner: Future[PlannerAnswer] | None = None
         self._turn_events: int = 0
@@ -564,6 +805,12 @@ class PerfGraphOrchestrator:
         waiting_jobs = [t.id for t in self.graph.tasks if t.status == "waiting_job"]
         if waiting_jobs:
             self._log("[resume] polling persisted waiting_job task(s): " + ", ".join(waiting_jobs))
+        waiting_approvals = [t.id for t in self.graph.tasks if t.status == "waiting_approval"]
+        if waiting_approvals:
+            self._log(
+                "[resume] awaiting persisted waiting_approval task(s): "
+                + ", ".join(waiting_approvals)
+            )
 
     # ------------------------------------------------- main-thread graph & budget
     def _refresh_downstream_verify_snapshot(self) -> None:
@@ -685,6 +932,7 @@ class PerfGraphOrchestrator:
             "not_started_attempts": self.not_started_attempts,
             "milestone_offsets": self._milestone_offsets,
             "resume_contexts": self._resume_contexts,
+            "approval_contexts": self._approval_contexts,
             "revisions_since_progress": self.revisions_since_progress,
             "escalated": self._escalated,
             "gpu_hours_used": round(self.gpu_hours_used, 6),
@@ -861,6 +1109,126 @@ class PerfGraphOrchestrator:
         if dirty:
             self._save_events()
 
+    def _poll_approval_decisions(self) -> bool:
+        decisions = drain_approval_decisions(self.workspace)
+        if not decisions:
+            return False
+        by_id = self.graph.by_id()
+        for dec in decisions:
+            approval_id = str(dec.get("approval_id") or "").strip()
+            granted = bool(dec.get("granted", False))
+            note = str(dec.get("note") or "").strip()
+            ctx = self._approval_contexts.pop(approval_id, {})
+            task_id = str(ctx.get("task_id") or dec.get("task_id") or "").strip()
+            task = by_id.get(task_id) if task_id else None
+            if task is None and approval_id:
+                task = next(
+                    (t for t in self.graph.tasks if t.waiting_approval_id == approval_id),
+                    None,
+                )
+            approved_paths = [
+                str(p)
+                for p in (
+                    ctx.get("approval_required_paths") or dec.get("approval_required_paths") or ()
+                )
+                if str(p).strip()
+            ]
+            append_campaign_milestone(
+                self.workspace,
+                "APPROVAL_DECIDED",
+                reason=note or ("granted" if granted else "rejected"),
+                task_id=task.id if task is not None else task_id,
+                approval_id=approval_id,
+                extra={"granted": granted, "approved_paths": approved_paths},
+            )
+            if task is None:
+                self._note(
+                    f"approval {approval_id!r} {'granted' if granted else 'rejected'}"
+                    + (f": {note}" if note else ""),
+                    urgent=True,
+                    kind="approval",
+                    report=True,
+                )
+                continue
+
+            task.waiting_approval_id = ""
+            if granted:
+                self._resume_contexts[task.id] = {
+                    "approval_id": approval_id,
+                    "approval_granted": True,
+                    "approved_paths": approved_paths,
+                    "approval_note": note,
+                    "target_task_id": str(ctx.get("target_task_id") or task.ref or task.id),
+                }
+                task.status = "pending"
+                self._resumed.add(task.id)
+                self._log(
+                    f"[approval] granted {approval_id!r} for task {task.id}; "
+                    f"re-queued with approved_paths={approved_paths}"
+                )
+                if task.notify_planner == "on_any":
+                    self._note(
+                        f"approval {approval_id!r} granted for task {task.id} ({task.kind}); "
+                        "replaying integration",
+                        urgent=True,
+                        kind="approval",
+                        task_id=task.id,
+                        attempt=task.attempts,
+                    )
+            else:
+                task.status = "abandoned" if task.priority == "nice_to_have" else "failed"
+                self._resume_contexts.pop(task.id, None)
+                reason_tail = f": {note}" if note else ""
+                self._log(f"[approval] rejected {approval_id!r} for task {task.id}{reason_tail}")
+                self._note(
+                    f"approval {approval_id!r} REJECTED for task {task.id} "
+                    f"({task.kind}){reason_tail}; re-plan an alternative compliant approach",
+                    urgent=True,
+                    kind="approval",
+                    task_id=task.id,
+                    attempt=task.attempts,
+                    report=True,
+                )
+                self.blackboard.record_task_artifact(
+                    task.id,
+                    kind=task.kind,
+                    status=task.status,
+                    summary=f"approval {approval_id} rejected{reason_tail}",
+                )
+        self._refresh_downstream_verify_snapshot()
+        self._save_events()
+        self._save_graph()
+        return True
+
+    def _tasks_blocked_by_approval(self) -> tuple[set[str], set[str]]:
+        approval_ids = {t.id for t in self.graph.tasks if t.status == "waiting_approval"}
+        if not approval_ids:
+            return set(), set()
+        blocked: set[str] = set(approval_ids)
+        changed = True
+        while changed:
+            changed = False
+            for task in self.graph.tasks:
+                if task.id in blocked:
+                    continue
+                if task.status == "pending" and any(dep in blocked for dep in task.depends_on):
+                    blocked.add(task.id)
+                    changed = True
+        return approval_ids, blocked
+
+    def _all_unfinished_blocked_by_approval(self) -> tuple[bool, list[str]]:
+        approval_ids, blocked = self._tasks_blocked_by_approval()
+        if not approval_ids:
+            return False, []
+        unfinished = [
+            t
+            for t in self.graph.tasks
+            if t.status in ("pending", "running", "waiting_job", "waiting_approval")
+        ]
+        if not unfinished:
+            return False, []
+        return all(t.id in blocked for t in unfinished), sorted(approval_ids)
+
     # ------------------------------------------------------------ task runner
     def _run_task_thread(
         self,
@@ -918,6 +1286,41 @@ class PerfGraphOrchestrator:
                         task_id=task.id,
                         attempt=task.attempts,
                     )
+            self._save_events()
+            self._save_graph()
+            self._on_task_finished(task, outcome)
+            return
+
+        # 1b. WAITING_APPROVAL: 0-token suspension waiting for external approval decision.
+        if decision in APPROVAL_WAITING_DECISIONS:
+            approval_id = (
+                str(outcome.payload.get("approval_id") or "").strip()
+                or f"{task.id}-a{task.attempts}"
+            )
+            task.status = "waiting_approval"
+            task.waiting_approval_id = approval_id
+            self._approval_contexts[approval_id] = {
+                "task_id": task.id,
+                "target_task_id": str(outcome.payload.get("target_task_id") or task.ref or task.id),
+                "approval_required_paths": [
+                    str(p)
+                    for p in (outcome.payload.get("approval_required_paths") or ())
+                    if str(p).strip()
+                ],
+                "payload": copy.deepcopy(outcome.payload),
+            }
+            self._resume_contexts.pop(task.id, None)
+            self._log(
+                f"[approval] task {task.id} suspended at 0 tokens awaiting approval {approval_id!r}"
+            )
+            self.blackboard.record_task_artifact(
+                task.id,
+                kind=task.kind,
+                status="waiting_approval",
+                summary=note_text,
+                extra={"approval_id": approval_id},
+            )
+            self._refresh_downstream_verify_snapshot()
             self._save_events()
             self._save_graph()
             self._on_task_finished(task, outcome)
@@ -1232,7 +1635,8 @@ class PerfGraphOrchestrator:
         open_required = [
             t.id
             for t in self.graph.tasks
-            if t.priority == "required" and t.status in ("pending", "running", "waiting_job")
+            if t.priority == "required"
+            and t.status in ("pending", "running", "waiting_job", "waiting_approval")
         ]
         if open_required:
             reasons.append(f"required task(s) still open: {', '.join(open_required)}")
@@ -1261,17 +1665,18 @@ class PerfGraphOrchestrator:
 
     def _wait_timeout(self) -> float:
         timeout = self.poll_s
-        if (
-            self._loud()
-            and self._planner is None
-            and not self._urgent
-            and self._first_event_at is not None
-        ):
-            left = self._first_event_at + self.event_window_s - time.monotonic()
-            timeout = min(timeout, max(left, 0.0))
-        if self._planner is None and self._planner_retry_at > time.monotonic():
-            left = self._planner_retry_at - time.monotonic()
-            timeout = min(timeout, max(left, 0.0))
+        if self._paused_state is None:
+            if (
+                self._loud()
+                and self._planner is None
+                and not self._urgent
+                and self._first_event_at is not None
+            ):
+                left = self._first_event_at + self.event_window_s - time.monotonic()
+                timeout = min(timeout, max(left, 0.0))
+            if self._planner is None and self._planner_retry_at > time.monotonic():
+                left = self._planner_retry_at - time.monotonic()
+                timeout = min(timeout, max(left, 0.0))
         if self.max_wall_hours is not None:
             wall_left_s = (self.max_wall_hours - self.current_wall_hours()) * 3600.0
             timeout = min(timeout, max(wall_left_s, 0.0))
@@ -1302,8 +1707,8 @@ class PerfGraphOrchestrator:
     def run(self) -> str:
         """Drive the optimization campaign to a terminal verdict.
 
-        Returns one of ``"done"``, ``"escalated"``, ``"planner-stalled"``,
-        ``"planner-refused"``, or ``"planner-failed: ..."``.
+        Returns one of ``"done"``, ``"escalated"``, ``"stopped"``, ``"budget_exhausted"``,
+        ``"planner-stalled"``, ``"planner-refused"``, or ``"planner-failed: ..."``.
         """
         task_pool = ThreadPoolExecutor(
             max_workers=max(1, self.max_parallel), thread_name_prefix="perfv2-task"
@@ -1317,14 +1722,18 @@ class PerfGraphOrchestrator:
             self._record_finished()
             raise
         finally:
-            planner_pool.shutdown(wait=not crashed, cancel_futures=crashed)
-            task_pool.shutdown(wait=not crashed, cancel_futures=crashed)
+            cancel_now = crashed or self._force_stopped
+            planner_pool.shutdown(wait=not cancel_now, cancel_futures=cancel_now)
+            task_pool.shutdown(wait=not cancel_now, cancel_futures=cancel_now)
 
     def _drive(self, task_pool: ThreadPoolExecutor, planner_pool: ThreadPoolExecutor) -> str:
         self._running = {}
         self._task_started_at = {}
         self._loop_started_mono = time.monotonic()
         self._wall_base_hours = self.wall_hours_used
+        self._paused_state = None
+        self._stop_logged = False
+        self._force_stopped = False
         self._refresh_downstream_verify_snapshot()
 
         if self._budget_exhausted_reason() is not None:
@@ -1332,7 +1741,21 @@ class PerfGraphOrchestrator:
             self._save_events()
             return "budget_exhausted"
 
-        if not self.graph.tasks:
+        stop_req, stop_force, stop_reason = is_stop_requested(self.workspace)
+        if stop_req:
+            self.wall_hours_used = self.current_wall_hours()
+            self._save_events()
+            self._save_graph()
+            append_campaign_milestone(
+                self.workspace,
+                "STOPPED",
+                reason=stop_reason or ("forced stop" if stop_force else "graceful stop"),
+                extra={"force": stop_force},
+            )
+            return "stopped"
+
+        init_paused, _ = is_paused(self.workspace)
+        if not self.graph.tasks and not init_paused:
             self._wake_planner(planner_pool)
 
         while True:
@@ -1359,10 +1782,21 @@ class PerfGraphOrchestrator:
                         self.gpu_hours_used += elapsed_h * task_gpus
                 self._handle_task_outcome(task, outcome)
 
-            # 2. Poll async waiting jobs, mid-task milestones, and operator inbox.
+            # 2. Poll async waiting jobs, mid-task milestones, approval decisions, and operator inbox.
             self._poll_waiting_jobs()
             self._poll_all_milestones()
+            approvals_changed = self._poll_approval_decisions()
             self._poll_inbox_and_notes()
+            if approvals_changed and self._paused_state == "waiting_approval":
+                still_blocked, _ = self._all_unfinished_blocked_by_approval()
+                if not still_blocked:
+                    self._paused_state = None
+                    self._log("[control] resumed from waiting_approval pause")
+                    append_campaign_milestone(
+                        self.workspace,
+                        "RESUMED",
+                        reason="approval_resolved",
+                    )
 
             # 3. Reap planner turn if finished.
             if self._planner is not None and self._planner.done():
@@ -1371,6 +1805,37 @@ class PerfGraphOrchestrator:
                     return verdict
 
             if not self._flush_unwritten():
+                self._wait_step()
+                continue
+
+            # 3a. Control-plane stop request (graceful drain or immediate --force).
+            stop_req, stop_force, stop_reason = is_stop_requested(self.workspace)
+            if stop_req:
+                if not self._stop_logged:
+                    self._stop_logged = True
+                    mode_lbl = "force" if stop_force else "graceful"
+                    self._log(
+                        f"[control] stop requested ({mode_lbl}): "
+                        f"{stop_reason or 'operator requested stop'}"
+                    )
+                if stop_force or (not self._running and self._planner is None):
+                    if stop_force:
+                        self._force_stopped = True
+                        by_id_stop = self.graph.by_id()
+                        for running_tid in list(self._running):
+                            running_task = by_id_stop.get(running_tid)
+                            if running_task is not None and running_task.status == "running":
+                                running_task.status = "pending"
+                    self.wall_hours_used = self.current_wall_hours()
+                    self._save_events()
+                    self._save_graph()
+                    append_campaign_milestone(
+                        self.workspace,
+                        "STOPPED",
+                        reason=stop_reason or ("forced stop" if stop_force else "graceful stop"),
+                        extra={"force": stop_force},
+                    )
+                    return "stopped"
                 self._wait_step()
                 continue
 
@@ -1389,6 +1854,30 @@ class PerfGraphOrchestrator:
                     return "budget_exhausted"
                 self._wait_step()
                 continue
+
+            # 3c. Control-plane manual pause (never kill in-flight work; 0-token sleep).
+            manual_paused, manual_pause_reason = is_paused(self.workspace)
+            if manual_paused:
+                if self._paused_state != "manual":
+                    self._paused_state = "manual"
+                    reason_text = manual_pause_reason or "manual pause"
+                    self._log(f"[control] paused new dispatches: {reason_text}")
+                    append_campaign_milestone(
+                        self.workspace,
+                        "PAUSED",
+                        reason=reason_text,
+                        extra={"source": "control.pause"},
+                    )
+                self._wait_step()
+                continue
+            if self._paused_state == "manual":
+                self._paused_state = None
+                self._log("[control] resumed from manual pause")
+                append_campaign_milestone(
+                    self.workspace,
+                    "RESUMED",
+                    reason="manual_resume",
+                )
 
             # 4. Schedule ready tasks (leaving 1 reserved slot for planner when max_parallel > 1).
             by_id = self.graph.by_id()
@@ -1441,9 +1930,40 @@ class PerfGraphOrchestrator:
                 self._refresh_downstream_verify_snapshot()
                 self._save_graph()
 
-            # 5. Evaluate completion / DONE veto / planner wakeup.
+            # 5. Evaluate completion / natural approval PAUSED / DONE veto / planner wakeup.
             waiting_jobs = self._has_waiting_jobs()
             spent = not self._running and not waiting_jobs and self._planner is None
+            approval_blocked, waiting_approval_ids = self._all_unfinished_blocked_by_approval()
+            has_actionable_wake = self._operator_waiting() or any(
+                ev.urgent and ev.kind == "task_failed" for ev in self.events
+            )
+            if spent and approval_blocked and not has_actionable_wake:
+                if self._paused_state != "waiting_approval":
+                    self._paused_state = "waiting_approval"
+                    self._log(
+                        "[control] naturally paused (reason=waiting_approval) at 0 tokens; "
+                        f"awaiting approval on: {', '.join(waiting_approval_ids)}"
+                    )
+                    append_campaign_milestone(
+                        self.workspace,
+                        "PAUSED",
+                        reason="waiting_approval",
+                        extra={
+                            "source": "waiting_approval",
+                            "waiting_tasks": waiting_approval_ids,
+                        },
+                    )
+                self._wait_step()
+                continue
+            if self._paused_state == "waiting_approval":
+                self._paused_state = None
+                if not approval_blocked:
+                    self._log("[control] resumed from waiting_approval pause")
+                    append_campaign_milestone(
+                        self.workspace,
+                        "RESUMED",
+                        reason="approval_resolved",
+                    )
 
             if spent:
                 if self._done_said:
@@ -1490,6 +2010,12 @@ class PerfGraphOrchestrator:
 
 
 __all__ = [
+    "APPROVALS_DECISIONS_DIRNAME",
+    "APPROVALS_DIRNAME",
+    "APPROVALS_PENDING_DIRNAME",
+    "APPROVALS_RESOLVED_DIRNAME",
+    "APPROVALS_TAKEN_DIRNAME",
+    "APPROVAL_WAITING_DECISIONS",
     "CallbackPerfServices",
     "DEFAULT_ENVIRONMENT_RETRIES",
     "DEFAULT_EVENT_WINDOW_S",
@@ -1497,6 +2023,7 @@ __all__ = [
     "DEFAULT_MAX_PARALLEL_TASKS",
     "DEFAULT_POLL_S",
     "DEFAULT_REVISION_CAP",
+    "DISPATCH_DIRNAME",
     "DONE",
     "ENVIRONMENT_FAILURE_RE",
     "ESCALATE",
@@ -1513,16 +2040,28 @@ __all__ = [
     "MAX_REFUSALS",
     "MILESTONES_FILENAME",
     "OPERATOR_PREFIX",
+    "PAUSE_CONTROL_FILENAME",
     "PerfEvent",
     "PerfGraphOrchestrator",
     "PerfServices",
     "PlannerAnswer",
     "PlannerTurn",
+    "STOP_CONTROL_FILENAME",
     "SUSPENDING_DECISIONS",
     "TASKS_DIRNAME",
     "URGENT_DECISIONS",
     "URGENT_OPERATOR_PREFIX",
     "WorkerOutcome",
+    "append_campaign_milestone",
+    "drain_approval_decisions",
+    "is_paused",
+    "is_stop_requested",
+    "list_pending_approvals",
     "post_feedback",
+    "record_approval_decision",
+    "request_pause",
+    "request_resume",
+    "request_stop",
     "take_feedback",
+    "write_pending_approval",
 ]

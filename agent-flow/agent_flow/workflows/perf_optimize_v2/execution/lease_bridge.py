@@ -33,7 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 
-from ..spec.site_schema import STORAGE_MODES, normalize_autotuner_cache_path
+from ..spec.site_schema import STORAGE_MODES, AccessSpec, normalize_autotuner_cache_path
 from .spool_adapter import DEFAULT_WATCHER_STALE_S, SessionHealthStatus, check_session_ending
 
 LeaseRole = Literal["bench", "dev", "any"]
@@ -108,6 +108,34 @@ _BROKER_JOB_ID_RE = re.compile(
     r"(?:job[_\s-]?id|submitted\s+batch\s+job)\s*[:=#]?\s*(\d+)", re.IGNORECASE
 )
 _BROKER_STATE_KV_RE = re.compile(r"\b(?:JobState|job_state|State|state)\s*[:=]\s*([A-Za-z_]+)")
+_PYTHON_BIN_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$", re.IGNORECASE)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)(\b(?:[A-Za-z0-9_]*_)?(?:bearer|token|password|passwd|secret|"
+    r"api[_-]?key|authorization|cookie)\b\s*(?:[:=]\s*|\s+))([^\s,;\"']+)"
+)
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?")
+
+
+def split_helper_cmd(helper_cmd: Sequence[str]) -> tuple[str, str, tuple[str, ...]]:
+    """Split a generic ``access.helper_cmd`` argv into ``(helper_python, helper_script, extra_args)``."""
+    tokens = [str(tok).strip() for tok in helper_cmd if str(tok).strip()]
+    if not tokens:
+        return "", "", ()
+    first_name = Path(tokens[0]).name
+    if _PYTHON_BIN_RE.match(first_name) and len(tokens) >= 2:
+        return tokens[0], tokens[1], tuple(tokens[2:])
+    return "", tokens[0], tuple(tokens[1:])
+
+
+def _sanitize_access_error(text: str, *, max_len: int = 240) -> str:
+    cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        return ""
+    cleaned = _JWT_RE.sub("<redacted>", cleaned)
+    cleaned = _SECRET_VALUE_RE.sub(r"\1<redacted>", cleaned)
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
 
 
 def default_slurm_helper() -> str:
@@ -252,6 +280,9 @@ class LeaseSpec:
     helper_extra_args: tuple[str, ...] = ()
     storage_mode: str = "node_local"
     step_args: tuple[str, ...] = ()
+    helper_cmd: tuple[str, ...] = ()
+    helper_python: str = ""
+    helper_script: str = ""
 
     def __post_init__(self) -> None:
         if self.role not in VALID_LEASE_ROLES:
@@ -342,6 +373,9 @@ class LeaseSpec:
             "helper_extra_args": list(self.helper_extra_args),
             "storage_mode": self.storage_mode,
             "step_args": list(self.step_args),
+            "helper_cmd": list(self.helper_cmd),
+            "helper_python": self.helper_python,
+            "helper_script": self.helper_script,
         }
 
     @classmethod
@@ -453,7 +487,12 @@ class LeaseSpec:
             sidx += 1
 
         use_gres = bool(lease_cfg.get("use_gres", True))
-        helper_extra_args = tuple(
+        access_cfg = env_cfg.get("access") if isinstance(env_cfg.get("access"), Mapping) else {}
+        helper_cmd = tuple(
+            str(a).strip() for a in (access_cfg.get("helper_cmd") or ()) if str(a).strip()
+        )
+        helper_python, helper_script, helper_cmd_extra = split_helper_cmd(helper_cmd)
+        lease_helper_extra = tuple(
             str(a).strip() for a in (lease_cfg.get("helper_extra_args") or ()) if str(a).strip()
         )
         storage_mode = str(
@@ -470,6 +509,11 @@ class LeaseSpec:
             **{str(k): str(v) for k, v in (chosen.get("env") or {}).items()},
         }
         provider = str(lease_cfg.get("provider") or "slurm")
+        helper_extra_args = (
+            lease_helper_extra
+            if lease_helper_extra or provider == "slurm_broker"
+            else helper_cmd_extra
+        )
         raw_image = str(env_cfg.get("container_image") or "").strip()
         resolved_image = (
             raw_image if provider == "slurm_broker" else normalize_enroot_image(raw_image)
@@ -503,6 +547,9 @@ class LeaseSpec:
             helper_extra_args=helper_extra_args,
             storage_mode=storage_mode,
             step_args=tuple(forwarded_step_args),
+            helper_cmd=helper_cmd,
+            helper_python=helper_python,
+            helper_script=helper_script,
         )
 
 
@@ -884,6 +931,188 @@ class CommandOutput:
 LeaseCommandRunner = Callable[[Sequence[str]], CommandOutput]
 
 
+@dataclass(frozen=True)
+class AccessPreflightResult:
+    """Outcome of cluster mount and connectivity preflight checks."""
+
+    ok: bool
+    reconnected: bool
+    checked_mounts: tuple[str, ...]
+    detail: str
+    skill: str = ""
+    auth_hint_cmd: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this access preflight result to a JSON-compatible dictionary."""
+        return {
+            "ok": self.ok,
+            "reconnected": self.reconnected,
+            "checked_mounts": list(self.checked_mounts),
+            "detail": self.detail,
+            "skill": self.skill,
+            "auth_hint_cmd": list(self.auth_hint_cmd),
+        }
+
+
+def _format_access_failure_detail(
+    reason: str,
+    *,
+    skill: str,
+    auth_hint_cmd: Sequence[str],
+    output: CommandOutput | None = None,
+) -> str:
+    parts = [reason]
+    if output is not None:
+        snippet = _sanitize_access_error(output.stderr or output.stdout)
+        if snippet:
+            parts.append(f"output: {snippet}")
+    if skill:
+        parts.append(f"skill: {skill}")
+    if auth_hint_cmd:
+        parts.append(f"run manually: {shlex.join(str(tok) for tok in auth_hint_cmd)}")
+    return "; ".join(parts)
+
+
+def run_access_preflight(
+    access_spec: AccessSpec | Mapping[str, Any] | None,
+    *,
+    command_runner: LeaseCommandRunner | None = None,
+) -> AccessPreflightResult:
+    """Verify configured local mount readability and cluster access connectivity.
+
+    Execution order:
+    1. When ``mount_map`` is configured, verify every mapped local mount directory exists and is
+       readable (failing fast on stale or unmounted paths).
+    2. When ``check_cmd`` is configured, run the liveness probe. On failure, if ``reconnect_cmd``
+       is configured, attempt one non-interactive reconnect and re-run ``check_cmd``.
+    3. On persistent failure, return ``ok=False`` with ``skill`` and ``auth_hint_cmd`` guidance
+       while scrubbing any credential/token-like strings from command output.
+    """
+    if access_spec is None:
+        return AccessPreflightResult(
+            ok=True,
+            reconnected=False,
+            checked_mounts=(),
+            detail="no access preflight configured",
+        )
+    spec = access_spec if isinstance(access_spec, AccessSpec) else AccessSpec.from_dict(access_spec)
+
+    checked_mounts: list[str] = []
+    if spec.mount_map:
+        for _remote_prefix, local_prefix in sorted(spec.mount_map.items()):
+            local_path = Path(local_prefix)
+            readable = False
+            try:
+                if local_path.is_dir() and os.access(local_path, os.R_OK | os.X_OK):
+                    with os.scandir(local_path) as it:
+                        next(it, None)
+                    readable = True
+            except OSError:
+                readable = False
+            if not readable:
+                detail = _format_access_failure_detail(
+                    f"local mount path {str(local_path)!r} is missing or unreadable",
+                    skill=spec.skill,
+                    auth_hint_cmd=spec.auth_hint_cmd,
+                )
+                return AccessPreflightResult(
+                    ok=False,
+                    reconnected=False,
+                    checked_mounts=tuple(checked_mounts),
+                    detail=detail,
+                    skill=spec.skill,
+                    auth_hint_cmd=spec.auth_hint_cmd,
+                )
+            checked_mounts.append(str(local_path))
+
+    checked_tuple = tuple(checked_mounts)
+    if not spec.check_cmd:
+        return AccessPreflightResult(
+            ok=True,
+            reconnected=False,
+            checked_mounts=checked_tuple,
+            detail=(
+                f"access preflight passed ({len(checked_tuple)} mount(s) verified)"
+                if checked_tuple
+                else "access preflight passed (no checks configured)"
+            ),
+            skill=spec.skill,
+            auth_hint_cmd=spec.auth_hint_cmd,
+        )
+
+    runner: LeaseCommandRunner = command_runner or _make_direct_broker_runner(
+        timeout_seconds=DEFAULT_SLURM_TIMEOUT_S
+    )
+    probe_res = runner(spec.check_cmd)
+    if probe_res.returncode == 0:
+        return AccessPreflightResult(
+            ok=True,
+            reconnected=False,
+            checked_mounts=checked_tuple,
+            detail="access preflight check succeeded",
+            skill=spec.skill,
+            auth_hint_cmd=spec.auth_hint_cmd,
+        )
+
+    if spec.reconnect_cmd:
+        recon_res = runner(spec.reconnect_cmd)
+        if recon_res.returncode == 0:
+            recheck_res = runner(spec.check_cmd)
+            if recheck_res.returncode == 0:
+                return AccessPreflightResult(
+                    ok=True,
+                    reconnected=True,
+                    checked_mounts=checked_tuple,
+                    detail="access preflight check succeeded after reconnect",
+                    skill=spec.skill,
+                    auth_hint_cmd=spec.auth_hint_cmd,
+                )
+            detail = _format_access_failure_detail(
+                f"access check still failed after reconnect (rc={recheck_res.returncode})",
+                skill=spec.skill,
+                auth_hint_cmd=spec.auth_hint_cmd,
+                output=recheck_res,
+            )
+            return AccessPreflightResult(
+                ok=False,
+                reconnected=False,
+                checked_mounts=checked_tuple,
+                detail=detail,
+                skill=spec.skill,
+                auth_hint_cmd=spec.auth_hint_cmd,
+            )
+        detail = _format_access_failure_detail(
+            f"access check failed (rc={probe_res.returncode}) and reconnect failed "
+            f"(rc={recon_res.returncode})",
+            skill=spec.skill,
+            auth_hint_cmd=spec.auth_hint_cmd,
+            output=recon_res,
+        )
+        return AccessPreflightResult(
+            ok=False,
+            reconnected=False,
+            checked_mounts=checked_tuple,
+            detail=detail,
+            skill=spec.skill,
+            auth_hint_cmd=spec.auth_hint_cmd,
+        )
+
+    detail = _format_access_failure_detail(
+        f"access check failed (rc={probe_res.returncode})",
+        skill=spec.skill,
+        auth_hint_cmd=spec.auth_hint_cmd,
+        output=probe_res,
+    )
+    return AccessPreflightResult(
+        ok=False,
+        reconnected=False,
+        checked_mounts=checked_tuple,
+        detail=detail,
+        skill=spec.skill,
+        auth_hint_cmd=spec.auth_hint_cmd,
+    )
+
+
 def make_slurm_runner(
     *,
     helper_path: str | Path | None = None,
@@ -891,31 +1120,53 @@ def make_slurm_runner(
     target: str = "login",
     timeout_seconds: int = DEFAULT_SLURM_TIMEOUT_S,
     helper_extra_args: Sequence[str] | None = None,
+    helper_cmd: Sequence[str] | None = None,
 ) -> LeaseCommandRunner:
     """Create a :data:`LeaseCommandRunner` via an optional SSH helper or local Slurm CLI.
 
-    When ``helper_path`` (or ``PERFOPT_SLURM_HELPER``) is configured, commands are
-    delegated to ``<python> <helper> exec [helper_extra_args...] --target <target>
+    When ``helper_path`` (or ``PERFOPT_SLURM_HELPER`` or ``helper_cmd``) is configured,
+    commands are delegated to ``<helper_prefix...> exec [helper_extra_args...] --target <target>
     --timeout-seconds <N> -- <argv...>``. Otherwise ``<argv...>`` runs directly on
     the local Slurm host.
     """
-    helper = str(helper_path).strip() if helper_path is not None else default_slurm_helper()
-    py = str(python_bin).strip() if python_bin is not None else default_slurm_python()
+    explicit_helper = str(helper_path).strip() if helper_path is not None else ""
+    env_helper = default_slurm_helper()
     extra = (
         tuple(str(a) for a in helper_extra_args if str(a).strip())
         if helper_extra_args is not None
         else default_slurm_helper_args()
     )
 
+    helper_prefix: list[str] = []
+    merged_extra: tuple[str, ...] = extra
+    if explicit_helper or env_helper:
+        helper = explicit_helper or env_helper
+        py = str(python_bin).strip() if python_bin is not None else default_slurm_python()
+        helper_prefix = [py, helper]
+    elif helper_cmd:
+        cmd_py, cmd_script, cmd_extra = split_helper_cmd(helper_cmd)
+        if cmd_script:
+            env_py = os.environ.get(ENV_SLURM_PYTHON, "").strip()
+            eff_py = (
+                str(python_bin).strip()
+                if python_bin is not None and str(python_bin).strip()
+                else (env_py or cmd_py or ("python3" if cmd_script.endswith(".py") else ""))
+            )
+            helper_prefix = [eff_py, cmd_script] if eff_py else [cmd_script]
+            if cmd_extra and not extra:
+                merged_extra = cmd_extra
+            elif cmd_extra and extra != cmd_extra:
+                merged_extra = (*cmd_extra, *extra)
+
+    has_target_flag = any(a == "--target" or a.startswith("--target=") for a in merged_extra)
+
     def _run(remote_argv: Sequence[str]) -> CommandOutput:
-        if helper:
+        if helper_prefix:
             cmd = [
-                py,
-                helper,
+                *helper_prefix,
                 "exec",
-                *extra,
-                "--target",
-                target,
+                *merged_extra,
+                *([] if has_target_flag else ["--target", target]),
                 "--timeout-seconds",
                 str(int(timeout_seconds)),
                 "--",
@@ -1208,8 +1459,19 @@ class BrokerLeaseBackend:
     ) -> None:
         self.default_spec = spec
         if broker_cli is None:
-            cli_str = default_broker_cli() or DEFAULT_BROKER_CLI
-            self._cli_tokens: tuple[str, ...] = tuple(shlex.split(cli_str))
+            cli_str = default_broker_cli()
+            if cli_str:
+                self._cli_tokens: tuple[str, ...] = tuple(shlex.split(cli_str))
+            elif spec is not None and spec.helper_cmd:
+                self._cli_tokens = tuple(spec.helper_cmd)
+            elif spec is not None and spec.helper_script:
+                self._cli_tokens = (
+                    (spec.helper_python, spec.helper_script)
+                    if spec.helper_python
+                    else (spec.helper_script,)
+                )
+            else:
+                self._cli_tokens = tuple(shlex.split(DEFAULT_BROKER_CLI))
         elif isinstance(broker_cli, str):
             tokens = tuple(shlex.split(broker_cli.strip()))
             if not tokens:
@@ -1499,9 +1761,17 @@ class LeaseSupervisor:
                 command_runner=runner,
                 timeout_seconds=timeout_seconds,
             )
+        fallback_helper_cmd: tuple[str, ...] = spec.helper_cmd
+        if not fallback_helper_cmd and spec.helper_script:
+            fallback_helper_cmd = (
+                (spec.helper_python, spec.helper_script)
+                if spec.helper_python
+                else (spec.helper_script,)
+            )
         self.runner: LeaseCommandRunner = runner or make_slurm_runner(
             timeout_seconds=timeout_seconds,
             helper_extra_args=spec.helper_extra_args or None,
+            helper_cmd=fallback_helper_cmd or None,
         )
         self.stale_s = float(stale_s)
         self.ending_threshold_s = ending_threshold_s
@@ -1681,7 +1951,7 @@ class LeaseSupervisor:
                 f"mv -f {shlex.quote(str(sbatch_path))}.tmp.$$ {shlex.quote(str(sbatch_path))}; "
                 f"sbatch --parsable {shlex.quote(str(sbatch_path))}"
             )
-            res = self.runner(["sh", "-c", submit_shell])
+            res = self.runner(["bash", "-c", submit_shell])
         else:
             submit_shell = f"mkdir -p {shlex.quote(log_dir)} && sbatch --parsable {shlex.quote(str(sbatch_path))}"
             res = self.runner(["sh", "-c", submit_shell])
@@ -2021,6 +2291,7 @@ __all__ = [
     "QUEUED_SLURM_STATES",
     "TERMINAL_SLURM_STATES",
     "VALID_LEASE_ROLES",
+    "AccessPreflightResult",
     "BrokerLeaseBackend",
     "BrokerSubmitResult",
     "CommandOutput",
@@ -2041,4 +2312,6 @@ __all__ = [
     "make_slurm_runner",
     "normalize_enroot_image",
     "render_slurm_lease_sbatch",
+    "run_access_preflight",
+    "split_helper_cmd",
 ]

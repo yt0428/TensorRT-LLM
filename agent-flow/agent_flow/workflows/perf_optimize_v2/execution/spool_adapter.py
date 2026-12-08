@@ -79,6 +79,25 @@ _SPOOL_SESSION_KEYS: tuple[str, ...] = (
     "scheduler",
 )
 
+_SYSTEM_BIN_DIRS: frozenset[str] = frozenset({"/", "/bin", "/usr/bin", "/sbin", "/usr/sbin"})
+
+
+def _prepend_python_bin_to_path(env_map: dict[str, str], python_bin: str) -> None:
+    """Prepend an isolated absolute ``environment.python`` bin dir to ``env_map['PATH']``."""
+    cleaned = python_bin.strip()
+    if not cleaned or not cleaned.startswith("/"):
+        return
+    parent = str(Path(cleaned).parent)
+    if not parent or parent in _SYSTEM_BIN_DIRS:
+        return
+    existing = env_map.get("PATH", "").strip()
+    if not existing:
+        env_map["PATH"] = parent
+        return
+    parts = [p for p in existing.split(":") if p]
+    if parent not in parts:
+        env_map["PATH"] = f"{parent}:{existing}"
+
 
 def _load_compute_module(subname: str | None = None) -> Any:
     """Lazily import ``trtllm_modeling_v2.infra.compute`` or one of its submodules."""
@@ -316,7 +335,9 @@ def project_to_modeling_v2_task(
     - Strips keys unknown to ``trtllm_modeling_v2.infra.compute.sessions``.
     """
     env_block, repo = _extract_env_and_repo(site_or_task)
+    python_bin = str(env_block.get("python") or "python3")
     base_cache_env = build_cache_env(env_block)
+    _prepend_python_bin_to_path(base_cache_env, python_bin)
     base_setup = [str(line) for line in env_block.get("setup") or ()]
 
     raw_nvme = nvme_cache_dir or env_block.get("nvme_cache_dir")
@@ -346,6 +367,7 @@ def project_to_modeling_v2_task(
         pool_token = str(raw_role if raw_role is not None else (raw_pool or "any"))
         mapped_role = map_pool_role(pool_token)
         sess_env = build_cache_env(env_block, session_cfg=raw_sess)
+        _prepend_python_bin_to_path(sess_env, python_bin)
 
         sess_setup: list[str] = []
         sess_nvme = raw_sess.get("nvme_cache_dir")

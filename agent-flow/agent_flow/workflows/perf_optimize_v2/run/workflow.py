@@ -22,6 +22,7 @@ import json
 import os
 import platform
 import secrets
+import shlex
 import socket
 import subprocess
 import sys
@@ -84,10 +85,12 @@ from ..gates.receipt import (
     read_receipt_yaml,
     sign_receipt,
     verify_receipt_digest,
+    verify_receipt_for_integration,
     write_receipt_json,
 )
 from ..gates.stats import BenchSample, NoisePolicy, judge_paired_ab_3se, judge_single_arm_vs_cache
 from ..spec.task_schema import (
+    AutonomyMode,
     TaskSpec,
     build_run_manifest,
     load_and_validate_task_yaml,
@@ -106,6 +109,7 @@ from .integration import (
     DEFAULT_DISTRIBUTED_ENV_VARS,
     IntegrationOutcome,
     PerfIntegration,
+    PreIntegrateGateResult,
     _compute_hmac_fallback,
     _verify_hmac_fallback,
     make_default_pre_integrate_gate,
@@ -124,6 +128,8 @@ from .orchestrator import (
     PlannerAnswer,
     PlannerTurn,
     WorkerOutcome,
+    append_campaign_milestone,
+    write_pending_approval,
 )
 
 HOST_FACTS_FILENAME = "host_facts.md"
@@ -483,6 +489,75 @@ def _normalize_sweep_points(sweep_plan: Any, workspace: Path) -> list[dict[str, 
     return []
 
 
+def _access_attr(access: Any, name: str, default: Any = None) -> Any:
+    if isinstance(access, Mapping):
+        return access.get(name, default)
+    return getattr(access, name, default)
+
+
+def _format_cmd_hint(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, (list, tuple)):
+        parts = [str(tok).strip() for tok in raw if str(tok).strip()]
+        return shlex.join(parts) if parts else ""
+    return str(raw).strip()
+
+
+def _run_shell_or_argv(
+    cmd: Any,
+    *,
+    command_runner: Callable[..., Any] | None = None,
+    timeout_s: float = 30.0,
+) -> tuple[int, str, str]:
+    if command_runner is not None:
+        raw = command_runner(cmd)
+        if isinstance(raw, Mapping):
+            return (
+                int(raw.get("returncode", 0)),
+                str(raw.get("stdout", "") or ""),
+                str(raw.get("stderr", "") or ""),
+            )
+        return (
+            int(getattr(raw, "returncode", 0)),
+            str(getattr(raw, "stdout", "") or ""),
+            str(getattr(raw, "stderr", "") or ""),
+        )
+    if isinstance(cmd, str):
+        done = subprocess.run(
+            ["bash", "-c", cmd],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    else:
+        done = subprocess.run(
+            [str(tok) for tok in cmd],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    return done.returncode, done.stdout or "", done.stderr or ""
+
+
+def _format_access_failure_message(
+    detail: str,
+    *,
+    skill: str = "",
+    auth_hint_cmd: str = "",
+) -> str:
+    parts = [f"environment.access preflight failed: {detail or 'cluster access check failed'}"]
+    if skill:
+        parts.append(f"Cluster access skill: {skill}")
+    if auth_hint_cmd:
+        parts.append(f"Re-authenticate / inspect access with: {auth_hint_cmd}")
+    return "\n  ".join(parts)
+
+
 class PerfOptimizeV2Workflow:
     """Live event-driven ``perf_optimize_v2`` workflow: ``preflight -> execution -> deliver``."""
 
@@ -504,6 +579,9 @@ class PerfOptimizeV2Workflow:
         final_check_fn: FinalCheckFn | None = None,
         enable_primers: bool = False,
         enable_challenger: bool = True,
+        autonomy_override: AutonomyMode | None = None,
+        skip_access_check: bool = False,
+        access_command_runner: Callable[..., Any] | None = None,
         max_parallel: int = DEFAULT_MAX_PARALLEL_TASKS,
         revision_cap: int = DEFAULT_REVISION_CAP,
         max_attempts: int = MAX_ATTEMPTS,
@@ -530,6 +608,11 @@ class PerfOptimizeV2Workflow:
         self._final_check_fn = final_check_fn
         self.enable_primers = enable_primers
         self.enable_challenger = enable_challenger
+        self.autonomy: AutonomyMode = (
+            autonomy_override if autonomy_override is not None else task_spec.autonomy
+        )
+        self.skip_access_check = bool(skip_access_check)
+        self._access_command_runner = access_command_runner
         self.max_parallel = max(1, int(max_parallel))
         self.revision_cap = max(1, int(revision_cap))
         self.max_attempts = max(1, int(max_attempts))
@@ -561,6 +644,8 @@ class PerfOptimizeV2Workflow:
         self.orchestrator: PerfGraphOrchestrator | None = None
         self._receipt_hmac_key: bytes | None = None
         self._ledger_lock = threading.RLock()
+        self._approved_paths_lock = threading.RLock()
+        self._approved_paths_by_task: dict[str, set[str]] = {}
         self._planner_seq: int = 0
         self._primer_futures: dict[str, Future[PrimerRecord | None]] = {}
         self._primer_pool: ThreadPoolExecutor | None = None
@@ -630,8 +715,85 @@ class PerfOptimizeV2Workflow:
             notes=f"frozen for harness={self.task_spec.scenario.harness}",
         )
 
+    def _run_environment_access_preflight(self) -> Any | None:
+        """Verify cluster connectivity/auth declared in ``environment.access`` before spending tokens."""
+        if self.skip_access_check:
+            return None
+        access_spec: Any | None = None
+        if self.task_spec.environment is not None:
+            access_spec = getattr(self.task_spec.environment, "access", None)
+        if access_spec is None and isinstance(self.task_spec.raw, Mapping):
+            raw_env = self.task_spec.raw.get("environment")
+            if isinstance(raw_env, Mapping):
+                access_spec = raw_env.get("access")
+        if access_spec is None:
+            return None
+
+        skill = str(_access_attr(access_spec, "skill", "") or "").strip()
+        auth_hint_cmd = _format_cmd_hint(_access_attr(access_spec, "auth_hint_cmd", ""))
+
+        from ..execution import lease_bridge as lease_bridge_mod
+
+        preflight_fn = getattr(lease_bridge_mod, "run_access_preflight", None)
+        if callable(preflight_fn):
+            kwargs: dict[str, Any] = {}
+            if _fn_accepts_param(preflight_fn, "command_runner"):
+                kwargs["command_runner"] = self._access_command_runner
+            res = preflight_fn(access_spec, **kwargs)
+            if isinstance(res, Mapping):
+                ok = bool(res.get("ok", True))
+                res_skill = str(res.get("skill") or skill).strip()
+                res_hint = _format_cmd_hint(res.get("auth_hint_cmd")) or auth_hint_cmd
+                detail = str(
+                    res.get("detail") or res.get("error") or res.get("message") or ""
+                ).strip()
+            else:
+                ok = bool(getattr(res, "ok", True))
+                res_skill = str(getattr(res, "skill", "") or skill).strip()
+                res_hint = _format_cmd_hint(getattr(res, "auth_hint_cmd", None)) or auth_hint_cmd
+                detail = str(
+                    getattr(res, "detail", "")
+                    or getattr(res, "error", "")
+                    or getattr(res, "message", "")
+                    or ""
+                ).strip()
+            if not ok:
+                raise RuntimeError(
+                    _format_access_failure_message(
+                        detail,
+                        skill=res_skill,
+                        auth_hint_cmd=res_hint,
+                    )
+                )
+            return res
+
+        check_cmd = _access_attr(access_spec, "check_cmd", None)
+        reconnect_cmd = _access_attr(access_spec, "reconnect_cmd", None)
+        if not check_cmd:
+            return None
+        rc, stdout, stderr = _run_shell_or_argv(
+            check_cmd, command_runner=self._access_command_runner
+        )
+        if rc != 0 and reconnect_cmd:
+            _run_shell_or_argv(reconnect_cmd, command_runner=self._access_command_runner)
+            rc, stdout, stderr = _run_shell_or_argv(
+                check_cmd, command_runner=self._access_command_runner
+            )
+        if rc != 0:
+            detail = (stderr or stdout or f"check_cmd exited {rc}").strip()
+            raise RuntimeError(
+                _format_access_failure_message(
+                    detail,
+                    skill=skill,
+                    auth_hint_cmd=auth_hint_cmd,
+                )
+            )
+        return {"ok": True, "returncode": rc}
+
     def preflight(self) -> PreflightResult:
-        """Validate spec, freeze runner ``adapter_sha1``, write ``run_manifest.json`` & ``host_facts.md``."""
+        """Validate spec, check ``environment.access``, freeze runner ``adapter_sha1``, and init workspace."""
+        self._run_environment_access_preflight()
+
         self.workspace.mkdir(parents=True, exist_ok=True)
         for dirname in (RECEIPTS_DIRNAME, MILESTONES_DIRNAME, DISPATCH_DIRNAME, TASKS_DIRNAME):
             (self.workspace / dirname).mkdir(parents=True, exist_ok=True)
@@ -681,12 +843,28 @@ class PerfOptimizeV2Workflow:
             if self.task_spec.environment is not None
             else ()
         )
-        self.integrator = PerfIntegration(
-            repo_path,
-            self.workspace,
-            code_policy=self.task_spec.search_space.code_policy,
-            require_dco=self.task_spec.gates.hygiene.require_dco,
-            pre_integrate_gate=make_default_pre_integrate_gate(
+
+        def _dynamic_pre_integrate_gate(
+            task_id: str, tree: Path, head: str, branch: str
+        ) -> PreIntegrateGateResult:
+            ov = tree / "candidate_overlay.yaml"
+            if ov.is_file() and not ov.is_symlink():
+                from ..execution.overlay import OverlayValidationError, load_and_validate_overlay
+
+                try:
+                    load_and_validate_overlay(
+                        ov,
+                        locked_invariants=self.task_spec.scenario.invariants,
+                    )
+                except OverlayValidationError as exc:
+                    return PreIntegrateGateResult(
+                        passed=False,
+                        detail=f"candidate_overlay.yaml failed validation: {exc}",
+                        repairable=True,
+                    )
+            with self._approved_paths_lock:
+                approved = tuple(sorted(self._approved_paths_by_task.get(task_id, ())))
+            gate_fn = make_default_pre_integrate_gate(
                 expected_scenario_sha1=self.task_spec.scenario.scenario_sha1,
                 expected_adapter_sha1=runner_manifest.adapter_sha1,
                 receipt_locator=self._locate_bench_receipt,
@@ -696,7 +874,16 @@ class PerfOptimizeV2Workflow:
                 require_hmac=True,
                 trusted_receipts_dir=self.workspace / RECEIPTS_DIRNAME,
                 site_env_vars=site_env_vars,
-            ),
+                approved_paths=approved,
+            )
+            return gate_fn(task_id, tree, head, branch)  # type: ignore[return-value]
+
+        self.integrator = PerfIntegration(
+            repo_path,
+            self.workspace,
+            code_policy=self.task_spec.search_space.code_policy,
+            require_dco=self.task_spec.gates.hygiene.require_dco,
+            pre_integrate_gate=_dynamic_pre_integrate_gate,
             require_gate=True,
             log=self.log,
         )
@@ -1001,8 +1188,11 @@ class PerfOptimizeV2Workflow:
             "max_test_per_op": self.task_spec.gates.hygiene.max_test_per_op,
             "allow_co_authors": self.task_spec.search_space.code_policy.allow_co_authors,
         }
-        if "site_env_vars" in inspect.signature(run_static_hygiene_gate).parameters:
+        hygiene_params = inspect.signature(run_static_hygiene_gate).parameters
+        if "site_env_vars" in hygiene_params:
             hygiene_kwargs["site_env_vars"] = site_env_vars
+        if "locked_invariants" in hygiene_params:
+            hygiene_kwargs["locked_invariants"] = self.task_spec.scenario.invariants
         hygiene = run_static_hygiene_gate(tree, **hygiene_kwargs)
         if not hygiene.passed:
             self.log(
@@ -1286,6 +1476,66 @@ class PerfOptimizeV2Workflow:
         )
         return receipt
 
+    def _save_ledger_with_audit(self, ledger: AttributionLedger) -> None:
+        payload = ledger.to_dict()
+        for entry in payload.get("items") or ():
+            if isinstance(entry, dict) and "auto_approved_unattended: true" in str(
+                entry.get("notes") or ""
+            ):
+                entry["auto_approved_unattended"] = True
+        text = yaml.safe_dump(payload, sort_keys=False, default_flow_style=False)
+        write_text_atomic(self.blackboard.ledger_path, text)
+
+    def _verify_bench_receipt_for_approval(
+        self,
+        target_task_id: str,
+        tree: Path,
+        branch: str,
+    ) -> tuple[bool, BenchReceipt | None, str]:
+        """Verify that ``target_task_id`` has a valid, accepted, HMAC-signed ``BenchReceipt``."""
+        if self.preflight_result is None:
+            return False, None, "preflight has not completed"
+        receipt_path = self._locate_bench_receipt(target_task_id, tree)
+        if receipt_path is None or not receipt_path.is_file():
+            return False, None, "missing BenchReceipt (0-evidence merge is forbidden)"
+        if receipt_path.is_symlink():
+            return False, None, f"untrusted symlink BenchReceipt is forbidden: {receipt_path}"
+        try:
+            loaded = _read_any_receipt(receipt_path)
+        except Exception as exc:
+            return False, None, f"invalid BenchReceipt at {receipt_path}: {exc}"
+        if not isinstance(loaded, BenchReceipt):
+            return False, None, f"expected BenchReceipt, got {type(loaded).__name__}"
+        tip_sha = _git_stdout(tree, "rev-parse", branch)
+        if not tip_sha:
+            return False, loaded, f"could not resolve branch tip for {branch!r}"
+        verify_sig = inspect.signature(verify_receipt_for_integration)
+        verify_kwargs: dict[str, Any] = {
+            "expected_commit_sha": tip_sha,
+            "expected_scenario_sha1": self.task_spec.scenario.scenario_sha1,
+            "expected_adapter_sha1": self.preflight_result.runner_manifest.adapter_sha1,
+            "require_tier2": False,
+        }
+        if "hmac_key" in verify_sig.parameters:
+            verify_kwargs["hmac_key"] = self._receipt_hmac_key
+            if "require_hmac" in verify_sig.parameters:
+                verify_kwargs["require_hmac"] = self._receipt_hmac_key is not None
+            if "receipt_path" in verify_sig.parameters:
+                verify_kwargs["receipt_path"] = receipt_path
+            if "trusted_receipts_dir" in verify_sig.parameters:
+                verify_kwargs["trusted_receipts_dir"] = self.workspace / RECEIPTS_DIRNAME
+            ver = verify_receipt_for_integration(loaded, **verify_kwargs)
+        else:
+            if self._receipt_hmac_key is not None and not _verify_receipt_digest_compat(
+                loaded, hmac_key=self._receipt_hmac_key
+            ):
+                return False, loaded, "BenchReceipt HMAC digest mismatch"
+            verify_kwargs["verify_digest"] = self._receipt_hmac_key is None
+            ver = verify_receipt_for_integration(loaded, **verify_kwargs)
+        if not ver.accepted:
+            return False, loaded, "; ".join(ver.reasons)
+        return True, loaded, "accepted"
+
     def _record_integrated_in_ledger_and_frontier(
         self,
         target_task_id: str,
@@ -1293,6 +1543,8 @@ class PerfOptimizeV2Workflow:
         *,
         task_title: str = "",
         bench_receipt: BenchReceipt | None = None,
+        auto_approved_unattended: bool = False,
+        approval_note: str = "",
     ) -> None:
         if not outcome.head:
             return
@@ -1314,6 +1566,13 @@ class PerfOptimizeV2Workflow:
             if isinstance(raw_gain, (int, float)) and not isinstance(raw_gain, bool):
                 claimed_gain = float(raw_gain)
 
+        notes_parts: list[str] = []
+        if auto_approved_unattended:
+            notes_parts.append("auto_approved_unattended: true")
+        if approval_note.strip():
+            notes_parts.append(approval_note.strip())
+        item_notes = "; ".join(notes_parts)
+
         with self._ledger_lock, self.blackboard.locked():
             ledger = AttributionLedger.load_or_empty(self.blackboard.ledger_path)
             if not any(it.item_id == target_task_id for it in ledger.items):
@@ -1329,8 +1588,9 @@ class PerfOptimizeV2Workflow:
                     touches_shared_core=touches_shared,
                     claimed_gain_pct=claimed_gain,
                     receipt_id=bench_receipt.receipt_id if bench_receipt is not None else "",
+                    notes=item_notes,
                 )
-                ledger.save_yaml(self.blackboard.ledger_path)
+                self._save_ledger_with_audit(ledger)
 
             if bench_receipt is not None and isinstance(bench_receipt.metrics, Mapping):
                 metrics = bench_receipt.metrics
@@ -1375,6 +1635,8 @@ class PerfOptimizeV2Workflow:
         task: PerfTask | None = None,
         task_title: str = "",
         approved_paths: Sequence[str] = (),
+        auto_approved_unattended: bool = False,
+        approval_note: str = "",
     ) -> IntegrationOutcome:
         assert self.integrator is not None
         tree = self.integrator.tree(target_task_id)
@@ -1392,13 +1654,32 @@ class PerfOptimizeV2Workflow:
                 except Exception:
                     bench_receipt = None
 
-        outcome = self.integrator.integrate(target_task_id, approved_paths=approved_paths)
+        approved_tuple = tuple(str(p).strip() for p in approved_paths if str(p).strip())
+        prev_approved: set[str] | None = None
+        if approved_tuple:
+            with self._approved_paths_lock:
+                prev_approved = set(self._approved_paths_by_task.get(target_task_id, ()))
+                self._approved_paths_by_task[target_task_id] = {
+                    p.lstrip("./") for p in approved_tuple
+                }
+        try:
+            outcome = self.integrator.integrate(target_task_id, approved_paths=approved_tuple)
+        finally:
+            if approved_tuple:
+                with self._approved_paths_lock:
+                    if prev_approved:
+                        self._approved_paths_by_task[target_task_id] = prev_approved
+                    else:
+                        self._approved_paths_by_task.pop(target_task_id, None)
+
         if outcome.merged and outcome.commits > 0:
             self._record_integrated_in_ledger_and_frontier(
                 target_task_id,
                 outcome,
                 task_title=task_title,
                 bench_receipt=bench_receipt,
+                auto_approved_unattended=auto_approved_unattended,
+                approval_note=approval_note,
             )
         return outcome
 
@@ -1407,6 +1688,9 @@ class PerfOptimizeV2Workflow:
         target_task_id: str,
         outcome: IntegrationOutcome,
         *,
+        task: PerfTask | None = None,
+        task_title: str = "",
+        success_decision: str = "DONE",
         base_payload: Mapping[str, Any] | None = None,
     ) -> WorkerOutcome:
         payload = dict(base_payload or {})
@@ -1423,16 +1707,52 @@ class PerfOptimizeV2Workflow:
                 payload=payload,
             )
 
-        if outcome.approval_required_paths:
+        if outcome.approval_required_paths and self.integrator is not None:
             payload["approval_required_paths"] = list(outcome.approval_required_paths)
-            if self.enable_challenger and self.integrator is not None:
-                tree = self.integrator.tree(target_task_id)
-                branch = self.integrator.branch(target_task_id)
-                diff_text = (
-                    _git_stdout(tree, "diff", "--stat", "-p", f"{outcome.base}..{branch}")
-                    if outcome.base and tree.is_dir()
-                    else ""
+            tree = self.integrator.tree(target_task_id)
+            branch = self.integrator.branch(target_task_id)
+
+            # Hard redline: HMAC BenchReceipt & accuracy/stats gates must pass in BOTH modes.
+            receipt_ok, verified_receipt, receipt_reason = self._verify_bench_receipt_for_approval(
+                target_task_id, tree, branch
+            )
+            if not receipt_ok:
+                reject_msg = (
+                    f"Gate H2 candidate {target_task_id} rejected before approval: "
+                    f"BenchReceipt check failed ({receipt_reason})"
                 )
+                payload["receipt_rejection"] = receipt_reason
+                return WorkerOutcome(
+                    decision="GATE_REJECTED",
+                    summary=reject_msg,
+                    note=reject_msg,
+                    payload=payload,
+                )
+
+            diff_text = (
+                _git_stdout(tree, "diff", "--stat", "-p", f"{outcome.base}..{branch}")
+                if outcome.base and tree.is_dir()
+                else ""
+            )
+            diff_stat = (
+                _git_stdout(tree, "diff", "--stat", f"{outcome.base}..{branch}")
+                if outcome.base and tree.is_dir()
+                else ""
+            )
+            bench_metrics: dict[str, Any] = {}
+            receipt_summary = ""
+            if verified_receipt is not None:
+                bench_metrics = {
+                    "receipt_id": verified_receipt.receipt_id,
+                    "tier": verified_receipt.tier,
+                    "verdict": verified_receipt.verdict,
+                    "logits_check_ok": verified_receipt.logits_check_ok,
+                    "metrics": dict(verified_receipt.metrics),
+                }
+                receipt_summary = json.dumps(bench_metrics, indent=2, sort_keys=True)
+
+            ch_out: WorkerOutcome | None = None
+            if self.enable_challenger:
                 overlay_p = tree / "candidate_overlay.yaml"
                 ch_out = self.run_challenger_review(
                     target_id=target_task_id,
@@ -1443,6 +1763,7 @@ class PerfOptimizeV2Workflow:
                     diff_text=diff_text,
                     changed_files=outcome.approval_required_paths,
                     candidate_overlay_path=overlay_p if overlay_p.is_file() else None,
+                    receipt_summary=receipt_summary,
                     sibling_kernels=outcome.sibling_hints,
                     gate_trigger="Gate H2",
                 )
@@ -1450,20 +1771,137 @@ class PerfOptimizeV2Workflow:
                 payload["challenger_summary"] = ch_out.summary
                 if ch_out.payload:
                     payload["challenger_payload"] = dict(ch_out.payload)
-                detail = f"{outcome.detail}; challenger={ch_out.decision} ({ch_out.summary})"
-                if ch_out.decision in ("ESCALATE_HUMAN", "REVISE"):
+
+            # Mode 1: Unattended (default) — auto-approve ONLY if stateless Challenger says OK.
+            if self.autonomy == "unattended":
+                if ch_out is not None and ch_out.decision == "OK":
+                    approval_note = f"unattended challenger OK: {ch_out.summary}"
+                    replayed = self._integrate_candidate(
+                        target_task_id,
+                        task=task,
+                        task_title=task_title
+                        or (task.goal[:120] if task is not None else target_task_id),
+                        approved_paths=outcome.approval_required_paths,
+                        auto_approved_unattended=True,
+                        approval_note=approval_note,
+                    )
+                    if replayed.merged:
+                        append_campaign_milestone(
+                            self.workspace,
+                            "AUTO_APPROVED_UNATTENDED",
+                            reason=approval_note,
+                            task_id=task.id if task is not None else target_task_id,
+                            extra={
+                                "target_task_id": target_task_id,
+                                "approved_paths": list(outcome.approval_required_paths),
+                                "commit_sha": replayed.head,
+                                "auto_approved_unattended": True,
+                            },
+                        )
+                        land_payload = {
+                            **payload,
+                            "commit_sha": replayed.head,
+                            "commits": replayed.commits,
+                            "auto_approved_unattended": True,
+                            "approved_paths": list(outcome.approval_required_paths),
+                        }
+                        if task is not None:
+                            self._write_task_receipt(
+                                task,
+                                decision=success_decision,
+                                summary=f"{replayed.detail} [auto_approved_unattended: true]",
+                                payload=land_payload,
+                            )
+                        return WorkerOutcome(
+                            decision=success_decision,
+                            summary=f"{replayed.detail} [auto_approved_unattended: true]",
+                            payload=land_payload,
+                            landed=True,
+                        )
+                    if replayed.conflicts:
+                        return self._outcome_for_failed_integration(
+                            target_task_id,
+                            replayed,
+                            task=task,
+                            task_title=task_title,
+                            success_decision=success_decision,
+                            base_payload=payload,
+                        )
                     return WorkerOutcome(
-                        decision=ch_out.decision,
-                        summary=detail,
-                        note=detail,
+                        decision="GATE_REJECTED",
+                        summary=replayed.detail,
+                        note=replayed.detail,
                         payload=payload,
                     )
+
+                detail = (
+                    f"{outcome.detail}; challenger={ch_out.decision} ({ch_out.summary})"
+                    if ch_out is not None
+                    else f"{outcome.detail}; challenger disabled in unattended mode"
+                )
                 return WorkerOutcome(
                     decision="GATE_REJECTED",
                     summary=detail,
                     note=detail,
                     payload=payload,
                 )
+
+            # Mode 2: Supervised — write pending approval ticket, append milestone, enter waiting_approval.
+            if ch_out is not None and ch_out.decision == "REVISE":
+                detail = f"{outcome.detail}; challenger=REVISE ({ch_out.summary})"
+                return WorkerOutcome(
+                    decision="REVISE",
+                    summary=detail,
+                    note=detail,
+                    payload=payload,
+                )
+
+            owner_task_id = task.id if task is not None else target_task_id
+            attempt_num = task.attempts if task is not None else 1
+            approval_id = f"h2-{owner_task_id}-a{attempt_num}"
+            pending_payload: dict[str, Any] = {
+                "gate": "Gate H2",
+                "task_id": owner_task_id,
+                "target_task_id": target_task_id,
+                "approval_required_paths": list(outcome.approval_required_paths),
+                "diff_summary": diff_stat or diff_text[:4000],
+                "bench_metrics": bench_metrics,
+                "challenger": (
+                    {
+                        "decision": ch_out.decision,
+                        "summary": ch_out.summary,
+                        "payload": dict(ch_out.payload),
+                    }
+                    if ch_out is not None
+                    else {}
+                ),
+                "summary": (
+                    f"Gate H2 approval required for {owner_task_id} touching "
+                    + ", ".join(outcome.approval_required_paths)
+                ),
+            }
+            pending_path = write_pending_approval(self.workspace, approval_id, pending_payload)
+            append_campaign_milestone(
+                self.workspace,
+                "APPROVAL_NEEDED",
+                reason=pending_payload["summary"],
+                task_id=owner_task_id,
+                approval_id=approval_id,
+                extra={
+                    "target_task_id": target_task_id,
+                    "approval_required_paths": list(outcome.approval_required_paths),
+                    "pending_path": str(pending_path),
+                    "challenger_decision": ch_out.decision if ch_out is not None else "",
+                },
+            )
+            payload["approval_id"] = approval_id
+            payload["pending_approval_path"] = str(pending_path)
+            return WorkerOutcome(
+                decision="WAITING_APPROVAL",
+                summary=pending_payload["summary"],
+                note=pending_payload["summary"],
+                payload=payload,
+            )
 
         fail_dec = "GATE_REJECTED" if outcome.gate_rejected else "INTEGRATION_FAILED"
         return WorkerOutcome(
@@ -1593,6 +2031,41 @@ class PerfOptimizeV2Workflow:
         worktree = self.integrator.open(task.id)
         branch = self.integrator.branch(task.id)
 
+        if (
+            isinstance(resume_context, Mapping)
+            and bool(resume_context.get("approval_granted"))
+            and not self._has_downstream_verify_task(task.id)
+        ):
+            approved_paths = tuple(
+                str(p) for p in (resume_context.get("approved_paths") or ()) if str(p).strip()
+            )
+            approval_note = str(resume_context.get("approval_note") or "").strip()
+            int_outcome = self._integrate_candidate(
+                task.id,
+                task=task,
+                task_title=task.goal[:120],
+                approved_paths=approved_paths,
+                approval_note=approval_note or "approved via operator grant",
+            )
+            if not int_outcome.merged:
+                return self._outcome_for_failed_integration(
+                    task.id,
+                    int_outcome,
+                    task=task,
+                    task_title=task.goal[:120],
+                    success_decision="CANDIDATE_READY",
+                )
+            return WorkerOutcome(
+                decision="CANDIDATE_READY",
+                summary=f"{int_outcome.detail} (approved)",
+                payload={
+                    "commit_sha": int_outcome.head,
+                    "commits": int_outcome.commits,
+                    "approved_paths": list(approved_paths),
+                },
+                landed=True,
+            )
+
         adopted = find_adoptable_decision(
             self.workspace, task.id, "optimizer", attempt=task.attempts
         )
@@ -1695,7 +2168,12 @@ class PerfOptimizeV2Workflow:
             int_outcome = self._integrate_candidate(task.id, task=task, task_title=task.goal[:120])
             if not int_outcome.merged:
                 return self._outcome_for_failed_integration(
-                    task.id, int_outcome, base_payload=payload
+                    task.id,
+                    int_outcome,
+                    task=task,
+                    task_title=task.goal[:120],
+                    success_decision="CANDIDATE_READY",
+                    base_payload=payload,
                 )
             return WorkerOutcome(
                 decision="CANDIDATE_READY",
@@ -2016,21 +2494,54 @@ class PerfOptimizeV2Workflow:
         )
 
     # ----------------------------------------------------- 0-token Python nodes
-    def _run_verify_and_land(self, task: PerfTask) -> WorkerOutcome:
+    def _run_verify_and_land(
+        self,
+        task: PerfTask,
+        resume_context: Mapping[str, Any] | None = None,
+    ) -> WorkerOutcome:
         target_id = task.ref.strip() or (task.depends_on[0] if task.depends_on else task.id)
-        outcome = self._integrate_candidate(target_id, task=task, task_title=task.goal[:120])
+        approved_paths: tuple[str, ...] = ()
+        approval_note = ""
+        if isinstance(resume_context, Mapping) and bool(resume_context.get("approval_granted")):
+            approved_paths = tuple(
+                str(p) for p in (resume_context.get("approved_paths") or ()) if str(p).strip()
+            )
+            approval_note = (
+                str(resume_context.get("approval_note") or "").strip()
+                or "approved via operator grant"
+            )
+        outcome = self._integrate_candidate(
+            target_id,
+            task=task,
+            task_title=task.goal[:120],
+            approved_paths=approved_paths,
+            approval_note=approval_note,
+        )
         if not outcome.merged:
-            return self._outcome_for_failed_integration(target_id, outcome)
+            return self._outcome_for_failed_integration(
+                target_id,
+                outcome,
+                task=task,
+                task_title=task.goal[:120],
+                success_decision="DONE",
+            )
         self._write_task_receipt(
             task,
             decision="DONE",
             summary=outcome.detail,
-            payload={"commit_sha": outcome.head},
+            payload={
+                "commit_sha": outcome.head,
+                **({"approved_paths": list(approved_paths)} if approved_paths else {}),
+            },
         )
         return WorkerOutcome(
             decision="DONE",
             summary=outcome.detail,
-            payload={"commit_sha": outcome.head, "commits": outcome.commits},
+            payload={
+                "commit_sha": outcome.head,
+                "commits": outcome.commits,
+                **({"approved_paths": list(approved_paths)} if approved_paths else {}),
+            },
             landed=True,
         )
 
@@ -2233,7 +2744,7 @@ class PerfOptimizeV2Workflow:
                             },
                         )
 
-                ledger.save_yaml(self.blackboard.ledger_path)
+                self._save_ledger_with_audit(ledger)
                 promoted_set = set(rec.promoted_commits)
 
                 def _promote_frontier(frontier: Any) -> None:
@@ -2249,7 +2760,7 @@ class PerfOptimizeV2Workflow:
 
                 self.blackboard.update_frontier(_promote_frontier, bump_version=True)
             else:
-                ledger.save_yaml(self.blackboard.ledger_path)
+                self._save_ledger_with_audit(ledger)
 
         if rec.passed:
             summary_msg = rec.reason
@@ -2378,7 +2889,7 @@ class PerfOptimizeV2Workflow:
     ) -> WorkerOutcome:
         self._write_heartbeat()
         if task.kind == "verify_and_land":
-            return self._run_verify_and_land(task)
+            return self._run_verify_and_land(task, resume_context)
         if task.kind == "milestone_reconcile":
             return self._run_milestone_reconcile(task)
         if task.kind == "profile_capture":
@@ -2492,6 +3003,7 @@ class PerfOptimizeV2Workflow:
             f"- **Repository**: `{self.task_spec.identity.trtllm_repo_path}` "
             f"(base=`{self.preflight_result.base_commit or 'n/a'}`, head=`{current_head or 'n/a'}`)",
             f"- **Objective Mode**: `{self.task_spec.objective.mode}`",
+            f"- **Autonomy Mode**: `{self.autonomy}`",
             f"- **Remaining `e2e_reconcile_owed`**: `{owed_count}`",
             "",
             "## 1. Pareto Frontier Evolution",
@@ -2508,10 +3020,11 @@ class PerfOptimizeV2Workflow:
                 [
                     "",
                     "| Item ID | Commit | Tier | Status | Owed | LOC (+/-) | Shared Core | "
-                    "Claimed Gain | Marginal Gain | Milestone | ROI |",
-                    "|---|---|---|---|---|---:|---|---:|---:|---|---|",
+                    "Claimed Gain | Marginal Gain | Milestone | ROI | Audit |",
+                    "|---|---|---|---|---|---:|---|---:|---:|---|---|---|",
                 ]
             )
+            auto_approved_items = []
             for item in ledger.items:
                 claimed = (
                     f"{item.claimed_gain_pct:+.2f}%" if item.claimed_gain_pct is not None else "-"
@@ -2521,13 +3034,24 @@ class PerfOptimizeV2Workflow:
                     if item.measured_marginal_gain_pct is not None
                     else "-"
                 )
+                is_auto = "auto_approved_unattended: true" in str(item.notes or "")
+                if is_auto:
+                    auto_approved_items.append(item)
+                audit_cell = "`auto_approved_unattended: true`" if is_auto else (item.notes or "-")
                 lines.append(
                     f"| `{item.item_id}` | `{item.commit_sha[:10]}` | `{item.tier}` | "
                     f"`{item.land_status}` | `{item.e2e_reconcile_owed}` | "
                     f"+{item.loc_added}/-{item.loc_deleted} ({item.loc_delta:+d}) | "
                     f"`{item.touches_shared_core}` | {claimed} | {marginal} | "
-                    f"`{item.reconciled_by_milestone or '-'}` | `{item.roi_status}` |"
+                    f"`{item.reconciled_by_milestone or '-'}` | `{item.roi_status}` | {audit_cell} |"
                 )
+            if auto_approved_items:
+                lines.extend(["", "### Unattended Auto-Approval Audit", ""])
+                for item in auto_approved_items:
+                    lines.append(
+                        f"- `{item.item_id}` @ `{item.commit_sha[:10]}`: "
+                        f"`auto_approved_unattended: true` ({item.notes})"
+                    )
 
         if ledger.milestones:
             lines.extend(["", "### L2 Milestone History", ""])

@@ -543,3 +543,239 @@ def test_cli_commit_identity_and_trial_commit_preflight(
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["commit_identity"] == "Perf Bot <perfbot@nvidia.com>"
+    assert payload["autonomy"] == "unattended"
+    assert payload["manifest"]["autonomy"] == "unattended"
+
+
+def test_task_spec_autonomy_defaults_unattended_and_validates_modes() -> None:
+    default_spec, default_errs = validate_task_dict(_base_task_dict(), check_external_files=False)
+    assert default_errs == []
+    assert default_spec is not None
+    assert default_spec.autonomy == "unattended"
+    assert default_spec.to_dict()["autonomy"] == "unattended"
+    assert build_run_manifest(default_spec)["autonomy"] == "unattended"
+
+    sup_raw = {**_base_task_dict(), "autonomy": "supervised"}
+    sup_spec, sup_errs = validate_task_dict(sup_raw, check_external_files=False)
+    assert sup_errs == []
+    assert sup_spec is not None
+    assert sup_spec.autonomy == "supervised"
+
+    bad_raw = {**_base_task_dict(), "autonomy": "manual_invalid"}
+    bad_spec, bad_errs = validate_task_dict(bad_raw, check_external_files=False)
+    assert bad_spec is None
+    assert any("autonomy" in err for err in bad_errs)
+
+
+def test_cli_control_subcommands_approve_pause_resume_stop_and_overrides(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import (
+        drain_approval_decisions,
+        is_paused,
+        is_stop_requested,
+        write_pending_approval,
+    )
+
+    ws = tmp_path / "ws_ctrl"
+
+    # pause -> monitor status -> resume
+    assert run_cli(["pause", "--workspace", str(ws), "--reason", "check thermal drift"]) == 0
+    capsys.readouterr()
+    assert is_paused(ws) == (True, "check thermal drift")
+
+    assert run_cli(["monitor", "status", "--workspace", str(ws), "--json"]) == 0
+    mon_paused = json.loads(capsys.readouterr().out)
+    assert mon_paused["paused"] is True
+    assert mon_paused["pause_reason"] == "check thermal drift"
+
+    assert run_cli(["resume", "--workspace", str(ws)]) == 0
+    capsys.readouterr()
+    assert is_paused(ws) == (False, "")
+
+    # stop (--force + --reason)
+    assert run_cli(["stop", "--workspace", str(ws), "--force", "--reason", "lease expiring"]) == 0
+    capsys.readouterr()
+    assert is_stop_requested(ws) == (True, True, "lease expiring")
+
+    # approve --list / --grant / --reject
+    write_pending_approval(
+        ws,
+        "h2-land-1",
+        {
+            "task_id": "land-1",
+            "approval_required_paths": ["cpp/core.cu"],
+            "summary": "Shared core patch",
+        },
+    )
+    write_pending_approval(
+        ws,
+        "h2-land-2",
+        {
+            "task_id": "land-2",
+            "approval_required_paths": ["cpp/other.cu"],
+            "summary": "Second patch",
+        },
+    )
+    assert run_cli(["approve", "--workspace", str(ws), "--list", "--json"]) == 0
+    pending_list = json.loads(capsys.readouterr().out)
+    assert [item["approval_id"] for item in pending_list] == ["h2-land-1", "h2-land-2"]
+
+    assert (
+        run_cli(
+            [
+                "approve",
+                "--workspace",
+                str(ws),
+                "--id",
+                "h2-land-1",
+                "--grant",
+                "--note",
+                "looks solid",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    grant_out = json.loads(capsys.readouterr().out)
+    assert grant_out["granted"] is True
+    assert grant_out["decision"] == "granted"
+
+    assert (
+        run_cli(
+            [
+                "approve",
+                "--workspace",
+                str(ws),
+                "--id",
+                "h2-land-2",
+                "--reject",
+                "--reason",
+                "too invasive",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    drained = drain_approval_decisions(ws)
+    assert len(drained) == 2
+    by_aid = {d["approval_id"]: d for d in drained}
+    assert by_aid["h2-land-1"]["granted"] is True
+    assert by_aid["h2-land-1"]["note"] == "looks solid"
+    assert by_aid["h2-land-1"]["approval_required_paths"] == ["cpp/core.cu"]
+    assert by_aid["h2-land-2"]["granted"] is False
+    assert by_aid["h2-land-2"]["note"] == "too invasive"
+
+    # CLI --supervised / --unattended override task.yaml autonomy in dry-run preview.
+    site_file = tmp_path / "site.yaml"
+    site_file.write_text(yaml.safe_dump(_site_dict()), encoding="utf-8")
+    task_raw = _base_task_dict()
+    del task_raw["identity"]["trtllm_repo_path"]
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(yaml.safe_dump(task_raw), encoding="utf-8")
+
+    rc_sup = run_cli(
+        [
+            "--task",
+            str(task_file),
+            "--site",
+            str(site_file),
+            "--workspace",
+            str(tmp_path / "ws_sup"),
+            "--supervised",
+            "--dry-run",
+            "--skip-commit-check",
+        ]
+    )
+    assert rc_sup == 0
+    sup_preview = json.loads(capsys.readouterr().out)
+    assert sup_preview["autonomy"] == "supervised"
+    assert sup_preview["manifest"]["autonomy"] == "supervised"
+
+
+def test_cli_spawn_monitor_and_build_spool_executor_x_f1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+
+    from agent_flow.workflows.perf_optimize_v2.cli import (
+        _build_spool_executor,
+        _spawn_monitor_companion,
+    )
+    from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
+        ENV_MOUNT_MAP,
+        MountedSharedSpoolExecutor,
+        SlurmRemoteSpoolExecutor,
+    )
+
+    ws = tmp_path / "campaign-demo"
+
+    # 1. --spawn-monitor gracefully skips without crashing when devin-orch is absent.
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    assert _spawn_monitor_companion(ws) is False
+    assert "devin-orch" in capsys.readouterr().err
+
+    # 2. --spawn-monitor invokes devin-orch spawn with expected read-only Monitor Companion args.
+    spawned_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        spawned_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="spawned monitor-1\n", stderr="")
+
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/local/bin/devin-orch" if name == "devin-orch" else None
+    )
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    assert _spawn_monitor_companion(ws) is True
+    assert len(spawned_cmds) == 1
+    cmd = spawned_cmds[0]
+    assert cmd[:4] == ["/usr/local/bin/devin-orch", "spawn", "--title", "Monitor: campaign-demo"]
+    assert "--no-reply" in cmd
+    assert str(ws.resolve()) in cmd
+    assert "--prompt" in cmd
+
+    # 3. X#F1: _build_spool_executor explicitly passes bench session spool_dir & reads access.mount_map!
+    monkeypatch.delenv(ENV_MOUNT_MAP, raising=False)
+    monkeypatch.delenv("PERFOPT_SLURM_HELPER", raising=False)
+    site_raw = _site_dict()
+    site_raw["environment"]["sessions"] = [
+        {"name": "dev-pool", "spool": "/shared/spools/dev", "pool": "dev"},
+        {"name": "bench-pool", "spool": "/shared/spools/bench", "pool": "bench"},
+    ]
+    site_raw["environment"]["lease"]["provider"] = "slurm_broker"
+    site_file = tmp_path / "site_broker.yaml"
+    site_file.write_text(yaml.safe_dump(site_raw), encoding="utf-8")
+    task_raw = _base_task_dict()
+    del task_raw["identity"]["trtllm_repo_path"]
+    task_file = tmp_path / "task_broker.yaml"
+    task_file.write_text(yaml.safe_dump(task_raw), encoding="utf-8")
+
+    spec = load_and_validate_task_yaml(task_file, site_path=site_file)
+    spec.raw["environment"]["access"] = SimpleNamespace(
+        mount_map="/shared=/mnt/local-shared",
+        poll_interval_s=12.0,
+    )
+    mounted_exec = _build_spool_executor(spec, lease_job_id="2740252")
+    assert isinstance(mounted_exec, MountedSharedSpoolExecutor)
+    assert mounted_exec.default_spool_dir == "/shared/spools/bench"
+    assert mounted_exec.mount_map.has_remote("/shared/spools/bench")
+    assert mounted_exec.poll_interval_s == 12.0
+
+    # 4. SlurmRemoteSpoolExecutor recognizes environment.access.helper_cmd & poll_interval_s.
+    site_ssh = _site_dict()
+    site_ssh_file = tmp_path / "site_ssh.yaml"
+    site_ssh_file.write_text(yaml.safe_dump(site_ssh), encoding="utf-8")
+    spec_ssh = load_and_validate_task_yaml(task_file, site_path=site_ssh_file)
+    spec_ssh.raw["environment"]["access"] = SimpleNamespace(
+        helper_cmd="/usr/bin/python3 /opt/helpers/cluster_ssh.py --profile test",
+        poll_interval_s=18.0,
+        transient_retries=3,
+    )
+    ssh_exec = _build_spool_executor(spec_ssh, lease_job_id="3527761")
+    assert isinstance(ssh_exec, SlurmRemoteSpoolExecutor)
+    assert ssh_exec.poll_interval_s == 18.0

@@ -48,6 +48,8 @@ APPROACH_KINDS: tuple[str, ...] = ("config", "code", "kernel")
 NOISE_RULES: tuple[str, ...] = ("3se", "2se", "fixed_pct")
 LOW_ROI_ACTIONS: tuple[str, ...] = ("notify", "prune_suggest", "stop")
 IBC_MODES: tuple[str, ...] = ("e2e", "ctx_only", "gen_only")
+AUTONOMY_MODES: tuple[str, ...] = ("unattended", "supervised")
+AutonomyMode = Literal["unattended", "supervised"]
 
 TASK_TOP_LEVEL_KEYS: tuple[str, ...] = (
     "identity",
@@ -59,6 +61,7 @@ TASK_TOP_LEVEL_KEYS: tuple[str, ...] = (
     "device",
     "environment",
     "agents",
+    "autonomy",
     "notes",
 )
 IDENTITY_KEYS: tuple[str, ...] = (
@@ -438,6 +441,11 @@ class CodePolicySpec:
             return "denied"
         if any(_prefix_matches(path, prefix) for prefix in self.approval_required_paths):
             return "approval_required"
+        norm = path.replace("\\", "/").strip()
+        while norm.startswith("./"):
+            norm = norm[2:]
+        if norm.lstrip("/") == "candidate_overlay.yaml":
+            return "auto_allowed"
         if not self.auto_allowed_paths:
             return "auto_allowed"
         if any(_prefix_matches(path, prefix) for prefix in self.auto_allowed_paths):
@@ -626,6 +634,7 @@ class TaskSpec:
     device: DeviceSpec | None = None
     environment: EnvironmentSpec | None = None
     agents: dict[str, Any] = field(default_factory=dict)
+    autonomy: AutonomyMode = "unattended"
     notes: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -637,6 +646,7 @@ class TaskSpec:
             "search_space": self.search_space.to_dict(),
             "gates": self.gates.to_dict(),
             "budget": self.budget.to_dict(),
+            "autonomy": self.autonomy,
         }
         if self.device is not None:
             out["device"] = self.device.to_dict()
@@ -1446,6 +1456,15 @@ def validate_task_dict(
     environment = validate_environment_block(data.get("environment"), errors)
     agents = validate_agents_block(data.get("agents"), errors)
 
+    raw_autonomy = data.get("autonomy", "unattended")
+    if raw_autonomy is None:
+        autonomy: AutonomyMode = "unattended"
+    elif not isinstance(raw_autonomy, str) or raw_autonomy.strip() not in AUTONOMY_MODES:
+        errors.append(f"'autonomy' must be one of {AUTONOMY_MODES}; got {raw_autonomy!r}")
+        autonomy = "unattended"
+    else:
+        autonomy = raw_autonomy.strip()  # type: ignore[assignment]
+
     notes = data.get("notes", "")
     if notes is None:
         notes = ""
@@ -1471,6 +1490,7 @@ def validate_task_dict(
             device=device,
             environment=environment,
             agents=agents,
+            autonomy=autonomy,
             notes=notes,
             raw=copy.deepcopy(dict(data)),
         ),
@@ -1529,6 +1549,7 @@ def build_run_manifest(
         "search_space": task.search_space.to_dict(),
         "gates": task.gates.to_dict(),
         "budget": task.budget.to_dict(),
+        "autonomy": task.autonomy,
     }
     if task.device is not None:
         manifest["device"] = task.device.to_dict()
@@ -1555,8 +1576,10 @@ __all__ = [
     "ACCURACY_GATE_KEYS",
     "AIPERF_AGENTX_CONFIG_KEYS",
     "APPROACH_KINDS",
+    "AUTONOMY_MODES",
     "AccuracyGateSpec",
     "AiperfAgentxConfig",
+    "AutonomyMode",
     "BUDGET_KEYS",
     "BudgetSpec",
     "CODE_POLICY_KEYS",

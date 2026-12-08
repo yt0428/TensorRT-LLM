@@ -39,8 +39,19 @@ PYTHON_ONLY_KINDS: frozenset[str] = frozenset(
     {"profile_capture", "verify_and_land", "milestone_reconcile"}
 )
 NOTIFY_MODES: tuple[str, ...] = ("auto", "on_done", "on_any", "silent")
-STATUSES: tuple[str, ...] = ("pending", "running", "waiting_job", "done", "failed", "abandoned")
-ORCHESTRATOR_STATUSES: frozenset[str] = frozenset({"running", "waiting_job", "done", "failed"})
+STATUSES: tuple[str, ...] = (
+    "pending",
+    "running",
+    "waiting_job",
+    "waiting_approval",
+    "done",
+    "failed",
+    "abandoned",
+)
+TASK_STATUSES: tuple[str, ...] = STATUSES
+ORCHESTRATOR_STATUSES: frozenset[str] = frozenset(
+    {"running", "waiting_job", "waiting_approval", "done", "failed"}
+)
 PRIORITIES: tuple[str, ...] = ("required", "nice_to_have")
 POOLS: tuple[str, ...] = ("bench", "dev", "any")
 OPTIMIZER_TAGS: tuple[str, ...] = ("config", "host", "kernel", "disagg", "cleanup")
@@ -92,6 +103,8 @@ class PerfTask:
     #: Async spool job metadata populated while ``status == "waiting_job"``.
     waiting_job_id: str = ""
     waiting_spool: str = ""
+    #: Pending approval ticket ID populated while ``status == "waiting_approval"``.
+    waiting_approval_id: str = ""
     fork_from: str = ""
     resume_hint: str = ""
 
@@ -117,6 +130,7 @@ class PerfTask:
             notify_planner=str(data.get("notify_planner", "auto")),
             waiting_job_id=str(data.get("waiting_job_id", "")),
             waiting_spool=str(data.get("waiting_spool", "")),
+            waiting_approval_id=str(data.get("waiting_approval_id", "")),
             fork_from=str(data.get("fork_from", "")),
             resume_hint=str(data.get("resume_hint", "")),
         )
@@ -133,6 +147,7 @@ class PerfTask:
             "ref",
             "waiting_job_id",
             "waiting_spool",
+            "waiting_approval_id",
             "fork_from",
             "resume_hint",
         ):
@@ -434,6 +449,8 @@ def apply_revision(
                 task.waiting_spool = prev.waiting_spool
                 task.fork_from = prev.fork_from
                 task.resume_hint = prev.resume_hint
+            elif prev.status == "waiting_approval":
+                task.waiting_approval_id = prev.waiting_approval_id
         elif task.status in ORCHESTRATOR_STATUSES:
             task.status = "pending"
 
@@ -441,7 +458,7 @@ def apply_revision(
 
     kept_ids = {t.id for t in merged}
     for tid, prev in owned.items():
-        if prev.status in ("running", "waiting_job") and tid not in kept_ids:
+        if prev.status in ("running", "waiting_job", "waiting_approval") and tid not in kept_ids:
             merged.append(copy.deepcopy(prev))
 
     candidate = PerfGraph(
@@ -472,6 +489,7 @@ __all__ = [
     "PerfTask",
     "STATUSES",
     "TASK_KINDS",
+    "TASK_STATUSES",
     "VALID_TAGS",
     "apply_revision",
     "critical_path_minutes",

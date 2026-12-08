@@ -74,6 +74,7 @@ SANDBOX_PLACEHOLDER_SUFFIXES: tuple[str, ...] = (
     ".orig",
     ".rej",
 )
+FRAMEWORK_CANDIDATE_OVERLAY_PATHS: frozenset[str] = frozenset({"candidate_overlay.yaml"})
 
 _TEMP_TOGGLE_RE = re.compile(
     r"(?:^|_)(?:TMP|TEMP|AB|TOGGLE|EXP|EXPERIMENTAL|DEBUG_AB)(?:_|$)",
@@ -298,6 +299,10 @@ def _is_test_file(rel_path: str) -> bool:
     return "tests" in parts[:-1] and name != "__init__.py" and name != "conftest.py"
 
 
+def _is_candidate_overlay_path(rel_path: str) -> bool:
+    return _normalize_rel_path(rel_path) in FRAMEWORK_CANDIDATE_OVERLAY_PATHS
+
+
 def _is_placeholder_path(rel_path: str) -> bool:
     norm = _normalize_rel_path(rel_path)
     parts = [p for p in norm.split("/") if p]
@@ -366,6 +371,9 @@ def _classify_boundary_path(
     approval_score, approval_pat = _best_pattern_match(rel_path, approval_required_paths)
     if approval_score > 0:
         return "approval_required", approval_pat
+
+    if _is_candidate_overlay_path(rel_path):
+        return "auto_allowed", "candidate_overlay.yaml"
 
     if not auto_allowed_paths:
         return "auto_allowed", ""
@@ -1999,6 +2007,7 @@ def run_static_hygiene_gate(
     site_env_vars: Iterable[str] = (),
     include_standard_env_vars: bool = True,
     overlay_path: str | Path | None = None,
+    locked_invariants: Mapping[str, Any] | None = None,
     require_registered_env: bool = True,
     hot_path_functions: Collection[str] = DEFAULT_HOT_PATH_FUNCTIONS,
     forbid_temp_toggles: bool = False,
@@ -2126,10 +2135,54 @@ def run_static_hygiene_gate(
                 )
             )
 
+    # 2b. Strict schema/invariant validation for candidate_overlay.yaml via execution.overlay
+    overlay_candidates: list[tuple[Path, str]] = []
+    seen_overlay_files: set[Path] = set()
+    if overlay_path is not None:
+        ov_p = Path(overlay_path)
+        if ov_p.is_file() and not ov_p.is_symlink():
+            resolved_ov = ov_p.resolve()
+            seen_overlay_files.add(resolved_ov)
+            overlay_candidates.append((ov_p, "candidate_overlay.yaml"))
+    for rel_path in resolved_touched:
+        if not _is_candidate_overlay_path(rel_path):
+            continue
+        repo_ov = repo / rel_path
+        if repo_ov.is_file() and not repo_ov.is_symlink():
+            resolved_ov = repo_ov.resolve()
+            if resolved_ov not in seen_overlay_files:
+                seen_overlay_files.add(resolved_ov)
+                overlay_candidates.append((repo_ov, rel_path))
+
+    overlay_env_vars: set[str] = set()
+    if overlay_candidates:
+        from ..execution.overlay import OverlayValidationError, load_and_validate_overlay
+
+        for ov_file, ov_rel in overlay_candidates:
+            try:
+                validated_ov = load_and_validate_overlay(
+                    ov_file,
+                    locked_invariants=locked_invariants,
+                )
+            except OverlayValidationError as exc:
+                violations.append(
+                    HygieneViolation(
+                        rule="invalid_candidate_overlay",
+                        severity="error",
+                        path=ov_rel,
+                        line=None,
+                        detail=str(exc),
+                    )
+                )
+                overlay_env_vars |= _load_overlay_env_vars(ov_file)
+            else:
+                overlay_env_vars |= set(validated_ov.env.keys())
+
     # 3-5. Parse Python files and run AST checks + debug comment check
     all_registered_env = (
         set(registered_env_vars)
         | {str(k) for k in site_env_vars if str(k).strip()}
+        | overlay_env_vars
         | _load_overlay_env_vars(overlay_path)
         | (set(DEFAULT_STANDARD_ENV_VARS) if include_standard_env_vars else set())
     )
@@ -2229,7 +2282,7 @@ def run_static_hygiene_gate(
                     base_parsed_files.get(rel_path),
                     added_line_numbers_map.get(rel_path),
                 )
-        elif not _is_placeholder_path(rel_path):
+        elif not _is_placeholder_path(rel_path) and not _is_candidate_overlay_path(rel_path):
             touched_prod_paths.append(rel_path)
 
     added_ops_or_modules = _count_added_ops_or_modules(
@@ -2314,6 +2367,7 @@ __all__ = [
     "DEFAULT_PUBLIC_DEAD_CODE_ALLOWLIST_NAMES",
     "DEFAULT_STANDARD_ENV_VARS",
     "DriftReport",
+    "FRAMEWORK_CANDIDATE_OVERLAY_PATHS",
     "HygieneReport",
     "HygieneViolation",
     "SANDBOX_PLACEHOLDER_DIRS",
