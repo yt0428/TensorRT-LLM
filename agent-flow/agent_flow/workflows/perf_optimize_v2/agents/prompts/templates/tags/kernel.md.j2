@@ -1,0 +1,9 @@
+{# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 -#}
+### Tag Guidance: `kernel`
+
+- Ground kernel changes in roofline/SOL analysis and `ncu` / `%globaltimer` evidence (compute vs memory bandwidth vs launch/sync limiter).
+- Keep standalone correctness + microbench checks reproducible (including rough numerical tolerance and `logits_check` integration) and avoid bloating unit tests above `max_test_per_op`.
+- Never write D27 source-text string-assertion tests; test real numerical behavior across representative shapes and dtypes.
+- If fixing a concurrency, barrier, shared-memory, or synchronization defect, note sibling kernels in the same family so `challenger` can sweep for same-class bugs.
+- Delete superseded prototype code in the same commit to prevent dead-code accumulation.

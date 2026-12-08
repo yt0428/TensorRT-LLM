@@ -1,0 +1,8 @@
+{# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 -#}
+### Tag Guidance: `host`
+
+- Target exposed CPU/host overhead evidenced in `nsys` OSRT timelines (inter-step bubbles, scheduler prep, Python dispatch, host-device synchronizations such as `.item()`, `.cpu()`, or implicit CUDA syncs).
+- Never read `os.environ` inside per-step hot paths (`forward`, `step`, `_forward_step`, `prepare_inputs`, `execute_model`, `decode_step`, `prefill_step`, `sample`); parse registered configuration once at initialization.
+- Preserve CUDA Graph capture compatibility and avoid adding dynamic host branches or per-step allocations inside captured regions.
+- Verify no behavioral regression with targeted unit tests and fast `logits_check` before requesting integration.

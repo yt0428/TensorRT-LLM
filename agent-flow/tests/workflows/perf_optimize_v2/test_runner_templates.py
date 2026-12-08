@@ -1,0 +1,487 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Pure-CPU unit tests for perf_optimize_v2.execution.runner_templates."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from agent_flow.workflows.perf_optimize_v2.execution.runner_bootstrap import (
+    REQUIRED_RUNNER_SCRIPTS,
+    RunnerManifest,
+    bootstrap_runner_manifest,
+    check_adapter_unchanged,
+    validate_runner_dir,
+)
+from agent_flow.workflows.perf_optimize_v2.execution.runner_templates import (
+    generate_runner_dir,
+    render_all_runner_scripts,
+)
+
+
+def _sample_task_and_site(tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    task = {
+        "identity": {
+            "checkpoint_path": "/models/mistral-large-4",
+            "arch": "sm_107",
+            "trtllm_repo_path": str(tmp_path / "trtllm"),
+            "base_ref": "upstream/main",
+        },
+        "scenario": {
+            "harness": "trtllm_bench",
+            "harness_config": {
+                "isl": 512,
+                "osl": 128,
+                "num_requests": 64,
+                "duration_s": 120,
+            },
+            "invariants": {"max_seq_len": 1048576},
+        },
+        "gates": {
+            "noise": {"idle_settle_s": 30},
+            "accuracy": {
+                "l1_fast": {"logits_kl_max": 0.05, "top1_match_min": 0.95},
+                "l2_milestone": {
+                    "benchmark": "gsm8k",
+                    "extra": ["passkey"],
+                    "dataset_path": "/datasets/gsm8k",
+                },
+            },
+        },
+    }
+    site = {
+        "trtllm_repo_path": str(tmp_path / "trtllm"),
+        "device": {"arch": "sm_107", "gpus_per_node": 4},
+        "environment": {
+            "kind": "session_spool",
+            "python": sys.executable,
+            "autotuner_cache_dir": "/shared/caches/autotuner/cache.json",
+            "triton_cache_dir": "/shared/caches/triton",
+            "flashinfer_cache_dir": "/shared/caches/flashinfer",
+            "gpus_per_node": 4,
+        },
+    }
+    return task, site
+
+
+def test_generate_runner_dir_syntax_and_manifest_freeze(tmp_path: Path) -> None:
+    task, site = _sample_task_and_site(tmp_path)
+    runner_dir = tmp_path / "ws" / "runner"
+    manifest_path = tmp_path / "ws" / "runner_manifest.json"
+
+    manifest = generate_runner_dir(
+        runner_dir,
+        task,
+        site,
+        manifest_path=manifest_path,
+        adapter_version=1,
+        notes="initial template generation",
+    )
+
+    assert len(manifest.adapter_sha1) == 40
+    assert set(manifest.scripts) == set(REQUIRED_RUNNER_SCRIPTS)
+    assert RunnerManifest.load(manifest_path) == manifest
+
+    # Passes validate_runner_dir and re-bootstrapping yields identical adapter_sha1.
+    validated = validate_runner_dir(runner_dir)
+    assert len(validated) == 4
+    reboot = bootstrap_runner_manifest(runner_dir)
+    assert reboot.adapter_sha1 == manifest.adapter_sha1
+    assert check_adapter_unchanged(runner_dir, manifest).unchanged is True
+
+    # Every generated script is 0755 executable and passes `bash -n`.
+    for name in REQUIRED_RUNNER_SCRIPTS:
+        script = runner_dir / name
+        assert script.is_file()
+        assert (script.stat().st_mode & 0o777) == 0o755
+        check = subprocess.run(
+            ["bash", "-n", str(script)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert check.returncode == 0, f"{name} failed bash -n: {check.stderr}"
+
+    # Verify key operational contracts across the 4 rendered scripts.
+    launch_txt = (runner_dir / "launch_server.sh").read_text(encoding="utf-8")
+    assert "execution.overlay" in launch_txt
+    assert "TLLM_WORKER_USE_SINGLE_PROCESS" in launch_txt
+    assert "trtllm-llmapi-launch" in launch_txt
+    assert "trap cleanup EXIT INT TERM" in launch_txt
+    assert "/health" in launch_txt
+
+    bench_txt = (runner_dir / "run_bench.sh").read_text(encoding="utf-8")
+    assert "IDLE_SETTLE_S" in bench_txt
+    assert "benchmark_serving.py" in bench_txt
+    assert "aiperf" in bench_txt
+
+    profile_txt = (runner_dir / "run_profile.sh").read_text(encoding="utf-8")
+    assert "TLLM_PROFILE_START_STOP" in profile_txt
+    assert "nsys" in profile_txt
+    assert "ncu" in profile_txt
+
+    acc_txt = (runner_dir / "run_accuracy.sh").read_text(encoding="utf-8")
+    assert "perf_optimize_v2.gates.logits_check" in acc_txt
+    assert "gsm8k" in acc_txt
+
+
+def test_launch_server_enforces_overlay_invariants_and_reaps_pgid(tmp_path: Path) -> None:
+    """Behaviorally run launch_server.sh with a stub trtllm-serve & health server."""
+    task, site = _sample_task_and_site(tmp_path)
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+
+    # Start a tiny local HTTP server answering /health so launch_server.sh sees readiness.
+    class _HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        # Fake trtllm-serve binary on PATH that records merged config + env, then sleeps.
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        marker_file = tmp_path / "served_env.txt"
+        fake_serve = fake_bin / "trtllm-serve"
+        fake_serve.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "CUSTOM_FLAG=${{CUSTOM_FLAG:-}} SINGLE=${{TLLM_WORKER_USE_SINGLE_PROCESS:-}}" > {marker_file}\n'
+            "sleep 60\n",
+            encoding="utf-8",
+        )
+        fake_serve.chmod(0o755)
+
+        base_cfg = tmp_path / "base.yaml"
+        base_cfg.write_text("max_seq_len: 1048576\n", encoding="utf-8")
+
+        good_overlay = tmp_path / "good_overlay.yaml"
+        good_overlay.write_text(
+            "serving_config_patch:\n"
+            "  kv_cache_config:\n"
+            "    free_gpu_memory_fraction: 0.91\n"
+            "env:\n"
+            "  CUSTOM_FLAG: enabled\n",
+            encoding="utf-8",
+        )
+
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "PYTHON_BIN": sys.executable,
+        }
+        out_dir = tmp_path / "server_out"
+        res = subprocess.run(
+            [
+                str(runner_dir / "launch_server.sh"),
+                "--port",
+                str(port),
+                "--tp",
+                "1",
+                "--base-config",
+                str(base_cfg),
+                "--overlay",
+                str(good_overlay),
+                "--out-dir",
+                str(out_dir),
+                "--ready-timeout",
+                "10",
+                "--wait-cmd",
+                "echo client-ran",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "client-ran" in res.stdout
+        assert (out_dir / "server.ready").is_file()
+        assert not (out_dir / "server.pid").exists()  # cleaned up by trap
+        merged = yaml.safe_load(
+            (out_dir / "merged_serving_config.yaml").read_text(encoding="utf-8")
+        )
+        assert merged["max_seq_len"] == 1048576
+        assert merged["kv_cache_config"]["free_gpu_memory_fraction"] == 0.91
+        served = marker_file.read_text(encoding="utf-8")
+        assert "CUSTOM_FLAG=enabled" in served
+        assert "SINGLE=1" in served
+
+        # Invalid overlay mutating frozen max_seq_len MUST fail fast before server launch.
+        bad_overlay = tmp_path / "bad_overlay.yaml"
+        bad_overlay.write_text(
+            "serving_config_patch:\n  max_seq_len: 4096\n",
+            encoding="utf-8",
+        )
+        bad_out = tmp_path / "bad_out"
+        bad_res = subprocess.run(
+            [
+                str(runner_dir / "launch_server.sh"),
+                "--port",
+                str(port),
+                "--base-config",
+                str(base_cfg),
+                "--overlay",
+                str(bad_overlay),
+                "--out-dir",
+                str(bad_out),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert bad_res.returncode != 0
+        assert "locked invariant" in bad_res.stderr
+        assert not (bad_out / "server.ready").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_run_bench_profile_and_accuracy_l2_behavioral(tmp_path: Path) -> None:
+    """Behaviorally execute run_bench.sh (both modes), run_profile.sh, and run_accuracy.sh."""
+    task, site = _sample_task_and_site(tmp_path)
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+
+    # 1. trtllm_bench mode with stub benchmark_serving.py
+    stub_bench = tmp_path / "benchmark_serving.py"
+    stub_bench.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "rdir = Path(args[args.index('--result-dir') + 1])\n"
+        "rname = args[args.index('--result-filename') + 1]\n"
+        "(rdir / rname).write_text(json.dumps({'output_throughput': 4000.0, 'mean_tpot_ms': 5.0}))\n",
+        encoding="utf-8",
+    )
+    out_bench = tmp_path / "bench_trtllm"
+    env = {
+        **os.environ,
+        "PYTHON_BIN": sys.executable,
+        "IDLE_SETTLE_S": "0",
+        "TRTLLM_BENCH_SERVING_SCRIPT": str(stub_bench),
+    }
+    res_tb = subprocess.run(
+        [
+            str(runner_dir / "run_bench.sh"),
+            "--harness",
+            "trtllm_bench",
+            "--out-dir",
+            str(out_bench),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_tb.returncode == 0, res_tb.stderr
+    assert (out_bench / "bench_result.json").is_file()
+    meta = json.loads((out_bench / "bench_meta.json").read_text(encoding="utf-8"))
+    assert meta["harness"] == "trtllm_bench"
+
+    # 2. aiperf_agentx mode with stub aiperf binary
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(exist_ok=True)
+    fake_aiperf = fake_bin / "aiperf"
+    fake_aiperf.write_text(
+        "#!/usr/bin/env bash\n"
+        "while [[ $# -gt 0 ]]; do\n"
+        '  if [[ "$1" == "--artifact-dir" ]]; then ART="$2"; shift 2; else shift; fi\n'
+        "done\n"
+        'echo \'{"x_value": 120.0, "y_value": 1500.0}\' > "$ART/profile_export_aiperf.json"\n',
+        encoding="utf-8",
+    )
+    fake_aiperf.chmod(0o755)
+    out_aiperf = tmp_path / "bench_aiperf"
+    res_ap = subprocess.run(
+        [
+            str(runner_dir / "run_bench.sh"),
+            "--harness",
+            "aiperf_agentx",
+            "--out-dir",
+            str(out_aiperf),
+            "--concurrency",
+            "64",
+        ],
+        env={**env, "AIPERF_BIN": str(fake_aiperf)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ap.returncode == 0, res_ap.stderr
+    assert (out_aiperf / "profile_export_aiperf.json").is_file()
+
+    # 3. run_profile.sh exports TLLM_PROFILE_START_STOP for stub nsys
+    fake_nsys = fake_bin / "nsys"
+    fake_nsys.write_text(
+        '#!/usr/bin/env bash\necho "START_STOP=$TLLM_PROFILE_START_STOP"\n',
+        encoding="utf-8",
+    )
+    fake_nsys.chmod(0o755)
+    res_prof = subprocess.run(
+        [
+            str(runner_dir / "run_profile.sh"),
+            "--tool",
+            "nsys",
+            "--start-stop",
+            "15-35",
+            "--out-dir",
+            str(tmp_path / "prof_out"),
+            "--",
+            "echo",
+            "work",
+        ],
+        env={**env, "NSYS_BIN": str(fake_nsys)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_prof.returncode == 0, res_prof.stderr
+    assert "START_STOP=15-35" in res_prof.stdout
+
+    # 4. run_accuracy.sh --mode l2 executes configured L2_ACCURACY_CMD
+    out_l2 = tmp_path / "acc_l2"
+    res_l2 = subprocess.run(
+        [str(runner_dir / "run_accuracy.sh"), "--mode", "l2", "--out-dir", str(out_l2)],
+        env={
+            **env,
+            "L2_ACCURACY_CMD": 'echo "$ACCURACY_BENCHMARK:$ACCURACY_EXTRA_SUITES" > "$ACCURACY_OUT_DIR/l2.txt"',
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_l2.returncode == 0, res_l2.stderr
+    assert (out_l2 / "l2.txt").read_text(encoding="utf-8").strip() == "gsm8k:passkey"
+
+    # Also verify render_all_runner_scripts returns exact REQUIRED_RUNNER_SCRIPTS keys.
+    rendered_map = render_all_runner_scripts(task, site)
+    assert tuple(rendered_map.keys()) == REQUIRED_RUNNER_SCRIPTS
+    assert all(
+        bool(stat.S_IXUSR) and script.startswith("#!/usr/bin/env bash")
+        for script in rendered_map.values()
+    )
+
+
+def test_run_accuracy_l1_against_mock_openai_server(tmp_path: Path) -> None:
+    """Behaviorally run generated run_accuracy.sh --mode l1 against a mock server."""
+    task, site = _sample_task_and_site(tmp_path)
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+
+    class _CompletionsHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            resp = {
+                "id": "cmpl-l1",
+                "object": "text_completion",
+                "model": req.get("model"),
+                "choices": [
+                    {
+                        "text": " Paris",
+                        "index": 0,
+                        "logprobs": {
+                            "tokens": [" Paris"],
+                            "top_logprobs": [{" Paris": -0.05, " Lyon": -3.4}],
+                        },
+                    }
+                ],
+            }
+            payload = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CompletionsHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        prompts_file = tmp_path / "l1_prompts.json"
+        prompts_file.write_text(json.dumps(["The capital of France is"]), encoding="utf-8")
+        ctrl_json = tmp_path / "control.json"
+        out_dir = tmp_path / "acc_l1"
+        env = {**os.environ, "PYTHON_BIN": sys.executable}
+
+        rec = subprocess.run(
+            [
+                str(runner_dir / "run_accuracy.sh"),
+                "--mode",
+                "l1",
+                "--base-url",
+                base_url,
+                "--out-dir",
+                str(out_dir),
+                "--prompts-file",
+                str(prompts_file),
+                "--record-control",
+                str(ctrl_json),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rec.returncode == 0, rec.stderr
+        assert ctrl_json.is_file()
+
+        verify = subprocess.run(
+            [
+                str(runner_dir / "run_accuracy.sh"),
+                "--mode",
+                "l1",
+                "--base-url",
+                base_url,
+                "--out-dir",
+                str(out_dir),
+                "--prompts-file",
+                str(prompts_file),
+                "--control",
+                str(ctrl_json),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert verify.returncode == 0, verify.stderr
+        report = json.loads((out_dir / "l1_logits_check.json").read_text(encoding="utf-8"))
+        assert report["passed"] is True
+        assert report["mean_kl"] == 0.0
+    finally:
+        server.shutdown()
+        server.server_close()

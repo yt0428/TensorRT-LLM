@@ -1,0 +1,657 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pure-CPU millisecond Fake closed-loop tests for PerfGraphOrchestrator."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any, Mapping
+
+import pytest
+
+from agent_flow.workflows.perf_optimize_v2.run.blackboard import BlackboardStore
+from agent_flow.workflows.perf_optimize_v2.run.graph import GRAPH_FILENAME, PerfGraph, PerfTask
+from agent_flow.workflows.perf_optimize_v2.run.orchestrator import (
+    CallbackPerfServices,
+    FinalCheckResult,
+    JobPollResult,
+    PerfGraphOrchestrator,
+    PlannerAnswer,
+    PlannerTurn,
+    WorkerOutcome,
+    post_feedback,
+)
+
+
+class _SimulatedCrash(RuntimeError):
+    """Sentinel exception raised to simulate an abrupt process crash."""
+
+
+def test_e2e_closed_loop_with_waiting_job_zero_token_suspend_and_resume(tmp_path: Path) -> None:
+    """frontier_scout -> profile_capture -> optimize(WAITING_JOB + resume) -> verify_and_land -> DONE."""
+    spool = tmp_path / "spool"
+    (spool / "done").mkdir(parents=True)
+
+    resume_seen: list[dict[str, Any]] = []
+    opt_calls = 0
+    turns: list[PlannerTurn] = []
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        turns.append(turn)
+        if len(turns) == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "initial campaign plan",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="scout", kind="frontier_scout", goal="scout Pareto", gpus=1),
+                        PerfTask(
+                            id="prof",
+                            kind="profile_capture",
+                            goal="capture nsys",
+                            depends_on=["scout"],
+                            gpus=1,
+                        ),
+                        PerfTask(
+                            id="opt1",
+                            kind="optimize",
+                            goal="fuse norm+quant",
+                            depends_on=["prof"],
+                            gpus=1,
+                        ),
+                        PerfTask(
+                            id="land1",
+                            kind="verify_and_land",
+                            goal="hygiene + rebase",
+                            depends_on=["opt1"],
+                            gpus=0,
+                        ),
+                    ]
+                ),
+            )
+        return PlannerAnswer("DONE", "all tasks verified")
+
+    def run_task(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        nonlocal opt_calls
+        if task.id == "scout":
+            return WorkerOutcome("ANALYSIS_READY", summary="baseline frontier mapped")
+        if task.id == "prof":
+            return WorkerOutcome("DONE", summary="nsys captured")
+        if task.id == "opt1":
+            opt_calls += 1
+            if opt_calls == 1:
+                assert resume_context is None
+
+                # Simulate async GPU job finishing shortly after worker yields slot.
+                def _finish_job() -> None:
+                    time.sleep(0.03)
+                    (spool / "done" / "job-opt1.rc").write_text("0\n", encoding="utf-8")
+
+                threading.Thread(target=_finish_job, daemon=True).start()
+                return WorkerOutcome(
+                    "WAITING_JOB",
+                    summary="waiting for async microbench",
+                    job_id="job-opt1",
+                    spool=str(spool),
+                    fork_from="sess-opt1-turn1",
+                    resume_hint="inspect bench_result.json and commit",
+                )
+            assert resume_context is not None
+            resume_seen.append(dict(resume_context))
+            return WorkerOutcome("CANDIDATE_READY", summary="committed +8.5% kernel")
+        if task.id == "land1":
+            return WorkerOutcome("DONE", summary="rebased and landed")
+        raise AssertionError(f"unexpected task {task.id}")
+
+    services = CallbackPerfServices(plan_fn=plan, run_task_fn=run_task, free_gpus_fn=lambda: 4)
+    orch = PerfGraphOrchestrator(services, tmp_path / "ws", poll_s=0.01, event_window_s=0.0)
+    assert orch.run() == "done"
+
+    assert opt_calls == 2
+    assert len(resume_seen) == 1
+    assert resume_seen[0]["job_id"] == "job-opt1"
+    assert resume_seen[0]["rc"] == 0
+    assert resume_seen[0]["fork_from"] == "sess-opt1-turn1"
+    assert resume_seen[0]["resume_hint"] == "inspect bench_result.json and commit"
+
+    saved = PerfGraph.load(tmp_path / "ws" / GRAPH_FILENAME)
+    assert {t.id: t.status for t in saved.tasks} == {
+        "scout": "done",
+        "prof": "done",
+        "opt1": "done",
+        "land1": "done",
+    }
+    # WAITING_JOB did NOT burn an attempt!
+    assert saved.by_id()["opt1"].attempts == 1
+
+
+def test_waiting_job_releases_agent_slot_for_sibling_task(tmp_path: Path) -> None:
+    """With only 1 worker slot (max_parallel=2), WAITING_JOB frees the slot so task B runs."""
+    spool = tmp_path / "spool"
+    (spool / "done").mkdir(parents=True)
+    b_finished = threading.Event()
+    a_calls = 0
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "two tasks, one worker slot",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="a", kind="optimize", goal="task a", est_minutes=100, gpus=1),
+                        PerfTask(id="b", kind="optimize", goal="task b", est_minutes=10, gpus=1),
+                    ]
+                ),
+            )
+        return PlannerAnswer("DONE", "done")
+
+    def run_task(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        nonlocal a_calls
+        if task.id == "a":
+            a_calls += 1
+            if a_calls == 1:
+                return WorkerOutcome(
+                    "WAITING_JOB",
+                    job_id="job-a",
+                    spool=str(spool),
+                    fork_from="sess-a",
+                    resume_hint="continue a",
+                )
+            assert b_finished.is_set()
+            return WorkerOutcome("CANDIDATE_READY", summary="a done after b")
+        if task.id == "b":
+            # Task B runs while Task A is suspended in waiting_job, then completes A's spool job!
+            b_finished.set()
+            (spool / "done" / "job-a.rc").write_text("0\n", encoding="utf-8")
+            return WorkerOutcome("CANDIDATE_READY", summary="b done while a suspended")
+        raise AssertionError(task.id)
+
+    services = CallbackPerfServices(plan_fn=plan, run_task_fn=run_task, free_gpus_fn=lambda: 2)
+    orch = PerfGraphOrchestrator(
+        services, tmp_path / "ws", max_parallel=2, poll_s=0.01, event_window_s=0.0
+    )
+    assert orch.run() == "done"
+    assert b_finished.is_set()
+    assert a_calls == 2
+
+
+def test_notify_planner_on_done_wakes_planner_immediately_bypassing_event_window(
+    tmp_path: Path,
+) -> None:
+    """notify_planner='on_done' wakes Planner right away even with event_window_s=900 and busy sibling."""
+    release_slow = threading.Event()
+    woke_mid_run = threading.Event()
+    turns: list[PlannerTurn] = []
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        turns.append(turn)
+        if len(turns) == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "fast on_done + slow sibling",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(
+                            id="fast",
+                            kind="frontier_scout",
+                            goal="fast check",
+                            notify_planner="on_done",
+                        ),
+                        PerfTask(id="slow", kind="optimize", goal="long job"),
+                    ]
+                ),
+            )
+        if len(turns) == 2:
+            # Planner MUST wake while 'slow' is still running (bypassing 900s window)!
+            assert any("task fast" in e for e in turn.event_texts)
+            assert turn.graph.by_id()["slow"].status == "running"
+            woke_mid_run.set()
+            release_slow.set()
+            return PlannerAnswer("GRAPH_UPDATED", "ack fast", turn.graph)
+        return PlannerAnswer("DONE", "all done")
+
+    def run_task(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        if task.id == "fast":
+            return WorkerOutcome("ANALYSIS_READY", summary="fast done")
+        assert release_slow.wait(timeout=5.0), "planner did not wake immediately on on_done!"
+        return WorkerOutcome("CANDIDATE_READY", summary="slow done")
+
+    services = CallbackPerfServices(plan_fn=plan, run_task_fn=run_task)
+    orch = PerfGraphOrchestrator(services, tmp_path / "ws", poll_s=0.01, event_window_s=900.0)
+    assert orch.run() == "done"
+    assert woke_mid_run.is_set()
+
+
+def test_milestones_jsonl_wakes_planner_mid_task(tmp_path: Path) -> None:
+    """Writing wake_planner=true to tasks/<id>/milestones.jsonl wakes Planner while task runs."""
+    ws = tmp_path / "ws"
+    planner_saw_milestone = threading.Event()
+    turns: list[PlannerTurn] = []
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        turns.append(turn)
+        if len(turns) == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "launch frontier scout",
+                PerfGraph(tasks=[PerfTask(id="scout1", kind="frontier_scout", goal="sweep grid")]),
+            )
+        if any("C400A inflection" in e for e in turn.event_texts):
+            assert turn.graph.by_id()["scout1"].status == "running"
+            planner_saw_milestone.set()
+            return PlannerAnswer("GRAPH_UPDATED", "early-stop plan noted", turn.graph)
+        return PlannerAnswer("DONE", "done")
+
+    def run_task(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        mpath = ws / "tasks" / task.id / "milestones.jsonl"
+        mpath.parent.mkdir(parents=True, exist_ok=True)
+        mpath.write_text(
+            json.dumps(
+                {
+                    "event": "C400A inflection reached",
+                    "wake_planner": True,
+                    "metrics": {"x90": 120.65, "y": 109950},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        assert planner_saw_milestone.wait(timeout=5.0), "milestones.jsonl did not wake planner!"
+        return WorkerOutcome("ANALYSIS_READY", summary="sweep complete")
+
+    services = CallbackPerfServices(plan_fn=plan, run_task_fn=run_task)
+    orch = PerfGraphOrchestrator(services, ws, poll_s=0.01, event_window_s=900.0)
+    assert orch.run() == "done"
+    assert planner_saw_milestone.is_set()
+    # Milestone should have been delivered exactly once across turns.
+    milestone_turns = [t for t in turns if any("C400A inflection" in e for e in t.event_texts)]
+    assert len(milestone_turns) == 1
+
+
+def test_split_needed_hypothesis_falsified_and_non_env_blocked_wake_urgently(
+    tmp_path: Path,
+) -> None:
+    """SPLIT_NEEDED, HYPOTHESIS_FALSIFIED, and non-env BLOCKED wake Planner urgently + log falsified."""
+    ws = tmp_path / "ws"
+    release_bg = threading.Event()
+    urgent_events_seen: list[str] = []
+    turns: list[PlannerTurn] = []
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        turns.append(turn)
+        if len(turns) == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "run three tasks + background",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="t-split", kind="optimize", goal="split me"),
+                        PerfTask(id="t-false", kind="postmortem", goal="check hyp"),
+                        PerfTask(id="t-block", kind="optimize", goal="needs h2"),
+                        PerfTask(id="t-bg", kind="optimize", goal="bg work"),
+                    ]
+                ),
+            )
+        urgent_events_seen.extend(turn.event_texts)
+        if all(
+            any(tag in e for e in urgent_events_seen)
+            for tag in ("SPLIT_NEEDED", "HYPOTHESIS_FALSIFIED", "BLOCKED")
+        ):
+            release_bg.set()
+            # Drop/abandon failed tasks by finishing cleanly after t-bg ends.
+            if turn.graph.by_id()["t-bg"].status == "done":
+                return PlannerAnswer("DONE", "campaign concluded after learning")
+        return PlannerAnswer("GRAPH_UPDATED", "ack urgent events", turn.graph)
+
+    def run_task(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        if task.id == "t-split":
+            return WorkerOutcome("SPLIT_NEEDED", summary="ULL and Max-Tput diverge")
+        if task.id == "t-false":
+            return WorkerOutcome(
+                "HYPOTHESIS_FALSIFIED",
+                summary="GEMM is already 94% SOL",
+                payload={"hypothesis_id": "hyp-gemm-1", "evidence": {"sol_pct": 94.0}},
+            )
+        if task.id == "t-block":
+            return WorkerOutcome(
+                "BLOCKED",
+                summary="requires Gate H2 for pyexecutor",
+                blocked_reason="approval_required",
+            )
+        assert release_bg.wait(timeout=5.0), "urgent events did not wake planner mid-run!"
+        return WorkerOutcome("CANDIDATE_READY", summary="bg done")
+
+    services = CallbackPerfServices(plan_fn=plan, run_task_fn=run_task)
+    orch = PerfGraphOrchestrator(services, ws, poll_s=0.01, event_window_s=900.0)
+    assert orch.run() == "done"
+
+    falsified = BlackboardStore(ws).load_falsified()
+    assert len(falsified) == 1
+    assert falsified[0]["hypothesis_id"] == "hyp-gemm-1"
+    assert falsified[0]["task_id"] == "t-false"
+
+
+def test_environment_block_and_empty_response_do_not_deduct_retries(tmp_path: Path) -> None:
+    """BLOCKED(environment) and EmptyResponse auto-requeue without burning task.attempts or planner cap."""
+    worker_calls = 0
+    planner_calls = 0
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        nonlocal planner_calls
+        planner_calls += 1
+        if planner_calls <= 2:
+            raise RuntimeError("EmptyResponse from provider")
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "run opt",
+                PerfGraph(tasks=[PerfTask(id="opt", kind="optimize", goal="tune kernel")]),
+            )
+        return PlannerAnswer("DONE", "done")
+
+    def run_task(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        nonlocal worker_calls
+        worker_calls += 1
+        if worker_calls <= 2:
+            return WorkerOutcome(
+                "BLOCKED",
+                summary="spool node restarting",
+                blocked_reason="environment",
+            )
+        if worker_calls <= 4:
+            raise RuntimeError("EmptyResponse: transient empty payload")
+        return WorkerOutcome("CANDIDATE_READY", summary="succeeded after transient faults")
+
+    services = CallbackPerfServices(plan_fn=plan, run_task_fn=run_task)
+    orch = PerfGraphOrchestrator(
+        services,
+        tmp_path / "ws",
+        max_attempts=2,
+        poll_s=0.005,
+        planner_retry_s=0.005,
+        event_window_s=0.0,
+    )
+    assert orch.run() == "done"
+    assert worker_calls == 5
+    assert planner_calls == 4  # 2 EmptyResponse + 1 GRAPH_UPDATED + 1 DONE
+    saved = PerfGraph.load(tmp_path / "ws" / GRAPH_FILENAME)
+    assert saved.by_id()["opt"].status == "done"
+    # Attempt count stayed at 1 despite 4 transient environment/EmptyResponse faults!
+    assert saved.by_id()["opt"].attempts == 1
+
+
+def test_provisional_e2e_reconcile_owed_and_final_check_veto_done(tmp_path: Path) -> None:
+    """DONE is vetoed while e2e_reconcile_owed > 0 or final_check fails, until milestone_reconcile clears it."""
+    ws = tmp_path / "ws"
+    store = BlackboardStore(ws)
+    store.save_ledger(
+        {"items": [{"id": "opt1", "status": "provisional", "e2e_reconcile_owed": True}]}
+    )
+    final_ok = False
+    turns: list[PlannerTurn] = []
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        turns.append(turn)
+        if len(turns) == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "initial opt",
+                PerfGraph(tasks=[PerfTask(id="opt1", kind="optimize", goal="fast win")]),
+            )
+        if len(turns) == 2:
+            # Prematurely tries DONE while provisional debt is unpaid!
+            return PlannerAnswer("DONE", "premature done")
+        if len(turns) == 3:
+            assert any("e2e_reconcile_owed=1" in e for e in turn.event_texts)
+            assert any("L2 accuracy not yet verified" in e for e in turn.event_texts)
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "run L2 reconciliation",
+                PerfGraph(
+                    tasks=[
+                        *turn.graph.tasks,
+                        PerfTask(id="l2", kind="milestone_reconcile", goal="L2 full reconcile"),
+                    ]
+                ),
+            )
+        return PlannerAnswer("DONE", "reconciled and verified")
+
+    def run_task(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        nonlocal final_ok
+        if task.id == "opt1":
+            return WorkerOutcome("CANDIDATE_READY", summary="provisional land")
+        if task.id == "l2":
+            store.save_ledger(
+                {"items": [{"id": "opt1", "status": "verified", "e2e_reconcile_owed": False}]}
+            )
+            final_ok = True
+            return WorkerOutcome("DONE", summary="L2 accuracy + paired A/B green")
+        raise AssertionError(task.id)
+
+    def final_check() -> FinalCheckResult:
+        return (
+            FinalCheckResult(passed=True)
+            if final_ok
+            else FinalCheckResult(passed=False, reasons=("L2 accuracy not yet verified",))
+        )
+
+    services = CallbackPerfServices(plan_fn=plan, run_task_fn=run_task, final_check_fn=final_check)
+    orch = PerfGraphOrchestrator(services, ws, poll_s=0.01, event_window_s=0.0)
+    assert orch.run() == "done"
+    assert len(turns) == 4
+
+
+def test_realtime_operator_feedback_wakes_planner_and_moves_to_taken(tmp_path: Path) -> None:
+    """Operator feedback posted with --now wakes Planner immediately while work is in flight."""
+    ws = tmp_path / "ws"
+    release_worker = threading.Event()
+    saw_feedback = threading.Event()
+    turns: list[PlannerTurn] = []
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        turns.append(turn)
+        if len(turns) == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "start long task",
+                PerfGraph(tasks=[PerfTask(id="work1", kind="optimize", goal="long tune")]),
+            )
+        if any("pivot to disagg" in e for e in turn.event_texts):
+            saw_feedback.set()
+            release_worker.set()
+            return PlannerAnswer("GRAPH_UPDATED", "operator steer received", turn.graph)
+        return PlannerAnswer("DONE", "complete")
+
+    def run_task(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        post_feedback(ws, "pivot to disagg 2P1D immediately", now=True)
+        assert release_worker.wait(timeout=5.0), "operator --now feedback did not wake planner!"
+        return WorkerOutcome("CANDIDATE_READY", summary="finished")
+
+    services = CallbackPerfServices(plan_fn=plan, run_task_fn=run_task)
+    orch = PerfGraphOrchestrator(
+        services, ws, poll_s=0.01, event_window_s=900.0, inbox_settle_s=120.0
+    )
+    assert orch.run() == "done"
+    assert saw_feedback.is_set()
+    taken_files = list((ws / "inbox" / "taken").glob("*.md"))
+    assert len(taken_files) == 1
+
+
+def test_crash_and_lossless_restart_recovery_for_running_and_waiting_job(tmp_path: Path) -> None:
+    """Crashing while t-run is running and t-wait is waiting_job recovers cleanly from disk."""
+    ws = tmp_path / "ws"
+    spool = tmp_path / "spool"
+    (spool / "done").mkdir(parents=True)
+
+    t_wait_suspended = threading.Event()
+    t_run_started = threading.Event()
+
+    # --- Phase 1: Orchestrator #1 crashes mid-run while t-wait is waiting_job and t-run is running.
+    def plan_before_crash(turn: PlannerTurn) -> PlannerAnswer:
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "launch t-wait and t-run",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="t-wait", kind="optimize", goal="async bench", gpus=1),
+                        PerfTask(id="t-run", kind="optimize", goal="cpu refactor", gpus=1),
+                    ]
+                ),
+            )
+        raise _SimulatedCrash("process killed mid-planner-turn")
+
+    def run_before_crash(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        if task.id == "t-wait":
+            t_wait_suspended.set()
+            return WorkerOutcome(
+                "WAITING_JOB",
+                summary="submitted job-crash-1",
+                job_id="job-crash-1",
+                spool=str(spool),
+                fork_from="sess-before-crash",
+                resume_hint="verify output after restart",
+            )
+        t_run_started.set()
+        # Keep running until main loop crashes.
+        time.sleep(2.0)
+        return WorkerOutcome("CANDIDATE_READY", summary="late")
+
+    poll_ticks = 0
+
+    def free_gpus_crash() -> int:
+        nonlocal poll_ticks
+        if t_wait_suspended.is_set() and t_run_started.is_set():
+            poll_ticks += 1
+            if poll_ticks >= 3:
+                # Confirm graph on disk actually holds t-wait=waiting_job and t-run=running before crashing.
+                on_disk = PerfGraph.load(ws / GRAPH_FILENAME).by_id()
+                if (
+                    on_disk["t-wait"].status == "waiting_job"
+                    and on_disk["t-run"].status == "running"
+                ):
+                    raise _SimulatedCrash("simulated hard crash of orchestrator loop")
+        return 4
+
+    s1 = CallbackPerfServices(
+        plan_fn=plan_before_crash, run_task_fn=run_before_crash, free_gpus_fn=free_gpus_crash
+    )
+    orch1 = PerfGraphOrchestrator(s1, ws, poll_s=0.01, event_window_s=0.0)
+    with pytest.raises(_SimulatedCrash):
+        orch1.run()
+
+    # Verify crashed disk snapshot: t-wait is waiting_job, t-run is running.
+    crashed_graph = PerfGraph.load(ws / GRAPH_FILENAME).by_id()
+    assert crashed_graph["t-wait"].status == "waiting_job"
+    assert crashed_graph["t-wait"].waiting_job_id == "job-crash-1"
+    assert crashed_graph["t-wait"].fork_from == "sess-before-crash"
+    assert crashed_graph["t-run"].status == "running"
+
+    # While orchestrator is dead, the external GPU job finishes and writes its .rc file!
+    (spool / "done" / "job-crash-1.rc").write_text("0\n", encoding="utf-8")
+
+    # --- Phase 2: Fresh Orchestrator #2 recovers losslessly from disk state.
+    resumed_contexts: dict[str, Any] = {}
+    rerun_ids: list[str] = []
+
+    def plan_after_restart(turn: PlannerTurn) -> PlannerAnswer:
+        return PlannerAnswer("DONE", "recovered cleanly")
+
+    def run_after_restart(
+        task: PerfTask, resume_context: Mapping[str, Any] | None
+    ) -> WorkerOutcome:
+        rerun_ids.append(task.id)
+        if task.id == "t-wait":
+            assert resume_context is not None
+            resumed_contexts[task.id] = dict(resume_context)
+            return WorkerOutcome("CANDIDATE_READY", summary="resumed from waiting_job")
+        if task.id == "t-run":
+            return WorkerOutcome("CANDIDATE_READY", summary="restarted from interrupted running")
+        raise AssertionError(task.id)
+
+    s2 = CallbackPerfServices(
+        plan_fn=plan_after_restart, run_task_fn=run_after_restart, free_gpus_fn=lambda: 4
+    )
+    orch2 = PerfGraphOrchestrator(s2, ws, poll_s=0.01, event_window_s=0.0)
+    assert orch2.run() == "done"
+
+    assert set(rerun_ids) == {"t-wait", "t-run"}
+    assert resumed_contexts["t-wait"]["job_id"] == "job-crash-1"
+    assert resumed_contexts["t-wait"]["fork_from"] == "sess-before-crash"
+    assert resumed_contexts["t-wait"]["resume_hint"] == "verify output after restart"
+    assert resumed_contexts["t-wait"]["rc"] == 0
+
+    final_graph = PerfGraph.load(ws / GRAPH_FILENAME).by_id()
+    assert final_graph["t-wait"].status == "done"
+    assert final_graph["t-run"].status == "done"
+
+
+def test_custom_poll_job_callback_and_terminal_verdicts(tmp_path: Path) -> None:
+    """Verify injectable poll_job callback, ESCALATE, planner-refused, and planner-stalled."""
+    # 1. Custom poll_job callback wakes waiting_job without touching filesystem rc files.
+    poll_count = 0
+    calls = 0
+
+    def poll_job(task: PerfTask, job_id: str, spool: str) -> JobPollResult:
+        nonlocal poll_count
+        poll_count += 1
+        assert job_id == "custom-job-7"
+        return JobPollResult(done=poll_count >= 2, rc=0, detail="callback done")
+
+    def plan_cb(turn: PlannerTurn) -> PlannerAnswer:
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "run one task",
+                PerfGraph(tasks=[PerfTask(id="opt", kind="optimize", goal="work")]),
+            )
+        return PlannerAnswer("DONE", "done")
+
+    def run_cb(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return WorkerOutcome("WAITING_JOB", job_id="custom-job-7", resume_hint="from callback")
+        assert resume_context is not None and resume_context["detail"] == "callback done"
+        return WorkerOutcome("CANDIDATE_READY", summary="done")
+
+    s_cb = CallbackPerfServices(plan_fn=plan_cb, run_task_fn=run_cb, poll_job_fn=poll_job)
+    assert PerfGraphOrchestrator(s_cb, tmp_path / "ws_cb", poll_s=0.005).run() == "done"
+    assert poll_count >= 2
+
+    # 2. ESCALATE returns "escalated" when idle.
+    s_esc = CallbackPerfServices(
+        plan_fn=lambda turn: PlannerAnswer("ESCALATE", "Gate H2 needed for shared core"),
+        run_task_fn=lambda task, ctx: WorkerOutcome("CANDIDATE_READY"),
+    )
+    assert PerfGraphOrchestrator(s_esc, tmp_path / "ws_esc", poll_s=0.005).run() == "escalated"
+
+    # 3. 3 consecutive invalid proposals return "planner-refused".
+    cyclic = PerfGraph(
+        tasks=[
+            PerfTask(id="a", kind="optimize", goal="a", depends_on=["b"]),
+            PerfTask(id="b", kind="optimize", goal="b", depends_on=["a"]),
+        ]
+    )
+    s_ref = CallbackPerfServices(
+        plan_fn=lambda turn: PlannerAnswer("GRAPH_UPDATED", "bad cycle", cyclic),
+        run_task_fn=lambda task, ctx: WorkerOutcome("CANDIDATE_READY"),
+    )
+    assert (
+        PerfGraphOrchestrator(s_ref, tmp_path / "ws_ref", poll_s=0.005).run() == "planner-refused"
+    )
+
+    # 4. Revising empty graphs up to revision_cap without progress returns "planner-stalled".
+    s_stall = CallbackPerfServices(
+        plan_fn=lambda turn: PlannerAnswer("GRAPH_UPDATED", "no-op", PerfGraph(tasks=[])),
+        run_task_fn=lambda task, ctx: WorkerOutcome("CANDIDATE_READY"),
+    )
+    assert (
+        PerfGraphOrchestrator(s_stall, tmp_path / "ws_stall", revision_cap=2, poll_s=0.005).run()
+        == "planner-stalled"
+    )

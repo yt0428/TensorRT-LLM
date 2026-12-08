@@ -1,0 +1,685 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CLI entrypoint and subcommand dispatcher for ``perf_optimize_v2``.
+
+Provides fail-fast pre-flight validation (closed-key site + task schema merge,
+explicit role routing, ``flock(.orchestrator.lock)`` workspace claim,
+``git commit -s`` identity trial, and ``--dry-run``) plus unified subcommands:
+
+- ``perf-opt-v2 --task task.yaml [--site site.yaml] --workspace ws [--dry-run]``
+- ``perf-opt-v2 gate     ...``
+- ``perf-opt-v2 session  ...``
+- ``perf-opt-v2 spool    ...``
+- ``perf-opt-v2 monitor  status|wait --workspace ws``
+- ``perf-opt-v2 feedback --workspace ws [--now] "<message>"``
+- ``perf-opt-v2 metrics  --workspace ws``
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import importlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO, Any, Callable
+
+from .agents.roles import AgentConfigError, resolve_role_agents
+from .run.blackboard import BlackboardStore, read_json
+from .run.graph import GRAPH_FILENAME, MAX_ATTEMPTS, PerfGraph
+from .run.orchestrator import (
+    DEFAULT_EVENT_WINDOW_S,
+    DEFAULT_MAX_PARALLEL_TASKS,
+    DEFAULT_REVISION_CAP,
+    EVENTS_FILENAME,
+    INBOX_MAX_CHARS,
+    post_feedback,
+)
+from .spec.site_schema import SiteSchemaError
+from .spec.task_schema import (
+    TaskSchemaError,
+    TaskSpec,
+    build_run_manifest,
+    load_and_validate_task_yaml,
+)
+
+LOCK_FILENAME = ".orchestrator.lock"
+DISPATCH_DIRNAME = "dispatch"
+HEARTBEAT_FILENAME = "orchestrator.heartbeat"
+EXIT_FILENAME = "orchestrator.exit"
+ORCHESTRATOR_STALE_S = 120.0
+
+ENV_GIT_NAME = "PERF_OPT_GIT_NAME"
+ENV_GIT_EMAIL = "PERF_OPT_GIT_EMAIL"
+FALLBACK_ENV_GIT_NAME = "MV2FLOW_GIT_NAME"
+FALLBACK_ENV_GIT_EMAIL = "MV2FLOW_GIT_EMAIL"
+
+_SIGNED_OFF_RE = re.compile(r"(?im)^Signed-off-by:\s+(.+?)\s+<([^>]+)>\s*$")
+_CO_AUTHOR_RE = re.compile(r"(?im)^Co-authored-by:\s+")
+
+#: Open file handles whose ``flock`` this process holds; kept alive until exit.
+_HELD_LOCKS: list[IO[str]] = []
+
+
+class CommitPolicyError(ValueError):
+    """Raised when git commit identity or ``git commit -s`` pre-flight fails."""
+
+
+class WorkspaceLockedError(RuntimeError):
+    """Raised when another orchestrator process already holds ``.orchestrator.lock``."""
+
+
+@dataclass(frozen=True)
+class CommitIdentity:
+    """Author/committer identity used for every ``git commit -s`` in the run."""
+
+    name: str
+    email: str
+
+    def render(self) -> str:
+        return f"{self.name} <{self.email}>"
+
+    def env(self) -> dict[str, str]:
+        return {
+            "GIT_AUTHOR_NAME": self.name,
+            "GIT_AUTHOR_EMAIL": self.email,
+            "GIT_COMMITTER_NAME": self.name,
+            "GIT_COMMITTER_EMAIL": self.email,
+        }
+
+
+def _git_config_value(repo: Path, key: str) -> str:
+    cmd = ["git", "config", "--get", key]
+    if repo.is_dir():
+        cmd = ["git", "-C", str(repo), "config", "--get", key]
+    done = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def resolve_commit_identity(repo: str | Path) -> CommitIdentity:
+    """Resolve explicit git commit identity from env overrides or repository config."""
+    for name_var, email_var in (
+        (ENV_GIT_NAME, ENV_GIT_EMAIL),
+        (FALLBACK_ENV_GIT_NAME, FALLBACK_ENV_GIT_EMAIL),
+    ):
+        env_name = os.environ.get(name_var, "").strip()
+        env_email = os.environ.get(email_var, "").strip()
+        if env_name and env_email:
+            return CommitIdentity(name=env_name, email=env_email)
+
+    repo_path = Path(repo)
+    name = _git_config_value(repo_path, "user.name")
+    email = _git_config_value(repo_path, "user.email")
+    if not name or not email:
+        raise CommitPolicyError(
+            "git commit identity is incomplete: configure `git config user.name` and "
+            f"`git config user.email` (or export {ENV_GIT_NAME} and {ENV_GIT_EMAIL})"
+        )
+    return CommitIdentity(name=name, email=email)
+
+
+def trial_commit(
+    identity: CommitIdentity,
+    *,
+    allow_co_authors: bool = False,
+) -> list[str]:
+    """Run one throwaway ``git commit -s`` in a temporary directory and verify DCO compliance."""
+    problems: list[str] = []
+    env = {**os.environ, **identity.env()}
+    with tempfile.TemporaryDirectory(prefix="perf-opt-v2-trial-") as tmp:
+        root = Path(tmp)
+        init = subprocess.run(
+            ["git", "-C", str(root), "init", "-q"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        if init.returncode != 0:
+            return [f"trial `git init` failed: {init.stderr.strip()}"]
+        (root / "probe.txt").write_text("probe\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(root), "add", "probe.txt"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        commit = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-s",
+                "-m",
+                "trial commit",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        if commit.returncode != 0:
+            return [f"trial `git commit -s` failed: {commit.stderr.strip()}"]
+        body = subprocess.run(
+            ["git", "-C", str(root), "show", "-s", "--format=%B", "HEAD"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        ).stdout
+        match = _SIGNED_OFF_RE.search(body)
+        if match is None:
+            problems.append("trial commit is missing a `Signed-off-by:` trailer")
+        elif match.group(2).strip().lower() != identity.email.strip().lower():
+            problems.append(
+                f"trial commit sign-off email {match.group(2)!r} does not match {identity.email!r}"
+            )
+        if not allow_co_authors and _CO_AUTHOR_RE.search(body):
+            problems.append("trial commit unexpectedly injected a `Co-authored-by:` trailer")
+    return problems
+
+
+def _commit_identity(task: TaskSpec) -> CommitIdentity:
+    """Resolve and verify git commit identity before starting any work."""
+    identity = resolve_commit_identity(task.identity.trtllm_repo_path)
+    problems = trial_commit(
+        identity,
+        allow_co_authors=task.search_space.code_policy.allow_co_authors,
+    )
+    if problems:
+        raise CommitPolicyError(
+            f"trial `git commit -s` failed under {identity.render()}:\n  - "
+            + "\n  - ".join(problems)
+        )
+    return identity
+
+
+def claim_workspace(workspace: str | Path) -> IO[str]:
+    """Acquire an exclusive non-blocking ``flock`` on ``<workspace>/.orchestrator.lock``.
+
+    Raises :class:`WorkspaceLockedError` if another process already holds the lock.
+    """
+    ws = Path(workspace)
+    ws.mkdir(parents=True, exist_ok=True)
+    lock_path = ws / LOCK_FILENAME
+    handle = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise WorkspaceLockedError(
+            f"another perf-opt-v2 process already holds {lock_path}; "
+            "stop the other process or pass a different --workspace"
+        ) from exc
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"{os.getpid()}\n")
+    handle.flush()
+    _HELD_LOCKS.append(handle)
+    return handle
+
+
+def _claim_workspace(workspace: Path) -> IO[str]:
+    try:
+        return claim_workspace(workspace)
+    except WorkspaceLockedError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(3)
+
+
+def _lazy_main(module: str, *, package: str | None = None) -> Callable[[list[str]], int]:
+    """Import ``module`` only when its subcommand is invoked."""
+
+    def _run(argv: list[str]) -> int:
+        try:
+            mod = importlib.import_module(module, package or __package__)
+        except ModuleNotFoundError as exc:
+            print(f"error: subcommand module '{module}' is not available: {exc}", file=sys.stderr)
+            return 2
+        entry = getattr(mod, "main", None)
+        if not callable(entry):
+            print(f"error: module '{module}' exposes no callable main(argv)", file=sys.stderr)
+            return 2
+        result = entry(argv)
+        return int(result) if isinstance(result, int) else 0
+
+    return _run
+
+
+def _subcmd_gate(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="perf-opt-v2 gate",
+        description="Run deterministic performance gates (hygiene, receipt, l1-bench, l2-accuracy).",
+    )
+    parser.add_argument(
+        "gate_name",
+        choices=("hygiene", "receipt", "l1-bench", "l2-accuracy"),
+        help="Deterministic gate to execute.",
+    )
+    parser.add_argument("rest", nargs=argparse.REMAINDER, help="Gate-specific arguments.")
+    args = parser.parse_args(argv)
+
+    if args.gate_name == "hygiene":
+        from .gates.hygiene import run_static_hygiene_gate
+
+        hp = argparse.ArgumentParser(prog="perf-opt-v2 gate hygiene")
+        hp.add_argument("--repo", type=Path, required=True, help="Git repository/worktree path.")
+        hp.add_argument("--base-ref", default="HEAD~1", help="Base ref for diff inspection.")
+        hp.add_argument("--head-ref", default="HEAD", help="Head ref for diff inspection.")
+        hp.add_argument("--overlay", type=Path, default=None, help="Optional overlay YAML path.")
+        hp.add_argument("--json", action="store_true", help="Emit JSON report.")
+        hargs = hp.parse_args(args.rest)
+        report = run_static_hygiene_gate(
+            hargs.repo,
+            base_ref=hargs.base_ref,
+            head_ref=hargs.head_ref,
+            overlay_path=hargs.overlay,
+        )
+        payload = report.to_dict()
+        print(json.dumps(payload, indent=2, sort_keys=True) if hargs.json else payload)
+        return 0 if report.passed and not report.requires_human_approval else 1
+
+    if args.gate_name == "receipt":
+        from .gates.receipt import (
+            BenchReceipt,
+            read_receipt_json,
+            read_receipt_yaml,
+            verify_receipt_for_integration,
+        )
+
+        rp = argparse.ArgumentParser(prog="perf-opt-v2 gate receipt")
+        rp.add_argument("--receipt", type=Path, required=True, help="Path to BenchReceipt file.")
+        rp.add_argument("--commit-sha", required=True)
+        rp.add_argument("--scenario-sha1", required=True)
+        rp.add_argument("--adapter-sha1", required=True)
+        rp.add_argument("--require-tier2", action="store_true")
+        rargs = rp.parse_args(args.rest)
+        loaded = (
+            read_receipt_yaml(rargs.receipt)
+            if rargs.receipt.suffix.lower() in {".yaml", ".yml"}
+            else read_receipt_json(rargs.receipt)
+        )
+        if not isinstance(loaded, BenchReceipt):
+            print(f"error: expected BenchReceipt, got {type(loaded).__name__}", file=sys.stderr)
+            return 2
+        ver = verify_receipt_for_integration(
+            loaded,
+            expected_commit_sha=rargs.commit_sha,
+            expected_scenario_sha1=rargs.scenario_sha1,
+            expected_adapter_sha1=rargs.adapter_sha1,
+            require_tier2=rargs.require_tier2,
+        )
+        print(
+            json.dumps(
+                {
+                    "accepted": ver.accepted,
+                    "land_status": ver.land_status,
+                    "e2e_reconcile_owed": ver.e2e_reconcile_owed,
+                    "tier": ver.tier,
+                    "reasons": list(ver.reasons),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0 if ver.accepted else 1
+
+    module_map = {
+        "l1-bench": ".gates.stats",
+        "l2-accuracy": ".gates.receipt",
+    }
+    target = module_map[args.gate_name]
+    try:
+        mod = importlib.import_module(target, __package__)
+    except ModuleNotFoundError as exc:
+        print(f"error: gate module '{target}' is not installed yet: {exc}", file=sys.stderr)
+        return 2
+    entry = getattr(mod, "main", None)
+    if callable(entry):
+        res = entry(args.rest)
+        return int(res) if isinstance(res, int) else 0
+    print(f"gate '{args.gate_name}' module loaded ({mod.__name__}); no CLI main() exposed yet.")
+    return 0
+
+
+def _subcmd_feedback(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="perf-opt-v2 feedback",
+        description=(
+            "Leave an operator steer in <workspace>/inbox/ for the planner. "
+            f"Messages longer than {INBOX_MAX_CHARS} chars pass their head plus full path."
+        ),
+    )
+    parser.add_argument("--workspace", type=Path, required=True, help="Campaign workspace.")
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("message", nargs="?", help="Feedback text.")
+    src.add_argument("--file", type=Path, help="Read feedback text from file.")
+    parser.add_argument(
+        "--now",
+        action="store_true",
+        help="Wake the planner immediately instead of waiting for the event window.",
+    )
+    args = parser.parse_args(argv)
+    text = args.file.read_text(encoding="utf-8") if args.file else args.message
+    try:
+        path = post_feedback(args.workspace, text or "", now=args.now)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(f"queued operator feedback ({'urgent' if args.now else 'normal'}): {path}")
+    return 0
+
+
+def _read_orchestrator_state(workspace: Path, now: float | None = None) -> tuple[str, str]:
+    now_ts = time.time() if now is None else now
+    dispatch = workspace / DISPATCH_DIRNAME
+    beat = read_json(dispatch / HEARTBEAT_FILENAME)
+    gone = read_json(dispatch / EXIT_FILENAME)
+    if gone and (not beat or float(gone.get("at", 0)) >= float(beat.get("at", 0))):
+        return "exited", f"pid {gone.get('pid')} on {gone.get('host')}"
+    if beat:
+        age = now_ts - float(beat.get("at", 0))
+        if age > ORCHESTRATOR_STALE_S:
+            return "exited", f"pid {beat.get('pid')} heartbeat stale ({age:.0f}s)"
+        return "running", f"pid {beat.get('pid')} on {beat.get('host')}, heartbeat {age:.0f}s ago"
+    return "unknown", "no orchestrator heartbeat"
+
+
+def _subcmd_monitor(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="perf-opt-v2 monitor",
+        description="Inspect orchestrator liveness, frontier progress, and provisional debt.",
+    )
+    parser.add_argument("--workspace", type=Path, required=True, help="Campaign workspace.")
+    sub = parser.add_subparsers(dest="action", required=True)
+    show = sub.add_parser("status", help="Print current orchestrator and frontier status.")
+    show.add_argument("--json", action="store_true", help="Emit JSON output.")
+    wait_cmd = sub.add_parser("wait", help="Poll until orchestrator exits or timeout elapses.")
+    wait_cmd.add_argument("--timeout", type=float, default=60.0)
+    wait_cmd.add_argument("--poll", type=float, default=5.0)
+    args = parser.parse_args(argv)
+
+    ws = args.workspace.resolve()
+    if args.action == "wait":
+        deadline = time.monotonic() + max(0.0, args.timeout)
+        while True:
+            state, detail = _read_orchestrator_state(ws)
+            if state == "exited":
+                print(f"ORCHESTRATOR_EXITED  {detail}")
+                return 0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print("TIMEOUT  orchestrator still running or unknown")
+                return 0
+            time.sleep(min(max(0.05, args.poll), remaining))
+
+    store = BlackboardStore(ws)
+    frontier = store.load_frontier()
+    state, detail = _read_orchestrator_state(ws)
+    payload = {
+        "workspace": str(ws),
+        "orchestrator": {"state": state, "detail": detail},
+        "frontier_version": frontier.version,
+        "operating_points": len(frontier.points),
+        "pareto_front_ids": frontier.pareto_front_ids,
+        "e2e_reconcile_owed": store.provisional_owed_count(),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"orchestrator: {state} ({detail})")
+        print(
+            f"frontier: v{frontier.version}, points={len(frontier.points)}, "
+            f"pareto={frontier.pareto_front_ids}, e2e_reconcile_owed={payload['e2e_reconcile_owed']}"
+        )
+    return 0
+
+
+def _subcmd_metrics(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="perf-opt-v2 metrics",
+        description="Summarize task graph counts, Pareto points, and ledger provisional debt.",
+    )
+    parser.add_argument("--workspace", type=Path, required=True, help="Campaign workspace.")
+    args = parser.parse_args(argv)
+
+    ws = args.workspace.resolve()
+    store = BlackboardStore(ws)
+    frontier = store.load_frontier()
+    ledger = store.load_ledger()
+    graph_path = ws / GRAPH_FILENAME
+    status_counts: dict[str, int] = {}
+    if graph_path.is_file():
+        graph = PerfGraph.load(graph_path)
+        for task in graph.tasks:
+            status_counts[task.status] = status_counts.get(task.status, 0) + 1
+
+    summary = {
+        "workspace": str(ws),
+        "tasks_by_status": status_counts,
+        "frontier_version": frontier.version,
+        "operating_points": len(frontier.points),
+        "pareto_front_ids": frontier.pareto_front_ids,
+        "ledger_items": len(ledger.get("items") or ()),
+        "e2e_reconcile_owed": store.provisional_owed_count(),
+        "falsified_count": len(store.load_falsified()),
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+#: Unified CLI subcommands routed before campaign arguments are parsed.
+SUBCOMMANDS: dict[str, Callable[[list[str]], int]] = {
+    "gate": _subcmd_gate,
+    "session": _lazy_main("agent_flow.workflows.trtllm_modeling_v2.infra.compute.sessions"),
+    "spool": _lazy_main("agent_flow.workflows.trtllm_modeling_v2.infra.compute.spoolctl"),
+    "monitor": _subcmd_monitor,
+    "feedback": _subcmd_feedback,
+    "metrics": _subcmd_metrics,
+}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level ``perf-opt-v2`` argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="perf-opt-v2",
+        description="Event-driven TensorRT-LLM performance optimization workflow.",
+    )
+    parser.add_argument(
+        "--task",
+        type=Path,
+        required=True,
+        help="Path to the campaign task.yaml specification.",
+    )
+    parser.add_argument(
+        "--site",
+        type=Path,
+        default=None,
+        help="Optional cluster site.yaml profile merged beneath task.yaml before validation.",
+    )
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=Path("workspace/perf-optimize-v2"),
+        help="Workspace directory holding graph.yaml, planner_events.json, and blackboard/.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate site/task specs, role routing, and manifest without launching GPU work.",
+    )
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="Remove previous runtime state files in --workspace before starting.",
+    )
+    parser.add_argument(
+        "--skip-commit-check",
+        action="store_true",
+        help="Skip trial `git commit -s` pre-flight check (for offline dry-run validation).",
+    )
+    parser.add_argument(
+        "--max-parallel-tasks",
+        type=int,
+        default=DEFAULT_MAX_PARALLEL_TASKS,
+        help=f"Maximum concurrent tasks including planner slot (default {DEFAULT_MAX_PARALLEL_TASKS}).",
+    )
+    parser.add_argument(
+        "--revision-cap",
+        type=int,
+        default=DEFAULT_REVISION_CAP,
+        help=f"Revisions without progress before stopping stalled (default {DEFAULT_REVISION_CAP}).",
+    )
+    parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=MAX_ATTEMPTS,
+        help=f"Worker retry budget per task id (default {MAX_ATTEMPTS}).",
+    )
+    parser.add_argument(
+        "--event-window",
+        dest="event_window_s",
+        type=float,
+        default=DEFAULT_EVENT_WINDOW_S,
+        metavar="SECONDS",
+        help=f"Event batching window while work is in flight (default {DEFAULT_EVENT_WINDOW_S:g}).",
+    )
+    return parser
+
+
+def _clean_workspace(workspace: Path) -> None:
+    for name in (GRAPH_FILENAME, EVENTS_FILENAME, "run_manifest.json"):
+        (workspace / name).unlink(missing_ok=True)
+    bb = workspace / "blackboard"
+    if bb.is_dir():
+        shutil.rmtree(bb)
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    """Execute the ``perf-opt-v2`` CLI and return a POSIX exit code."""
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list and args_list[0] in SUBCOMMANDS:
+        return SUBCOMMANDS[args_list[0]](args_list[1:])
+
+    parser = build_parser()
+    args = parser.parse_args(args_list)
+
+    try:
+        task_spec = load_and_validate_task_yaml(args.task, site_path=args.site)
+    except (TaskSchemaError, SiteSchemaError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        role_agents = resolve_role_agents(task_spec.raw)
+    except AgentConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    identity: CommitIdentity | None = None
+    if not args.skip_commit_check:
+        try:
+            identity = _commit_identity(task_spec)
+        except CommitPolicyError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+    try:
+        lock_handle = claim_workspace(args.workspace)
+    except WorkspaceLockedError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 3
+
+    manifest = build_run_manifest(task_spec)
+
+    if args.dry_run:
+        preview: dict[str, Any] = {
+            "mode": "dry-run",
+            "workspace": str(args.workspace.resolve()),
+            "scenario_sha1": task_spec.scenario.scenario_sha1,
+            "commit_identity": identity.render() if identity is not None else None,
+            "roles": {role: cfg.to_dict() for role, cfg in role_agents.items()},
+            "manifest": manifest,
+        }
+        print(json.dumps(preview, indent=2, sort_keys=True))
+        # Release lock cleanly on dry-run exit so subsequent runs are not blocked in-process.
+        try:
+            fcntl.flock(lock_handle, fcntl.LOCK_UN)
+            lock_handle.close()
+        finally:
+            if lock_handle in _HELD_LOCKS:
+                _HELD_LOCKS.remove(lock_handle)
+        return 0
+
+    if args.clean:
+        _clean_workspace(args.workspace)
+
+    if identity is not None:
+        os.environ[ENV_GIT_NAME], os.environ[ENV_GIT_EMAIL] = identity.name, identity.email
+        os.environ.update(identity.env())
+
+    from .run.workflow import PerfOptimizeV2Workflow
+
+    try:
+        workflow = PerfOptimizeV2Workflow(
+            task_spec,
+            args.workspace,
+            role_agents=role_agents,
+            max_parallel=args.max_parallel_tasks,
+            revision_cap=args.revision_cap,
+            max_attempts=args.max_attempts,
+            event_window_s=args.event_window_s,
+            log=lambda msg: print(msg, flush=True),
+        )
+        result = workflow.run()
+    finally:
+        try:
+            fcntl.flock(lock_handle, fcntl.LOCK_UN)
+            lock_handle.close()
+        finally:
+            if lock_handle in _HELD_LOCKS:
+                _HELD_LOCKS.remove(lock_handle)
+
+    print(
+        f"perf-opt-v2 finished (verdict={result.verdict}, "
+        f"frontier_v={result.frontier_version}, "
+        f"e2e_reconcile_owed={result.e2e_reconcile_owed}, "
+        f"report={result.report_path})"
+    )
+    return 0 if result.verdict in ("done", "escalated") else 1
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Console script entry point for ``perf-opt-v2``."""
+    sys.exit(run_cli(argv))
+
+
+__all__ = [
+    "CommitIdentity",
+    "CommitPolicyError",
+    "ENV_GIT_EMAIL",
+    "ENV_GIT_NAME",
+    "LOCK_FILENAME",
+    "SUBCOMMANDS",
+    "WorkspaceLockedError",
+    "_claim_workspace",
+    "_commit_identity",
+    "build_parser",
+    "claim_workspace",
+    "main",
+    "resolve_commit_identity",
+    "run_cli",
+    "trial_commit",
+]

@@ -1,0 +1,506 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Pure-CPU unit tests for perf_optimize_v2.execution.spool_adapter."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import (
+    build_cache_env,
+    build_nvme_cache_setup,
+    check_session_ending,
+    describe_compute_environment,
+    install_session_scripts,
+    map_pool_role,
+    poll_spool_job,
+    project_to_modeling_v2_task,
+    render_session_scripts,
+    submit_spool_job,
+    to_modeling_v2_session_specs,
+    unmap_spool_role,
+    verify_spool_provenance,
+)
+from agent_flow.workflows.perf_optimize_v2.run.orchestrator import JobPollResult
+from agent_flow.workflows.perf_optimize_v2.spec.site_schema import validate_site_dict
+
+
+def _sample_site_dict(tmp_path: Path) -> dict:
+    return {
+        "trtllm_repo_path": str(tmp_path / "trtllm"),
+        "device": {"arch": "sm_107", "gpu_name": "VR200", "gpus_per_node": 4},
+        "environment": {
+            "kind": "slurm_lease_spool",
+            "python": "/opt/venv/bin/python",
+            "container_image": "nvcr.io/nvidia/tensorrt-llm/release:latest",
+            "autotuner_cache_dir": str(tmp_path / "caches" / "autotuner" / "cache.json"),
+            "triton_cache_dir": str(tmp_path / "caches" / "triton"),
+            "flashinfer_cache_dir": str(tmp_path / "caches" / "flashinfer"),
+            "env": {"NCCL_DEBUG": "WARN"},
+            "gpus_per_node": 4,
+            "sessions": [
+                {
+                    "name": "bench-vr200",
+                    "spool": str(tmp_path / "spools" / "bench"),
+                    "role": "bench",
+                    "nodes": 2,
+                    "gpus_per_node": 4,
+                    "time_limit": "4h",
+                    "handover_lead": "30m",
+                },
+                {
+                    "name": "dev-vr200",
+                    "spool": str(tmp_path / "spools" / "dev"),
+                    "role": "dev",
+                    "nodes": 1,
+                    "gpus_per_node": 4,
+                    "time_limit": "4h",
+                },
+                {
+                    "name": "any-vr200",
+                    "spool": str(tmp_path / "spools" / "any"),
+                    "role": "any",
+                    "nodes": 1,
+                },
+            ],
+        },
+    }
+
+
+def test_no_eager_import_of_modeling_v2() -> None:
+    """Importing execution & spool_adapter must NOT pull in trtllm_modeling_v2 eagerly."""
+    code = (
+        "import sys; "
+        "import agent_flow.workflows.perf_optimize_v2.execution as ex; "
+        "import agent_flow.workflows.perf_optimize_v2.execution.spool_adapter as sa; "
+        "bad = [m for m in sys.modules if 'trtllm_modeling_v2' in m or 'claude_agent_sdk' in m]; "
+        "assert not bad, f'unexpected eager imports: {bad}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_role_mapping_and_session_spec_projection(tmp_path: Path) -> None:
+    assert map_pool_role("bench") == "gates"
+    assert map_pool_role("dev") == "work"
+    assert map_pool_role("any") == "any"
+    assert map_pool_role("gates") == "gates"
+    assert map_pool_role("work") == "work"
+    assert unmap_spool_role("gates") == "bench"
+    assert unmap_spool_role("work") == "dev"
+    assert unmap_spool_role("any") == "any"
+
+    with pytest.raises(ValueError, match="unknown session pool/role"):
+        map_pool_role("invalid_pool")
+
+    site_dict = _sample_site_dict(tmp_path)
+    projected = project_to_modeling_v2_task(site_dict)
+    assert projected["environment"]["kind"] == "session_spool"
+    assert projected["trtllm_repo_path"] == str(tmp_path / "trtllm")
+
+    specs = to_modeling_v2_session_specs(site_dict)
+    by_name = {s.name: s for s in specs}
+    assert by_name["bench-vr200"].role == "gates"
+    assert by_name["dev-vr200"].role == "work"
+    assert by_name["any-vr200"].role == "any"
+
+    # Cross-job caches injected into every SessionSpec.env.
+    for spec in specs:
+        assert spec.env["TLLM_AUTOTUNER_CACHE_PATH"] == str(
+            tmp_path / "caches" / "autotuner" / "cache.json"
+        )
+        assert spec.env["TRITON_CACHE_DIR"] == str(tmp_path / "caches" / "triton")
+        assert spec.env["FLASHINFER_WORKSPACE_DIR"] == str(tmp_path / "caches" / "flashinfer")
+        assert spec.env["NCCL_DEBUG"] == "WARN"
+
+
+def test_render_and_install_session_scripts_preserve_mv2flow_and_caches(tmp_path: Path) -> None:
+    site_dict = _sample_site_dict(tmp_path)
+
+    # Multi-node bench session renders entry + session_env.sh + session_lead.sh.
+    bench = render_session_scripts(
+        site_dict,
+        "bench-vr200",
+        nvme_cache_dir="/raid/tmp/perfopt-cache",
+        sync_nvme_back=True,
+    )
+    assert bench.pool_role == "bench"
+    assert bench.spool_role == "gates"
+    assert bench.nodes == 2
+    assert bench.lead_script is not None
+
+    # MV2FLOW_* protocol preserved verbatim.
+    assert "MV2FLOW_SPOOL" in bench.entry_script
+    assert "MV2FLOW_SESSION=bench-vr200" in bench.entry_script
+    assert "MV2FLOW_REPO=" in bench.entry_script
+    assert "--lead" in bench.lead_script
+
+    # AutoTuner / Triton / FlashInfer caches + NVMe warmup injected into session_env.sh.
+    assert "TLLM_AUTOTUNER_CACHE_PATH=" in bench.env_script
+    assert "TRITON_CACHE_DIR=" in bench.env_script
+    assert "FLASHINFER_WORKSPACE_DIR=" in bench.env_script
+    assert "/raid/tmp/perfopt-cache" in bench.env_script
+    assert "trap _perfopt_sync_nvme_cache EXIT" in bench.env_script
+
+    # Install to disk and validate permissions + bash syntax.
+    installed = install_session_scripts(
+        site_dict,
+        "bench-vr200",
+        nvme_cache_dir="/raid/tmp/perfopt-cache",
+        sync_nvme_back=True,
+    )
+    assert set(installed) == {"entry", "env", "lead"}
+    for script_path in installed.values():
+        assert script_path.is_file()
+        assert bool(script_path.stat().st_mode & stat.S_IXUSR)
+        syntax = subprocess.run(
+            ["bash", "-n", str(script_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert syntax.returncode == 0, f"{script_path} syntax error: {syntax.stderr}"
+
+    # Single-node dev session has no lead script by default.
+    dev = render_session_scripts(site_dict, "dev-vr200")
+    assert dev.pool_role == "dev"
+    assert dev.spool_role == "work"
+    assert dev.lead_script is None
+    assert "TLLM_AUTOTUNER_CACHE_PATH=" in dev.env_script
+
+
+def test_nvme_cache_setup_directory_and_file_modes(tmp_path: Path) -> None:
+    dir_lines = build_nvme_cache_setup("/shared/autotuner", "/raid/tmp/at", write_back=True)
+    assert any("cp -rn" in line for line in dir_lines)
+    assert any("export TLLM_AUTOTUNER_CACHE_PATH=/raid/tmp/at" in line for line in dir_lines)
+    assert any("trap _perfopt_sync_nvme_cache EXIT" in line for line in dir_lines)
+
+    file_lines = build_nvme_cache_setup(
+        "/shared/autotuner/cache.json", "/raid/tmp/at", write_back=False
+    )
+    assert any("cache.json" in line for line in file_lines)
+    assert not any("trap _perfopt_sync_nvme_cache" in line for line in file_lines)
+
+    env = build_cache_env(
+        {"autotuner_cache_dir": "/a", "triton_cache_dir": "/t", "flashinfer_cache_dir": "/f"}
+    )
+    assert env == {
+        "TLLM_AUTOTUNER_CACHE_PATH": "/a",
+        "TRITON_CACHE_DIR": "/t",
+        "FLASHINFER_WORKSPACE_DIR": "/f",
+    }
+
+
+def test_describe_compute_environment_from_site_spec(tmp_path: Path) -> None:
+    site_spec, errors = validate_site_dict(
+        {
+            "trtllm_repo_path": str(tmp_path / "repo"),
+            "environment": {
+                "kind": "session_spool",
+                "python": "/opt/venv/bin/python",
+                "autotuner_cache_dir": "/shared/autotuner",
+                "triton_cache_dir": "/shared/triton",
+                "sessions": [
+                    {
+                        "name": "bench-0",
+                        "spool": str(tmp_path / "spool-bench"),
+                        "pool": "bench",
+                        "exclusive": True,
+                        "nodes": 1,
+                        "gpus_per_node": 4,
+                    },
+                    {
+                        "name": "dev-0",
+                        "spool": str(tmp_path / "spool-dev"),
+                        "pool": "dev",
+                        "exclusive": False,
+                        "nodes": 1,
+                        "gpus_per_node": 4,
+                    },
+                ],
+            },
+        }
+    )
+    assert not errors
+    assert site_spec is not None
+
+    prompt_block = describe_compute_environment(site_spec)
+    assert "bench-0" in prompt_block
+    assert "pool=bench" in prompt_block
+    assert "dev-0" in prompt_block
+    assert "pool=dev" in prompt_block
+    assert "spoolctl.py submit" in prompt_block
+    assert "spoolctl.py launch" in prompt_block
+    assert "TLLM_AUTOTUNER_CACHE_PATH=/shared/autotuner" in prompt_block
+    assert "TRITON_CACHE_DIR=/shared/triton" in prompt_block
+    assert "sbatch" in prompt_block
+    assert "CUDA_VISIBLE_DEVICES" in prompt_block
+
+
+def test_submit_and_poll_spool_job_async_lifecycle(tmp_path: Path) -> None:
+    spool = tmp_path / "spool"
+    tree = tmp_path / "worktree"
+    tree.mkdir()
+
+    sub = submit_spool_job(
+        spool,
+        "bench-c64-r1",
+        "echo hello",
+        gpus=4,
+        wall_s="30m",
+        priority=2,
+        tree=tree,
+        extra_env={"TLLM_AUTOTUNER_CACHE_PATH": "/shared/cache.json"},
+    )
+    script_path = Path(sub.script_path)
+    assert script_path.is_file()
+    script_text = script_path.read_text(encoding="utf-8")
+    assert "#spool:" in script_text
+    assert "gpus=4" in script_text
+    assert "wall=1800" in script_text
+    assert "priority=2" in script_text
+    assert f"tree={os.path.abspath(tree)}" in script_text
+    assert "export TLLM_AUTOTUNER_CACHE_PATH=/shared/cache.json" in script_text
+
+    # Pending -> done=False
+    polled_pending = poll_spool_job(spool, sub.job_id, token=sub.token)
+    assert isinstance(polled_pending, JobPollResult)
+    assert polled_pending.done is False
+    assert polled_pending.reason == "pending"
+
+    # Write stale token receipt -> ignored while token doesn't match
+    done_dir = spool / "done"
+    done_dir.mkdir(parents=True, exist_ok=True)
+    (done_dir / f"{sub.job_id}.json").write_text(
+        json.dumps({"rc": 1, "token": "wrong-token", "reason": "exit"}),
+        encoding="utf-8",
+    )
+    (done_dir / f"{sub.job_id}.rc").write_text("1\n", encoding="utf-8")
+    polled_stale = poll_spool_job(spool, sub.job_id, token=sub.token)
+    assert polled_stale.done is False
+    assert polled_stale.reason == "stale_token"
+
+    # Write matching receipt -> done=True, rc=0
+    (done_dir / f"{sub.job_id}.json").write_text(
+        json.dumps({"rc": 0, "token": sub.token, "reason": "exit", "detail": "completed"}),
+        encoding="utf-8",
+    )
+    (done_dir / f"{sub.job_id}.rc").write_text("0\n", encoding="utf-8")
+    polled_done = poll_spool_job(spool, sub.job_id, token=sub.token)
+    assert isinstance(polled_done, JobPollResult)
+    assert polled_done.done is True
+    assert polled_done.rc == 0
+    assert polled_done.timed_out is False
+    assert polled_done.session_lost is False
+
+
+def test_verify_spool_provenance_inode_and_mixed_checkout_detection(tmp_path: Path) -> None:
+    spool = tmp_path / "spool"
+    logs = spool / "logs"
+    logs.mkdir(parents=True)
+
+    tree_a = tmp_path / "checkout_a"
+    (tree_a / "tensorrt_llm").mkdir(parents=True)
+    (tree_a / "tensorrt_llm" / "__init__.py").write_text("", encoding="utf-8")
+
+    # Symlink alias pointing to the exact same directory (same st_dev, st_ino).
+    tree_a_alias = tmp_path / "checkout_a_symlink"
+    tree_a_alias.symlink_to(tree_a)
+
+    tree_b = tmp_path / "checkout_b"
+    (tree_b / "tensorrt_llm").mkdir(parents=True)
+    (tree_b / "tensorrt_llm" / "__init__.py").write_text("", encoding="utf-8")
+
+    # Missing resolvehook log fails when require_records=True.
+    missing = verify_spool_provenance(spool, "job-missing", tree_a)
+    assert missing.ok is False
+    assert missing.record_count == 0
+
+    # Two ranks importing via tree_a and tree_a_alias share the same (st_dev, st_ino) -> PASS.
+    (logs / "job-ok.resolve.jsonl").write_text(
+        json.dumps(
+            {
+                "module": "tensorrt_llm",
+                "origin": str(tree_a / "tensorrt_llm" / "__init__.py"),
+                "rank": "0",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (logs / "job-ok.resolve.jsonl.node1").write_text(
+        json.dumps(
+            {
+                "module": "tensorrt_llm",
+                "origin": str(tree_a_alias / "tensorrt_llm" / "__init__.py"),
+                "rank": "1",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ok_res = verify_spool_provenance(spool, "job-ok", tree_a)
+    assert ok_res.ok is True
+    assert ok_res.record_count == 2
+
+    # Mixed checkout (rank 0 tree_a, rank 1 tree_b) -> FAIL!
+    (logs / "job-mixed.resolve.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "module": "tensorrt_llm",
+                        "origin": str(tree_a / "tensorrt_llm" / "__init__.py"),
+                        "rank": "0",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "module": "tensorrt_llm",
+                        "origin": str(tree_b / "tensorrt_llm" / "__init__.py"),
+                        "rank": "1",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    mixed_res = verify_spool_provenance(spool, "job-mixed", tree_a)
+    assert mixed_res.ok is False
+    assert "2 checkouts" in mixed_res.message
+
+    # Single checkout but wrong tree -> FAIL!
+    (logs / "job-wrong.resolve.jsonl").write_text(
+        json.dumps(
+            {
+                "module": "tensorrt_llm",
+                "origin": str(tree_b / "tensorrt_llm" / "__init__.py"),
+                "rank": "0",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    wrong_res = verify_spool_provenance(spool, "job-wrong", tree_a)
+    assert wrong_res.ok is False
+    assert "not to the job's tree" in wrong_res.message
+
+
+def test_check_session_ending_states(tmp_path: Path) -> None:
+    spool = tmp_path / "spool"
+    watchers = spool / "watchers"
+    watchers.mkdir(parents=True)
+    now = time.time()
+
+    # No watcher yet
+    empty = check_session_ending(spool, now=now)
+    assert empty.state == "NO_WATCHER"
+    assert empty.needs_successor is False
+
+    # Healthy watcher
+    wfile = watchers / "node0-1001.json"
+    wfile.write_text(
+        json.dumps(
+            {
+                "watcher": "node0-1001",
+                "session": "bench-vr200",
+                "slurm_job": "12345",
+                "alive_epoch": now - 5.0,
+                "ends_at_epoch": now + 7200.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": ["0", "1", "2", "3"],
+                "handover": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    healthy = check_session_ending(spool, now=now)
+    assert healthy.state == "HEALTHY"
+    assert healthy.alert is None
+    assert healthy.needs_successor is False
+    assert healthy.free_gpus == 4
+    assert healthy.total_gpus == 4
+
+    # In handover with no live successor -> SESSION_ENDING
+    wfile.write_text(
+        json.dumps(
+            {
+                "watcher": "node0-1001",
+                "session": "bench-vr200",
+                "slurm_job": "12345",
+                "alive_epoch": now - 3.0,
+                "ends_at_epoch": now + 1200.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": ["0", "1"],
+                "handover": {"since": "2026-12-07T01:00:00Z"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ending = check_session_ending(spool, now=now)
+    assert ending.state == "SESSION_ENDING"
+    assert ending.alert == "SESSION_ENDING"
+    assert ending.in_handover is True
+    assert ending.needs_successor is True
+    assert ending.slurm_job == "12345"
+
+    # Handover with ack file recorded
+    ack_dir = spool / "handover" / "acks"
+    ack_dir.mkdir(parents=True)
+    (ack_dir / "12345.json").write_text(json.dumps({"successor_job_id": "12346"}), encoding="utf-8")
+    ending_acked = check_session_ending(spool, now=now)
+    assert ending_acked.acked_successor_job == "12346"
+
+    # Handover with live successor watcher -> HANDOVER_IN_PROGRESS
+    wfile.write_text(
+        json.dumps(
+            {
+                "watcher": "node0-1001",
+                "session": "bench-vr200",
+                "slurm_job": "12345",
+                "alive_epoch": now - 2.0,
+                "ends_at_epoch": now + 900.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": [],
+                "handover": {"since": "2026-12-07T01:00:00Z", "successor": "node1-2002"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    in_prog = check_session_ending(spool, now=now)
+    assert in_prog.state == "HANDOVER_IN_PROGRESS"
+    assert in_prog.needs_successor is False
+    assert in_prog.successor == "node1-2002"
+
+    # Stale heartbeat -> SESSION_STALE
+    wfile.write_text(
+        json.dumps(
+            {
+                "watcher": "node0-1001",
+                "session": "bench-vr200",
+                "slurm_job": "12345",
+                "alive_epoch": now - 600.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale = check_session_ending(spool, now=now, stale_s=180.0)
+    assert stale.state == "SESSION_STALE"
+    assert stale.alert == "SESSION_STALE"
+    assert stale.needs_successor is True

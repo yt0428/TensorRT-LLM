@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import os
@@ -5,11 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-BackendKind = Literal["claude-code", "codex"]
+BackendKind = Literal["claude-code", "codex", "devin"]
 SessionMode = Literal["stateless", "persistent"]
 
 CLAUDE_CODE_DEFAULT_MODEL = os.environ.get("CLAUDE_CODE_DEFAULT_MODEL", "claude-opus-5-5")
 CODEX_DEFAULT_MODEL = os.environ.get("CODEX_DEFAULT_MODEL", "gpt-6-astra")
+DEVIN_DEFAULT_MODEL = os.environ.get("DEVIN_DEFAULT_MODEL", "claude-opus-5-5")
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,386 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Pure-CPU unit tests for perf_optimize_v2.execution (overlay, runner_bootstrap, harness_adapters)."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from agent_flow.workflows.perf_optimize_v2.execution.harness_adapters import (
+    HarnessParseError,
+    parse_aiperf_agentx_json,
+    parse_custom_cmd_json,
+    parse_harness_result,
+    parse_ibc_trtllm_result,
+    parse_trtllm_bench_json,
+)
+from agent_flow.workflows.perf_optimize_v2.execution.overlay import (
+    CandidateOverlay,
+    OverlayValidationError,
+    load_and_validate_overlay,
+    merge_server_runtime,
+    validate_overlay_mapping,
+)
+from agent_flow.workflows.perf_optimize_v2.execution.runner_bootstrap import (
+    REQUIRED_RUNNER_SCRIPTS,
+    RunnerManifest,
+    RunnerValidationError,
+    bootstrap_runner_manifest,
+    check_adapter_unchanged,
+    compute_adapter_sha1,
+    plan_runner_upgrade,
+    validate_runner_dir,
+)
+
+# ---------------------------------------------------------------------------
+# overlay.py tests
+# ---------------------------------------------------------------------------
+
+
+def test_overlay_valid_load_and_safe_merge(tmp_path: Path) -> None:
+    overlay_file = tmp_path / "candidate_overlay.yaml"
+    overlay_file.write_text(
+        "serving_config_patch:\n"
+        "  kv_cache_config:\n"
+        "    free_gpu_memory_fraction: 0.92\n"
+        "  cuda_graph_config:\n"
+        "    enable_padding: true\n"
+        "env:\n"
+        "  TRTLLM_ENABLE_FAST_MOE: 1\n"
+        "build_required: true\n"
+        "pre_launch_hooks:\n"
+        "  - 'echo warming cache'\n",
+        encoding="utf-8",
+    )
+
+    overlay = load_and_validate_overlay(
+        overlay_file,
+        locked_invariants={"max_seq_len": 1048576},
+    )
+    assert overlay.build_required is True
+    assert overlay.env == {"TRTLLM_ENABLE_FAST_MOE": "1"}
+    assert overlay.registered_env_names() == frozenset({"TRTLLM_ENABLE_FAST_MOE"})
+
+    base_cfg = {
+        "max_seq_len": 1048576,
+        "kv_cache_config": {"free_gpu_memory_fraction": 0.85, "enable_block_reuse": True},
+    }
+    base_env = {"CUDA_VISIBLE_DEVICES": "0,1,2,3", "PYTHONPATH": "/workspace/trtllm"}
+    merged = merge_server_runtime(
+        base_cfg,
+        base_env,
+        overlay,
+        locked_invariants={"max_seq_len": 1048576},
+    )
+    assert merged.serving_config["kv_cache_config"]["free_gpu_memory_fraction"] == 0.92
+    assert merged.serving_config["kv_cache_config"]["enable_block_reuse"] is True
+    assert merged.serving_config["max_seq_len"] == 1048576
+    assert merged.env["CUDA_VISIBLE_DEVICES"] == "0,1,2,3"
+    assert merged.env["TRTLLM_ENABLE_FAST_MOE"] == "1"
+    # Base dicts must not be mutated.
+    assert base_cfg["kv_cache_config"]["free_gpu_memory_fraction"] == 0.85
+    assert "TRTLLM_ENABLE_FAST_MOE" not in base_env
+
+
+@pytest.mark.parametrize(
+    "bad_env",
+    [
+        {"CUDA_VISIBLE_DEVICES": "0"},
+        {"PYTHONPATH": "/tmp/evil"},
+        {"MV2FLOW_RESOLVE_LOG": "/dev/null"},
+        {"PERFOPT_SKIP_GATE": "1"},
+        {"AIPERF_NUM_PROMPTS": "1"},
+    ],
+)
+def test_overlay_rejects_forbidden_env_vars(bad_env: dict[str, str]) -> None:
+    with pytest.raises(OverlayValidationError):
+        validate_overlay_mapping({"env": bad_env})
+
+    # Even hand-constructed CandidateOverlay is caught during merge_server_runtime.
+    smuggled = CandidateOverlay(env=bad_env)
+    with pytest.raises(OverlayValidationError):
+        merge_server_runtime({}, {}, smuggled)
+
+
+def test_overlay_rejects_unknown_keys_client_params_hooks_and_invariants() -> None:
+    # Closed-set unknown key
+    with pytest.raises(OverlayValidationError, match="unknown overlay key"):
+        validate_overlay_mapping({"servng_config_patch": {}})
+
+    # Client evaluation parameter nested inside serving_config_patch
+    with pytest.raises(OverlayValidationError, match="client/evaluation parameter"):
+        validate_overlay_mapping({"serving_config_patch": {"nested": {"num_prompts": 5}}})
+
+    with pytest.raises(OverlayValidationError, match="client/evaluation parameter"):
+        validate_overlay_mapping({"serving_config_patch": {"count_cached_tokens": False}})
+
+    # Pre-launch hook mutating forbidden env
+    with pytest.raises(OverlayValidationError, match="forbidden environment variable"):
+        validate_overlay_mapping({"pre_launch_hooks": ["export CUDA_VISIBLE_DEVICES=0"]})
+
+    # Locked fairness invariant (max_seq_len)
+    with pytest.raises(OverlayValidationError, match="locked invariant"):
+        validate_overlay_mapping(
+            {"serving_config_patch": {"max_seq_len": 32768}},
+            locked_invariants={"max_seq_len": 1048576},
+        )
+
+
+# ---------------------------------------------------------------------------
+# runner_bootstrap.py tests
+# ---------------------------------------------------------------------------
+
+
+def _create_runner_dir(tmp_path: Path) -> Path:
+    rdir = tmp_path / "runner"
+    rdir.mkdir()
+    for name in REQUIRED_RUNNER_SCRIPTS:
+        script = rdir / name
+        script.write_text(
+            f"#!/usr/bin/env bash\nset -euo pipefail\necho {name}\n", encoding="utf-8"
+        )
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    return rdir
+
+
+def test_runner_bootstrap_manifest_and_drift_detection(tmp_path: Path) -> None:
+    rdir = _create_runner_dir(tmp_path)
+    scripts = validate_runner_dir(rdir)
+    assert len(scripts) == 4
+
+    sha1_a = compute_adapter_sha1(rdir)
+    sha1_b = compute_adapter_sha1(rdir)
+    assert sha1_a == sha1_b
+    assert len(sha1_a) == 40
+
+    manifest_path = tmp_path / "runner_manifest.json"
+    manifest = bootstrap_runner_manifest(rdir, manifest_path=manifest_path, adapter_version=1)
+    loaded = RunnerManifest.load(manifest_path)
+    assert loaded == manifest
+
+    yaml_manifest_path = tmp_path / "runner_manifest.yaml"
+    manifest.save(yaml_manifest_path)
+    assert RunnerManifest.load(yaml_manifest_path) == manifest
+
+    ok_check = check_adapter_unchanged(rdir, loaded)
+    assert bool(ok_check) is True
+    assert ok_check.unchanged is True
+    assert ok_check.changed_scripts == ()
+
+    # Mutate one script -> detected cleanly.
+    (rdir / "run_bench.sh").write_text("#!/usr/bin/env bash\necho modified\n", encoding="utf-8")
+    drift_check = check_adapter_unchanged(rdir, loaded)
+    assert bool(drift_check) is False
+    assert drift_check.changed_scripts == ("run_bench.sh",)
+    assert drift_check.actual_sha1 != loaded.adapter_sha1
+
+
+def test_runner_dir_validation_rejects_missing_and_non_executable(tmp_path: Path) -> None:
+    rdir = _create_runner_dir(tmp_path)
+    (rdir / "run_accuracy.sh").unlink()
+    os.chmod(rdir / "run_profile.sh", 0o644)
+
+    with pytest.raises(RunnerValidationError) as exc_info:
+        validate_runner_dir(rdir)
+    msg = str(exc_info.value)
+    assert "run_accuracy.sh" in msg
+    assert "run_profile.sh" in msg
+
+
+def test_plan_runner_upgrade_aa_equivalence() -> None:
+    # Unchanged SHA -> no bump
+    same = plan_runner_upgrade("sha_v1", "sha_v1", aa_equivalent=True, current_version=2)
+    assert same.changed is False
+    assert same.rebaseline_required is False
+    assert same.next_adapter_version == 2
+
+    # A/A equivalent -> painless upgrade without rebaseline
+    aa_ok = plan_runner_upgrade("sha_v1", "sha_v2", aa_equivalent=True, current_version=2)
+    assert aa_ok.changed is True
+    assert aa_ok.rebaseline_required is False
+    assert aa_ok.next_adapter_version == 3
+    assert aa_ok.challenger_review_required is True
+
+    # Measurement semantics changed -> rebaseline required!
+    aa_diff = plan_runner_upgrade("sha_v1", "sha_v3", aa_equivalent=False, current_version=2)
+    assert aa_diff.changed is True
+    assert aa_diff.rebaseline_required is True
+    assert aa_diff.next_adapter_version == 3
+
+
+# ---------------------------------------------------------------------------
+# harness_adapters.py tests
+# ---------------------------------------------------------------------------
+
+
+def test_parse_trtllm_bench_json_and_cache_exclusion(tmp_path: Path) -> None:
+    # Flat benchmark_serving.py style
+    p1 = tmp_path / "bench_serving.json"
+    p1.write_text(
+        json.dumps(
+            {
+                "num_gpus": 8,
+                "output_throughput": 16000.0,
+                "mean_tpot_ms": 10.0,
+                "p99_ttft_ms": 210.5,
+                "num_prompts": 200,
+                "completed": 198,
+                "fatal_errors": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res1 = parse_trtllm_bench_json(p1)
+    assert res1.x_value == pytest.approx(100.0)
+    assert res1.y_value == pytest.approx(2000.0)
+    assert res1.failed_requests == 2
+    assert res1.fatal_errors == 0
+    assert res1.ttft_p99_ms == pytest.approx(210.5)
+    assert res1.count_cached_tokens is False
+
+    # Total throughput with cached tokens MUST exclude cached tokens!
+    p2 = tmp_path / "bench_cached.json"
+    p2.write_text(
+        json.dumps(
+            {
+                "num_gpus": 4,
+                "total_token_throughput": 12000.0,
+                "cached_token_throughput": 4000.0,
+                "interactivity_tok_s_user": 150.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res2 = parse_trtllm_bench_json(p2)
+    assert res2.y_value == pytest.approx((12000.0 - 4000.0) / 4.0)
+
+    # Nested trtllm-bench schema (performance / streaming_metrics / world_info)
+    p3 = tmp_path / "trtllm_bench_nested.json"
+    p3.write_text(
+        json.dumps(
+            {
+                "world_info": {"world_size": 4},
+                "performance": {
+                    "output_throughput_tok_s": 8000.0,
+                    "tokens_per_sec_per_user": 180.0,
+                },
+                "streaming_metrics": {"ttft_ms": {"p99": 125.0}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    res3 = parse_trtllm_bench_json(p3)
+    assert res3.num_gpus == 4
+    assert res3.x_value == pytest.approx(180.0)
+    assert res3.y_value == pytest.approx(2000.0)
+    assert res3.ttft_p99_ms == pytest.approx(125.0)
+
+    # Enforces fairness policy: trtllm_bench rejects count_cached_tokens=True
+    with pytest.raises(HarnessParseError, match="count_cached_tokens=False"):
+        parse_trtllm_bench_json(p1, count_cached_tokens=True)
+
+
+def test_parse_aiperf_agentx_json_counts_cached_tokens(tmp_path: Path) -> None:
+    p = tmp_path / "agentx.json"
+    p.write_text(
+        json.dumps(
+            {
+                "num_gpus": 8,
+                "duration_s": 100.0,
+                "uncached_input_tokens": 200000,
+                "cached_input_tokens": 600000,
+                "output_tokens": 200000,
+                "output_token_throughput_per_user": {"avg": 120.65},
+                "time_to_first_token": {"p99": 340.0},
+                "inter_token_latency": {"p90": 8.2},
+                "dwpd": 0.004,
+                "failed_requests": 0,
+                "fatal_errors": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = parse_aiperf_agentx_json(p)
+    # AgentX counts cached + uncached + output = 1,000,000 / 100s / 8 GPUs = 1250 tok/s/gpu
+    assert res.y_value == pytest.approx(1250.0)
+    assert res.x_value == pytest.approx(120.65)
+    assert res.ttft_p99_ms == pytest.approx(340.0)
+    assert res.dwpd == pytest.approx(0.004)
+    assert res.count_cached_tokens is True
+    assert res.extra_metrics["itl_p90_ms"] == pytest.approx(8.2)
+
+    # AgentX rejects count_cached_tokens=False
+    with pytest.raises(HarnessParseError, match="count_cached_tokens=True"):
+        parse_aiperf_agentx_json(p, count_cached_tokens=False)
+
+    # Conversion bridge into gates/stats.BenchSample works cleanly.
+    sample = res.to_bench_sample("c360", "max_tput", topology="2P1D", concurrency=360)
+    assert sample.y_value == pytest.approx(1250.0)
+    assert sample.extra_metrics["ttft_p99_ms"] == pytest.approx(340.0)
+    assert sample.extra_metrics["dwpd"] == pytest.approx(0.004)
+
+
+def test_parse_ibc_trtllm_and_custom_cmd_and_dispatcher(tmp_path: Path) -> None:
+    ibc_path = tmp_path / "ibc.json"
+    ibc_path.write_text(
+        json.dumps(
+            {
+                "num_ctx_gpus": 8,
+                "num_gen_gpus": 4,
+                "e2e": {
+                    "total_token_throughput": 36000.0,
+                    "cached_token_throughput": 12000.0,
+                    "mean_tpot_ms": 5.0,
+                    "ttft_p99_ms": 410.0,
+                    "dwpd": 0.001,
+                },
+                "failed_requests": 0,
+                "fatal_errors": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ibc_res = parse_ibc_trtllm_result(ibc_path)
+    assert ibc_res.num_gpus == 12
+    assert ibc_res.x_value == pytest.approx(200.0)
+    # Cached tokens excluded: (36000 - 12000) / 12 = 2000.0
+    assert ibc_res.y_value == pytest.approx(2000.0)
+    assert ibc_res.dwpd == pytest.approx(0.001)
+    assert ibc_res.count_cached_tokens is False
+
+    with pytest.raises(HarnessParseError):
+        parse_ibc_trtllm_result(ibc_path, count_cached_tokens=True)
+
+    custom_path = tmp_path / "custom.json"
+    custom_path.write_text(
+        json.dumps(
+            {
+                "x_value": 450.0,
+                "y_value": 3200.0,
+                "failed_requests": 0,
+                "fatal_errors": 0,
+                "dwpd": None,
+                "ttft_p99_ms": 95.0,
+                "extra_metrics": {"kv_hit_ratio": 0.42},
+            }
+        ),
+        encoding="utf-8",
+    )
+    custom_res = parse_custom_cmd_json(custom_path)
+    assert custom_res.x_value == pytest.approx(450.0)
+    assert custom_res.y_value == pytest.approx(3200.0)
+    assert custom_res.ttft_p99_ms == pytest.approx(95.0)
+    assert custom_res.extra_metrics["kv_hit_ratio"] == pytest.approx(0.42)
+
+    # Dispatcher routes correctly and rejects unknown harness.
+    dispatched = parse_harness_result("custom_cmd", custom_path)
+    assert dispatched == custom_res
+    assert parse_harness_result("ibc_trtllm", ibc_path) == ibc_res
+    unknown: object = "unknown_harness"
+    with pytest.raises(HarnessParseError):
+        parse_harness_result(unknown, custom_path)  # pyright: ignore[reportArgumentType]

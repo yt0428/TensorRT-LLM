@@ -1,0 +1,1208 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Outer Slurm lease bridge over inner ``session_spool`` schedulers.
+
+Implements a two-layer Slurm compute orchestration model:
+
+- :class:`LeaseSpec` / :class:`LeaseState`: explicit allocation contract and crash-safe
+  ``lease_state.json`` ledger (persisting ``attempt_id`` before any ``sbatch`` mutation).
+- :func:`render_slurm_lease_sbatch`: generates Pyxis/Enroot ``sbatch`` scripts with
+  explicit ``--gres=gpu:<N>`` and ``--time``, optional mount validation for shared scratch
+  storage (configured via ``LeaseSpec.scratch_mount`` or ``PERFOPT_SCRATCH_MOUNT``) and
+  persistent AutoTuner/Triton/FlashInfer caches, ``session_entry.sh`` launch inside the
+  container (plus optional multi-node ``session_lead.sh`` outside), inherited
+  ``CUDA_VISIBLE_DEVICES`` preservation, and stop-marker graceful exit.
+- :class:`LeaseSupervisor`: pure decision engine with injectable command runner (defaulting
+  to an optional ``PERFOPT_SLURM_HELPER`` SSH wrapper or direct local Slurm commands) that
+  inspects Slurm state + :func:`check_session_ending` and decides
+  ``NOOP | SUBMIT_SUCCESSOR | RECOVER_STALE | RELEASE_EXPIRED``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import uuid
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Literal, Mapping, Sequence
+
+from .spool_adapter import DEFAULT_WATCHER_STALE_S, SessionHealthStatus, check_session_ending
+
+LeaseRole = Literal["bench", "dev", "any"]
+LeaseAction = Literal["NOOP", "SUBMIT_SUCCESSOR", "RECOVER_STALE", "RELEASE_EXPIRED"]
+
+VALID_LEASE_ROLES: frozenset[str] = frozenset({"bench", "dev", "any"})
+ACTIVE_SLURM_STATES: frozenset[str] = frozenset({"PENDING", "CONFIGURING", "RUNNING", "COMPLETING"})
+QUEUED_SLURM_STATES: frozenset[str] = frozenset({"PENDING", "CONFIGURING"})
+TERMINAL_SLURM_STATES: frozenset[str] = frozenset(
+    {
+        "COMPLETED",
+        "TIMEOUT",
+        "FAILED",
+        "CANCELLED",
+        "NODE_FAIL",
+        "PREEMPTED",
+        "OUT_OF_MEMORY",
+        "DEADLINE",
+        "BOOT_FAIL",
+        "NOT_FOUND",
+    }
+)
+
+ENV_SLURM_HELPER = "PERFOPT_SLURM_HELPER"
+ENV_SLURM_PYTHON = "PERFOPT_SLURM_PYTHON"
+ENV_SCRATCH_MOUNT = "PERFOPT_SCRATCH_MOUNT"
+DEFAULT_SCRATCH_MOUNT = ""
+LEASE_STATE_FILENAME = "lease_state.json"
+
+
+def default_slurm_helper() -> str:
+    """Return the configured Slurm SSH helper script path from ``PERFOPT_SLURM_HELPER``."""
+    return os.environ.get(ENV_SLURM_HELPER, "").strip()
+
+
+def default_slurm_python() -> str:
+    """Return the Python binary for ``PERFOPT_SLURM_HELPER`` (default ``python3``)."""
+    return os.environ.get(ENV_SLURM_PYTHON, "").strip() or "python3"
+
+
+def default_scratch_mount() -> str:
+    """Return the default shared scratch mount from ``PERFOPT_SCRATCH_MOUNT`` (default empty)."""
+    return os.environ.get(ENV_SCRATCH_MOUNT, "").strip()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _new_attempt_id() -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"att-{stamp}-{uuid.uuid4().hex[:8]}"
+
+
+def _write_text_atomic(path: Path, text: str, *, mode: int = 0o644) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(staging, mode)
+        os.replace(staging, path)
+    finally:
+        staging.unlink(missing_ok=True)
+    return path
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> Path:
+    return _write_text_atomic(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+
+def _mount_covers(existing_mounts: Sequence[str], target_path: str) -> bool:
+    norm_target = os.path.normpath(target_path)
+    for spec in existing_mounts:
+        src = spec.split(":", 1)[0].strip()
+        if not src:
+            continue
+        norm_src = os.path.normpath(src)
+        if norm_target == norm_src or norm_target.startswith(norm_src.rstrip("/") + "/"):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class LeaseSpec:
+    """Static allocation contract for an outer Slurm compute lease."""
+
+    cluster: str = "slurm"
+    role: LeaseRole = "bench"
+    spool: str = ""
+    nodes: int = 1
+    gpus_per_node: int = 4
+    partition: str = "general"
+    account: str = ""
+    qos: str = ""
+    constraint: str = ""
+    wall_time: str = "04:00:00"
+    container_image: str = ""
+    mounts: tuple[str, ...] = ()
+    autotuner_cache_dir: str = ""
+    triton_cache_dir: str = ""
+    flashinfer_cache_dir: str = ""
+    scratch_mount: str = DEFAULT_SCRATCH_MOUNT
+    container_workdir: str = ""
+    container_name: str = ""
+    exclude_nodes: tuple[str, ...] = ()
+    exclusive: bool | None = None
+    cpus_per_task: int | None = None
+    mem: str = ""
+    extra_sbatch_args: tuple[str, ...] = ()
+    env: dict[str, str] = field(default_factory=dict)
+    job_name: str = ""
+
+    def __post_init__(self) -> None:
+        if self.role not in VALID_LEASE_ROLES:
+            raise ValueError(
+                f"invalid lease role {self.role!r}; expected one of {sorted(VALID_LEASE_ROLES)}"
+            )
+        if self.nodes < 1:
+            raise ValueError(f"nodes must be >= 1, got {self.nodes}")
+        if self.gpus_per_node < 0:
+            raise ValueError(f"gpus_per_node must be >= 0, got {self.gpus_per_node}")
+        if not self.wall_time or not str(self.wall_time).strip():
+            raise ValueError("wall_time must be explicitly specified (no implicit DefaultTime)")
+
+    def resolved_job_name(self) -> str:
+        """Return the Slurm ``--job-name`` used for this lease."""
+        return self.job_name.strip() if self.job_name.strip() else f"perfopt-{self.role}-lease"
+
+    def resolved_mounts(self) -> tuple[str, ...]:
+        """Return deduplicated ``src:dst`` mounts including scratch and persistent cache dirs."""
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def _add(entry: str) -> None:
+            cleaned = entry.strip()
+            if not cleaned or cleaned in seen:
+                return
+            seen.add(cleaned)
+            out.append(cleaned)
+
+        for entry in self.mounts:
+            _add(entry)
+
+        if self.scratch_mount.strip() and not _mount_covers(out, self.scratch_mount):
+            s = self.scratch_mount.strip()
+            _add(f"{s}:{s}")
+
+        for cache_path in (
+            self.autotuner_cache_dir,
+            self.triton_cache_dir,
+            self.flashinfer_cache_dir,
+        ):
+            cleaned = cache_path.strip()
+            if not cleaned:
+                continue
+            mount_root = str(Path(cleaned).parent) if cleaned.endswith(".json") else cleaned
+            if not _mount_covers(out, mount_root):
+                _add(f"{mount_root}:{mount_root}")
+
+        if self.spool.strip() and not _mount_covers(out, self.spool):
+            sp = self.spool.strip()
+            _add(f"{sp}:{sp}")
+
+        return tuple(out)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this lease spec to a JSON-compatible dictionary."""
+        return {
+            "cluster": self.cluster,
+            "role": self.role,
+            "spool": self.spool,
+            "nodes": self.nodes,
+            "gpus_per_node": self.gpus_per_node,
+            "partition": self.partition,
+            "account": self.account,
+            "qos": self.qos,
+            "constraint": self.constraint,
+            "wall_time": self.wall_time,
+            "container_image": self.container_image,
+            "mounts": list(self.mounts),
+            "autotuner_cache_dir": self.autotuner_cache_dir,
+            "triton_cache_dir": self.triton_cache_dir,
+            "flashinfer_cache_dir": self.flashinfer_cache_dir,
+            "scratch_mount": self.scratch_mount,
+            "container_workdir": self.container_workdir,
+            "container_name": self.container_name,
+            "exclude_nodes": list(self.exclude_nodes),
+            "exclusive": self.exclusive,
+            "cpus_per_task": self.cpus_per_task,
+            "mem": self.mem,
+            "extra_sbatch_args": list(self.extra_sbatch_args),
+            "env": dict(self.env),
+            "job_name": self.job_name,
+        }
+
+    @classmethod
+    def from_task_spec(
+        cls,
+        task_spec: Any,
+        *,
+        session_name: str | None = None,
+    ) -> LeaseSpec:
+        """Build a :class:`LeaseSpec` from a validated ``TaskSpec`` (with merged ``site.yaml``).
+
+        When container ``mounts`` target node-local storage (e.g., ``/raid/tmp/...`` on
+        compute nodes that do not mount shared scratch storage), ``scratch_mount`` is left
+        empty unless explicitly covered by ``mounts`` or configured via
+        ``PERFOPT_SCRATCH_MOUNT`` with no conflicting node-local mount list.
+        """
+        raw = task_spec.to_dict() if hasattr(task_spec, "to_dict") else dict(task_spec)
+        env_cfg = raw.get("environment") or {}
+        lease_cfg = env_cfg.get("lease") or {}
+        sessions = env_cfg.get("sessions") or ()
+
+        chosen: Mapping[str, Any] = {}
+        if session_name is not None:
+            for item in sessions:
+                if isinstance(item, Mapping) and str(item.get("name", "")) == session_name:
+                    chosen = item
+                    break
+            if not chosen:
+                raise ValueError(f"session {session_name!r} not found in environment.sessions")
+        elif sessions:
+            chosen = sessions[0] if isinstance(sessions[0], Mapping) else {}
+
+        raw_pool = str(chosen.get("pool") or chosen.get("role") or "bench").strip().lower()
+        role: LeaseRole = (
+            "bench"
+            if raw_pool in ("bench", "gates")
+            else ("dev" if raw_pool in ("dev", "work") else "any")
+        )
+        mounts = tuple(str(m) for m in (env_cfg.get("mounts") or ()))
+        env_scratch = default_scratch_mount()
+        uses_node_local_only = bool(mounts) and (
+            not env_scratch
+            or not any(m.split(":", 1)[0].strip().startswith(env_scratch) for m in mounts)
+        )
+        raw_extra = tuple(
+            str(a).strip() for a in (lease_cfg.get("extra_args") or ()) if str(a).strip()
+        )
+        qos = ""
+        constraint = ""
+        exclude_nodes: list[str] = []
+        cpus_per_task: int | None = None
+        mem = ""
+        remaining_extra: list[str] = []
+        for arg in raw_extra:
+            if arg.startswith("--qos="):
+                qos = arg.split("=", 1)[1]
+            elif arg.startswith("--constraint="):
+                constraint = arg.split("=", 1)[1]
+            elif arg.startswith("--exclude="):
+                exclude_nodes.extend(
+                    n.strip() for n in arg.split("=", 1)[1].split(",") if n.strip()
+                )
+            elif arg.startswith("--cpus-per-task="):
+                cpus_per_task = int(arg.split("=", 1)[1])
+            elif arg.startswith("--mem="):
+                mem = arg.split("=", 1)[1]
+            else:
+                remaining_extra.append(arg)
+
+        merged_env = {
+            **{str(k): str(v) for k, v in (env_cfg.get("env") or {}).items()},
+            **{str(k): str(v) for k, v in (chosen.get("env") or {}).items()},
+        }
+        return cls(
+            cluster=str(lease_cfg.get("provider") or "slurm"),
+            role=role,
+            spool=str(chosen.get("spool") or env_cfg.get("spool") or ""),
+            nodes=int(chosen.get("nodes") or lease_cfg.get("max_nodes") or 1),
+            gpus_per_node=int(chosen.get("gpus_per_node") or env_cfg.get("gpus_per_node") or 4),
+            partition=str(lease_cfg.get("partition") or "general"),
+            account=str(lease_cfg.get("account") or ""),
+            qos=qos,
+            constraint=constraint,
+            wall_time=str(chosen.get("time_limit") or lease_cfg.get("time_limit") or "04:00:00"),
+            container_image=str(env_cfg.get("container_image") or ""),
+            mounts=mounts,
+            autotuner_cache_dir=str(env_cfg.get("autotuner_cache_dir") or ""),
+            triton_cache_dir=str(env_cfg.get("triton_cache_dir") or ""),
+            flashinfer_cache_dir=str(env_cfg.get("flashinfer_cache_dir") or ""),
+            scratch_mount="" if uses_node_local_only else env_scratch,
+            exclude_nodes=tuple(exclude_nodes),
+            exclusive=chosen.get("exclusive") if "exclusive" in chosen else (role == "bench"),
+            cpus_per_task=cpus_per_task,
+            mem=mem,
+            extra_sbatch_args=tuple(remaining_extra),
+            env=merged_env,
+            job_name=str(chosen.get("name") or ""),
+        )
+
+
+@dataclass(frozen=True)
+class LeaseState:
+    """Durable state persisted atomically to ``lease_state.json``."""
+
+    cluster: str
+    job_id: str = ""
+    role: LeaseRole = "bench"
+    spool: str = ""
+    nodes: int = 1
+    gpus_per_node: int = 4
+    partition: str = "general"
+    account: str = ""
+    qos: str = ""
+    constraint: str = ""
+    wall_time: str = "04:00:00"
+    container_image: str = ""
+    mounts: tuple[str, ...] = ()
+    status: str = "IDLE"
+    attempt_id: str = ""
+    successor_job_id: str = ""
+    successor_attempt_id: str = ""
+    previous_job_ids: tuple[str, ...] = ()
+    sbatch_path: str = ""
+    updated_at: str = field(default_factory=_utc_now_iso)
+    last_decision: str = ""
+    last_reason: str = ""
+
+    @classmethod
+    def from_spec(
+        cls,
+        spec: LeaseSpec,
+        *,
+        job_id: str = "",
+        status: str = "IDLE",
+        attempt_id: str = "",
+    ) -> LeaseState:
+        """Initialize a :class:`LeaseState` from a :class:`LeaseSpec`."""
+        return cls(
+            cluster=spec.cluster,
+            job_id=job_id,
+            role=spec.role,
+            spool=spec.spool,
+            nodes=spec.nodes,
+            gpus_per_node=spec.gpus_per_node,
+            partition=spec.partition,
+            account=spec.account,
+            qos=spec.qos,
+            constraint=spec.constraint,
+            wall_time=spec.wall_time,
+            container_image=spec.container_image,
+            mounts=spec.resolved_mounts(),
+            status=status,
+            attempt_id=attempt_id,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this lease state to a JSON-compatible dictionary."""
+        return {
+            "cluster": self.cluster,
+            "job_id": self.job_id,
+            "role": self.role,
+            "spool": self.spool,
+            "nodes": self.nodes,
+            "gpus_per_node": self.gpus_per_node,
+            "partition": self.partition,
+            "account": self.account,
+            "qos": self.qos,
+            "constraint": self.constraint,
+            "wall_time": self.wall_time,
+            "container_image": self.container_image,
+            "mounts": list(self.mounts),
+            "status": self.status,
+            "attempt_id": self.attempt_id,
+            "successor_job_id": self.successor_job_id,
+            "successor_attempt_id": self.successor_attempt_id,
+            "previous_job_ids": list(self.previous_job_ids),
+            "sbatch_path": self.sbatch_path,
+            "updated_at": self.updated_at,
+            "last_decision": self.last_decision,
+            "last_reason": self.last_reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LeaseState:
+        """Deserialize a :class:`LeaseState` from a mapping."""
+        role = str(data.get("role", "bench"))
+        if role not in VALID_LEASE_ROLES:
+            raise ValueError(f"invalid lease role in state: {role!r}")
+        return cls(
+            cluster=str(data.get("cluster", "slurm")),
+            job_id=str(data.get("job_id", "")),
+            role=role,  # type: ignore[arg-type]
+            spool=str(data.get("spool", "")),
+            nodes=int(data.get("nodes", 1)),
+            gpus_per_node=int(data.get("gpus_per_node", 4)),
+            partition=str(data.get("partition", "")),
+            account=str(data.get("account", "")),
+            qos=str(data.get("qos", "")),
+            constraint=str(data.get("constraint", "")),
+            wall_time=str(data.get("wall_time", "04:00:00")),
+            container_image=str(data.get("container_image", "")),
+            mounts=tuple(str(m) for m in (data.get("mounts") or ())),
+            status=str(data.get("status", "IDLE")),
+            attempt_id=str(data.get("attempt_id", "")),
+            successor_job_id=str(data.get("successor_job_id", "")),
+            successor_attempt_id=str(data.get("successor_attempt_id", "")),
+            previous_job_ids=tuple(str(j) for j in (data.get("previous_job_ids") or ())),
+            sbatch_path=str(data.get("sbatch_path", "")),
+            updated_at=str(data.get("updated_at", "")),
+            last_decision=str(data.get("last_decision", "")),
+            last_reason=str(data.get("last_reason", "")),
+        )
+
+    def save(self, path: str | Path) -> Path:
+        """Atomically persist this lease state to ``lease_state.json``."""
+        return _write_json_atomic(Path(path), self.to_dict())
+
+    @classmethod
+    def load(cls, path: str | Path) -> LeaseState:
+        """Load a :class:`LeaseState` from JSON on disk."""
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"lease state file {path} must be a JSON object")
+        return cls.from_dict(raw)
+
+
+def render_slurm_lease_sbatch(
+    spec: LeaseSpec,
+    session_entry_script: str | Path,
+    *,
+    lead_script: str | Path | None = None,
+) -> str:
+    """Render a Pyxis/Enroot Slurm ``sbatch`` script hosting ``session_entry.sh``.
+
+    Follows Slurm container lease best practices:
+    - Explicit ``--gres=gpu:<N>`` and ``--time`` (avoids implicit exclusive mode and ``DefaultTime``).
+    - Mounts optional shared scratch storage (when configured) and persistent
+      AutoTuner/Triton/FlashInfer caches, with runtime host-path verification so missing
+      compute-node mounts warn instead of aborting Pyxis after image unpack.
+    - Preserves Slurm-assigned ``CUDA_VISIBLE_DEVICES`` (never overwrites with fixed index ``0``).
+    - Launches ``session_entry.sh`` inside the container (and optional ``lead_script`` once on
+      the batch host outside the container for multi-node leases).
+    - Supports graceful shutdown via ``<spool>/lease.stop.<SLURM_JOB_ID>`` or
+      ``<spool>/lease.stop``.
+    """
+    if not spec.spool.strip():
+        raise ValueError("LeaseSpec.spool must be a non-empty shared spool path")
+
+    entry_str = str(session_entry_script)
+    lead_str = str(lead_script) if lead_script is not None else ""
+    spool_str = spec.spool.strip()
+    log_dir = f"{spool_str}/lease-logs"
+
+    sbatch_lines = [
+        "#!/usr/bin/env bash",
+        "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
+        "# SPDX-License-Identifier: Apache-2.0",
+        f"#SBATCH --job-name={spec.resolved_job_name()}",
+        f"#SBATCH --nodes={spec.nodes}",
+        "#SBATCH --ntasks-per-node=1",
+        f"#SBATCH --time={spec.wall_time}",
+        f"#SBATCH --output={log_dir}/lease-%j.out",
+        f"#SBATCH --error={log_dir}/lease-%j.err",
+    ]
+    if spec.gpus_per_node > 0:
+        sbatch_lines.append(f"#SBATCH --gres=gpu:{spec.gpus_per_node}")
+    if spec.partition:
+        sbatch_lines.append(f"#SBATCH --partition={spec.partition}")
+    if spec.account:
+        sbatch_lines.append(f"#SBATCH --account={spec.account}")
+    if spec.qos:
+        sbatch_lines.append(f"#SBATCH --qos={spec.qos}")
+    if spec.constraint:
+        constraint_val = (
+            f'"{spec.constraint}"'
+            if any(ch in spec.constraint for ch in "()|& ")
+            else spec.constraint
+        )
+        sbatch_lines.append(f"#SBATCH --constraint={constraint_val}")
+    if spec.exclude_nodes:
+        sbatch_lines.append(f"#SBATCH --exclude={','.join(spec.exclude_nodes)}")
+    if spec.exclusive is True:
+        sbatch_lines.append("#SBATCH --exclusive")
+    if spec.cpus_per_task is not None and spec.cpus_per_task > 0:
+        sbatch_lines.append(f"#SBATCH --cpus-per-task={spec.cpus_per_task}")
+    if spec.mem:
+        sbatch_lines.append(f"#SBATCH --mem={spec.mem}")
+    for arg in spec.extra_sbatch_args:
+        if arg.strip():
+            sbatch_lines.append(f"#SBATCH {arg.strip()}")
+
+    env_exports: list[str] = [
+        f"export SPOOL={shlex.quote(spool_str)}",
+        'export MV2FLOW_SPOOL="$SPOOL"',
+        f"export LEASE_CLUSTER={shlex.quote(spec.cluster)}",
+        f"export LEASE_ROLE={shlex.quote(spec.role)}",
+    ]
+    if spec.autotuner_cache_dir:
+        at_path = (
+            spec.autotuner_cache_dir
+            if spec.autotuner_cache_dir.endswith(".json")
+            else f"{spec.autotuner_cache_dir.rstrip('/')}/cache.json"
+        )
+        env_exports.append(f"export TLLM_AUTOTUNER_CACHE_PATH={shlex.quote(at_path)}")
+    if spec.triton_cache_dir:
+        env_exports.append(f"export TRITON_CACHE_DIR={shlex.quote(spec.triton_cache_dir)}")
+    if spec.flashinfer_cache_dir:
+        env_exports.append(
+            f"export FLASHINFER_WORKSPACE_DIR={shlex.quote(spec.flashinfer_cache_dir)}"
+        )
+    for key, val in sorted(spec.env.items()):
+        env_exports.append(f"export {key}={shlex.quote(str(val))}")
+
+    mounts = spec.resolved_mounts()
+    mounts_array = "\n".join(f"  {shlex.quote(m)}" for m in mounts)
+
+    body = [
+        *sbatch_lines,
+        "",
+        "set -euo pipefail",
+        "",
+        *env_exports,
+        "",
+        'JOB_ID="${SLURM_JOB_ID:-local}"',
+        'LEASE_READY_FILE="$SPOOL/lease.ready.${JOB_ID}"',
+        'LEASE_STOP_FILE="$SPOOL/lease.stop.${JOB_ID}"',
+        'GLOBAL_STOP_FILE="$SPOOL/lease.stop"',
+        f"SESSION_ENTRY={shlex.quote(entry_str)}",
+        f"LEAD_ENTRY={shlex.quote(lead_str)}",
+        f"CONTAINER_IMAGE={shlex.quote(spec.container_image)}",
+        f"CONTAINER_WORKDIR={shlex.quote(spec.container_workdir)}",
+        f"CONTAINER_NAME={shlex.quote(spec.container_name)}",
+        f"LEASE_NODES={spec.nodes}",
+        f"LEASE_GPUS_PER_NODE={spec.gpus_per_node}",
+        "",
+        f'mkdir -p "$SPOOL" {shlex.quote(log_dir)}',
+        "",
+        "# Requested Pyxis/Enroot bind mounts (scratch + persistent AutoTuner/Triton caches).",
+        "REQUESTED_MOUNTS=(",
+        *(mounts_array.splitlines() if mounts_array else []),
+        ")",
+        "ACTIVE_MOUNTS=()",
+        'for spec_mount in "${REQUESTED_MOUNTS[@]}"; do',
+        '  host_src="${spec_mount%%:*}"',
+        '  if [[ -e "$host_src" ]]; then',
+        '    ACTIVE_MOUNTS+=("$spec_mount")',
+        "  else",
+        '    echo "[lease-bridge] WARN: mount source missing on $(hostname), skipping: $spec_mount" >&2',
+        "  fi",
+        "done",
+        'CONTAINER_MOUNTS="$(IFS=,; echo "${ACTIVE_MOUNTS[*]}")"',
+        "",
+        "# Verify allocated GPUs while strictly preserving Slurm-inherited CUDA_VISIBLE_DEVICES.",
+        'echo "[lease-bridge] host=$(hostname) job=$JOB_ID role=$LEASE_ROLE nodes=$LEASE_NODES '
+        'gpus_per_node=$LEASE_GPUS_PER_NODE cuda_visible=${CUDA_VISIBLE_DEVICES:-<inherited>}"',
+        "if command -v nvidia-smi >/dev/null 2>&1; then",
+        "  nvidia-smi --query-gpu=index,pci.bus_id,name --format=csv,noheader || true",
+        "fi",
+        "",
+        "SESSION_PID=''",
+        "LEAD_PID=''",
+        "cleanup() {",
+        "  local rc=$?",
+        "  trap - EXIT INT TERM",
+        '  rm -f "$LEASE_READY_FILE"',
+        '  if [[ -n "$LEAD_PID" ]] && kill -0 "$LEAD_PID" 2>/dev/null; then',
+        '    kill -TERM "$LEAD_PID" 2>/dev/null || true',
+        "  fi",
+        '  if [[ -n "$SESSION_PID" ]] && kill -0 "$SESSION_PID" 2>/dev/null; then',
+        '    kill -TERM "$SESSION_PID" 2>/dev/null || true',
+        "    sleep 2",
+        '    kill -KILL "$SESSION_PID" 2>/dev/null || true',
+        "  fi",
+        "  wait 2>/dev/null || true",
+        '  exit "$rc"',
+        "}",
+        "trap cleanup EXIT INT TERM",
+        "",
+        "SRUN_ARGS=(",
+        '  --nodes="$LEASE_NODES"',
+        "  --ntasks-per-node=1",
+        "  --input=none",
+        ")",
+        'if [[ "$LEASE_GPUS_PER_NODE" -gt 0 ]]; then',
+        '  SRUN_ARGS+=(--gres="gpu:${LEASE_GPUS_PER_NODE}")',
+        "fi",
+        'if [[ -n "$CONTAINER_IMAGE" ]]; then',
+        '  SRUN_ARGS+=(--container-image="$CONTAINER_IMAGE")',
+        '  if [[ -n "$CONTAINER_MOUNTS" ]]; then',
+        '    SRUN_ARGS+=(--container-mounts="$CONTAINER_MOUNTS")',
+        "  fi",
+        '  if [[ -n "$CONTAINER_WORKDIR" ]]; then',
+        '    SRUN_ARGS+=(--container-workdir="$CONTAINER_WORKDIR")',
+        "  fi",
+        '  if [[ -n "$CONTAINER_NAME" ]]; then',
+        '    SRUN_ARGS+=(--container-name="$CONTAINER_NAME")',
+        "  fi",
+        "fi",
+        "",
+        'echo "job_id=${JOB_ID} host=$(hostname) role=${LEASE_ROLE}" >"$LEASE_READY_FILE"',
+        "",
+        "# Launch inner session_entry.sh inside Pyxis/Enroot container across allocation nodes.",
+        'srun "${SRUN_ARGS[@]}" bash "$SESSION_ENTRY" </dev/null &',
+        "SESSION_PID=$!",
+        "",
+        "# Multi-node allocations also run session_lead.sh once on the batch host outside the container.",
+        'if [[ -n "$LEAD_ENTRY" ]]; then',
+        '  bash "$LEAD_ENTRY" </dev/null &',
+        "  LEAD_PID=$!",
+        "fi",
+        "",
+        "# Poll for graceful stop marker or natural session exit (e.g. post-handover drain).",
+        'while kill -0 "$SESSION_PID" 2>/dev/null; do',
+        '  if [[ -f "$LEASE_STOP_FILE" || -f "$GLOBAL_STOP_FILE" ]]; then',
+        '    echo "[lease-bridge] stop marker detected; draining lease job=$JOB_ID gracefully"',
+        '    rm -f "$LEASE_READY_FILE"',
+        '    if [[ -n "$LEAD_PID" ]] && kill -0 "$LEAD_PID" 2>/dev/null; then',
+        '      kill -TERM "$LEAD_PID" 2>/dev/null || true',
+        "    fi",
+        '    kill -TERM "$SESSION_PID" 2>/dev/null || true',
+        '    wait "$SESSION_PID" 2>/dev/null || true',
+        "    exit 0",
+        "  fi",
+        "  sleep 5",
+        "done",
+        "",
+        'wait "$SESSION_PID"',
+        "EXIT_RC=$?",
+        'exit "$EXIT_RC"',
+    ]
+    return "\n".join(body) + "\n"
+
+
+@dataclass(frozen=True)
+class CommandOutput:
+    """Captured stdout/stderr/returncode returned by a :data:`LeaseCommandRunner`."""
+
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+
+LeaseCommandRunner = Callable[[Sequence[str]], CommandOutput]
+
+
+def make_slurm_runner(
+    *,
+    helper_path: str | Path | None = None,
+    python_bin: str | Path | None = None,
+    target: str = "login",
+    timeout_seconds: int = 30,
+) -> LeaseCommandRunner:
+    """Create a :data:`LeaseCommandRunner` via an optional SSH helper or local Slurm CLI.
+
+    When ``helper_path`` (or ``PERFOPT_SLURM_HELPER``) is configured, commands are
+    delegated to ``<python> <helper> exec --target <target> --timeout-seconds <N> -- <argv...>``.
+    Otherwise ``<argv...>`` runs directly on the local Slurm host.
+    """
+    helper = str(helper_path).strip() if helper_path is not None else default_slurm_helper()
+    py = str(python_bin).strip() if python_bin is not None else default_slurm_python()
+
+    def _run(remote_argv: Sequence[str]) -> CommandOutput:
+        if helper:
+            cmd = [
+                py,
+                helper,
+                "exec",
+                "--target",
+                target,
+                "--timeout-seconds",
+                str(int(timeout_seconds)),
+                "--",
+                *(str(a) for a in remote_argv),
+            ]
+        else:
+            cmd = [str(a) for a in remote_argv]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=max(5, int(timeout_seconds) + 5),
+                check=False,
+            )
+            return CommandOutput(
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+        except subprocess.TimeoutExpired:
+            return CommandOutput(returncode=124, stdout="", stderr="slurm command timed out")
+        except OSError as exc:
+            return CommandOutput(returncode=2, stdout="", stderr=str(exc))
+
+    return _run
+
+
+@dataclass(frozen=True)
+class LeaseDecision:
+    """Structured decision emitted by :meth:`LeaseSupervisor.inspect_lease_and_spool`."""
+
+    action: LeaseAction
+    reason: str
+    state: LeaseState
+    session_health: SessionHealthStatus
+    slurm_job_state: str
+    successor_slurm_state: str = ""
+    successor_job_id: str = ""
+    executed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this decision to a JSON-compatible dictionary."""
+        return {
+            "action": self.action,
+            "reason": self.reason,
+            "state": self.state.to_dict(),
+            "session_health": self.session_health.to_dict(),
+            "slurm_job_state": self.slurm_job_state,
+            "successor_slurm_state": self.successor_slurm_state,
+            "successor_job_id": self.successor_job_id,
+            "executed": self.executed,
+        }
+
+
+def _parse_sbatch_job_id(stdout: str) -> str:
+    first_line = stdout.strip().splitlines()[0].strip() if stdout.strip() else ""
+    if not first_line:
+        return ""
+    # `sbatch --parsable` yields `<jobid>` or `<jobid>;<cluster>`.
+    candidate = first_line.split(";", 1)[0].strip()
+    if candidate.isdigit():
+        return candidate
+    # Fallback for non-parsable "Submitted batch job 123456"
+    parts = first_line.split()
+    if parts and parts[-1].isdigit():
+        return parts[-1]
+    return candidate
+
+
+def _normalize_slurm_state(raw: str) -> str:
+    token = raw.strip().splitlines()[0].strip() if raw.strip() else ""
+    if not token:
+        return "NOT_FOUND"
+    # sacct may return "CANCELLED by 162234" or "COMPLETED|..."
+    first = token.split("|", 1)[0].split()[0].rstrip("+").upper()
+    return first or "NOT_FOUND"
+
+
+class LeaseSupervisor:
+    """Supervises one outer Slurm lease paired with an inner ``session_spool`` directory."""
+
+    def __init__(
+        self,
+        spec: LeaseSpec,
+        session_entry_script: str | Path,
+        *,
+        lead_script: str | Path | None = None,
+        state_path: str | Path | None = None,
+        sbatch_dir: str | Path | None = None,
+        runner: LeaseCommandRunner | None = None,
+        stale_s: float = DEFAULT_WATCHER_STALE_S,
+        ending_threshold_s: float | None = None,
+    ) -> None:
+        self.spec = spec
+        self.session_entry_script = str(session_entry_script)
+        self.lead_script = str(lead_script) if lead_script is not None else None
+        self.state_path = (
+            Path(state_path) if state_path is not None else Path(spec.spool) / LEASE_STATE_FILENAME
+        )
+        self.sbatch_dir = (
+            Path(sbatch_dir) if sbatch_dir is not None else Path(spec.spool) / "lease-scripts"
+        )
+        self.runner: LeaseCommandRunner = runner or make_slurm_runner()
+        self.stale_s = float(stale_s)
+        self.ending_threshold_s = ending_threshold_s
+
+    def load_state(self) -> LeaseState:
+        """Load persisted :class:`LeaseState` or create a fresh ``IDLE`` state from spec."""
+        if self.state_path.is_file():
+            return LeaseState.load(self.state_path)
+        return LeaseState.from_spec(self.spec)
+
+    def save_state(self, state: LeaseState) -> Path:
+        """Atomically persist ``state`` to ``lease_state.json``."""
+        stamped = replace(state, updated_at=_utc_now_iso())
+        return stamped.save(self.state_path)
+
+    def query_slurm_job_state(self, job_id: str) -> str:
+        """Query Slurm state for ``job_id`` via ``squeue`` with ``sacct`` fallback."""
+        if not job_id:
+            return "NOT_FOUND"
+        sq = self.runner(["squeue", "-h", "-j", str(job_id), "-o", "%T"])
+        if sq.returncode == 0 and sq.stdout.strip():
+            return _normalize_slurm_state(sq.stdout)
+        if sq.returncode == 124:
+            # Query timed out: never assume the job is dead.
+            return "UNKNOWN"
+
+        sa = self.runner(["sacct", "-nP", "-j", str(job_id), "-o", "JobIDRaw,State"])
+        if sa.returncode == 0 and sa.stdout.strip():
+            for line in sa.stdout.splitlines():
+                cols = [c.strip() for c in line.split("|")]
+                if len(cols) >= 2 and cols[0] == str(job_id):
+                    return _normalize_slurm_state(cols[1])
+            first_cols = sa.stdout.splitlines()[0].split("|")
+            if len(first_cols) >= 2:
+                return _normalize_slurm_state(first_cols[1])
+        if sa.returncode == 124:
+            return "UNKNOWN"
+        return "NOT_FOUND"
+
+    def _write_stop_marker(self, job_id: str) -> Path:
+        spool = Path(self.spec.spool)
+        spool.mkdir(parents=True, exist_ok=True)
+        marker = spool / f"lease.stop.{job_id}" if job_id else spool / "lease.stop"
+        return _write_text_atomic(marker, f"stop requested at {_utc_now_iso()}\n")
+
+    def _write_handover_ack(
+        self,
+        predecessor_job_id: str,
+        successor_job_id: str,
+        attempt_id: str,
+    ) -> Path | None:
+        if not predecessor_job_id:
+            return None
+        ack_path = Path(self.spec.spool) / "handover" / "acks" / f"{predecessor_job_id}.json"
+        return _write_json_atomic(
+            ack_path,
+            {
+                "predecessor_job_id": predecessor_job_id,
+                "successor_job_id": successor_job_id,
+                "attempt_id": attempt_id,
+                "cluster": self.spec.cluster,
+                "submitted_at": _utc_now_iso(),
+            },
+        )
+
+    def _submit_sbatch_for_attempt(self, attempt_id: str) -> tuple[str, Path]:
+        script_text = render_slurm_lease_sbatch(
+            self.spec,
+            self.session_entry_script,
+            lead_script=self.lead_script,
+        )
+        # Attempt-scoped path so running scripts on NFS are never overwritten in place.
+        sbatch_path = self.sbatch_dir / f"lease-{attempt_id}.sbatch"
+        _write_text_atomic(sbatch_path, script_text, mode=0o755)
+        res = self.runner(["sbatch", "--parsable", str(sbatch_path)])
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"sbatch failed (rc={res.returncode}) for {sbatch_path}: "
+                f"{res.stderr.strip() or res.stdout.strip()}"
+            )
+        new_job_id = _parse_sbatch_job_id(res.stdout)
+        if not new_job_id:
+            raise RuntimeError(f"sbatch succeeded but returned no parsable job id: {res.stdout!r}")
+        return new_job_id, sbatch_path
+
+    def _cancel_job(self, job_id: str) -> None:
+        if not job_id:
+            return
+        self._write_stop_marker(job_id)
+        self.runner(["scancel", str(job_id)])
+
+    def inspect_lease_and_spool(
+        self,
+        *,
+        now: float | None = None,
+        execute: bool = False,
+    ) -> LeaseDecision:
+        """Inspect Slurm + spool watcher state, decide next action, and atomically save state.
+
+        Possible actions:
+        - ``NOOP``: healthy lease, allocation still queued, or handover already covered.
+        - ``SUBMIT_SUCCESSOR``: ``check_session_ending(spool)`` raised ``SESSION_ENDING`` /
+          ``needs_successor`` and no successor lease is queued yet.
+        - ``RECOVER_STALE``: lease missing, dead, or watcher heartbeat stale with no successor.
+        - ``RELEASE_EXPIRED``: expired/drained lease (or superseded predecessor) still holding
+          nodes and requiring stop-marker + ``scancel`` release.
+        """
+        state = self.load_state()
+        health = check_session_ending(
+            self.spec.spool,
+            now=now,
+            stale_s=self.stale_s,
+            ending_threshold_s=self.ending_threshold_s,
+        )
+        slurm_state = self.query_slurm_job_state(state.job_id) if state.job_id else "NOT_FOUND"
+        succ_id = state.successor_job_id or (health.acked_successor_job or "")
+        succ_state = self.query_slurm_job_state(succ_id) if succ_id else ""
+
+        action: LeaseAction
+        reason: str
+        next_state = state
+        executed = False
+        new_succ_id = state.successor_job_id
+
+        # 1. If a tracked successor is already running and owns the spool watcher:
+        if (
+            state.successor_job_id
+            and state.job_id
+            and health.slurm_job == state.successor_job_id
+            and health.state in ("HEALTHY", "HANDOVER_IN_PROGRESS")
+        ):
+            if slurm_state in ACTIVE_SLURM_STATES:
+                action = "RELEASE_EXPIRED"
+                reason = (
+                    f"successor job {state.successor_job_id} is active on spool; "
+                    f"releasing superseded predecessor job {state.job_id} ({slurm_state})"
+                )
+                if execute:
+                    self._cancel_job(state.job_id)
+                    executed = True
+                    next_state = replace(
+                        state,
+                        job_id=state.successor_job_id,
+                        attempt_id=state.successor_attempt_id or state.attempt_id,
+                        successor_job_id="",
+                        successor_attempt_id="",
+                        previous_job_ids=(*state.previous_job_ids, state.job_id),
+                        status="RUNNING",
+                    )
+                    new_succ_id = ""
+            else:
+                action = "NOOP"
+                reason = (
+                    f"promoted active successor job {state.successor_job_id}; "
+                    f"predecessor {state.job_id} already {slurm_state}"
+                )
+                next_state = replace(
+                    state,
+                    job_id=state.successor_job_id,
+                    attempt_id=state.successor_attempt_id or state.attempt_id,
+                    successor_job_id="",
+                    successor_attempt_id="",
+                    previous_job_ids=(*state.previous_job_ids, state.job_id),
+                    status="RUNNING",
+                )
+                new_succ_id = ""
+
+        # 2. Explicitly expired lease (or remaining_s <= 0) still active in Slurm:
+        elif (
+            state.job_id
+            and slurm_state in ACTIVE_SLURM_STATES
+            and (
+                state.status == "EXPIRED"
+                or (
+                    health.remaining_s is not None
+                    and health.remaining_s <= 0.0
+                    and health.slurm_job == state.job_id
+                )
+            )
+        ):
+            action = "RELEASE_EXPIRED"
+            reason = (
+                f"lease job {state.job_id} is expired (remaining_s={health.remaining_s}, "
+                f"slurm={slurm_state}); releasing allocation"
+            )
+            if execute:
+                self._cancel_job(state.job_id)
+                executed = True
+                if state.successor_job_id and succ_state in ACTIVE_SLURM_STATES:
+                    next_state = replace(
+                        state,
+                        job_id=state.successor_job_id,
+                        attempt_id=state.successor_attempt_id or state.attempt_id,
+                        successor_job_id="",
+                        successor_attempt_id="",
+                        previous_job_ids=(*state.previous_job_ids, state.job_id),
+                        status=succ_state,
+                    )
+                    new_succ_id = ""
+                else:
+                    next_state = replace(
+                        state,
+                        previous_job_ids=(*state.previous_job_ids, state.job_id),
+                        job_id="",
+                        status="RELEASED",
+                    )
+
+        # 3. Query timeout (UNKNOWN) -> conservative NOOP, never double-submit:
+        elif slurm_state == "UNKNOWN":
+            action = "NOOP"
+            reason = (
+                f"Slurm query for job {state.job_id} returned UNKNOWN (transient timeout); "
+                "holding without mutation"
+            )
+
+        # 4. Primary job still waiting in queue -> NOOP (never double-queue):
+        elif state.job_id and slurm_state in QUEUED_SLURM_STATES:
+            action = "NOOP"
+            reason = f"lease job {state.job_id} is {slurm_state} in Slurm; waiting"
+            next_state = replace(state, status=slurm_state)
+
+        # 5. Primary job dead/absent, or watcher heartbeat stale -> check successor or RECOVER_STALE:
+        elif (
+            not state.job_id
+            or slurm_state in TERMINAL_SLURM_STATES
+            or health.state == "SESSION_STALE"
+        ):
+            if succ_id and succ_state in ACTIVE_SLURM_STATES:
+                action = "NOOP"
+                reason = (
+                    f"primary job {state.job_id or '<none>'} is {slurm_state}, but successor "
+                    f"job {succ_id} is already {succ_state}"
+                )
+                prev = (
+                    (*state.previous_job_ids, state.job_id)
+                    if state.job_id and state.job_id != succ_id
+                    else state.previous_job_ids
+                )
+                next_state = replace(
+                    state,
+                    job_id=succ_id,
+                    attempt_id=state.successor_attempt_id or state.attempt_id,
+                    successor_job_id="",
+                    successor_attempt_id="",
+                    previous_job_ids=prev,
+                    status=succ_state,
+                )
+                new_succ_id = ""
+            else:
+                action = "RECOVER_STALE"
+                reason = (
+                    f"lease requires recovery (job={state.job_id or '<none>'}, "
+                    f"slurm={slurm_state}, spool={health.state}: {health.detail})"
+                )
+                if execute:
+                    if state.job_id and slurm_state in ACTIVE_SLURM_STATES:
+                        self._cancel_job(state.job_id)
+                    attempt_id = _new_attempt_id()
+                    prev = (
+                        (*state.previous_job_ids, state.job_id)
+                        if state.job_id
+                        else state.previous_job_ids
+                    )
+                    # Persist attempt_id BEFORE submitting sbatch (crash-recovery invariant).
+                    pre_state = replace(
+                        state,
+                        attempt_id=attempt_id,
+                        previous_job_ids=prev,
+                        status="STALE",
+                        last_decision=action,
+                        last_reason=reason,
+                    )
+                    self.save_state(pre_state)
+                    new_job_id, sbatch_path = self._submit_sbatch_for_attempt(attempt_id)
+                    executed = True
+                    next_state = replace(
+                        pre_state,
+                        job_id=new_job_id,
+                        successor_job_id="",
+                        successor_attempt_id="",
+                        sbatch_path=str(sbatch_path),
+                        status="PENDING",
+                    )
+                else:
+                    next_state = replace(state, status="STALE")
+
+        # 6. Active lease in SESSION_ENDING / handover needing a successor:
+        elif health.needs_successor:
+            if succ_id and succ_state in ACTIVE_SLURM_STATES:
+                action = "NOOP"
+                reason = f"SESSION_ENDING already covered by successor job {succ_id} ({succ_state})"
+                next_state = replace(
+                    state,
+                    successor_job_id=succ_id,
+                    status="HANDOVER",
+                )
+                new_succ_id = succ_id
+            else:
+                action = "SUBMIT_SUCCESSOR"
+                reason = health.detail or (
+                    f"SESSION_ENDING on job {state.job_id}; submitting successor lease for spool"
+                )
+                if execute:
+                    succ_attempt = _new_attempt_id()
+                    pre_state = replace(
+                        state,
+                        successor_attempt_id=succ_attempt,
+                        status="HANDOVER",
+                        last_decision=action,
+                        last_reason=reason,
+                    )
+                    self.save_state(pre_state)
+                    submitted_id, sbatch_path = self._submit_sbatch_for_attempt(succ_attempt)
+                    self._write_handover_ack(state.job_id, submitted_id, succ_attempt)
+                    executed = True
+                    new_succ_id = submitted_id
+                    next_state = replace(
+                        pre_state,
+                        successor_job_id=submitted_id,
+                        sbatch_path=str(sbatch_path),
+                        status="HANDOVER",
+                    )
+                else:
+                    next_state = replace(state, status="HANDOVER")
+
+        # 7. Healthy running lease:
+        else:
+            action = "NOOP"
+            reason = f"lease job {state.job_id} is {slurm_state}; spool is {health.state}"
+            next_state = replace(
+                state,
+                status="HANDOVER" if health.in_handover else "RUNNING",
+            )
+
+        final_state = replace(
+            next_state,
+            updated_at=_utc_now_iso(),
+            last_decision=action,
+            last_reason=reason,
+        )
+        self.save_state(final_state)
+        return LeaseDecision(
+            action=action,
+            reason=reason,
+            state=final_state,
+            session_health=health,
+            slurm_job_state=slurm_state,
+            successor_slurm_state=succ_state,
+            successor_job_id=new_succ_id,
+            executed=executed,
+        )
+
+    def reconcile(self, *, now: float | None = None) -> LeaseDecision:
+        """Inspect and execute the decided lease transition atomically."""
+        return self.inspect_lease_and_spool(now=now, execute=True)
+
+    def release_lease(
+        self,
+        job_id: str | None = None,
+        *,
+        reason: str = "operator requested lease release",
+    ) -> LeaseState:
+        """Write stop marker, cancel ``job_id`` via runner, and persist ``RELEASED``."""
+        state = self.load_state()
+        target_job = job_id or state.job_id
+        if target_job:
+            self._cancel_job(target_job)
+        prev = (
+            (*state.previous_job_ids, target_job)
+            if target_job and target_job not in state.previous_job_ids
+            else state.previous_job_ids
+        )
+        updated = replace(
+            state,
+            job_id="" if target_job == state.job_id else state.job_id,
+            previous_job_ids=prev,
+            status="RELEASED",
+            updated_at=_utc_now_iso(),
+            last_decision="RELEASE_EXPIRED",
+            last_reason=reason,
+        )
+        self.save_state(updated)
+        return updated
+
+
+__all__ = [
+    "ACTIVE_SLURM_STATES",
+    "DEFAULT_SCRATCH_MOUNT",
+    "ENV_SCRATCH_MOUNT",
+    "ENV_SLURM_HELPER",
+    "ENV_SLURM_PYTHON",
+    "LEASE_STATE_FILENAME",
+    "QUEUED_SLURM_STATES",
+    "TERMINAL_SLURM_STATES",
+    "VALID_LEASE_ROLES",
+    "CommandOutput",
+    "LeaseAction",
+    "LeaseCommandRunner",
+    "LeaseDecision",
+    "LeaseRole",
+    "LeaseSpec",
+    "LeaseState",
+    "LeaseSupervisor",
+    "default_scratch_mount",
+    "default_slurm_helper",
+    "default_slurm_python",
+    "make_slurm_runner",
+    "render_slurm_lease_sbatch",
+]

@@ -1,0 +1,7 @@
+{# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 -#}
+### Tag Guidance: `postmortem`
+
+- Inspect the failed candidate branch **before reset** using the full Analysis Context Bundle: Why (original hypothesis), What (git diff + `candidate_overlay.yaml`), Evidence (raw JSON/traces/logs), and the optimizer's `turns/` archive.
+- Perform a dual-track investigation: (1) analytical SOL / bottleneck expectation vs (2) observed microarchitectural/runtime telemetry (`nsys`, `ncu`, logs, errors).
+- Strictly classify the failure into either `IMPLEMENTATION_FIXABLE` (hypothesis stands; identify concrete `root_cause`, `fix_proposal`, and `affected_files`) or `HYPOTHESIS_FALSIFIED` (disprove quantitatively with `evidence` and `sol_gap` so future workers do not repeat it).
