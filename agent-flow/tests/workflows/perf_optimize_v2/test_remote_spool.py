@@ -875,3 +875,345 @@ def test_make_slurm_remote_runner_command_and_timeout(monkeypatch: pytest.Monkey
     timed_out = runner(["srun", "sleep", "999"], timeout_s=10)
     assert timed_out.returncode == 124
     assert "timed out" in timed_out.stderr
+
+
+def test_remote_spool_from_task_spec_derives_roots_mounts_enroot_uri_and_use_gres(
+    tmp_path: Path,
+) -> None:
+    """Verify automatic remote_root/build_root derivation, mount coverage, G1/G5/G7."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    site_path = tmp_path / "site.yaml"
+    site_path.write_text(
+        yaml.safe_dump(
+            {
+                "trtllm_repo_path": str(repo),
+                "device": {"arch": "sm_107", "gpu_name": "GPUX", "gpus_per_node": 4},
+                "environment": {
+                    "kind": "slurm_lease_spool",
+                    "python": "/usr/bin/python3",
+                    "container_image": "docker://nvcr.io/nvidia/tensorrt-llm/release:latest",
+                    "container_repo_path": "/workspace/TensorRT-LLM",
+                    "mounts": [
+                        "/raid/tmp/userx/models:/mnt/checkpoint:ro",
+                        "/raid/tmp/userx/perf-opt-v2/src:/workspace/TensorRT-LLM",
+                        "/raid/tmp/userx/perf-opt-v2/cache:/raid/tmp/userx/perf-opt-v2/cache",
+                    ],
+                    "autotuner_cache_dir": "/raid/tmp/userx/perf-opt-v2/cache/autotuner",
+                    "flashinfer_cache_dir": "/raid/tmp/userx/perf-opt-v2/cache/flashinfer",
+                    "gpus_per_node": 4,
+                    "sessions": [
+                        {
+                            "name": "bench-1n",
+                            "spool": "/raid/tmp/userx/perf-opt-v2/spools/bench",
+                            "pool": "bench",
+                            "exclusive": True,
+                            "nodes": 1,
+                            "gpus_per_node": 4,
+                        }
+                    ],
+                    "lease": {
+                        "provider": "cluster-x",
+                        "partition": "batch",
+                        "account": "acct-a",
+                        "max_nodes": 1,
+                        "use_gres": False,
+                        "helper_extra_args": ["--cluster", "cluster-x"],
+                        "storage_mode": "shared_fs",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    task_path = tmp_path / "task.yaml"
+    task_path.write_text(
+        yaml.safe_dump(
+            {
+                "identity": {
+                    "checkpoint_path": "/mnt/checkpoint",
+                    "arch": "sm_107",
+                    "base_ref": "HEAD",
+                },
+                "scenario": {
+                    "harness": "trtllm_bench",
+                    "harness_config": {"isl": 1024, "osl": 256, "num_requests": 8},
+                    "metric_policy": {
+                        "x_axis": "interactivity_tok_s_user",
+                        "y_axis": "throughput_tok_s_gpu",
+                        "count_cached_tokens": False,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec = load_and_validate_task_yaml(task_path, site_path=site_path)
+    cfg = RemoteSpoolConfig.from_task_spec(
+        spec,
+        lease_job_id="77001",
+        extra_build_args=("--nvrtc_dynamic_linking",),
+    )
+    assert cfg.remote_root == "/raid/tmp/userx/perf-opt-v2"
+    assert cfg.resolved_build_root == "/raid/tmp/userx/perf-opt-v2/build"
+    assert cfg.models_dir_remote == "/raid/tmp/userx/models"
+    assert cfg.container_image == "docker://nvcr.io#nvidia/tensorrt-llm/release:latest"
+    assert cfg.use_gres is False
+    assert cfg.helper_extra_args == ("--cluster", "cluster-x")
+    assert cfg.storage_mode == "shared_fs"
+    assert (
+        cfg.env["TLLM_AUTOTUNER_CACHE_PATH"]
+        == "/raid/tmp/userx/perf-opt-v2/cache/autotuner/cache.json"
+    )
+    assert cfg.env["FLASHINFER_WORKSPACE_BASE"] == "/raid/tmp/userx/perf-opt-v2/cache/flashinfer"
+
+    mounts = cfg.resolved_mounts()
+    assert "/raid/tmp/userx/perf-opt-v2/build:/raid/tmp/userx/perf-opt-v2/build" in mounts
+    assert "/raid/tmp/userx/perf-opt-v2/stage:/raid/tmp/userx/perf-opt-v2/stage" in mounts
+    assert "/raid/tmp/userx/perf-opt-v2/spools:/raid/tmp/userx/perf-opt-v2/spools" in mounts
+    assert "/raid/tmp/userx/perf-opt-v2/runs:/raid/tmp/userx/perf-opt-v2/runs" in mounts
+
+    # use_gres=False omits --gres from srun prefix; Enroot URI passes container check; -real & extra_build_args work.
+    build_calls: list[tuple[str, ...]] = []
+    executor = SlurmRemoteSpoolExecutor(
+        cfg,
+        command_runner=lambda argv: (
+            build_calls.append(tuple(argv)) or CommandOutput(0, stdout="ok\n")
+        ),
+    )
+    prefix = executor.build_srun_prefix(gpus=4, container=True, workdir="/workspace/TensorRT-LLM")
+    assert all(not a.startswith("--gres=") for a in prefix)
+    assert "--container-image=docker://nvcr.io#nvidia/tensorrt-llm/release:latest" in prefix
+
+    res = executor.build_release(
+        "/raid/tmp/userx/perf-opt-v2/src/deadbeef",
+        cuda_architectures="sm_107-real",
+        gpus=1,
+    )
+    assert res.ok is True
+    assert "--cuda_architectures 107-real" in build_calls[-1][-1]
+    assert "--nvrtc_dynamic_linking" in build_calls[-1][-1]
+
+
+def test_shared_fs_mode_stdin_tar_watcher_dispatch_poll_and_stdout_fetch(tmp_path: Path) -> None:
+    """Verify G4 shared_fs mode: zero sbcast, login-node spoolctl/watcher dispatch & poll, stdout tar fetch."""
+    repo = tmp_path / "repo"
+    full_sha = _init_git_repo(repo)
+    short_sha = full_sha[:10]
+
+    cfg = RemoteSpoolConfig(
+        lease_job_id="88001",
+        remote_root="/shared/fs/perf-opt-v2",
+        container_image="docker://nvcr.io#nvidia/tensorrt-llm/release:latest",
+        use_gres=False,
+        storage_mode="shared_fs",
+        remote_spoolctl_path="/shared/fs/tools/spoolctl.py",
+    )
+
+    recorded: list[tuple[tuple[str, ...], bytes | None]] = []
+    artifact_tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=artifact_tar_buf, mode="w:gz") as tf:
+        data = b'{"output_throughput": 9000.0, "mean_tpot_ms": 5.0}\n'
+        info = tarfile.TarInfo(name="bench_result.json")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    artifact_b64 = base64.b64encode(artifact_tar_buf.getvalue()).decode("ascii")
+
+    def _runner(
+        argv: Sequence[str],
+        *,
+        timeout_s: int | None = None,
+        stdin_bytes: bytes | None = None,
+    ) -> CommandOutput:
+        del timeout_s
+        cmd = tuple(argv)
+        recorded.append((cmd, stdin_bytes))
+        script = cmd[-1]
+        if "DISPATCH=SPOOLCTL" in script:
+            return CommandOutput(0, stdout="DISPATCH=SPOOLCTL\n")
+        if "STATE=DONE" in script:
+            return CommandOutput(0, stdout="STATE=DONE\nRC=0\n")
+        if "| base64" in script:
+            return CommandOutput(0, stdout=artifact_b64 + "\n")
+        return CommandOutput(0, stdout="ok\n")
+
+    executor = SlurmRemoteSpoolExecutor(cfg, command_runner=_runner)
+
+    # 1. stage_source_commit streams raw tar over stdin (zero sbcast, no nfs_stage_dir!).
+    staged_dir = executor.stage_source_commit(repo, full_sha)
+    assert staged_dir == f"/shared/fs/perf-opt-v2/src/{short_sha}"
+    stage_cmd, stage_stdin = recorded[-1]
+    assert stage_cmd[0] == "sh"
+    assert "sbcast" not in stage_cmd[-1]
+    assert "tar -xzf - -C" in stage_cmd[-1]
+    assert stage_stdin is not None and len(stage_stdin) > 0
+
+    # 2. submit_job dispatches via login-node spoolctl launch when watcher exists (zero srun!).
+    handle = executor.submit_job("shared-job-1", "echo bench", gpus=4)
+    assert handle.script_path == "/shared/fs/perf-opt-v2/spools/pending/shared-job-1.sh"
+    assert "spoolctl" in handle.launch_command
+    assert "launch" in handle.launch_command
+    submit_cmd, _ = recorded[-1]
+    assert submit_cmd[0] == "sh"
+    assert "srun" not in submit_cmd[0]
+
+    # 3. poll_job queries login node directly (zero srun --overlap!).
+    polled = executor.poll_job(None, "shared-job-1")
+    assert polled.done is True and polled.rc == 0
+    poll_cmd, _ = recorded[-1]
+    assert poll_cmd[0] == "sh"
+
+    # 4. fetch_artifacts streams base64 tar over stdout directly from login node (zero srun, zero NFS!).
+    local_dest = tmp_path / "shared_artifacts"
+    fetched = executor.fetch_artifacts("/shared/fs/perf-opt-v2/runs/r1", local_dest)
+    assert fetched == local_dest
+    assert (local_dest / "bench_result.json").is_file()
+    fetch_cmd, _ = recorded[-1]
+    assert fetch_cmd[0] == "sh"
+    assert "srun" not in fetch_cmd[-1]
+
+
+def test_standard_workflow_execution_methods_mocked_e2e(tmp_path: Path) -> None:
+    """Verify all 4 standard track-[W] methods on SlurmRemoteSpoolExecutor via mocked command_runner."""
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    for name in ("launch_server.sh", "run_bench.sh", "run_profile.sh", "run_accuracy.sh"):
+        p = runner_dir / name
+        p.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+        p.chmod(0o755)
+    overlay_path = tmp_path / "candidate_overlay.yaml"
+    overlay_path.write_text("serving_config_patch:\n  max_batch_size: 32\n", encoding="utf-8")
+
+    cfg = RemoteSpoolConfig(
+        lease_job_id="99001",
+        remote_root="/shared/fs/perf-opt-v2",
+        container_image="docker://nvcr.io#nvidia/tensorrt-llm/release:latest",
+        storage_mode="shared_fs",
+        use_gres=False,
+    )
+
+    def _pack_b64(files: dict[str, bytes]) -> str:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for fname, content in files.items():
+                info = tarfile.TarInfo(name=fname)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    staged_payloads: dict[str, str] = {
+        "profile": _pack_b64(
+            {
+                "provenance.json": json.dumps({"ok": True}).encode("utf-8"),
+                "profile/profile.nsys-rep": b"NSYS-BINARY",
+            }
+        ),
+        "sweep": _pack_b64(
+            {
+                "provenance.json": json.dumps({"ok": True}).encode("utf-8"),
+                "points/c1/bench_result.json": b'{"output_throughput": 4000.0}\n',
+                "points/c16/bench_result.json": b'{"output_throughput": 16000.0}\n',
+            }
+        ),
+        "bench": _pack_b64(
+            {
+                "provenance.json": json.dumps(
+                    {"ok": True, "staged_commit_sha": "abcdef123456"}
+                ).encode("utf-8"),
+                "bench/bench_result.json": b'{"output_throughput": 18000.0}\n',
+                "l1/l1_logits_check.json": b'{"passed": true, "mean_kl": 0.0}\n',
+            }
+        ),
+        "milestone": _pack_b64(
+            {
+                "provenance.json": json.dumps(
+                    {"ok": True, "staged_commit_sha": "abcdef123456"}
+                ).encode("utf-8"),
+                "l2/l2_accuracy_results.json": b'{"gsm8k": 92.1}\n',
+            }
+        ),
+    }
+    submitted_commands: list[str] = []
+
+    def _mock_runner(argv: Sequence[str], *, timeout_s: int | None = None) -> CommandOutput:
+        del timeout_s
+        script = argv[-1]
+        if "DISPATCH=PENDING" in script:
+            m = re.search(r"printf '%s' ([A-Za-z0-9+/=]+) \| base64 -d", script)
+            if m:
+                submitted_commands.append(base64.b64decode(m.group(1)).decode("utf-8"))
+            return CommandOutput(0, stdout="DISPATCH=PENDING\n")
+        if "STATE=DONE" in script:
+            return CommandOutput(0, stdout="STATE=DONE\nRC=0\n")
+        if "| base64" in script:
+            for key, b64 in staged_payloads.items():
+                if f"/{key}-" in script:
+                    return CommandOutput(0, stdout=b64 + "\n")
+            return CommandOutput(0, stdout=staged_payloads["bench"] + "\n")
+        return CommandOutput(0, stdout="ok\n")
+
+    executor = SlurmRemoteSpoolExecutor(cfg, command_runner=_mock_runner, poll_interval_s=0.0)
+    required_keys = {
+        "ok",
+        "rc",
+        "provenance_ok",
+        "raw_result_paths",
+        "logits_result_path",
+        "artifacts",
+        "detail",
+    }
+
+    # 1. run_profile_capture
+    prof_res = executor.run_profile_capture(
+        {"id": "prof-1"},
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out_prof",
+        extra_env={"NSYS_TRACE": "cuda-sw,nvtx"},
+    )
+    assert required_keys <= set(prof_res)
+    assert prof_res["ok"] is True
+    assert prof_res["rc"] == 0
+    assert prof_res["provenance_ok"] is True
+    assert any(p.endswith("profile.nsys-rep") for p in prof_res["raw_result_paths"])
+    assert prof_res["logits_result_path"] is None
+
+    # 2. run_sweep_plan
+    sweep_res = executor.run_sweep_plan(
+        {"id": "sweep-1"},
+        sweep_points=[{"point_id": "c1", "concurrency": 1}, {"point_id": "c16", "concurrency": 16}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out_sweep",
+    )
+    assert required_keys <= set(sweep_res)
+    assert sweep_res["ok"] is True
+    assert sweep_res["provenance_ok"] is True
+    assert len(sweep_res["raw_result_paths"]) == 2
+
+    # 3. run_bench_candidate
+    bench_res = executor.run_bench_candidate(
+        {"id": "opt-1"},
+        commit_sha="abcdef123456",
+        runner_dir=runner_dir,
+        overlay_path=overlay_path,
+        out_dir=tmp_path / "out_bench",
+        run_l1_logits=True,
+    )
+    assert required_keys <= set(bench_res)
+    assert bench_res["ok"] is True
+    assert bench_res["provenance_ok"] is True
+    assert any(p.endswith("bench_result.json") for p in bench_res["raw_result_paths"])
+    assert bench_res["logits_result_path"] is not None
+    assert bench_res["logits_result_path"].endswith("l1_logits_check.json")
+
+    # 4. run_milestone_reconcile (must unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS!)
+    mile_res = executor.run_milestone_reconcile(
+        {"id": "ms-1"},
+        commit_sha="abcdef123456",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out_mile",
+    )
+    assert required_keys <= set(mile_res)
+    assert mile_res["ok"] is True
+    assert mile_res["provenance_ok"] is True
+    assert any(p.endswith("l2_accuracy_results.json") for p in mile_res["raw_result_paths"])
+    assert any("env -u TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" in c for c in submitted_commands)

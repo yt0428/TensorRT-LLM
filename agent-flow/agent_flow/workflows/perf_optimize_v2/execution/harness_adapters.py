@@ -133,7 +133,12 @@ def _metric_stat(value: Any, stat_key: str = "avg") -> float | None:
     return None
 
 
-def _resolve_num_gpus(data: Mapping[str, Any], override: int | None) -> int:
+def _resolve_num_gpus(
+    data: Mapping[str, Any],
+    override: int | None,
+    *,
+    default_num_gpus: int | None = None,
+) -> int:
     if override is not None:
         if override <= 0:
             raise HarnessParseError(f"num_gpus must be positive, got {override}")
@@ -141,6 +146,7 @@ def _resolve_num_gpus(data: Mapping[str, Any], override: int | None) -> int:
     for candidate in (
         data.get("num_gpus"),
         data.get("total_gpus"),
+        data.get("world_size"),
         _nested_get(data, "world_info", "world_size"),
         _nested_get(data, "hardware", "num_gpus"),
     ):
@@ -151,6 +157,14 @@ def _resolve_num_gpus(data: Mapping[str, Any], override: int | None) -> int:
     gen_gpus = _as_int(data.get("num_gen_gpus"), default=0)
     if ctx_gpus + gen_gpus > 0:
         return ctx_gpus + gen_gpus
+    tp = _as_int(data.get("tensor_parallel_size") or data.get("tp_size"), default=0)
+    if tp > 0:
+        pp = max(1, _as_int(data.get("pipeline_parallel_size") or data.get("pp_size"), default=1))
+        return tp * pp
+    if default_num_gpus is not None:
+        if default_num_gpus <= 0:
+            raise HarnessParseError(f"default_num_gpus must be positive, got {default_num_gpus}")
+        return default_num_gpus
     return 1
 
 
@@ -184,6 +198,10 @@ def _extract_x_interactivity(data: Mapping[str, Any]) -> float | None:
         ms = _as_float(latency_ms)
         if ms is not None and ms > 0:
             return 1000.0 / ms
+
+    user_tput = _as_float(data.get("user_throughput"))
+    if user_tput is not None and user_tput > 0:
+        return user_tput
     return None
 
 
@@ -215,6 +233,15 @@ def _extract_dwpd(data: Mapping[str, Any]) -> float | None:
 
 
 def _extract_error_counts(data: Mapping[str, Any]) -> tuple[int, int]:
+    errors_list_count = 0
+    raw_errors = data.get("errors")
+    if isinstance(raw_errors, list):
+        errors_list_count = sum(
+            1
+            for item in raw_errors
+            if item is not None and (not isinstance(item, str) or bool(item.strip()))
+        )
+
     failed = None
     for candidate in (
         data.get("failed_requests"),
@@ -233,8 +260,12 @@ def _extract_error_counts(data: Mapping[str, Any]) -> tuple[int, int]:
         completed = _as_int(data.get("completed"), default=-1)
         if num_prompts >= 0 and completed >= 0:
             failed = max(0, num_prompts - completed)
+        elif isinstance(raw_errors, list) and completed >= 0:
+            failed = max(errors_list_count, len(raw_errors) - completed)
         else:
-            failed = 0
+            failed = errors_list_count
+    else:
+        failed = max(failed, errors_list_count)
 
     fatal = 0
     for candidate in (
@@ -293,8 +324,12 @@ def _compute_uncached_y_value(data: Mapping[str, Any], num_gpus: int) -> float |
 
     # 4. Token counts + duration (explicitly exclude cached tokens).
     duration_s = _as_float(data.get("duration_s"))
+    if duration_s is None:
+        duration_s = _as_float(data.get("duration"))
     if duration_s is not None and duration_s > 0:
         out_tok = _as_float(data.get("output_tokens"))
+        if out_tok is None:
+            out_tok = _as_float(data.get("total_output_tokens"))
         in_tok = _as_float(data.get("uncached_input_tokens"))
         cached_tok = (
             _as_float(data.get("cached_tokens"))
@@ -320,6 +355,7 @@ def parse_trtllm_bench_json(
     path: str | Path,
     *,
     num_gpus: int | None = None,
+    default_num_gpus: int | None = None,
     count_cached_tokens: bool = False,
 ) -> HarnessResult:
     """Parse ``trtllm-bench`` / ``benchmark_serving.py`` JSON (cached tokens excluded)."""
@@ -329,7 +365,7 @@ def parse_trtllm_bench_json(
             "(count_cached_tokens=False)."
         )
     data, raw_path = _load_json_mapping(path)
-    gpus = _resolve_num_gpus(data, num_gpus)
+    gpus = _resolve_num_gpus(data, num_gpus, default_num_gpus=default_num_gpus)
     x_val = _extract_x_interactivity(data)
     y_val = _compute_uncached_y_value(data, gpus)
     if x_val is None or y_val is None:
@@ -369,6 +405,7 @@ def parse_aiperf_agentx_json(
     path: str | Path,
     *,
     num_gpus: int | None = None,
+    default_num_gpus: int | None = None,
     count_cached_tokens: bool = True,
 ) -> HarnessResult:
     """Parse AIPerf AgentX JSON (fairness policy requires ``count_cached_tokens=True``)."""
@@ -378,7 +415,7 @@ def parse_aiperf_agentx_json(
             "(count_cached_tokens=True)."
         )
     data, raw_path = _load_json_mapping(path)
-    gpus = _resolve_num_gpus(data, num_gpus)
+    gpus = _resolve_num_gpus(data, num_gpus, default_num_gpus=default_num_gpus)
     x_val = _extract_x_interactivity(data)
 
     y_val: float | None = None
@@ -386,6 +423,8 @@ def parse_aiperf_agentx_json(
     duration_s = _as_float(data.get("duration_s"))
     if duration_s is None:
         duration_s = _as_float(data.get("benchmark_duration"))
+    if duration_s is None:
+        duration_s = _as_float(data.get("duration"))
     if duration_s is not None and duration_s > 0:
         usage_prompt = _as_float(data.get("total_usage_prompt_tokens"))
         usage_completion = _as_float(data.get("total_usage_completion_tokens"))
@@ -483,6 +522,7 @@ def parse_ibc_trtllm_result(
     path: str | Path,
     *,
     num_gpus: int | None = None,
+    default_num_gpus: int | None = None,
     count_cached_tokens: bool = False,
 ) -> HarnessResult:
     """Parse IBC TRT-LLM disaggregated benchmark result JSON (cached tokens excluded)."""
@@ -500,7 +540,7 @@ def parse_ibc_trtllm_result(
             for k, v in sub.items():
                 merged.setdefault(k, v)
 
-    gpus = _resolve_num_gpus(merged, num_gpus)
+    gpus = _resolve_num_gpus(merged, num_gpus, default_num_gpus=default_num_gpus)
     x_val = _extract_x_interactivity(merged)
     y_val = _compute_uncached_y_value(merged, gpus)
     if x_val is None or y_val is None:
@@ -535,6 +575,7 @@ def parse_custom_cmd_json(
     path: str | Path,
     *,
     num_gpus: int | None = None,
+    default_num_gpus: int | None = None,
     count_cached_tokens: bool = False,
 ) -> HarnessResult:
     """Parse a custom benchmark command's standardized JSON output (cached tokens excluded)."""
@@ -544,7 +585,7 @@ def parse_custom_cmd_json(
             "(count_cached_tokens=False)."
         )
     data, raw_path = _load_json_mapping(path)
-    gpus = _resolve_num_gpus(data, num_gpus)
+    gpus = _resolve_num_gpus(data, num_gpus, default_num_gpus=default_num_gpus)
     x_val = _extract_x_interactivity(data)
     y_val = _compute_uncached_y_value(data, gpus)
     if x_val is None or y_val is None:
@@ -587,21 +628,42 @@ def parse_harness_result(
     path: str | Path,
     *,
     num_gpus: int | None = None,
+    default_num_gpus: int | None = None,
     count_cached_tokens: bool | None = None,
 ) -> HarnessResult:
     """Dispatch to the appropriate harness parser while enforcing ``count_cached_tokens``."""
     if harness == "trtllm_bench":
         flag = False if count_cached_tokens is None else count_cached_tokens
-        return parse_trtllm_bench_json(path, num_gpus=num_gpus, count_cached_tokens=flag)
+        return parse_trtllm_bench_json(
+            path,
+            num_gpus=num_gpus,
+            default_num_gpus=default_num_gpus,
+            count_cached_tokens=flag,
+        )
     if harness == "aiperf_agentx":
         flag = True if count_cached_tokens is None else count_cached_tokens
-        return parse_aiperf_agentx_json(path, num_gpus=num_gpus, count_cached_tokens=flag)
+        return parse_aiperf_agentx_json(
+            path,
+            num_gpus=num_gpus,
+            default_num_gpus=default_num_gpus,
+            count_cached_tokens=flag,
+        )
     if harness == "ibc_trtllm":
         flag = False if count_cached_tokens is None else count_cached_tokens
-        return parse_ibc_trtllm_result(path, num_gpus=num_gpus, count_cached_tokens=flag)
+        return parse_ibc_trtllm_result(
+            path,
+            num_gpus=num_gpus,
+            default_num_gpus=default_num_gpus,
+            count_cached_tokens=flag,
+        )
     if harness == "custom_cmd":
         flag = False if count_cached_tokens is None else count_cached_tokens
-        return parse_custom_cmd_json(path, num_gpus=num_gpus, count_cached_tokens=flag)
+        return parse_custom_cmd_json(
+            path,
+            num_gpus=num_gpus,
+            default_num_gpus=default_num_gpus,
+            count_cached_tokens=flag,
+        )
     raise HarnessParseError(
         f"unsupported harness {harness!r}; expected one of "
         "('trtllm_bench', 'aiperf_agentx', 'ibc_trtllm', 'custom_cmd')"

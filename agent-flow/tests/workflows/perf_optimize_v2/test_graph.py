@@ -356,3 +356,220 @@ def test_perf_integration_enforces_gate_dco_rebase_and_conflict_cap(tmp_path: Pa
     assert res3.conflict_retries_exhausted is True
     assert res3.repairable is False
     assert integrator.conflict_count("task-c2") == 3
+
+    # Conflict count persists across a fresh PerfIntegration instance.
+    integrator_restarted = PerfIntegration(
+        repo, ws, code_policy=policy, pre_integrate_gate=pass_gate, max_rebase_retries=2
+    )
+    assert integrator_restarted.conflict_count("task-c2") == 3
+
+
+def test_validate_graph_rejects_unknown_task_tags() -> None:
+    from agent_flow.workflows.perf_optimize_v2.run.graph import VALID_TAGS
+
+    ok_graph = PerfGraph(
+        tasks=[
+            PerfTask(id="opt-ok", kind="optimize", goal="tune host", tags=["host", "kernel"]),
+            PerfTask(id="pm-ok", kind="postmortem", goal="analyze fail", tags=["postmortem"]),
+        ]
+    )
+    assert validate_graph(ok_graph) == []
+
+    bad_graph = PerfGraph(
+        tasks=[
+            PerfTask(
+                id="opt-bad-tag",
+                kind="optimize",
+                goal="unknown tag should be rejected at graph admission",
+                tags=["host_runtime", "kernel"],
+            )
+        ]
+    )
+    errors = validate_graph(bad_graph)
+    assert len(errors) == 1
+    assert "host_runtime" in errors[0]
+    for valid_tag in VALID_TAGS:
+        assert valid_tag in errors[0]
+
+
+def test_blackboard_deep_merge_index_land_status_and_thread_safety(tmp_path: Path) -> None:
+    import threading
+
+    store = BlackboardStore(tmp_path)
+
+    # 1. provisional_owed_count honors land_status="provisional" even when e2e_reconcile_owed omitted.
+    store.save_ledger({"items": [{"item_id": "i1", "land_status": "provisional"}]})
+    assert store.provisional_owed_count() == 1
+
+    # 2. record_task_artifact deep-merges existing fields without clobbering last_session_id/turns_dir.
+    store.save_index(
+        {
+            "tasks": {
+                "opt-1": {
+                    "kind": "optimize",
+                    "status": "answered",
+                    "turns_dir": "/ws/tasks/opt-1/turns",
+                    "last_session_id": "devin-sess-99",
+                    "paths": ["turn1/outcome.json", "turn1/result.md"],
+                    "artifacts": ["art1.json"],
+                }
+            }
+        }
+    )
+    store.record_task_artifact(
+        "opt-1",
+        kind="optimize",
+        status="done",
+        paths=["turn1/result.md", "receipts/opt-1.json"],
+        artifacts=["art2.json"],
+        summary="verified win",
+    )
+    entry = store.load_index()["tasks"]["opt-1"]
+    assert entry["last_session_id"] == "devin-sess-99"
+    assert entry["turns_dir"] == "/ws/tasks/opt-1/turns"
+    assert entry["status"] == "done"
+    assert entry["summary"] == "verified win"
+    assert entry["paths"] == ["turn1/outcome.json", "turn1/result.md", "receipts/opt-1.json"]
+    assert entry["artifacts"] == ["art1.json", "art2.json"]
+
+    # 3. Concurrent writes from multiple threads suffer zero lost updates.
+    errors: list[Exception] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            store.record_task_artifact(
+                f"t-{idx}",
+                kind="optimize",
+                status="done",
+                paths=[f"p-{idx}.json"],
+                summary=f"done-{idx}",
+            )
+            store.upsert_point(
+                OperatingPoint(
+                    id=f"pt-{idx}",
+                    regime="mid",
+                    deployment="agg",
+                    topology="tp4",
+                    gpus=4,
+                    concurrency=idx + 1,
+                    config_hash=f"h-{idx}",
+                    x_value=float(100 + idx),
+                    y_value=float(1000 + idx),
+                    status="verified",
+                ),
+                bump_version=True,
+            )
+            store.append_falsified(
+                FalsifiedEntry(hypothesis_id=f"hyp-{idx}", task_id=f"t-{idx}", summary="nope")
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+
+    assert errors == []
+    idx_tasks = store.load_index()["tasks"]
+    for i in range(16):
+        assert f"t-{i}" in idx_tasks
+    frontier = store.load_frontier()
+    assert len(frontier.points) == 16
+    assert len(store.load_falsified()) == 16
+
+
+def test_default_pre_integrate_gate_rejects_worktree_and_forged_receipt_and_accepts_hmac(
+    tmp_path: Path,
+) -> None:
+    from agent_flow.workflows.perf_optimize_v2.gates.receipt import (
+        BenchReceipt,
+        load_or_create_receipt_key,
+        sign_receipt,
+        write_receipt_json,
+    )
+    from agent_flow.workflows.perf_optimize_v2.run.integration import (
+        make_default_pre_integrate_gate,
+    )
+
+    repo = _init_repo(tmp_path / "repo")
+    ws = tmp_path / "ws"
+    receipts_dir = ws / "receipts"
+    receipts_dir.mkdir(parents=True)
+    hmac_key = load_or_create_receipt_key(ws)
+    policy = CodePolicySpec(auto_allowed_paths=("tensorrt_llm/",))
+
+    # Branch reads a site-declared env var + standard RANK env var (must not false-positive).
+    base_integrator = PerfIntegration(repo, ws, code_policy=policy, require_gate=False)
+    tree = base_integrator.open("opt-hmac")
+    (tree / "tensorrt_llm" / "other.py").write_text(
+        "import os\n\n"
+        '__all__ = ["get_cfg"]\n\n'
+        "def get_cfg():\n"
+        "    return os.environ.get('RANK'), os.environ.get('SITE_CUSTOM_FLAG')\n",
+        encoding="utf-8",
+    )
+    _git(tree, "add", "tensorrt_llm/other.py")
+    _git(tree, "commit", "-s", "-m", "read site and distributed env vars")
+    tip_sha = _git(tree, "rev-parse", "HEAD")
+
+    raw_receipt = BenchReceipt(
+        receipt_id="rcpt-opt-hmac",
+        tier="tier1_fast",
+        commit_sha=tip_sha,
+        scenario_sha1="scen-1",
+        adapter_sha1="adap-1",
+        hygiene_ok=True,
+        gpu_used=True,
+        provenance_ok=True,
+        evidence_kind="single_arm_bench",
+        verdict="WIN_FAST",
+        logits_check_ok=True,
+    )
+
+    # 1. Receipt inside worker worktree (even inside auto_allowed_paths & HMAC-signed) MUST be rejected!
+    wt_receipt = tree / "tensorrt_llm" / "bench_receipt.json"
+    write_receipt_json(wt_receipt, sign_receipt(raw_receipt, hmac_key=hmac_key))
+    wt_gate = make_default_pre_integrate_gate(
+        expected_scenario_sha1="scen-1",
+        expected_adapter_sha1="adap-1",
+        receipt_locator=lambda _tid, t: t / "tensorrt_llm" / "bench_receipt.json",
+        code_policy=policy,
+        hmac_key=hmac_key,
+        require_hmac=True,
+        trusted_receipts_dir=receipts_dir,
+        site_env_vars=("SITE_CUSTOM_FLAG",),
+    )
+    res_wt = PerfIntegration(repo, ws, code_policy=policy, pre_integrate_gate=wt_gate).integrate(
+        "opt-hmac"
+    )
+    assert res_wt.merged is False
+    assert "worktree" in res_wt.detail.lower() or "trusted" in res_wt.detail.lower()
+    wt_receipt.unlink()
+
+    # 2. Unkeyed (agent-forged) SHA-256 receipt inside receipts/ MUST be rejected under require_hmac=True!
+    trusted_receipt = receipts_dir / "opt-hmac.json"
+    write_receipt_json(trusted_receipt, sign_receipt(raw_receipt))
+    trusted_gate = make_default_pre_integrate_gate(
+        expected_scenario_sha1="scen-1",
+        expected_adapter_sha1="adap-1",
+        receipt_locator=lambda tid, _t: receipts_dir / f"{tid}.json",
+        code_policy=policy,
+        hmac_key=hmac_key,
+        require_hmac=True,
+        trusted_receipts_dir=receipts_dir,
+        site_env_vars=("SITE_CUSTOM_FLAG",),
+    )
+    res_forged = PerfIntegration(
+        repo, ws, code_policy=policy, pre_integrate_gate=trusted_gate
+    ).integrate("opt-hmac")
+    assert res_forged.merged is False
+    assert "receipt" in res_forged.detail.lower()
+
+    # 3. Genuine Python HMAC-signed receipt inside trusted_receipts_dir succeeds!
+    write_receipt_json(trusted_receipt, sign_receipt(raw_receipt, hmac_key=hmac_key))
+    res_ok = PerfIntegration(
+        repo, ws, code_policy=policy, pre_integrate_gate=trusted_gate
+    ).integrate("opt-hmac")
+    assert res_ok.merged is True, res_ok.detail

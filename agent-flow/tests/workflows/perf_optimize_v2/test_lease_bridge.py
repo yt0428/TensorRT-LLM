@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -13,15 +14,19 @@ from typing import Any, Sequence
 import pytest
 
 from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
+    DEFAULT_SLURM_TIMEOUT_S,
     ENV_SCRATCH_MOUNT,
     ENV_SLURM_HELPER,
+    ENV_SLURM_HELPER_ARGS,
     ENV_SLURM_PYTHON,
     CommandOutput,
     LeaseSpec,
     LeaseState,
     LeaseSupervisor,
     default_scratch_mount,
+    is_enroot_registry_uri,
     make_slurm_runner,
+    normalize_enroot_image,
     render_slurm_lease_sbatch,
 )
 
@@ -193,25 +198,47 @@ class _FakeSlurmCluster:
         self.jobs: dict[str, str] = {}
         self.calls: list[tuple[str, ...]] = []
         self.query_timeout_jobs: set[str] = set()
+        self.next_query_error: CommandOutput | None = None
+
+    def _is_sbatch_call(self, cmd: tuple[str, ...]) -> bool:
+        return cmd[0] == "sbatch" or (
+            cmd[0] == "sh" and len(cmd) >= 3 and "sbatch --parsable" in cmd[2]
+        )
+
+    def sbatch_count(self) -> int:
+        return sum(1 for c in self.calls if self._is_sbatch_call(c))
 
     def runner(self, argv: Sequence[str]) -> CommandOutput:
         cmd = tuple(str(a) for a in argv)
         self.calls.append(cmd)
         prog = cmd[0]
-        if prog == "squeue":
-            jid = cmd[cmd.index("-j") + 1]
-            if jid in self.query_timeout_jobs:
-                return CommandOutput(returncode=124, stderr="timed out")
-            st = self.jobs.get(jid, "")
-            if st in ("PENDING", "CONFIGURING", "RUNNING", "COMPLETING"):
-                return CommandOutput(returncode=0, stdout=f"{st}\n")
-            return CommandOutput(returncode=0, stdout="")
-        if prog == "sacct":
-            jid = cmd[cmd.index("-j") + 1]
-            st = self.jobs.get(jid, "")
-            if st:
-                return CommandOutput(returncode=0, stdout=f"{jid}|{st}\n")
-            return CommandOutput(returncode=0, stdout="")
+        if prog == "sh" and len(cmd) >= 3 and cmd[1] == "-c":
+            script = cmd[2]
+            if "JOB_STATE:" in script:
+                if self.next_query_error is not None:
+                    err = self.next_query_error
+                    self.next_query_error = None
+                    return err
+                m = re.search(r"for jid in ([^;]+);", script)
+                raw_ids = m.group(1).split() if m else []
+                jids = [j.strip("'\"") for j in raw_ids]
+                if any(j in self.query_timeout_jobs for j in jids):
+                    return CommandOutput(returncode=124, stderr="timed out")
+                lines: list[str] = []
+                for jid in jids:
+                    st = self.jobs.get(jid, "")
+                    if st in ("PENDING", "CONFIGURING", "RUNNING", "COMPLETING"):
+                        lines.append(f"JOB_STATE:{jid}:SQUEUE:{st}")
+                    elif st:
+                        lines.append(f"JOB_STATE:{jid}:SACCT:{st}")
+                    else:
+                        lines.append(f"JOB_STATE:{jid}:NONE:NOT_FOUND")
+                return CommandOutput(returncode=0, stdout="\n".join(lines) + "\n")
+            if "sbatch --parsable" in script:
+                jid = str(self.next_id)
+                self.next_id += 1
+                self.jobs[jid] = "PENDING"
+                return CommandOutput(returncode=0, stdout=f"{jid};cluster-a\n")
         if prog == "sbatch":
             jid = str(self.next_id)
             self.next_id += 1
@@ -240,9 +267,9 @@ def test_lease_supervisor_full_handover_lifecycle(tmp_path: Path) -> None:
     dry = sup.inspect_lease_and_spool(now=now, execute=False)
     assert dry.action == "RECOVER_STALE"
     assert dry.executed is False
-    assert not any(c[0] == "sbatch" for c in fake.calls)
+    assert fake.sbatch_count() == 0
 
-    # 2. Execute recovery -> submits initial lease job 9001, persists lease_state.json.
+    # 2. Execute recovery -> submits initial lease job 9001, creates lease-logs, persists state.
     d1 = sup.reconcile(now=now)
     assert d1.action == "RECOVER_STALE"
     assert d1.executed is True
@@ -250,15 +277,16 @@ def test_lease_supervisor_full_handover_lifecycle(tmp_path: Path) -> None:
     assert d1.state.status == "PENDING"
     assert d1.state.attempt_id.startswith("att-")
     assert Path(d1.state.sbatch_path).is_file()
+    assert (spool / "lease-logs").is_dir()
     persisted = LeaseState.load(sup.state_path)
     assert persisted.job_id == "9001"
 
     # 3. While job 9001 is PENDING -> NOOP (no duplicate sbatch).
-    sbatch_count_before = sum(1 for c in fake.calls if c[0] == "sbatch")
+    sbatch_count_before = fake.sbatch_count()
     d2 = sup.reconcile(now=now + 10)
     assert d2.action == "NOOP"
     assert d2.state.status == "PENDING"
-    assert sum(1 for c in fake.calls if c[0] == "sbatch") == sbatch_count_before
+    assert fake.sbatch_count() == sbatch_count_before
 
     # 4. Job 9001 transitions to RUNNING with healthy watcher -> NOOP.
     fake.jobs["9001"] = "RUNNING"
@@ -296,13 +324,15 @@ def test_lease_supervisor_full_handover_lifecycle(tmp_path: Path) -> None:
     ack = json.loads(ack_file.read_text(encoding="utf-8"))
     assert ack["successor_job_id"] == "9002"
 
-    # 6. Next poll while 9002 is still PENDING -> NOOP (idempotent, no double successor!).
-    sbatch_count_after_succ = sum(1 for c in fake.calls if c[0] == "sbatch")
+    # 6. Next poll while 9002 is still PENDING -> coalesced single query + NOOP (no double successor!).
+    calls_before_coalesced = len(fake.calls)
+    sbatch_count_after_succ = fake.sbatch_count()
     d5 = sup.reconcile(now=now + 12020)
     assert d5.action == "NOOP"
     assert d5.state.status == "HANDOVER"
     assert d5.state.successor_job_id == "9002"
-    assert sum(1 for c in fake.calls if c[0] == "sbatch") == sbatch_count_after_succ
+    assert fake.sbatch_count() == sbatch_count_after_succ
+    assert len(fake.calls) - calls_before_coalesced == 1  # Coalesced primary+successor query!
 
     # 7. Successor 9002 becomes live watcher while 9001 is still RUNNING -> RELEASE_EXPIRED!
     fake.jobs["9002"] = "RUNNING"
@@ -327,6 +357,157 @@ def test_lease_supervisor_full_handover_lifecycle(tmp_path: Path) -> None:
     final_persisted = LeaseState.load(sup.state_path)
     assert final_persisted.job_id == "9002"
     assert final_persisted.status == "RUNNING"
+
+
+def test_lease_bridge_multicluster_g1_g2_g3_g5_g10_and_unknown_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify G1 use_gres=False, G2 dedup, G3 UNKNOWN->NOOP, G5 Enroot URI, and G10 step_args."""
+    # G5: Enroot image URI normalization (idempotent).
+    assert normalize_enroot_image("/raid/images/runtime.sqsh") == "/raid/images/runtime.sqsh"
+    assert not is_enroot_registry_uri("/raid/images/runtime.sqsh")
+    assert (
+        normalize_enroot_image("docker://nvcr.io/nvidia/tensorrt-llm/release:latest")
+        == "docker://nvcr.io#nvidia/tensorrt-llm/release:latest"
+    )
+    assert (
+        normalize_enroot_image("docker://nvcr.io#nvidia/tensorrt-llm/release:latest")
+        == "docker://nvcr.io#nvidia/tensorrt-llm/release:latest"
+    )
+    assert is_enroot_registry_uri("docker://nvcr.io#nvidia/tensorrt-llm/release:latest")
+    assert (
+        normalize_enroot_image("nvcr.io/nvidia/tensorrt-llm:latest")
+        == "nvcr.io#nvidia/tensorrt-llm:latest"
+    )
+
+    # G1 + G2 + G3 + G4 + G10 via from_task_spec()
+    spool_dir = tmp_path / "lustre-spool"
+    task_dict = {
+        "environment": {
+            "kind": "slurm_lease_spool",
+            "container_image": "docker://nvcr.io/nvidia/tensorrt-llm/release:latest",
+            "step_args": ["--container-workdir=/tmp", "--mpi=pmix", "--kill-on-bad-exit=1"],
+            "autotuner_cache_dir": "/shared/cache/autotuner",
+            "flashinfer_cache_dir": "/shared/cache/flashinfer",
+            "gpus_per_node": 4,
+            "sessions": [
+                {
+                    "name": "bench-1n",
+                    "spool": str(spool_dir),
+                    "pool": "bench",
+                    "exclusive": True,
+                    "nodes": 1,
+                    "gpus_per_node": 4,
+                    "time_limit": "02:00:00",
+                }
+            ],
+            "lease": {
+                "provider": "cluster-x",
+                "partition": "batch-part",
+                "account": "acct-a",
+                "max_nodes": 1,
+                "time_limit": "02:00:00",
+                "use_gres": False,
+                "helper_extra_args": ["--cluster", "cluster-x"],
+                "storage_mode": "shared_fs",
+                "extra_args": [
+                    "--job-name=acct-a-perfopt.smoke-1n",
+                    "--exclusive",
+                    "--no-requeue",
+                ],
+            },
+        }
+    }
+    lease_spec = LeaseSpec.from_task_spec(task_dict, session_name="bench-1n")
+    assert lease_spec.use_gres is False
+    assert lease_spec.job_name == "acct-a-perfopt.smoke-1n"
+    assert lease_spec.exclusive is True
+    assert lease_spec.extra_sbatch_args == ("--no-requeue",)
+    assert lease_spec.helper_extra_args == ("--cluster", "cluster-x")
+    assert lease_spec.storage_mode == "shared_fs"
+    assert lease_spec.container_workdir == "/tmp"
+    assert lease_spec.step_args == ("--mpi=pmix", "--kill-on-bad-exit=1")
+    assert lease_spec.container_image == "docker://nvcr.io#nvidia/tensorrt-llm/release:latest"
+
+    # Render sbatch: NO --gres anywhere, NO duplicate --job-name or --exclusive, step_args forwarded!
+    sbatch = render_slurm_lease_sbatch(lease_spec, f"{spool_dir}/session_entry.sh")
+    assert "#SBATCH --gres=" not in sbatch
+    assert "SRUN_ARGS+=(--gres=" not in sbatch
+    assert sbatch.count("#SBATCH --job-name=") == 1
+    assert "#SBATCH --job-name=acct-a-perfopt.smoke-1n" in sbatch
+    assert sbatch.count("#SBATCH --exclusive") == 1
+    assert "--mpi=pmix" in sbatch
+    assert "--kill-on-bad-exit=1" in sbatch
+    assert "CONTAINER_WORKDIR=/tmp" in sbatch
+    assert "docker://nvcr.io#nvidia/tensorrt-llm/release:latest" in sbatch
+    sbatch_file = tmp_path / "no_gres.sbatch"
+    sbatch_file.write_text(sbatch, encoding="utf-8")
+    syntax = subprocess.run(["bash", "-n", str(sbatch_file)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+    # G3: make_slurm_runner defaults to 60s timeout and passes helper_extra_args.
+    seen_cmds: list[list[str]] = []
+    monkeypatch.setenv(ENV_SLURM_HELPER, "/opt/helper.py")
+    monkeypatch.setenv(ENV_SLURM_PYTHON, "/usr/bin/python3")
+    monkeypatch.setenv(ENV_SLURM_HELPER_ARGS, "--cluster cluster-x")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: (
+            seen_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        ),
+    )
+    runner = make_slurm_runner()
+    runner(["squeue", "--me"])
+    assert seen_cmds[-1] == [
+        "/usr/bin/python3",
+        "/opt/helper.py",
+        "exec",
+        "--cluster",
+        "cluster-x",
+        "--target",
+        "login",
+        "--timeout-seconds",
+        str(DEFAULT_SLURM_TIMEOUT_S),
+        "--",
+        "squeue",
+        "--me",
+    ]
+    assert DEFAULT_SLURM_TIMEOUT_S == 60
+
+    # G3 CRITICAL SAFETY: rc=3 (MFA expired), rc=255 (SSH reset), rc=124 (timeout), rc=2,
+    # or rc=1 with Connection reset stderr MUST return UNKNOWN -> NOOP (NEVER RECOVER_STALE!).
+    spool_dir.mkdir(parents=True, exist_ok=True)
+    entry = spool_dir / "session_entry.sh"
+    entry.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+    fake = _FakeSlurmCluster(start_job_id=5001)
+    sup = LeaseSupervisor(lease_spec, entry, runner=fake.runner)
+    now = time.time()
+    fake.jobs["5000"] = "RUNNING"
+    LeaseState.from_spec(lease_spec, job_id="5000", status="RUNNING", attempt_id="att-live").save(
+        sup.state_path
+    )
+    _write_watcher(
+        spool_dir,
+        watcher="node0-5000",
+        slurm_job="5000",
+        alive_epoch=now - 5.0,
+        ends_at_epoch=now + 3600.0,
+    )
+
+    for transport_err in (
+        CommandOutput(returncode=3, stderr="ControlMaster expired; re-authenticate"),
+        CommandOutput(returncode=255, stderr="Connection reset by peer"),
+        CommandOutput(returncode=124, stderr="slurm command timed out"),
+        CommandOutput(returncode=2, stderr="error: required --cluster"),
+        CommandOutput(returncode=1, stderr="ssh: Connection closed by remote host"),
+    ):
+        fake.next_query_error = transport_err
+        dec = sup.reconcile(now=now)
+        assert dec.slurm_job_state == "UNKNOWN", f"failed for {transport_err}"
+        assert dec.action == "NOOP", f"must NOOP for {transport_err}, got {dec.action}"
+        assert fake.jobs["5000"] == "RUNNING"
+        assert fake.sbatch_count() == 0
 
 
 def test_lease_supervisor_stale_recovery_expired_release_and_timeout_safety(tmp_path: Path) -> None:

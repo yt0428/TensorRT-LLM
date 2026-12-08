@@ -655,3 +655,243 @@ def test_custom_poll_job_callback_and_terminal_verdicts(tmp_path: Path) -> None:
         PerfGraphOrchestrator(s_stall, tmp_path / "ws_stall", revision_cap=2, poll_s=0.005).run()
         == "planner-stalled"
     )
+
+
+def test_orchestrator_prevents_gpu_oversubscription_across_concurrent_tasks(tmp_path: Path) -> None:
+    """Running tasks' GPUs are deducted from free_gpus() so concurrent GPU usage never exceeds capacity."""
+    lock = threading.Lock()
+    active_gpus = 0
+    peak_gpus = 0
+    completed: list[str] = []
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "launch three 2-GPU tasks on a 4-GPU node",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="g1", kind="optimize", goal="gpu task 1", gpus=2),
+                        PerfTask(id="g2", kind="optimize", goal="gpu task 2", gpus=2),
+                        PerfTask(id="g3", kind="optimize", goal="gpu task 3", gpus=2),
+                    ]
+                ),
+            )
+        return PlannerAnswer("DONE", "all gpu tasks done")
+
+    def run_task(task: PerfTask, _ctx: Mapping[str, Any] | None) -> WorkerOutcome:
+        nonlocal active_gpus, peak_gpus
+        with lock:
+            active_gpus += task.gpus
+            peak_gpus = max(peak_gpus, active_gpus)
+        time.sleep(0.05)
+        with lock:
+            active_gpus -= task.gpus
+            completed.append(task.id)
+        return WorkerOutcome("CANDIDATE_READY", summary=f"{task.id} ok")
+
+    # free_gpus_fn returns static total=4 (like workflow._free_gpus / SlurmRemoteSpoolExecutor).
+    services = CallbackPerfServices(plan_fn=plan, run_task_fn=run_task, free_gpus_fn=lambda: 4)
+    orch = PerfGraphOrchestrator(
+        services, tmp_path / "ws_gpu", max_parallel=8, poll_s=0.005, event_window_s=0.0
+    )
+    assert orch.run() == "done"
+    assert sorted(completed) == ["g1", "g2", "g3"]
+    assert peak_gpus <= 4, f"GPU oversubscription detected: peak_gpus={peak_gpus} > 4"
+
+
+def test_urgent_wakeups_for_analysis_ready_gate_rejected_and_no_decision(tmp_path: Path) -> None:
+    """ANALYSIS_READY, GATE_REJECTED, and NO_DECISION wake Planner immediately bypassing event_window_s."""
+    release_bg = threading.Event()
+    seen_events: list[str] = []
+    turns: list[PlannerTurn] = []
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        turns.append(turn)
+        if len(turns) == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "dispatch analysis, gate-fail, no-decision, and bg",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="an1", kind="profile_analyze", goal="analyze trace"),
+                        PerfTask(id="land1", kind="verify_and_land", goal="gate reject"),
+                        PerfTask(id="opt_nd", kind="optimize", goal="missing decision"),
+                        PerfTask(id="bg", kind="optimize", goal="slow sibling"),
+                    ]
+                ),
+            )
+        seen_events.extend(turn.event_texts)
+        if all(
+            any(tok in e for e in seen_events)
+            for tok in ("ANALYSIS_READY", "GATE_REJECTED", "NO_DECISION")
+        ):
+            release_bg.set()
+            if turn.graph.by_id()["bg"].status == "done":
+                return PlannerAnswer("DONE", "all urgent outcomes received")
+        return PlannerAnswer("GRAPH_UPDATED", "ack urgent outcomes", turn.graph)
+
+    def run_task(task: PerfTask, _ctx: Mapping[str, Any] | None) -> WorkerOutcome:
+        if task.id == "an1":
+            return WorkerOutcome("ANALYSIS_READY", summary="bottleneck found")
+        if task.id == "land1":
+            return WorkerOutcome("GATE_REJECTED", summary="hygiene failed")
+        if task.id == "opt_nd":
+            return WorkerOutcome("NO_DECISION", summary="no decision file")
+        assert release_bg.wait(timeout=5.0), "urgent events did not wake planner mid-run!"
+        return WorkerOutcome("CANDIDATE_READY", summary="bg finished")
+
+    services = CallbackPerfServices(plan_fn=plan, run_task_fn=run_task)
+    orch = PerfGraphOrchestrator(
+        services, tmp_path / "ws_urg", max_parallel=6, poll_s=0.01, event_window_s=900.0
+    )
+    assert orch.run() == "done"
+
+
+def test_hard_budget_stop_loss_gpu_hours_and_wall_hours(tmp_path: Path) -> None:
+    """Explicit max_gpu_hours / max_wall_hours trigger 'budget_exhausted'; None never auto-stops."""
+    # 1. max_gpu_hours exhausted after first task reports 2.5 GPU-h >= 2.0 GPU-h cap.
+    dispatched: list[str] = []
+
+    def plan_gpu(turn: PlannerTurn) -> PlannerAnswer:
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "two sequential tasks",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="t1", kind="optimize", goal="step 1", gpus=4),
+                        PerfTask(
+                            id="t2", kind="optimize", goal="step 2", depends_on=["t1"], gpus=4
+                        ),
+                    ]
+                ),
+            )
+        return PlannerAnswer("DONE", "done")
+
+    def run_gpu(task: PerfTask, _ctx: Mapping[str, Any] | None) -> WorkerOutcome:
+        dispatched.append(task.id)
+        return WorkerOutcome("CANDIDATE_READY", summary="ran", payload={"gpu_hours": 2.5})
+
+    orch_gpu = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan_gpu, run_task_fn=run_gpu),
+        tmp_path / "ws_budget_gpu",
+        max_gpu_hours=2.0,
+        poll_s=0.01,
+        event_window_s=0.0,
+    )
+    assert orch_gpu.run() == "budget_exhausted"
+    assert dispatched == ["t1"]  # t2 must NOT start once GPU-hour cap is hit!
+
+    # 2. max_wall_hours exhausted cleanly returns "budget_exhausted".
+    def plan_wall(turn: PlannerTurn) -> PlannerAnswer:
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "one slow task then another",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="w1", kind="optimize", goal="wall 1", gpus=0),
+                        PerfTask(
+                            id="w2", kind="optimize", goal="wall 2", depends_on=["w1"], gpus=0
+                        ),
+                    ]
+                ),
+            )
+        return PlannerAnswer("DONE", "done")
+
+    wall_runs: list[str] = []
+
+    def run_wall(task: PerfTask, _ctx: Mapping[str, Any] | None) -> WorkerOutcome:
+        wall_runs.append(task.id)
+        time.sleep(0.06)
+        return WorkerOutcome("CANDIDATE_READY", summary="slept")
+
+    orch_wall = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan_wall, run_task_fn=run_wall),
+        tmp_path / "ws_budget_wall",
+        max_wall_hours=0.04 / 3600.0,
+        poll_s=0.005,
+        event_window_s=0.0,
+    )
+    assert orch_wall.run() == "budget_exhausted"
+    assert wall_runs == ["w1"]
+
+    # 3. When both max_gpu_hours and max_wall_hours are None, huge gpu_hours never stops campaign.
+    ran_unbounded: list[str] = []
+
+    def run_unbounded(task: PerfTask, _ctx: Mapping[str, Any] | None) -> WorkerOutcome:
+        ran_unbounded.append(task.id)
+        return WorkerOutcome("CANDIDATE_READY", summary="ok", payload={"gpu_hours": 1000.0})
+
+    orch_none = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan_gpu, run_task_fn=run_unbounded),
+        tmp_path / "ws_budget_none",
+        max_gpu_hours=None,
+        max_wall_hours=None,
+        poll_s=0.01,
+        event_window_s=0.0,
+    )
+    assert orch_none.run() == "done"
+    assert ran_unbounded == ["t1", "t2"]
+
+
+def test_rebase_conflict_requeues_optimizer_with_exact_conflict_files(tmp_path: Path) -> None:
+    """Repairable REBASE_CONFLICT from verify_and_land passes conflicts into optimizer resume_context."""
+    opt_contexts: list[dict[str, Any] | None] = []
+    land_calls = 0
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "opt + verify_and_land",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="opt1", kind="optimize", goal="patch kernel"),
+                        PerfTask(
+                            id="land1",
+                            kind="verify_and_land",
+                            goal="land opt1",
+                            depends_on=["opt1"],
+                            ref="opt1",
+                        ),
+                    ]
+                ),
+            )
+        return PlannerAnswer("DONE", "landed after conflict resolution")
+
+    def run_task(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        nonlocal land_calls
+        if task.id == "opt1":
+            opt_contexts.append(dict(resume_context) if resume_context is not None else None)
+            return WorkerOutcome("CANDIDATE_READY", summary="rebased cleanly")
+        if task.id == "land1":
+            land_calls += 1
+            if land_calls == 1:
+                return WorkerOutcome(
+                    "REBASE_CONFLICT",
+                    summary="conflict in models/fast_op.py",
+                    payload={
+                        "target_task_id": "opt1",
+                        "conflicts": ["models/fast_op.py"],
+                        "base": "abc12345",
+                        "repairable": True,
+                        "conflict_retries_exhausted": False,
+                    },
+                )
+            return WorkerOutcome("DONE", summary="merged cleanly")
+        raise AssertionError(task.id)
+
+    orch = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan, run_task_fn=run_task),
+        tmp_path / "ws_rebase",
+        poll_s=0.005,
+        event_window_s=0.0,
+    )
+    assert orch.run() == "done"
+    assert len(opt_contexts) == 2
+    assert opt_contexts[0] is None
+    assert opt_contexts[1] is not None
+    assert opt_contexts[1]["conflicts"] == ["models/fast_op.py"]
+    assert opt_contexts[1]["base"] == "abc12345"

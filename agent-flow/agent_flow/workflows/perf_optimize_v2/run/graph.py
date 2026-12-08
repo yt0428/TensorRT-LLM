@@ -44,6 +44,7 @@ ORCHESTRATOR_STATUSES: frozenset[str] = frozenset({"running", "waiting_job", "do
 PRIORITIES: tuple[str, ...] = ("required", "nice_to_have")
 POOLS: tuple[str, ...] = ("bench", "dev", "any")
 OPTIMIZER_TAGS: tuple[str, ...] = ("config", "host", "kernel", "disagg", "cleanup")
+VALID_TAGS: tuple[str, ...] = (*OPTIMIZER_TAGS, "postmortem")
 
 GRAPH_FILENAME = "graph.yaml"
 MAX_ATTEMPTS = 3
@@ -251,6 +252,12 @@ def validate_graph(
             errors.append(f"{where}: gpus must be >= 0")
         if max_gpus is not None and task.gpus > max_gpus:
             errors.append(f"{where}: asks for {task.gpus} GPUs; site maximum is {max_gpus}")
+
+        valid_tag_set = set(VALID_TAGS)
+        for raw_tag in task.tags:
+            clean_tag = str(raw_tag).strip().lower()
+            if not clean_tag or clean_tag not in valid_tag_set:
+                errors.append(f"{where}: tag {raw_tag!r} is not one of {list(VALID_TAGS)}")
 
         for dep in task.depends_on:
             if dep == task.id:
@@ -465,6 +472,7 @@ __all__ = [
     "PerfTask",
     "STATUSES",
     "TASK_KINDS",
+    "VALID_TAGS",
     "apply_revision",
     "critical_path_minutes",
     "find_cycle",

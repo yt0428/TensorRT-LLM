@@ -31,6 +31,7 @@ import errno
 import json
 import os
 import re
+import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -79,7 +80,13 @@ _BLOCKED_ENV_RE = re.compile(r"\bblocked_reason\s*[:=]?\s*environment\b", re.IGN
 
 FINISHING_DECISIONS: frozenset[str] = decision_mod.finishing_decisions() | {"DONE", "CHECKED"}
 SUSPENDING_DECISIONS: frozenset[str] = decision_mod.suspending_decisions()
-URGENT_DECISIONS: frozenset[str] = decision_mod.urgent_decisions()
+URGENT_DECISIONS: frozenset[str] = decision_mod.urgent_decisions() | {
+    "ANALYSIS_READY",
+    "GATE_REJECTED",
+    "NO_DECISION",
+    "INTEGRATION_FAILED",
+    "REBASE_CONFLICT",
+}
 
 
 def post_feedback(workspace: str | Path, text: str, *, now: bool = False) -> Path:
@@ -434,6 +441,8 @@ class PerfGraphOrchestrator:
         poll_s: float = DEFAULT_POLL_S,
         event_window_s: float = DEFAULT_EVENT_WINDOW_S,
         max_gpus: int | None = None,
+        max_gpu_hours: float | None = None,
+        max_wall_hours: float | None = None,
         denied_paths: Sequence[str] = (),
         default_spool: str | Path | None = None,
         environment_retries: int = DEFAULT_ENVIRONMENT_RETRIES,
@@ -453,6 +462,12 @@ class PerfGraphOrchestrator:
         self.poll_s = max(0.001, float(poll_s))
         self.event_window_s = max(0.0, float(event_window_s))
         self.max_gpus = max_gpus
+        self.max_gpu_hours: float | None = (
+            None if max_gpu_hours is None else max(0.0, float(max_gpu_hours))
+        )
+        self.max_wall_hours: float | None = (
+            None if max_wall_hours is None else max(0.0, float(max_wall_hours))
+        )
         self.denied_paths = tuple(denied_paths)
         self.default_spool = "" if default_spool is None else str(default_spool)
         self.environment_retries = max(0, int(environment_retries))
@@ -461,6 +476,8 @@ class PerfGraphOrchestrator:
         self.inbox_settle_s = max(0.0, float(inbox_settle_s))
         self.inbox_now_immediate = inbox_now_immediate
 
+        self._graph_lock = threading.RLock()
+        self._downstream_verify_ids: frozenset[str] = frozenset()
         self._unwritten: dict[str, Callable[[], None]] = {}
         self.graph_path = self.workspace / graph_mod.GRAPH_FILENAME
         self.events_path = self.workspace / EVENTS_FILENAME
@@ -519,6 +536,13 @@ class PerfGraphOrchestrator:
         )
         self._first_event_at: float | None = time.monotonic() if self._loud() else None
 
+        self.gpu_hours_used: float = float(saved.get("gpu_hours_used", 0.0) or 0.0)
+        self.wall_hours_used: float = float(saved.get("wall_hours_used", 0.0) or 0.0)
+        self._wall_base_hours: float = self.wall_hours_used
+        self._loop_started_mono: float = time.monotonic()
+        self._task_started_at: dict[str, tuple[float, int]] = {}
+        self._budget_stop_logged: bool = False
+
         self._planner: Future[PlannerAnswer] | None = None
         self._turn_events: int = 0
         self._turn_attempt: int = 0
@@ -529,6 +553,7 @@ class PerfGraphOrchestrator:
         self._running: dict[str, Future[WorkerOutcome]] = {}
         self._ready_since: dict[str, float] = {}
         self._last_owed_count: int = self.blackboard.provisional_owed_count()
+        self._refresh_downstream_verify_snapshot()
 
         if restarted:
             self._save_graph()
@@ -539,6 +564,58 @@ class PerfGraphOrchestrator:
         waiting_jobs = [t.id for t in self.graph.tasks if t.status == "waiting_job"]
         if waiting_jobs:
             self._log("[resume] polling persisted waiting_job task(s): " + ", ".join(waiting_jobs))
+
+    # ------------------------------------------------- main-thread graph & budget
+    def _refresh_downstream_verify_snapshot(self) -> None:
+        """Recompute the immutable set of task IDs covered by an active ``verify_and_land`` task.
+
+        Called exclusively from the main orchestrator thread whenever ``self.graph`` changes so
+        worker threads never iterate ``self.graph.tasks`` concurrently.
+        """
+        covered: set[str] = set()
+        for other in self.graph.tasks:
+            if other.kind != "verify_and_land":
+                continue
+            if other.status in ("done", "abandoned"):
+                continue
+            if other.ref.strip():
+                covered.add(other.ref.strip())
+            for dep in other.depends_on:
+                if dep.strip():
+                    covered.add(dep.strip())
+        with self._graph_lock:
+            self._downstream_verify_ids = frozenset(covered)
+
+    def has_downstream_verify_task(self, task_id: str) -> bool:
+        """Thread-safe check whether ``task_id`` has an active downstream ``verify_and_land``."""
+        with self._graph_lock:
+            return task_id in self._downstream_verify_ids
+
+    def current_wall_hours(self) -> float:
+        """Total cumulative wall-clock hours elapsed across this campaign."""
+        return self._wall_base_hours + max(0.0, time.monotonic() - self._loop_started_mono) / 3600.0
+
+    def current_gpu_hours(self) -> float:
+        """Total cumulative GPU-hours consumed (completed + currently running tasks)."""
+        now_mono = time.monotonic()
+        active_gh = sum(
+            max(0.0, now_mono - started) / 3600.0 * gpus
+            for started, gpus in self._task_started_at.values()
+            if gpus > 0
+        )
+        return self.gpu_hours_used + active_gh
+
+    def _budget_exhausted_reason(self) -> str | None:
+        """Return an exhaustion explanation if an explicit hard budget cap is reached, else None."""
+        if self.max_gpu_hours is not None:
+            used_gh = self.current_gpu_hours()
+            if used_gh >= self.max_gpu_hours:
+                return f"GPU-hour budget exhausted ({used_gh:.4f} >= {self.max_gpu_hours:g} GPU-h)"
+        if self.max_wall_hours is not None:
+            used_wh = self.current_wall_hours()
+            if used_wh >= self.max_wall_hours:
+                return f"wall-clock budget exhausted ({used_wh:.4f} >= {self.max_wall_hours:g} h)"
+        return None
 
     # ------------------------------------------------------------ service utils
     def _log(self, message: str) -> None:
@@ -610,6 +687,8 @@ class PerfGraphOrchestrator:
             "resume_contexts": self._resume_contexts,
             "revisions_since_progress": self.revisions_since_progress,
             "escalated": self._escalated,
+            "gpu_hours_used": round(self.gpu_hours_used, 6),
+            "wall_hours_used": round(self.current_wall_hours(), 6),
         }
         write_text_atomic(self.events_path, json.dumps(state, indent=2, sort_keys=True) + "\n")
 
@@ -876,6 +955,69 @@ class PerfGraphOrchestrator:
             if task.attempts not in unstarted:
                 unstarted.append(task.attempts)
 
+        # 2b. Repairable rebase conflict -> pass exact conflict files into resume_context & re-queue.
+        if (
+            decision == "REBASE_CONFLICT"
+            and bool(outcome.payload.get("repairable"))
+            and not bool(outcome.payload.get("conflict_retries_exhausted"))
+        ):
+            conflicts = [str(p) for p in outcome.payload.get("conflicts") or () if str(p).strip()]
+            base_sha = str(outcome.payload.get("base") or "")
+            target_id = str(outcome.payload.get("target_task_id") or task.id).strip() or task.id
+            conflict_ctx: dict[str, Any] = {
+                "rebase_conflict": True,
+                "conflicts": conflicts,
+                "base": base_sha,
+                "detail": note_text,
+            }
+            by_id = self.graph.by_id()
+            if task.kind == "verify_and_land" and target_id in by_id and target_id != task.id:
+                self._resume_contexts[target_id] = conflict_ctx
+                if target_id in task.depends_on:
+                    by_id[target_id].status = "pending"
+                    self._resumed.add(target_id)
+                    task.status = "pending"
+                    self._log(
+                        f"[rebase-conflict] {task.id} conflicted on {conflicts}; "
+                        f"re-queued {target_id} with conflict context"
+                    )
+                    if task.notify_planner == "on_any":
+                        self._note(
+                            f"task {task.id} ({task.kind}) hit repairable rebase conflict on "
+                            f"{conflicts}; re-queued {target_id} to resolve",
+                            urgent=True,
+                            kind="info",
+                            task_id=task.id,
+                            attempt=task.attempts,
+                        )
+                    self._refresh_downstream_verify_snapshot()
+                    self._save_events()
+                    self._save_graph()
+                    self._on_task_finished(task, outcome)
+                    return
+            else:
+                self._resume_contexts[task.id] = conflict_ctx
+                task.status = "pending"
+                self._resumed.add(task.id)
+                self._log(
+                    f"[rebase-conflict] task {task.id} conflicted on {conflicts}; "
+                    "re-queued with conflict context"
+                )
+                if task.notify_planner == "on_any":
+                    self._note(
+                        f"task {task.id} ({task.kind}) hit repairable rebase conflict on "
+                        f"{conflicts}; re-queued to resolve",
+                        urgent=True,
+                        kind="info",
+                        task_id=task.id,
+                        attempt=task.attempts,
+                    )
+                self._refresh_downstream_verify_snapshot()
+                self._save_events()
+                self._save_graph()
+                self._on_task_finished(task, outcome)
+                return
+
         # 3. Ordinary infrastructure exception retry (up to infra_retries per attempt).
         run_key = f"{task.id}@{task.attempts}"
         infra_done = self.retries.get(run_key, 0)
@@ -905,8 +1047,10 @@ class PerfGraphOrchestrator:
         if decision in FINISHING_DECISIONS:
             task.status = "done"
             self.revisions_since_progress = 0
-            urgent = task.notify_planner in ("on_done", "on_any")
             quiet = task.notify_planner == "silent"
+            urgent = (not quiet) and (
+                decision in URGENT_DECISIONS or task.notify_planner in ("on_done", "on_any")
+            )
             summary_tail = f": {note_text}" if note_text else ""
             self._note(
                 f"task {task.id} ({task.kind}) completed with {decision}{summary_tail}",
@@ -942,11 +1086,12 @@ class PerfGraphOrchestrator:
                 task.id in other.depends_on and other.status == "pending"
                 for other in self.graph.tasks
             )
-            strategic_urgent = decision in URGENT_DECISIONS
+            effective_decision = decision or "NO_DECISION"
+            strategic_urgent = effective_decision in URGENT_DECISIONS
             urgent = strategic_urgent or blocks_work or task.notify_planner == "on_any"
             summary_tail = f": {note_text}" if note_text else ""
             self._note(
-                f"task {task.id} ({task.kind}) ended {decision or 'NO_DECISION'} "
+                f"task {task.id} ({task.kind}) ended {effective_decision} "
                 f"(status={task.status}){summary_tail}",
                 urgent=urgent,
                 kind="task_failed",
@@ -967,6 +1112,7 @@ class PerfGraphOrchestrator:
             self.revisions_since_progress = 0
         self._last_owed_count = current_owed
 
+        self._refresh_downstream_verify_snapshot()
         self._save_events()
         self._save_graph()
         self._persist("checkpoint", self._checkpoint)
@@ -1035,6 +1181,7 @@ class PerfGraphOrchestrator:
             if not refusals:
                 self._consume_turn_events()
                 self.graph = adopted
+                self._refresh_downstream_verify_snapshot()
                 self.revisions_since_progress += 1
                 self._save_graph()
                 self._save_events()
@@ -1125,6 +1272,9 @@ class PerfGraphOrchestrator:
         if self._planner is None and self._planner_retry_at > time.monotonic():
             left = self._planner_retry_at - time.monotonic()
             timeout = min(timeout, max(left, 0.0))
+        if self.max_wall_hours is not None:
+            wall_left_s = (self.max_wall_hours - self.current_wall_hours()) * 3600.0
+            timeout = min(timeout, max(wall_left_s, 0.0))
         return max(timeout, 0.0)
 
     def _wait_step(self) -> None:
@@ -1172,15 +1322,26 @@ class PerfGraphOrchestrator:
 
     def _drive(self, task_pool: ThreadPoolExecutor, planner_pool: ThreadPoolExecutor) -> str:
         self._running = {}
+        self._task_started_at = {}
+        self._loop_started_mono = time.monotonic()
+        self._wall_base_hours = self.wall_hours_used
+        self._refresh_downstream_verify_snapshot()
+
+        if self._budget_exhausted_reason() is not None:
+            self.wall_hours_used = self.current_wall_hours()
+            self._save_events()
+            return "budget_exhausted"
+
         if not self.graph.tasks:
             self._wake_planner(planner_pool)
 
         while True:
-            # 1. Reap completed worker futures.
+            # 1. Reap completed worker futures and account GPU-hours.
             for tid, future in list(self._running.items()):
                 if not future.done():
                     continue
                 del self._running[tid]
+                started_info = self._task_started_at.pop(tid, None)
                 task = self.graph.by_id().get(tid)
                 if task is None:
                     continue
@@ -1188,6 +1349,14 @@ class PerfGraphOrchestrator:
                     outcome = future.result()
                 except Exception as exc:
                     outcome = WorkerOutcome(decision=f"raised {type(exc).__name__}", note=str(exc))
+                if started_info is not None:
+                    started_mono, task_gpus = started_info
+                    reported_gh = outcome.payload.get("gpu_hours")
+                    if isinstance(reported_gh, (int, float)) and not isinstance(reported_gh, bool):
+                        self.gpu_hours_used += max(0.0, float(reported_gh))
+                    elif task_gpus > 0:
+                        elapsed_h = max(0.0, time.monotonic() - started_mono) / 3600.0
+                        self.gpu_hours_used += elapsed_h * task_gpus
                 self._handle_task_outcome(task, outcome)
 
             # 2. Poll async waiting jobs, mid-task milestones, and operator inbox.
@@ -1205,16 +1374,35 @@ class PerfGraphOrchestrator:
                 self._wait_step()
                 continue
 
+            # 3b. Hard budget stop-loss (only active when max_gpu_hours or max_wall_hours is set).
+            budget_reason = self._budget_exhausted_reason()
+            if budget_reason is not None:
+                if not self._budget_stop_logged:
+                    self._budget_stop_logged = True
+                    self._log(
+                        f"[budget] {budget_reason}; stopping new dispatches and draining active work"
+                    )
+                if not self._running and self._planner is None:
+                    self.wall_hours_used = self.current_wall_hours()
+                    self._save_events()
+                    self._save_graph()
+                    return "budget_exhausted"
+                self._wait_step()
+                continue
+
             # 4. Schedule ready tasks (leaving 1 reserved slot for planner when max_parallel > 1).
-            free_gpus = self.s.free_gpus()
+            by_id = self.graph.by_id()
+            reported_free_gpus = max(0, int(self.s.free_gpus()))
+            allocated_gpus = sum(
+                max(0, int(by_id[tid].gpus)) for tid in self._running if tid in by_id
+            )
+            free_gpus = max(0, reported_free_gpus - allocated_gpus)
+
             worker_cap = max(1, self.max_parallel - 1) if self.max_parallel > 1 else 1
             active_agent_workers = sum(
                 1
                 for tid in self._running
-                if (
-                    self.graph.by_id().get(tid) is not None
-                    and self.graph.by_id()[tid].kind not in graph_mod.PYTHON_ONLY_KINDS
-                )
+                if (tid in by_id and by_id[tid].kind not in graph_mod.PYTHON_ONLY_KINDS)
             )
             slots_free = max(worker_cap - active_agent_workers, 0)
 
@@ -1239,6 +1427,7 @@ class PerfGraphOrchestrator:
             for task in started:
                 task.status = "running"
                 self._resumed.discard(task.id)
+                self._task_started_at[task.id] = (time.monotonic(), max(0, int(task.gpus)))
                 resume_ctx = (
                     copy.deepcopy(self._resume_contexts[task.id])
                     if task.id in self._resume_contexts
@@ -1249,6 +1438,7 @@ class PerfGraphOrchestrator:
                     self._run_task_thread, task_copy, resume_ctx
                 )
             if started:
+                self._refresh_downstream_verify_snapshot()
                 self._save_graph()
 
             # 5. Evaluate completion / DONE veto / planner wakeup.

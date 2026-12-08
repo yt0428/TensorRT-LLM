@@ -210,4 +210,93 @@ def test_pareto_dominance_and_frontier_comparison() -> None:
     diff = compare_pareto_frontiers([p1, p2, p4_max], [cand_better])
     assert diff.advances_frontier is True
     assert diff.added_point_ids == ("p2_new",)
+    assert diff.newly_added_frontier_ids == ("p2_new",)
+    assert diff.strictly_dominating_cand_ids == ("p2_new",)
     assert diff.dominated_baseline_ids == ("p2",)
+    assert diff.regressed_base_ids == ("p1", "p4_max")
+
+
+def test_compare_pareto_frontiers_same_point_id_dominance_tie_regression_and_mixed() -> None:
+    base_c360 = BenchSample("c360", "max_tput", x_value=100.0, y_value=1000.0)
+
+    # 1. Same point_id with +20% on both X and Y strictly dominates baseline -> advances_frontier=True.
+    cand_dom = BenchSample("c360", "max_tput", x_value=120.0, y_value=1200.0)
+    diff_dom = compare_pareto_frontiers([base_c360], [cand_dom])
+    assert diff_dom.advances_frontier is True
+    assert diff_dom.strictly_dominating_cand_ids == ("c360",)
+    assert diff_dom.newly_added_frontier_ids == ("c360",)
+    assert diff_dom.added_point_ids == ("c360",)
+    assert diff_dom.dominated_baseline_ids == ("c360",)
+    assert diff_dom.regressed_base_ids == ()
+    assert diff_dom.frontier_points == (cand_dom,)
+
+    # 2. Same point_id with identical coordinates -> tie, advances_frontier=False, no regression.
+    cand_tie = BenchSample("c360", "max_tput", x_value=100.0, y_value=1000.0)
+    diff_tie = compare_pareto_frontiers([base_c360], [cand_tie])
+    assert diff_tie.advances_frontier is False
+    assert diff_tie.strictly_dominating_cand_ids == ()
+    assert diff_tie.newly_added_frontier_ids == ()
+    assert diff_tie.added_point_ids == ()
+    assert diff_tie.dominated_baseline_ids == ()
+    assert diff_tie.regressed_base_ids == ()
+    assert diff_tie.frontier_points == (base_c360,)
+
+    # 2b. Renamed point_id with identical coordinates still does NOT advance the frontier.
+    cand_tie_renamed = BenchSample("c360_renamed", "max_tput", x_value=100.0, y_value=1000.0)
+    diff_tie_renamed = compare_pareto_frontiers([base_c360], [cand_tie_renamed])
+    assert diff_tie_renamed.advances_frontier is False
+    assert diff_tie_renamed.newly_added_frontier_ids == ()
+    assert diff_tie_renamed.regressed_base_ids == ()
+
+    # 3. Same point_id regressed -5% -> advances_frontier=False, baseline marked regressed.
+    cand_reg = BenchSample("c360", "max_tput", x_value=95.0, y_value=950.0)
+    diff_reg = compare_pareto_frontiers([base_c360], [cand_reg])
+    assert diff_reg.advances_frontier is False
+    assert diff_reg.strictly_dominating_cand_ids == ()
+    assert diff_reg.newly_added_frontier_ids == ()
+    assert diff_reg.added_point_ids == ()
+    assert diff_reg.dominated_baseline_ids == ()
+    assert diff_reg.regressed_base_ids == ("c360",)
+    assert diff_reg.frontier_points == (base_c360,)
+
+    # 4. Same point_id improved on Y only with equal X -> strictly dominates baseline.
+    cand_y_only = BenchSample("c360", "max_tput", x_value=100.0, y_value=1150.0)
+    diff_y = compare_pareto_frontiers([base_c360], [cand_y_only])
+    assert diff_y.advances_frontier is True
+    assert diff_y.strictly_dominating_cand_ids == ("c360",)
+    assert diff_y.dominated_baseline_ids == ("c360",)
+
+    # 5. Mixed multi-point: same point_id tie + same point_id dominating + same point_id regressed
+    #    + brand new trade-off point_id + unstable candidate (must be ignored).
+    b_ull = BenchSample("c1", "ull", x_value=500.0, y_value=2000.0)
+    b_bal = BenchSample("c64", "balanced", x_value=250.0, y_value=5000.0)
+    b_tput = BenchSample("c360", "max_tput", x_value=100.0, y_value=8000.0)
+
+    c_ull_tie = BenchSample("c1", "ull", x_value=500.0, y_value=2000.0)
+    c_bal_win = BenchSample("c64", "balanced", x_value=300.0, y_value=6000.0)
+    c_tput_loss = BenchSample("c360", "max_tput", x_value=95.0, y_value=7600.0)
+    c_new_tradeoff = BenchSample("c128", "balanced", x_value=180.0, y_value=7000.0)
+    c_unstable = BenchSample("c999", "ull", x_value=999.0, y_value=99999.0, failed_requests=1)
+
+    diff_mixed = compare_pareto_frontiers(
+        [b_ull, b_bal, b_tput],
+        [c_ull_tie, c_bal_win, c_tput_loss, c_new_tradeoff, c_unstable],
+    )
+    assert diff_mixed.advances_frontier is True
+    assert diff_mixed.strictly_dominating_cand_ids == ("c64",)
+    assert diff_mixed.newly_added_frontier_ids == ("c128", "c64")
+    assert diff_mixed.added_point_ids == ("c128", "c64")
+    assert diff_mixed.dominated_baseline_ids == ("c64",)
+    assert diff_mixed.regressed_base_ids == ("c360",)
+    assert diff_mixed.frontier_points == (b_tput, c_new_tradeoff, c_bal_win, b_ull)
+
+    # 6. Epsilon tolerance: noise within eps does not advance frontier; gain beyond eps does.
+    cand_within_eps = BenchSample("c360", "max_tput", x_value=100.5, y_value=1000.5)
+    diff_eps_tie = compare_pareto_frontiers([base_c360], [cand_within_eps], eps=1.0)
+    assert diff_eps_tie.advances_frontier is False
+    assert diff_eps_tie.regressed_base_ids == ()
+
+    cand_above_eps = BenchSample("c360", "max_tput", x_value=102.0, y_value=1000.0)
+    diff_eps_win = compare_pareto_frontiers([base_c360], [cand_above_eps], eps=1.0)
+    assert diff_eps_win.advances_frontier is True
+    assert diff_eps_win.strictly_dominating_cand_ids == ("c360",)

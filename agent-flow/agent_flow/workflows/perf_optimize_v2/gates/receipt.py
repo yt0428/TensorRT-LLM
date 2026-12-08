@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
 import os
+import secrets
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -18,6 +20,10 @@ import yaml
 
 EvidenceTier = Literal["tier0_none", "tier1_fast", "tier2_authoritative"]
 LandStatus = Literal["rejected", "provisional", "verified"]
+
+RECEIPT_KEY_FILENAME = ".receipt_hmac.key"
+_RECEIPT_KEY_NUM_BYTES = 32
+_HMAC_DIGEST_PREFIX = "hmac-sha256:"
 
 _VALID_TIERS: frozenset[str] = frozenset({"tier0_none", "tier1_fast", "tier2_authoritative"})
 _TIER1_PASSING_VERDICTS: frozenset[str] = frozenset(
@@ -345,27 +351,164 @@ class ReceiptVerification:
 ReceiptT = TypeVar("ReceiptT", L0Receipt, BenchReceipt, MilestoneReceipt)
 
 
+def _read_validated_receipt_key(path: Path) -> bytes:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to load receipt HMAC key from symlink: {path}")
+    if not path.is_file():
+        raise ValueError(f"Receipt HMAC key path is not a regular file: {path}")
+    data = path.read_bytes()
+    if len(data) < _RECEIPT_KEY_NUM_BYTES:
+        raise ValueError(
+            f"Receipt HMAC key at {path} is too short ({len(data)} bytes); "
+            f"expected at least {_RECEIPT_KEY_NUM_BYTES} bytes."
+        )
+    return data
+
+
+def load_or_create_receipt_key(workspace: str | Path) -> bytes:
+    """Load or atomically create a 32-byte HMAC key (mode 0o600) in ``workspace``.
+
+    The key lives exclusively in the orchestrator workspace (never inside a worker
+    worktree) so only trusted Python runners can mint authoritative receipts.
+    """
+    ws = Path(workspace)
+    ws.mkdir(parents=True, exist_ok=True)
+    key_path = ws / RECEIPT_KEY_FILENAME
+
+    if key_path.exists() or key_path.is_symlink():
+        return _read_validated_receipt_key(key_path)
+
+    key = secrets.token_bytes(_RECEIPT_KEY_NUM_BYTES)
+    staging = ws / f".{RECEIPT_KEY_FILENAME}.{uuid.uuid4().hex}.tmp"
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(key)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(staging, key_path)
+        except FileExistsError:
+            return _read_validated_receipt_key(key_path)
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+            if key_path.exists() or key_path.is_symlink():
+                return _read_validated_receipt_key(key_path)
+            os.replace(staging, key_path)
+    finally:
+        staging.unlink(missing_ok=True)
+    return key
+
+
 def compute_receipt_digest(
     receipt: L0Receipt | BenchReceipt | MilestoneReceipt | Mapping[str, Any],
+    *,
+    hmac_key: bytes | None = None,
 ) -> str:
-    """Compute a canonical SHA-256 hex digest over ``receipt`` excluding ``digest``."""
+    """Compute a canonical digest over ``receipt`` excluding ``digest``.
+
+    When ``hmac_key`` is supplied, returns ``"hmac-sha256:<hex>"``. Otherwise returns
+    an unkeyed SHA-256 hex digest for offline canonical-hash tooling.
+    """
     payload = dict(receipt.to_dict() if not isinstance(receipt, Mapping) else receipt)
     payload.pop("digest", None)
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    canonical_bytes = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    if hmac_key is not None:
+        key_bytes = bytes(hmac_key)
+        if not key_bytes:
+            raise ValueError("hmac_key must be non-empty bytes")
+        mac = hmac.new(key_bytes, canonical_bytes, hashlib.sha256).hexdigest()
+        return f"{_HMAC_DIGEST_PREFIX}{mac}"
+    return hashlib.sha256(canonical_bytes).hexdigest()
 
 
-def sign_receipt(receipt: ReceiptT) -> ReceiptT:
-    """Return a copy of ``receipt`` stamped with its canonical SHA-256 ``digest``."""
-    return replace(receipt, digest=compute_receipt_digest(receipt))
+def sign_receipt(receipt: ReceiptT, *, hmac_key: bytes | None = None) -> ReceiptT:
+    """Return a copy of ``receipt`` stamped with its canonical ``digest``."""
+    return replace(receipt, digest=compute_receipt_digest(receipt, hmac_key=hmac_key))
 
 
-def verify_receipt_digest(receipt: L0Receipt | BenchReceipt | MilestoneReceipt) -> bool:
-    """Verify that ``receipt.digest`` is present and matches its canonical payload."""
+def verify_receipt_digest(
+    receipt: L0Receipt | BenchReceipt | MilestoneReceipt,
+    *,
+    hmac_key: bytes | None = None,
+    require_hmac: bool = False,
+) -> bool:
+    """Verify ``receipt.digest`` in constant time.
+
+    When ``hmac_key`` is provided or ``require_hmac=True``, unkeyed plain SHA-256
+    digests and wrong-key digests are hard-rejected.
+    """
     if not receipt.digest:
+        return False
+    if hmac_key is not None:
+        key_bytes = bytes(hmac_key)
+        if not key_bytes or not receipt.digest.startswith(_HMAC_DIGEST_PREFIX):
+            return False
+        expected = compute_receipt_digest(receipt, hmac_key=key_bytes)
+        return hmac.compare_digest(receipt.digest, expected)
+    if require_hmac or receipt.digest.startswith(_HMAC_DIGEST_PREFIX):
         return False
     expected = compute_receipt_digest(receipt)
     return hmac.compare_digest(receipt.digest, expected)
+
+
+def verify_receipt_origin(
+    receipt_path: str | Path,
+    trusted_receipts_dir: str | Path,
+) -> tuple[bool, str]:
+    """Verify that ``receipt_path`` resides strictly inside ``trusted_receipts_dir``.
+
+    Uses :meth:`Path.resolve` and rejects any symlink at or inside
+    ``trusted_receipts_dir`` as well as any file outside the trusted directory (such as
+    a self-signed receipt inside a worker worktree).
+    """
+    raw_trusted = Path(trusted_receipts_dir)
+    raw_receipt = Path(receipt_path)
+    try:
+        trusted_root = raw_trusted.resolve(strict=True)
+    except OSError:
+        return False, f"Trusted receipts directory does not exist: {trusted_receipts_dir}."
+    if not trusted_root.is_dir():
+        return False, f"Trusted receipts path is not a directory: {trusted_receipts_dir}."
+
+    if raw_receipt.is_symlink():
+        return False, f"Receipt path must not be a symlink: {receipt_path}."
+
+    try:
+        resolved_receipt = raw_receipt.resolve(strict=True)
+    except OSError:
+        return False, f"Receipt file does not exist: {receipt_path}."
+    if not resolved_receipt.is_file():
+        return False, f"Receipt path is not a regular file: {receipt_path}."
+
+    if resolved_receipt == trusted_root or not resolved_receipt.is_relative_to(trusted_root):
+        return (
+            False,
+            f"Receipt path {resolved_receipt} escapes trusted receipts directory {trusted_root}.",
+        )
+
+    # Reject any symlink component residing inside trusted_receipts_dir without false-failing
+    # on legitimate OS/mount symlinks above trusted_receipts_dir.
+    cur = Path(raw_receipt.anchor) if raw_receipt.is_absolute() else Path.cwd()
+    parts = raw_receipt.parts[1:] if raw_receipt.is_absolute() else raw_receipt.parts
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            try:
+                parent_resolved = cur.parent.resolve(strict=True)
+            except OSError:
+                return False, f"Receipt path traverses unresolved symlink: {cur}."
+            if parent_resolved == trusted_root or parent_resolved.is_relative_to(trusted_root):
+                return (
+                    False,
+                    f"Receipt path traverses symlink {cur} inside trusted directory {trusted_root}.",
+                )
+
+    return True, f"Verified receipt origin inside {trusted_root}."
 
 
 def verify_receipt_for_integration(
@@ -376,10 +519,18 @@ def verify_receipt_for_integration(
     *,
     require_tier2: bool = False,
     verify_digest: bool = True,
+    hmac_key: bytes | None = None,
+    require_hmac: bool = False,
+    receipt_path: str | Path | None = None,
+    trusted_receipts_dir: str | Path | None = None,
 ) -> ReceiptVerification:
     """Verify a :class:`BenchReceipt` before allowing branch integration.
 
     Hard rules:
+      - When ``trusted_receipts_dir`` is set, ``receipt_path`` must be provided and pass
+        :func:`verify_receipt_origin`.
+      - When ``hmac_key`` is provided or ``require_hmac=True``, HMAC-SHA256 verification
+        is enforced and unkeyed plain SHA-256 digests are rejected.
       - ``tier0_none`` receipts are always rejected.
       - ``hygiene_ok`` must be True.
       - ``commit_sha``, ``scenario_sha1``, and ``adapter_sha1`` must match exactly.
@@ -390,8 +541,35 @@ def verify_receipt_for_integration(
     """
     reasons: list[str] = []
 
-    if verify_digest and not verify_receipt_digest(receipt):
-        reasons.append("Receipt digest is missing or does not match payload (possible tampering).")
+    if trusted_receipts_dir is not None:
+        if receipt_path is None:
+            reasons.append(
+                "trusted_receipts_dir is configured, but receipt_path was not provided "
+                "(cannot verify receipt origin)."
+            )
+        else:
+            origin_ok, origin_reason = verify_receipt_origin(receipt_path, trusted_receipts_dir)
+            if not origin_ok:
+                reasons.append(f"Untrusted receipt origin: {origin_reason}")
+
+    enforce_hmac = require_hmac or (hmac_key is not None)
+    if verify_digest or enforce_hmac:
+        if hmac_key is not None and not bytes(hmac_key):
+            reasons.append("Receipt HMAC key is empty; cannot authenticate receipt digest.")
+        elif enforce_hmac and hmac_key is None:
+            reasons.append(
+                "HMAC-authenticated receipt digest is required, but no hmac_key was supplied."
+            )
+        elif enforce_hmac and not receipt.digest.startswith(_HMAC_DIGEST_PREFIX):
+            reasons.append(
+                "Receipt digest is not HMAC-SHA256 authenticated "
+                "(unsigned or plain SHA-256 receipts are rejected)."
+            )
+        elif not verify_receipt_digest(receipt, hmac_key=hmac_key, require_hmac=enforce_hmac):
+            reasons.append(
+                "Receipt digest is missing or does not match payload "
+                "(possible tampering or wrong HMAC key)."
+            )
 
     if receipt.tier == "tier0_none":
         reasons.append("Tier-0 receipts without machine-readable runtime evidence are forbidden.")
@@ -424,7 +602,7 @@ def verify_receipt_for_integration(
             "GPU was used but resolvehook provenance_ok is False (tree contamination risk)."
         )
 
-    if receipt.failed_requests > 0 or receipt.fatal_errors > 0:
+    if receipt.failed_requests != 0 or receipt.fatal_errors != 0:
         reasons.append(
             f"Non-zero runtime errors: failed_requests={receipt.failed_requests}, "
             f"fatal_errors={receipt.fatal_errors}."
@@ -532,14 +710,17 @@ __all__ = [
     "L0Receipt",
     "LandStatus",
     "MilestoneReceipt",
+    "RECEIPT_KEY_FILENAME",
     "ReceiptVerification",
     "compute_receipt_digest",
+    "load_or_create_receipt_key",
     "read_receipt_json",
     "read_receipt_yaml",
     "sign_receipt",
     "verify_receipt",
     "verify_receipt_digest",
     "verify_receipt_for_integration",
+    "verify_receipt_origin",
     "write_receipt_json",
     "write_receipt_yaml",
 ]

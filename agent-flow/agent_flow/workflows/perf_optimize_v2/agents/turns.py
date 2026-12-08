@@ -705,35 +705,59 @@ def register_turn_in_index(
     session_id: str | None = None,
     artifact_paths: Sequence[str | Path] = (),
 ) -> Path:
-    """Register a completed turn's archive and artifacts in ``blackboard/index.yaml``."""
-    index = blackboard.load_index()
-    tasks = dict(index.get("tasks") or {})
-    entry = dict(tasks.get(task_id) or {})
+    """Atomically merge a completed turn's archive and artifacts in ``blackboard/index.yaml``."""
 
-    existing_paths = [str(p) for p in entry.get("paths") or ()]
-    extra_paths = [str(turn_dir / "outcome.json"), str(turn_dir / "result.md")]
-    extra_paths.extend(str(p) for p in artifact_paths if str(p))
-    for path_str in extra_paths:
-        if path_str not in existing_paths:
-            existing_paths.append(path_str)
+    def _mutate(index: dict[str, Any]) -> None:
+        tasks = dict(index.get("tasks") or {})
+        raw_entry = tasks.get(task_id)
+        entry: dict[str, Any] = dict(raw_entry) if isinstance(raw_entry, Mapping) else {}
 
-    entry.update(
-        {
-            "kind": task_kind or str(entry.get("kind") or role),
-            "role": role,
-            "status": status,
-            "summary": summary or str(entry.get("summary") or ""),
-            "turns_dir": str(turn_dir.parent.resolve()),
-            "last_turn_id": turn_id,
-            "last_turn_dir": str(turn_dir.resolve()),
-            "last_session_id": session_id or str(entry.get("last_session_id") or ""),
-            "paths": existing_paths,
-            "updated_at": utc_now(),
-        }
-    )
-    tasks[task_id] = entry
-    index["tasks"] = tasks
-    return blackboard.save_index(index)
+        existing_paths: list[str] = []
+        for p in entry.get("paths") or ():
+            s = str(p).strip()
+            if s and s not in existing_paths:
+                existing_paths.append(s)
+        extra_paths = [str(turn_dir / "outcome.json"), str(turn_dir / "result.md")]
+        extra_paths.extend(str(p).strip() for p in artifact_paths if str(p).strip())
+        for path_str in extra_paths:
+            if path_str not in existing_paths:
+                existing_paths.append(path_str)
+
+        existing_artifacts: list[str] = []
+        for a in entry.get("artifacts") or ():
+            s = str(a).strip()
+            if s and s not in existing_artifacts:
+                existing_artifacts.append(s)
+        for a in artifact_paths:
+            s = str(a).strip()
+            if s and s not in existing_artifacts:
+                existing_artifacts.append(s)
+
+        resolved_session = (
+            session_id.strip()
+            if isinstance(session_id, str) and session_id.strip()
+            else str(entry.get("last_session_id") or "")
+        )
+        entry.update(
+            {
+                "kind": task_kind or str(entry.get("kind") or role),
+                "role": role or str(entry.get("role") or ""),
+                "status": status or str(entry.get("status") or ""),
+                "summary": summary or str(entry.get("summary") or ""),
+                "turns_dir": str(turn_dir.parent.resolve()),
+                "last_turn_id": turn_id,
+                "last_turn_dir": str(turn_dir.resolve()),
+                "last_session_id": resolved_session,
+                "paths": existing_paths,
+                "updated_at": utc_now(),
+            }
+        )
+        if existing_artifacts:
+            entry["artifacts"] = existing_artifacts
+        tasks[task_id] = entry
+        index["tasks"] = tasks
+
+    return blackboard.update_index(_mutate)
 
 
 # -------------------------------------------------------- backend turn executor

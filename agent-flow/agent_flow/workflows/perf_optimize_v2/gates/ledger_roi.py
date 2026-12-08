@@ -20,7 +20,7 @@ ItemLandStatus = Literal["provisional", "verified", "reverted", "pruned"]
 BisectOutcome = Literal["good", "bad", "skip"]
 BisectStatus = Literal["continue", "culprit_found", "no_culprit", "inconclusive"]
 RoiAction = Literal["notify", "prune_suggest", "stop"]
-RoiVerdictKind = Literal["KEEP", "SUSPECT_LOW_ROI_NOTIFY", "SUGGEST_PRUNE"]
+RoiVerdictKind = Literal["KEEP", "SUSPECT_LOW_ROI_NOTIFY", "SUGGEST_PRUNE", "STOP_CAMPAIGN"]
 
 
 def _utc_now_iso() -> str:
@@ -430,12 +430,21 @@ def evaluate_heavy_item_roi(
             ),
         )
 
+    stop_campaign = False
     if low_roi_action == "prune_suggest":
         verdict: RoiVerdictKind = "SUGGEST_PRUNE"
         reason = (
             f"Heavy item {item.item_id} (loc_delta={item.loc_delta}, "
             f"shared_core={item.touches_shared_core}) dropped to {remaining_marginal_gain_pct:+.2f}% "
             f"< {min_marginal_roi_pct:.2f}%; suggesting Gate H3 single-item prune (campaign continues)."
+        )
+    elif low_roi_action == "stop":
+        verdict = "STOP_CAMPAIGN"
+        stop_campaign = True
+        reason = (
+            f"Heavy item {item.item_id} (loc_delta={item.loc_delta}, "
+            f"shared_core={item.touches_shared_core}) dropped to {remaining_marginal_gain_pct:+.2f}% "
+            f"< {min_marginal_roi_pct:.2f}%; stopping campaign per configured low_roi_action='stop'."
         )
     else:
         verdict = "SUSPECT_LOW_ROI_NOTIFY"
@@ -455,7 +464,7 @@ def evaluate_heavy_item_roi(
         remaining_marginal_gain_pct=remaining_marginal_gain_pct,
         min_marginal_roi_pct=min_marginal_roi_pct,
         requires_gate_h3=True,
-        stop_campaign=False,
+        stop_campaign=stop_campaign,
         reason=reason,
     )
 

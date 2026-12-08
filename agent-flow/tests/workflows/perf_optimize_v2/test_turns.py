@@ -679,3 +679,57 @@ for raw in sys.stdin:
     assert outcome.decision_payload is not None
     assert outcome.decision_payload["decision"] == "CANDIDATE_READY"
     assert "INJECTED_PRIMER_SUMMARY_FOR_DEVIN" in captured_prompt.read_text(encoding="utf-8")
+
+
+def test_register_turn_and_record_task_artifact_preserve_session_and_paths(tmp_path: Path) -> None:
+    from agent_flow.workflows.perf_optimize_v2.agents.primers import build_primer_prompt
+    from agent_flow.workflows.perf_optimize_v2.agents.turns import register_turn_in_index
+
+    ws = tmp_path / "ws_idx"
+    bb = BlackboardStore(ws)
+    turn_dir = ws / "tasks" / "opt-merge" / "turns" / "001-optimizer"
+    turn_dir.mkdir(parents=True)
+
+    register_turn_in_index(
+        bb,
+        task_id="opt-merge",
+        task_kind="optimize",
+        role="optimizer",
+        turn_id="001-optimizer",
+        turn_dir=turn_dir,
+        status="answered",
+        summary="initial turn summary",
+        session_id="sess-keep-42",
+        artifact_paths=["tasks/opt-merge/decisions/optimizer-a1-001.yaml"],
+    )
+
+    # Orchestrator updates task status via record_task_artifact -> MUST NOT clobber last_session_id or paths!
+    bb.record_task_artifact(
+        "opt-merge",
+        kind="optimize",
+        status="done",
+        paths=["receipts/opt-merge.json"],
+        summary="completed cleanly",
+    )
+
+    entry = bb.load_index()["tasks"]["opt-merge"]
+    assert entry["last_session_id"] == "sess-keep-42"
+    assert entry["turns_dir"] == str(turn_dir.parent.resolve())
+    assert entry["last_turn_id"] == "001-optimizer"
+    assert entry["status"] == "done"
+    assert entry["summary"] == "completed cleanly"
+    assert "tasks/opt-merge/decisions/optimizer-a1-001.yaml" in entry["paths"]
+    assert "receipts/opt-merge.json" in entry["paths"]
+    assert str(turn_dir / "outcome.json") in entry["paths"]
+
+    # Primer prompt explicitly enforces read-only rule and forbids writing receipts/.
+    primer_txt = build_primer_prompt(
+        "optimizer",
+        repo=tmp_path / "repo",
+        commit="abcdef123456",
+        workspace=ws,
+        summary_file=ws / "primers" / "optimizer.md",
+        forks=False,
+    )
+    assert "Read-only rule" in primer_txt
+    assert "receipts/" in primer_txt

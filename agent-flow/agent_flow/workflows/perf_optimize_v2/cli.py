@@ -60,6 +60,7 @@ ORCHESTRATOR_STALE_S = 120.0
 
 ENV_GIT_NAME = "PERF_OPT_GIT_NAME"
 ENV_GIT_EMAIL = "PERF_OPT_GIT_EMAIL"
+ENV_LEASE_JOB_ID = "PERFOPT_LEASE_JOB_ID"
 FALLBACK_ENV_GIT_NAME = "MV2FLOW_GIT_NAME"
 FALLBACK_ENV_GIT_EMAIL = "MV2FLOW_GIT_EMAIL"
 
@@ -240,7 +241,12 @@ def _claim_workspace(workspace: Path) -> IO[str]:
         sys.exit(3)
 
 
-def _lazy_main(module: str, *, package: str | None = None) -> Callable[[list[str]], int]:
+def _lazy_main(
+    module: str,
+    *,
+    attr: str = "main",
+    package: str | None = None,
+) -> Callable[[list[str]], int]:
     """Import ``module`` only when its subcommand is invoked."""
 
     def _run(argv: list[str]) -> int:
@@ -249,9 +255,12 @@ def _lazy_main(module: str, *, package: str | None = None) -> Callable[[list[str
         except ModuleNotFoundError as exc:
             print(f"error: subcommand module '{module}' is not available: {exc}", file=sys.stderr)
             return 2
-        entry = getattr(mod, "main", None)
+        entry = getattr(mod, attr, None)
         if not callable(entry):
-            print(f"error: module '{module}' exposes no callable main(argv)", file=sys.stderr)
+            print(
+                f"error: module '{module}' exposes no callable {attr}(argv)",
+                file=sys.stderr,
+            )
             return 2
         result = entry(argv)
         return int(result) if isinstance(result, int) else 0
@@ -337,22 +346,261 @@ def _subcmd_gate(argv: list[str]) -> int:
         )
         return 0 if ver.accepted else 1
 
-    module_map = {
-        "l1-bench": ".gates.stats",
-        "l2-accuracy": ".gates.receipt",
-    }
-    target = module_map[args.gate_name]
-    try:
-        mod = importlib.import_module(target, __package__)
-    except ModuleNotFoundError as exc:
-        print(f"error: gate module '{target}' is not installed yet: {exc}", file=sys.stderr)
-        return 2
-    entry = getattr(mod, "main", None)
-    if callable(entry):
-        res = entry(args.rest)
-        return int(res) if isinstance(res, int) else 0
-    print(f"gate '{args.gate_name}' module loaded ({mod.__name__}); no CLI main() exposed yet.")
-    return 0
+    if args.gate_name == "l1-bench":
+        from .execution.harness_adapters import HarnessParseError, parse_harness_result
+        from .gates.stats import (
+            BenchSample,
+            NoisePolicy,
+            judge_paired_ab_3se,
+            judge_single_arm_vs_cache,
+        )
+
+        bp = argparse.ArgumentParser(prog="perf-opt-v2 gate l1-bench")
+        bp.add_argument(
+            "--candidate",
+            type=Path,
+            nargs="+",
+            required=True,
+            help="Candidate benchmark JSON path(s).",
+        )
+        bp.add_argument(
+            "--baseline",
+            "--control",
+            dest="control",
+            type=Path,
+            nargs="+",
+            default=None,
+            help="Cached baseline or paired A/B control benchmark JSON path(s).",
+        )
+        bp.add_argument(
+            "--harness",
+            choices=("trtllm_bench", "aiperf_agentx", "ibc_trtllm", "custom_cmd"),
+            default="trtllm_bench",
+            help="Benchmark harness format (default: trtllm_bench).",
+        )
+        bp.add_argument(
+            "--mode",
+            choices=("auto", "single-arm", "paired-ab"),
+            default="auto",
+            help="Statistical comparison mode (default: auto).",
+        )
+        bp.add_argument("--point-id", default="default")
+        bp.add_argument("--regime", default="default")
+        bp.add_argument("--num-gpus", type=int, default=None)
+        bp.add_argument("--min-rel-pct", type=float, default=1.0)
+        bp.add_argument("--gray-zone-pct", type=float, default=2.5)
+        bp.add_argument("--se-multiplier", type=float, default=3.0)
+        bp.add_argument("--metric-field", choices=("y_value", "x_value"), default="y_value")
+        bp.add_argument("--lower-is-better", action="store_true")
+        bargs = bp.parse_args(args.rest)
+
+        def _load_samples(paths: list[Path]) -> list[BenchSample]:
+            loaded_samples: list[BenchSample] = []
+            for p in paths:
+                parsed = parse_harness_result(
+                    bargs.harness,
+                    p,
+                    num_gpus=bargs.num_gpus,
+                )
+                loaded_samples.append(parsed.to_bench_sample(bargs.point_id, bargs.regime))
+            return loaded_samples
+
+        try:
+            cand_samples = _load_samples(list(bargs.candidate))
+            ctrl_samples = _load_samples(list(bargs.control)) if bargs.control else []
+        except (HarnessParseError, OSError, ValueError) as exc:
+            print(f"error: failed to load l1-bench inputs: {exc}", file=sys.stderr)
+            return 2
+
+        policy = NoisePolicy(
+            min_rel_pct=bargs.min_rel_pct,
+            gray_zone_pct=bargs.gray_zone_pct,
+            se_multiplier=bargs.se_multiplier,
+            higher_is_better=not bargs.lower_is_better,
+            metric_field=bargs.metric_field,
+        )
+        use_paired = bargs.mode == "paired-ab" or (
+            bargs.mode == "auto" and (len(cand_samples) > 1 or len(ctrl_samples) > 1)
+        )
+        if use_paired:
+            if not ctrl_samples:
+                print(
+                    "error: paired-ab mode requires at least one --control/--baseline JSON file",
+                    file=sys.stderr,
+                )
+                return 2
+            verdict = judge_paired_ab_3se(ctrl_samples, cand_samples, policy=policy)
+        else:
+            verdict = judge_single_arm_vs_cache(
+                cand_samples[0],
+                ctrl_samples[0] if ctrl_samples else None,
+                policy=policy,
+            )
+
+        print(json.dumps(verdict.to_dict(), indent=2, sort_keys=True))
+        return 0 if verdict.verdict in {"WIN_FAST", "WIN"} else 1
+
+    if args.gate_name == "l2-accuracy":
+        from .gates.logits_check import evaluate_logits_check, load_logits_samples
+        from .gates.receipt import MilestoneReceipt, read_receipt_json, read_receipt_yaml
+        from .run.workflow import (
+            RECEIPT_HMAC_KEY_FILENAME,
+            _load_or_create_receipt_key,
+            _verify_receipt_digest_compat,
+        )
+
+        ap = argparse.ArgumentParser(prog="perf-opt-v2 gate l2-accuracy")
+        ap.add_argument(
+            "--receipt",
+            type=Path,
+            default=None,
+            help="MilestoneReceipt JSON/YAML file to verify.",
+        )
+        ap.add_argument("--commit-sha", default=None)
+        ap.add_argument("--scenario-sha1", default=None)
+        ap.add_argument("--adapter-sha1", default=None)
+        ap.add_argument(
+            "--workspace",
+            type=Path,
+            default=None,
+            help="Workspace holding .receipt_hmac.key for HMAC digest verification.",
+        )
+        ap.add_argument("--control-logits", type=Path, default=None)
+        ap.add_argument("--candidate-logits", type=Path, default=None)
+        ap.add_argument("--max-mean-kl", type=float, default=0.05)
+        ap.add_argument("--max-p99-kl", type=float, default=0.20)
+        ap.add_argument("--min-top1-match-rate", type=float, default=0.95)
+        ap.add_argument("--scores-json", type=Path, default=None)
+        ap.add_argument("--min-score", type=float, default=None)
+        aargs = ap.parse_args(args.rest)
+
+        has_logits = aargs.control_logits is not None or aargs.candidate_logits is not None
+        if aargs.receipt is None and not has_logits and aargs.scores_json is None:
+            print(
+                "error: l2-accuracy requires --receipt, (--control-logits & --candidate-logits), "
+                "or (--scores-json & --min-score)",
+                file=sys.stderr,
+            )
+            return 2
+
+        if has_logits and (aargs.control_logits is None or aargs.candidate_logits is None):
+            print(
+                "error: both --control-logits and --candidate-logits must be provided together",
+                file=sys.stderr,
+            )
+            return 2
+
+        if aargs.scores_json is not None and aargs.min_score is None:
+            print("error: --scores-json requires --min-score", file=sys.stderr)
+            return 2
+
+        all_passed = True
+        report_payload: dict[str, Any] = {}
+
+        if aargs.receipt is not None:
+            try:
+                loaded_ms = (
+                    read_receipt_yaml(aargs.receipt)
+                    if aargs.receipt.suffix.lower() in {".yaml", ".yml"}
+                    else read_receipt_json(aargs.receipt)
+                )
+            except (OSError, ValueError) as exc:
+                print(
+                    f"error: failed to read MilestoneReceipt '{aargs.receipt}': {exc}",
+                    file=sys.stderr,
+                )
+                return 2
+            if not isinstance(loaded_ms, MilestoneReceipt):
+                print(
+                    f"error: expected MilestoneReceipt, got {type(loaded_ms).__name__}",
+                    file=sys.stderr,
+                )
+                return 2
+            hmac_key: bytes | None = None
+            if (
+                aargs.workspace is not None
+                and (aargs.workspace / RECEIPT_HMAC_KEY_FILENAME).is_file()
+            ):
+                hmac_key = _load_or_create_receipt_key(aargs.workspace)
+            reasons: list[str] = []
+            if not _verify_receipt_digest_compat(loaded_ms, hmac_key=hmac_key):
+                reasons.append("MilestoneReceipt digest/HMAC verification failed")
+            if aargs.commit_sha and loaded_ms.commit_sha != aargs.commit_sha:
+                reasons.append(
+                    f"commit_sha mismatch: {loaded_ms.commit_sha!r} != {aargs.commit_sha!r}"
+                )
+            if aargs.scenario_sha1 and loaded_ms.scenario_sha1 != aargs.scenario_sha1:
+                reasons.append(
+                    f"scenario_sha1 mismatch: {loaded_ms.scenario_sha1!r} != {aargs.scenario_sha1!r}"
+                )
+            if aargs.adapter_sha1 and loaded_ms.adapter_sha1 != aargs.adapter_sha1:
+                reasons.append(
+                    f"adapter_sha1 mismatch: {loaded_ms.adapter_sha1!r} != {aargs.adapter_sha1!r}"
+                )
+            if not loaded_ms.accuracy_passed:
+                reasons.append("MilestoneReceipt accuracy_passed is False")
+            if not loaded_ms.all_checks_passed:
+                reasons.append("MilestoneReceipt all_checks_passed is False")
+            ms_ok = not reasons
+            all_passed = all_passed and ms_ok
+            report_payload["milestone_receipt"] = {
+                "passed": ms_ok,
+                "milestone_id": loaded_ms.milestone_id,
+                "accuracy_scores": loaded_ms.accuracy_scores,
+                "reasons": reasons,
+            }
+
+        if has_logits:
+            assert aargs.control_logits is not None and aargs.candidate_logits is not None
+            try:
+                ctrl_l = load_logits_samples(aargs.control_logits)
+                cand_l = load_logits_samples(aargs.candidate_logits)
+            except (OSError, ValueError) as exc:
+                print(f"error: failed to load logits samples: {exc}", file=sys.stderr)
+                return 2
+            lres = evaluate_logits_check(
+                ctrl_l,
+                cand_l,
+                max_mean_kl=aargs.max_mean_kl,
+                max_p99_kl=aargs.max_p99_kl,
+                min_top1_match_rate=aargs.min_top1_match_rate,
+            )
+            all_passed = all_passed and lres.passed
+            report_payload["logits_check"] = lres.to_dict()
+
+        if aargs.scores_json is not None:
+            assert aargs.min_score is not None
+            try:
+                raw_scores = json.loads(aargs.scores_json.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(
+                    f"error: failed to read scores JSON '{aargs.scores_json}': {exc}",
+                    file=sys.stderr,
+                )
+                return 2
+            if not isinstance(raw_scores, dict) or not raw_scores:
+                print("error: --scores-json must be a non-empty JSON object", file=sys.stderr)
+                return 2
+            failed_benches: list[str] = []
+            for name, val in sorted(raw_scores.items()):
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    failed_benches.append(f"{name}=non-numeric({val!r})")
+                elif float(val) < aargs.min_score:
+                    failed_benches.append(f"{name}={float(val):.4f} < {aargs.min_score:.4f}")
+            scores_ok = not failed_benches
+            all_passed = all_passed and scores_ok
+            report_payload["scores"] = {
+                "passed": scores_ok,
+                "min_score": aargs.min_score,
+                "failures": failed_benches,
+            }
+
+        report_payload["passed"] = all_passed
+        print(json.dumps(report_payload, indent=2, sort_keys=True))
+        return 0 if all_passed else 1
+
+    print(f"error: unsupported gate '{args.gate_name}'", file=sys.stderr)
+    return 2
 
 
 def _subcmd_feedback(argv: list[str]) -> int:
@@ -483,7 +731,10 @@ def _subcmd_metrics(argv: list[str]) -> int:
 #: Unified CLI subcommands routed before campaign arguments are parsed.
 SUBCOMMANDS: dict[str, Callable[[list[str]], int]] = {
     "gate": _subcmd_gate,
-    "session": _lazy_main("agent_flow.workflows.trtllm_modeling_v2.infra.compute.sessions"),
+    "session": _lazy_main(
+        "agent_flow.workflows.perf_optimize_v2.execution.spool_adapter",
+        attr="session_cli_main",
+    ),
     "spool": _lazy_main("agent_flow.workflows.trtllm_modeling_v2.infra.compute.spoolctl"),
     "monitor": _subcmd_monitor,
     "feedback": _subcmd_feedback,
@@ -556,15 +807,45 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help=f"Event batching window while work is in flight (default {DEFAULT_EVENT_WINDOW_S:g}).",
     )
+    parser.add_argument(
+        "--lease-job-id",
+        default=None,
+        help=(
+            "Active Slurm lease job ID for slurm_lease_spool execution "
+            f"(defaults to ${ENV_LEASE_JOB_ID})."
+        ),
+    )
+    parser.add_argument(
+        "--enable-primers",
+        action="store_true",
+        help="Enable read-only background role primers before/during campaign execution.",
+    )
     return parser
 
 
 def _clean_workspace(workspace: Path) -> None:
-    for name in (GRAPH_FILENAME, EVENTS_FILENAME, "run_manifest.json"):
+    for name in (
+        GRAPH_FILENAME,
+        EVENTS_FILENAME,
+        "run_manifest.json",
+        "runner_manifest.json",
+        ".receipt_hmac.key",
+        "optimization_report.md",
+        "host_facts.md",
+    ):
         (workspace / name).unlink(missing_ok=True)
-    bb = workspace / "blackboard"
-    if bb.is_dir():
-        shutil.rmtree(bb)
+    for dirname in (
+        "blackboard",
+        "tasks",
+        "receipts",
+        "milestones",
+        "inbox",
+        "primers",
+        DISPATCH_DIRNAME,
+    ):
+        target = workspace / dirname
+        if target.is_dir():
+            shutil.rmtree(target)
 
 
 def run_cli(argv: list[str] | None = None) -> int:
@@ -632,11 +913,25 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     from .run.workflow import PerfOptimizeV2Workflow
 
+    spool_executor: Any | None = None
+    if task_spec.environment is not None and task_spec.environment.kind == "slurm_lease_spool":
+        lease_job_id = str(args.lease_job_id or os.environ.get(ENV_LEASE_JOB_ID, "")).strip()
+        if lease_job_id:
+            from .execution.remote_spool import RemoteSpoolConfig, SlurmRemoteSpoolExecutor
+
+            remote_cfg = RemoteSpoolConfig.from_task_spec(
+                task_spec,
+                lease_job_id=lease_job_id,
+            )
+            spool_executor = SlurmRemoteSpoolExecutor(remote_cfg)
+
     try:
         workflow = PerfOptimizeV2Workflow(
             task_spec,
             args.workspace,
             role_agents=role_agents,
+            spool_executor=spool_executor,
+            enable_primers=args.enable_primers,
             max_parallel=args.max_parallel_tasks,
             revision_cap=args.revision_cap,
             max_attempts=args.max_attempts,
@@ -671,6 +966,7 @@ __all__ = [
     "CommitPolicyError",
     "ENV_GIT_EMAIL",
     "ENV_GIT_NAME",
+    "ENV_LEASE_JOB_ID",
     "LOCK_FILENAME",
     "SUBCOMMANDS",
     "WorkspaceLockedError",

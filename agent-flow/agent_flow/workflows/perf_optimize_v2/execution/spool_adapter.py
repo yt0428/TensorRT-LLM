@@ -10,11 +10,13 @@ lazily inside functions while preserving the ``MV2FLOW_*`` wire protocol verbati
 
 from __future__ import annotations
 
+import argparse
 import copy
 import importlib
 import json
 import os
 import shlex
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -22,6 +24,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ..run.orchestrator import JobPollResult
+from ..spec.site_schema import normalize_autotuner_cache_path
 
 #: Pool-role mapping from perf_optimize_v2 (``bench``/``dev``/``any``) to modeling_v2 ``sessions``.
 POOL_TO_SPOOL_ROLE: dict[str, str] = {
@@ -156,6 +159,24 @@ def _extract_env_and_repo(site_or_task: Any) -> tuple[dict[str, Any], str | None
     return env_block, repo
 
 
+def _apply_cache_keys(target: dict[str, str], cfg: Mapping[str, Any]) -> None:
+    for cfg_key, env_var in CACHE_ENV_MAPPING.items():
+        val = cfg.get(cfg_key)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        cleaned = val.strip()
+        if cfg_key == "autotuner_cache_dir":
+            target[env_var] = normalize_autotuner_cache_path(cleaned)
+            target["TLLM_AUTOTUNER_CACHE_DIR"] = (
+                str(Path(cleaned).parent) if cleaned.endswith(".json") else cleaned
+            )
+        elif cfg_key == "flashinfer_cache_dir":
+            target[env_var] = cleaned
+            target["FLASHINFER_WORKSPACE_BASE"] = cleaned
+        else:
+            target[env_var] = cleaned
+
+
 def build_cache_env(
     env_cfg: Mapping[str, Any],
     *,
@@ -163,20 +184,14 @@ def build_cache_env(
 ) -> dict[str, str]:
     """Build cross-job cache env vars (AutoTuner, Triton, FlashInfer) for ``SessionSpec.env``."""
     merged: dict[str, str] = {}
-    for cfg_key, env_var in CACHE_ENV_MAPPING.items():
-        val = env_cfg.get(cfg_key)
-        if isinstance(val, str) and val.strip():
-            merged[env_var] = val.strip()
+    _apply_cache_keys(merged, env_cfg)
     raw_env = env_cfg.get("env")
     if isinstance(raw_env, Mapping):
         for k, v in raw_env.items():
             merged[str(k)] = str(v)
 
     if session_cfg:
-        for cfg_key, env_var in CACHE_ENV_MAPPING.items():
-            val = session_cfg.get(cfg_key)
-            if isinstance(val, str) and val.strip():
-                merged[env_var] = val.strip()
+        _apply_cache_keys(merged, session_cfg)
         sess_env = session_cfg.get("env")
         if isinstance(sess_env, Mapping):
             for k, v in sess_env.items():
@@ -470,7 +485,13 @@ def describe_compute_environment(
 
     if cache_env:
         lines.append("- Persistent cross-job caches (inherited via `session_env.sh`):")
-        for var in ("TLLM_AUTOTUNER_CACHE_PATH", "TRITON_CACHE_DIR", "FLASHINFER_WORKSPACE_DIR"):
+        for var in (
+            "TLLM_AUTOTUNER_CACHE_PATH",
+            "TLLM_AUTOTUNER_CACHE_DIR",
+            "TRITON_CACHE_DIR",
+            "FLASHINFER_WORKSPACE_DIR",
+            "FLASHINFER_WORKSPACE_BASE",
+        ):
             if var in cache_env:
                 lines.append(f"  - `{var}={cache_env[var]}`")
 
@@ -522,17 +543,16 @@ def describe_compute_environment(
             "",
             "### Legal `spoolctl` Usage",
             "",
-            "All GPU work MUST go through `spoolctl` against the appropriate pool spool:",
+            "All GPU work MUST go through `spoolctl launch` against the appropriate pool spool:",
             "",
             "```bash",
-            "# Synchronous run (short tests/microbenchmarks):",
-            f"SPOOL={example_spool} python3 {spoolctl} submit --gpus <N|all> --wall 30m "
-            "--tree <worktree> <job_name> '<command>'",
-            "",
-            "# 0-token asynchronous launch (long bench/profile/eval; then return WAITING_JOB):",
+            "# 0-token asynchronous launch (bench/profile/eval/tests; then return WAITING_JOB):",
             f"SPOOL={example_spool} python3 {spoolctl} launch --gpus <N|all> --wall 2h "
             "--tree <worktree> <job_name> '<command>'",
+            "",
+            "# Inspect spool state, wait on a launched job when needed, or cancel it:",
             f"SPOOL={example_spool} python3 {spoolctl} status",
+            f"SPOOL={example_spool} python3 {spoolctl} wait <job_name>",
             f"SPOOL={example_spool} python3 {spoolctl} cancel <job_name>",
             "```",
             "",
@@ -998,6 +1018,179 @@ def check_session_ending(
     )
 
 
+def _load_spec_for_session_cli(
+    task_path: Path | None,
+    site_path: Path | None,
+) -> tuple[Any, str]:
+    from ..spec.site_schema import load_and_validate_site_yaml
+    from ..spec.task_schema import load_and_validate_task_yaml
+
+    if task_path is not None:
+        spec = load_and_validate_task_yaml(task_path, site_path=site_path)
+        source = f"{task_path} (+ {site_path})" if site_path is not None else str(task_path)
+        return spec, source
+    if site_path is not None:
+        return load_and_validate_site_yaml(site_path), str(site_path)
+    raise ValueError("either --task or --site must be specified")
+
+
+def _build_session_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="perf-opt-v2 session",
+        description="Render and inspect perf_optimize_v2 compute sessions (site + task aware).",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    render = sub.add_parser(
+        "render",
+        help="Render session_entry.sh, session_env.sh, and optional session_lead.sh.",
+    )
+    render.add_argument("--task", type=Path, default=None, help="Path to campaign task.yaml.")
+    render.add_argument(
+        "--site",
+        type=Path,
+        default=None,
+        help="Optional cluster site.yaml merged beneath task.yaml.",
+    )
+    render.add_argument(
+        "--name", required=True, help="Session name declared in environment.sessions."
+    )
+    render.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output directory (or entry .sh path); defaults to the session's spool directory.",
+    )
+    render.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Output directory for session_entry.sh and session_env.sh.",
+    )
+    render.add_argument(
+        "--stdout",
+        action="store_true",
+        help="Print rendered session_entry.sh to stdout without writing files.",
+    )
+    render.add_argument(
+        "--nvme-cache-dir",
+        default=None,
+        help="Optional node-local NVMe cache warmup directory.",
+    )
+    render.add_argument(
+        "--sync-nvme-back",
+        action="store_true",
+        help="Sync NVMe cache back to persistent storage on session exit.",
+    )
+
+    list_cmd = sub.add_parser("list", help="List declared session pools from task/site YAML.")
+    list_cmd.add_argument("--task", type=Path, default=None, help="Path to campaign task.yaml.")
+    list_cmd.add_argument("--site", type=Path, default=None, help="Optional cluster site.yaml.")
+    list_cmd.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    status_cmd = sub.add_parser(
+        "status", help="Inspect local watcher health for declared sessions."
+    )
+    status_cmd.add_argument("--task", type=Path, default=None, help="Path to campaign task.yaml.")
+    status_cmd.add_argument("--site", type=Path, default=None, help="Optional cluster site.yaml.")
+    status_cmd.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    return parser
+
+
+def session_cli_main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for ``perf-opt-v2 session`` supporting ``--task`` and ``--site``."""
+    from ..spec.site_schema import SiteSchemaError
+    from ..spec.task_schema import TaskSchemaError
+
+    parser = _build_session_cli_parser()
+    args = parser.parse_args(argv)
+    try:
+        spec, source = _load_spec_for_session_cli(args.task, args.site)
+    except (SiteSchemaError, TaskSchemaError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.action == "render":
+        try:
+            rendered = render_session_scripts(
+                spec,
+                args.name,
+                source=source,
+                nvme_cache_dir=args.nvme_cache_dir,
+                sync_nvme_back=bool(args.sync_nvme_back),
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        if args.stdout:
+            sys.stdout.write(rendered.entry_script)
+            return 0
+
+        out_arg = args.out_dir or args.out
+        if out_arg is not None and out_arg.suffix == ".sh":
+            entry_path = _write_executable_atomic(out_arg, rendered.entry_script)
+            env_path = _write_executable_atomic(
+                out_arg.parent / "session_env.sh", rendered.env_script
+            )
+            written: dict[str, Path] = {"entry": entry_path, "env": env_path}
+            if rendered.lead_script is not None:
+                written["lead"] = _write_executable_atomic(
+                    out_arg.parent / "session_lead.sh", rendered.lead_script
+                )
+        else:
+            written = install_session_scripts(
+                spec,
+                args.name,
+                out_dir=out_arg,
+                source=source,
+                nvme_cache_dir=args.nvme_cache_dir,
+                sync_nvme_back=bool(args.sync_nvme_back),
+            )
+
+        for key in ("entry", "env", "lead"):
+            if key in written:
+                print(written[key])
+        return 0
+
+    env_block, _ = _extract_env_and_repo(spec)
+    sessions = [s for s in env_block.get("sessions") or () if isinstance(s, Mapping)]
+    if args.action == "list":
+        items = [
+            {
+                "name": str(s.get("name") or ""),
+                "pool": str(s.get("pool") or s.get("role") or "any"),
+                "spool": str(s.get("spool") or ""),
+                "nodes": int(s.get("nodes") or 1),
+                "gpus_per_node": s.get("gpus_per_node", env_block.get("gpus_per_node")),
+            }
+            for s in sessions
+        ]
+        if args.json:
+            print(json.dumps(items, indent=2, sort_keys=True))
+        else:
+            for item in items:
+                print(
+                    f"{item['name']}\tpool={item['pool']}\tnodes={item['nodes']}\t"
+                    f"spool={item['spool']}"
+                )
+        return 0
+
+    if args.action == "status":
+        statuses = [
+            check_session_ending(str(s["spool"])).to_dict() for s in sessions if s.get("spool")
+        ]
+        if args.json:
+            print(json.dumps(statuses, indent=2, sort_keys=True))
+        else:
+            for st in statuses:
+                print(f"{st['spool']}\tstate={st['state']}\t{st['detail']}")
+        return 0
+
+    return 2
+
+
 __all__ = [
     "CACHE_ENV_MAPPING",
     "DEFAULT_WATCHER_STALE_S",
@@ -1019,6 +1212,7 @@ __all__ = [
     "poll_spool_job",
     "project_to_modeling_v2_task",
     "render_session_scripts",
+    "session_cli_main",
     "submit_spool_job",
     "to_modeling_v2_session_specs",
     "unmap_spool_role",
