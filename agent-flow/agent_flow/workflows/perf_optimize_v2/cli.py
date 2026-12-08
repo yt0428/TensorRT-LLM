@@ -823,6 +823,44 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_spool_executor(
+    task_spec: TaskSpec,
+    *,
+    lease_job_id: str = "",
+) -> Any | None:
+    """Build the live spool executor for ``slurm_lease_spool`` environments."""
+    if task_spec.environment is None or task_spec.environment.kind != "slurm_lease_spool":
+        return None
+    from .execution.remote_spool import (
+        ENV_MOUNT_MAP,
+        MountedSharedSpoolExecutor,
+        MountPathMapper,
+        RemoteSpoolConfig,
+        SlurmRemoteSpoolExecutor,
+    )
+
+    mount_map_raw = os.environ.get(ENV_MOUNT_MAP, "").strip()
+    lease_provider = (
+        task_spec.environment.lease.provider if task_spec.environment.lease is not None else ""
+    )
+    resolved_job_id = str(lease_job_id or os.environ.get(ENV_LEASE_JOB_ID, "")).strip()
+    if mount_map_raw or lease_provider == "slurm_broker":
+        remote_cfg = RemoteSpoolConfig.from_task_spec(
+            task_spec,
+            lease_job_id=resolved_job_id or "mounted-spool",
+            storage_mode="shared_fs",
+        )
+        mapper = MountPathMapper.parse(mount_map_raw) if mount_map_raw else MountPathMapper()
+        return MountedSharedSpoolExecutor(remote_cfg, mount_map=mapper)
+    if resolved_job_id:
+        remote_cfg = RemoteSpoolConfig.from_task_spec(
+            task_spec,
+            lease_job_id=resolved_job_id,
+        )
+        return SlurmRemoteSpoolExecutor(remote_cfg)
+    return None
+
+
 def _clean_workspace(workspace: Path) -> None:
     for name in (
         GRAPH_FILENAME,
@@ -913,17 +951,20 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     from .run.workflow import PerfOptimizeV2Workflow
 
-    spool_executor: Any | None = None
-    if task_spec.environment is not None and task_spec.environment.kind == "slurm_lease_spool":
-        lease_job_id = str(args.lease_job_id or os.environ.get(ENV_LEASE_JOB_ID, "")).strip()
-        if lease_job_id:
-            from .execution.remote_spool import RemoteSpoolConfig, SlurmRemoteSpoolExecutor
-
-            remote_cfg = RemoteSpoolConfig.from_task_spec(
-                task_spec,
-                lease_job_id=lease_job_id,
-            )
-            spool_executor = SlurmRemoteSpoolExecutor(remote_cfg)
+    try:
+        spool_executor = _build_spool_executor(
+            task_spec,
+            lease_job_id=str(args.lease_job_id or ""),
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        try:
+            fcntl.flock(lock_handle, fcntl.LOCK_UN)
+            lock_handle.close()
+        finally:
+            if lock_handle in _HELD_LOCKS:
+                _HELD_LOCKS.remove(lock_handle)
+        return 2
 
     try:
         workflow = PerfOptimizeV2Workflow(

@@ -1109,9 +1109,16 @@ if [[ "$WORLD_SIZE" -le 1 ]]; then
   export TLLM_WORKER_USE_SINGLE_PROCESS="${{TLLM_WORKER_USE_SINGLE_PROCESS:-1}}"
   LAUNCH_CMD=("${{SERVE_CMD[@]}}")
 else
+  MPIRUN_CMD=(mpirun --allow-run-as-root --oversubscribe)
+  if [[ -n "${{MPIRUN_EXTRA_ARGS:-}}" ]]; then
+    read -r -a MPIRUN_EXTRA_ARR <<< "$MPIRUN_EXTRA_ARGS"
+    if [[ ${{#MPIRUN_EXTRA_ARR[@]}} -gt 0 ]]; then
+      MPIRUN_CMD+=("${{MPIRUN_EXTRA_ARR[@]}}")
+    fi
+  fi
   LAUNCH_CMD=(
     env -u SLURM_PROCID -u SLURM_LOCALID -u SLURM_NTASKS -u SLURM_STEP_ID -u SLURM_STEP_NUM_TASKS
-    mpirun --allow-run-as-root --oversubscribe -n "$WORLD_SIZE"
+    "${{MPIRUN_CMD[@]}}" -n "$WORLD_SIZE"
     bash -c {shlex.quote(rank_cache_shim)} _
     trtllm-llmapi-launch "${{SERVE_CMD[@]}}"
   )

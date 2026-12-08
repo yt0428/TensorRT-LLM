@@ -11,19 +11,25 @@ import re
 import subprocess
 import sys
 import tarfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
 import pytest
 import yaml
 
+from agent_flow.workflows.perf_optimize_v2.cli import ENV_LEASE_JOB_ID, run_cli
 from agent_flow.workflows.perf_optimize_v2.execution import (
     DEFAULT_CHECKPOINT_MOUNT,
     DEFAULT_REMOTE_ROOT,
+    ENV_MOUNT_MAP,
     ENV_NCCL_LD_PRELOAD,
     ENV_SLURM_HELPER,
     ENV_SLURM_PYTHON,
     CommandOutput,
+    MountedSharedSpoolExecutor,
+    MountPathMapper,
     NodePreflightReport,
     RemoteCommandResult,
     RemoteJobHandle,
@@ -32,7 +38,10 @@ from agent_flow.workflows.perf_optimize_v2.execution import (
     make_slurm_remote_runner,
 )
 from agent_flow.workflows.perf_optimize_v2.run.orchestrator import JobPollResult
-from agent_flow.workflows.perf_optimize_v2.run.workflow import PerfOptimizeV2Workflow
+from agent_flow.workflows.perf_optimize_v2.run.workflow import (
+    PerfOptimizeV2Workflow,
+    WorkflowResult,
+)
 from agent_flow.workflows.perf_optimize_v2.spec.task_schema import load_and_validate_task_yaml
 
 _SAMPLE_IMAGE = "/raid/tmp/shared-cache/runtime.sqsh"
@@ -1217,3 +1226,454 @@ def test_standard_workflow_execution_methods_mocked_e2e(tmp_path: Path) -> None:
     assert mile_res["provenance_ok"] is True
     assert any(p.endswith("l2_accuracy_results.json") for p in mile_res["raw_result_paths"])
     assert any("env -u TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" in c for c in submitted_commands)
+
+
+def test_mount_path_mapper_bidirectional_and_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify B3 MountPathMapper parsing, longest-prefix precedence, and strict boundaries."""
+    spec = "/shared/root=/mnt/local/root, /shared/root/sub=/mnt/local/sub"
+    mapper = MountPathMapper.parse(spec)
+    assert bool(mapper) is True
+    assert mapper.has_remote("/shared/root/spools/bench")
+    assert mapper.has_local("/mnt/local/sub/file.txt")
+
+    # Longest prefix wins in both directions.
+    assert mapper.to_local("/shared/root/sub/a/b") == Path("/mnt/local/sub/a/b")
+    assert mapper.to_local("/shared/root/spools/bench") == Path("/mnt/local/root/spools/bench")
+    assert mapper.to_local("/shared/root") == Path("/mnt/local/root")
+    assert mapper.to_remote("/mnt/local/sub/a/b") == "/shared/root/sub/a/b"
+    assert mapper.to_remote("/mnt/local/root/spools/bench") == "/shared/root/spools/bench"
+    assert mapper.to_remote("/mnt/local/root") == "/shared/root"
+
+    # Strict directory boundary check (no false prefix match on sibling directories).
+    with pytest.raises(ValueError, match="no mount mapping covers remote path"):
+        mapper.to_local("/shared/root2/spools/bench")
+    with pytest.raises(ValueError, match="no mount mapping covers local path"):
+        mapper.to_remote("/mnt/local/root2/spools/bench")
+
+    # Non-strict mode passes through unmapped paths unchanged.
+    assert mapper.to_local("/unmapped/x", strict=False) == Path("/unmapped/x")
+    assert mapper.to_remote("/unmapped/y", strict=False) == "/unmapped/y"
+
+    # Environment variable loading and malformed spec rejection.
+    monkeypatch.setenv(ENV_MOUNT_MAP, "/cluster/scratch=/mnt/cluster")
+    env_mapper = MountPathMapper.from_env()
+    assert env_mapper.to_local("/cluster/scratch/runs/r1") == Path("/mnt/cluster/runs/r1")
+
+    with pytest.raises(ValueError, match="expected '<remote_prefix>=<local_prefix>'"):
+        MountPathMapper.parse("/cluster/scratch")
+    with pytest.raises(ValueError, match="absolute POSIX paths"):
+        MountPathMapper.parse("relative/path=/mnt/cluster")
+
+
+def test_mounted_shared_spool_executor_submit_poll_stage_fetch_and_bench(tmp_path: Path) -> None:
+    """Verify B3 MountedSharedSpoolExecutor end-to-end over local POSIX mount (zero SSH/srun)."""
+    local_mount = tmp_path / "local_mount"
+    local_mount.mkdir()
+    remote_prefix = "/cluster/shared/user-a"
+    remote_root = f"{remote_prefix}/perf-opt-v2"
+    remote_spool = f"{remote_root}/spools/bench"
+    mapper = MountPathMapper(((remote_prefix, str(local_mount)),))
+
+    cfg = RemoteSpoolConfig(
+        lease_job_id="1700888",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        container_image="/cluster/shared/images/trtllm.sqsh",
+        storage_mode="shared_fs",
+        use_gres=False,
+        gpus_per_node=4,
+    )
+    executor = MountedSharedSpoolExecutor(
+        cfg,
+        mount_map=mapper,
+        poll_interval_s=0.01,
+        job_timeout_s=10.0,
+    )
+    snap = executor.resource_snapshot()
+    assert snap["executor"] == "mounted_shared_spool"
+    assert snap["spool_dir"] == remote_spool
+
+    # 1. submit_job + poll_job atomic POSIX pending -> running -> stale-token -> done lifecycle.
+    handle = executor.submit_job("bench-test-1", "echo hello-mounted", gpus=4, workdir="/tmp")
+    assert handle.script_path == f"{remote_spool}/pending/bench-test-1.sh"
+    local_spool = mapper.to_local(remote_spool)
+    pending_file = local_spool / "pending" / "bench-test-1.sh"
+    assert pending_file.is_file()
+    pending_text = pending_file.read_text(encoding="utf-8")
+    assert "#spool: gpus=4 token=" in pending_text
+    assert "echo hello-mounted" in pending_text
+
+    polled_pending = executor.poll_job(None, "bench-test-1")
+    assert polled_pending.done is False
+
+    # Stale receipt token is ignored.
+    (local_spool / "done" / "bench-test-1.json").write_text(
+        json.dumps({"rc": 1, "token": "old-token", "reason": "exit"}),
+        encoding="utf-8",
+    )
+    (local_spool / "done" / "bench-test-1.rc").write_text("1\n", encoding="utf-8")
+    assert executor.poll_job(None, "bench-test-1").done is False
+
+    # Matching receipt token marks job done with rc=0.
+    token_match = re.search(r"token=([0-9a-f]+)", pending_text)
+    assert token_match is not None
+    (local_spool / "done" / "bench-test-1.json").write_text(
+        json.dumps({"rc": 0, "token": token_match.group(1), "reason": "exit"}),
+        encoding="utf-8",
+    )
+    (local_spool / "done" / "bench-test-1.rc").write_text("0\n", encoding="utf-8")
+    polled_done = executor.poll_job(None, "bench-test-1")
+    assert polled_done.done is True
+    assert polled_done.rc == 0
+
+    # 2. stage_source_commit writes tarball locally and unpacks via lightweight gpus=0 spool job.
+    repo = tmp_path / "src_repo"
+    full_sha = _init_git_repo(repo)
+    short_sha = full_sha[:10]
+
+    stop_worker = threading.Event()
+    executed_scripts: list[str] = []
+
+    def _fake_compute_watcher() -> None:
+        pdir = local_spool / "pending"
+        ddir = local_spool / "done"
+        ldir = local_spool / "logs"
+        while not stop_worker.is_set():
+            if pdir.is_dir():
+                for script_path in sorted(pdir.glob("*.sh")):
+                    jname = script_path.stem
+                    if jname == "bench-test-1":
+                        continue
+                    txt = script_path.read_text(encoding="utf-8")
+                    executed_scripts.append(txt)
+                    m_tok = re.search(r"token=([0-9a-f]+)", txt)
+                    tok = m_tok.group(1) if m_tok else ""
+                    script_path.unlink(missing_ok=True)
+                    ldir.mkdir(parents=True, exist_ok=True)
+                    ddir.mkdir(parents=True, exist_ok=True)
+                    if jname.startswith("free-stage-"):
+                        # Translate remote_prefix -> local_mount and execute real sha256 + tar unpack!
+                        local_txt = txt.replace(remote_prefix, str(local_mount))
+                        proc = subprocess.run(
+                            ["bash", "-c", local_txt],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        (ldir / f"{jname}.log").write_text(
+                            proc.stdout + proc.stderr, encoding="utf-8"
+                        )
+                        rc = proc.returncode
+                    elif jname.startswith(("bench-", "profile-", "sweep-", "milestone-")):
+                        m_out = re.search(r"mkdir -p '?([^\s']+)'?", txt)
+                        assert m_out is not None, f"missing mkdir -p in script:\n{txt}"
+                        local_out = mapper.to_local(m_out.group(1))
+                        local_out.mkdir(parents=True, exist_ok=True)
+                        (local_out / "provenance.json").write_text(
+                            json.dumps({"ok": True, "staged_commit_sha": full_sha}),
+                            encoding="utf-8",
+                        )
+                        if jname.startswith("bench-"):
+                            (local_out / "bench").mkdir(parents=True, exist_ok=True)
+                            (local_out / "l1").mkdir(parents=True, exist_ok=True)
+                            (local_out / "bench" / "bench_result.json").write_text(
+                                json.dumps({"output_throughput": 1234.5, "mean_tpot_ms": 6.2})
+                                + "\n",
+                                encoding="utf-8",
+                            )
+                            (local_out / "l1" / "l1_logits_check.json").write_text(
+                                json.dumps({"passed": True, "mean_kl": 0.001}) + "\n",
+                                encoding="utf-8",
+                            )
+                        elif jname.startswith("profile-"):
+                            (local_out / "profile").mkdir(parents=True, exist_ok=True)
+                            (local_out / "profile" / "trace.nsys-rep").write_bytes(b"NSYS-TRACE")
+                        elif jname.startswith("sweep-"):
+                            (local_out / "points" / "c1").mkdir(parents=True, exist_ok=True)
+                            (local_out / "points" / "c1" / "bench_result.json").write_text(
+                                json.dumps({"output_throughput": 900.0}) + "\n",
+                                encoding="utf-8",
+                            )
+                        elif jname.startswith("milestone-"):
+                            (local_out / "l2").mkdir(parents=True, exist_ok=True)
+                            (local_out / "l2" / "l2_accuracy_results.json").write_text(
+                                json.dumps({"gsm8k": 92.3}) + "\n",
+                                encoding="utf-8",
+                            )
+                        (ldir / f"{jname}.log").write_text(f"{jname} ok\n", encoding="utf-8")
+                        rc = 0
+                    elif jname.startswith("build-"):
+                        (ldir / f"{jname}.log").write_text(
+                            "BUILD_VERIFIED_SO=/workspace/TensorRT-LLM/tensorrt_llm/libs/libtensorrt_llm.so\n",
+                            encoding="utf-8",
+                        )
+                        rc = 0
+                    elif jname.startswith("preflight-"):
+                        (ldir / f"{jname}.log").write_text(
+                            "HOSTNAME=gpu-node-01\n"
+                            "GPU_LINE=0, GPU-X, 280000 MiB, 0000:01:00.0\n"
+                            "GPU_LINE=1, GPU-X, 280000 MiB, 0000:02:00.0\n"
+                            "GPU_LINE=2, GPU-X, 280000 MiB, 0000:03:00.0\n"
+                            "GPU_LINE=3, GPU-X, 280000 MiB, 0000:04:00.0\n"
+                            "GPU_COUNT=4\n"
+                            "MODEL_SHARDS_EXPECTED=0\n"
+                            "MODEL_SHARDS_PRESENT=0\n"
+                            "CONTAINER_IMAGE_PRESENT=1\n",
+                            encoding="utf-8",
+                        )
+                        rc = 0
+                    else:
+                        (ldir / f"{jname}.log").write_text("ok\n", encoding="utf-8")
+                        rc = 0
+                    (ddir / f"{jname}.json").write_text(
+                        json.dumps({"rc": rc, "token": tok, "reason": "exit"}),
+                        encoding="utf-8",
+                    )
+                    (ddir / f"{jname}.rc").write_text(f"{rc}\n", encoding="utf-8")
+            time.sleep(0.01)
+
+    worker = threading.Thread(target=_fake_compute_watcher, daemon=True)
+    worker.start()
+    try:
+        # Preflight via spool job.
+        pf = executor.preflight_node(gpus=4, stage_caches=False)
+        assert pf.ok is True
+        assert pf.hostname == "gpu-node-01"
+        assert pf.gpu_count == 4
+
+        # Stage source commit: writes tarball locally and unpacks via gpus=0 spool job.
+        staged_remote = executor.stage_source_commit(repo, full_sha)
+        assert staged_remote == f"{remote_root}/src/{short_sha}"
+        local_unpacked = mapper.to_local(staged_remote)
+        assert (local_unpacked / "README.md").read_text(encoding="utf-8") == "remote spool smoke\n"
+        assert (local_unpacked / ".staged_commit_sha").read_text(
+            encoding="utf-8"
+        ).strip() == full_sha
+        assert any("#spool: gpus=0 " in s for s in executed_scripts)
+
+        # fetch_artifacts copies directly from local mount.
+        remote_art_dir = f"{remote_root}/runs/manual-art"
+        local_art_src = mapper.to_local(remote_art_dir)
+        local_art_src.mkdir(parents=True, exist_ok=True)
+        (local_art_src / "metrics.json").write_text('{"tok_s": 500.0}\n', encoding="utf-8")
+        fetched_dest = tmp_path / "fetched_local"
+        assert executor.fetch_artifacts(remote_art_dir, fetched_dest) == fetched_dest
+        assert (fetched_dest / "metrics.json").is_file()
+
+        # run_bench_candidate end-to-end over mounted shared FS.
+        runner_dir = tmp_path / "runner"
+        runner_dir.mkdir()
+        for name in ("launch_server.sh", "run_bench.sh", "run_profile.sh", "run_accuracy.sh"):
+            p = runner_dir / name
+            p.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            p.chmod(0o755)
+        overlay = tmp_path / "overlay.yaml"
+        overlay.write_text("serving_config_patch:\n  max_batch_size: 16\n", encoding="utf-8")
+
+        bench_out = tmp_path / "bench_out"
+        bench_res = executor.run_bench_candidate(
+            {"id": "cand-1"},
+            commit_sha=full_sha,
+            runner_dir=runner_dir,
+            overlay_path=overlay,
+            out_dir=bench_out,
+            run_l1_logits=True,
+        )
+        assert bench_res["ok"] is True
+        assert bench_res["rc"] == 0
+        assert bench_res["provenance_ok"] is True
+        assert any(p.endswith("bench_result.json") for p in bench_res["raw_result_paths"])
+        assert bench_res["logits_result_path"] is not None
+        assert bench_res["logits_result_path"].endswith("l1_logits_check.json")
+
+        # build_release, run_profile_capture, run_sweep_plan, run_milestone_reconcile.
+        build_res = executor.build_release(staged_remote, cuda_architectures="sm_103-real", gpus=1)
+        assert build_res.ok is True
+        assert "FAST_BUILD=OFF" in executed_scripts[-1]
+        assert "--cuda_architectures 103-real" in executed_scripts[-1]
+
+        prof_res = executor.run_profile_capture(
+            {"id": "prof-1"},
+            runner_dir=runner_dir,
+            out_dir=tmp_path / "prof_out",
+            extra_env={"NSYS_TRACE": "cuda,nvtx"},
+        )
+        assert prof_res["ok"] is True
+        assert any(p.endswith("trace.nsys-rep") for p in prof_res["raw_result_paths"])
+
+        sweep_res = executor.run_sweep_plan(
+            {"id": "sweep-1"},
+            sweep_points=[{"point_id": "c1", "concurrency": 1}],
+            runner_dir=runner_dir,
+            out_dir=tmp_path / "sweep_out",
+        )
+        assert sweep_res["ok"] is True
+        assert any(p.endswith("bench_result.json") for p in sweep_res["raw_result_paths"])
+
+        mile_res = executor.run_milestone_reconcile(
+            {"id": "ms-1"},
+            commit_sha=full_sha,
+            runner_dir=runner_dir,
+            out_dir=tmp_path / "mile_out",
+        )
+        assert mile_res["ok"] is True
+        assert any(p.endswith("l2_accuracy_results.json") for p in mile_res["raw_result_paths"])
+        assert any(
+            "env -u TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" in s for s in executed_scripts
+        )
+    finally:
+        stop_worker.set()
+        worker.join(timeout=2.0)
+
+
+def test_cli_auto_dispatches_mounted_shared_spool_executor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify B4: cli.py selects MountedSharedSpoolExecutor on PERFOPT_MOUNT_MAP or slurm_broker."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    local_mnt = tmp_path / "mnt"
+    local_mnt.mkdir()
+
+    def _write_configs(provider: str, tag: str) -> tuple[Path, Path]:
+        site = tmp_path / f"site_{tag}.yaml"
+        site.write_text(
+            yaml.safe_dump(
+                {
+                    "trtllm_repo_path": str(repo),
+                    "device": {"arch": "sm_103", "gpu_name": "GPU-X", "gpus_per_node": 4},
+                    "environment": {
+                        "kind": "slurm_lease_spool",
+                        "storage_mode": "shared_fs",
+                        "python": "/usr/bin/python3",
+                        "container_image": "docker://nvcr.io/nvidia/pytorch:26.07-py3",
+                        "gpus_per_node": 4,
+                        "sessions": [
+                            {
+                                "name": f"bench-{tag}",
+                                "spool": "/cluster/shared/perf-opt-v2/spools/bench",
+                                "pool": "bench",
+                                "exclusive": True,
+                                "nodes": 1,
+                                "gpus_per_node": 4,
+                            }
+                        ],
+                        "lease": {
+                            "provider": provider,
+                            "partition": "gpu-part",
+                            "account": "perf-acct",
+                            "max_nodes": 1,
+                            "time_limit": "02:00:00",
+                            "use_gres": False,
+                            "storage_mode": "shared_fs",
+                        },
+                    },
+                    "agents": {
+                        "defaults": {
+                            "backend": "devin",
+                            "model": "gemini-4-neon-xhigh",
+                            "reasoning_effort": "high",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        task = tmp_path / f"task_{tag}.yaml"
+        task.write_text(
+            yaml.safe_dump(
+                {
+                    "identity": {
+                        "checkpoint_path": "/mnt/checkpoint",
+                        "arch": "sm_103",
+                        "trtllm_repo_path": str(repo),
+                        "base_ref": "HEAD",
+                    },
+                    "scenario": {
+                        "harness": "trtllm_bench",
+                        "harness_config": {"isl": 512, "osl": 128, "num_requests": 8},
+                        "metric_policy": {
+                            "x_axis": "interactivity_tok_s_user",
+                            "y_axis": "throughput_tok_s_gpu",
+                            "count_cached_tokens": False,
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return site, task
+
+    captured: list[Any] = []
+
+    def _capture_run(self: PerfOptimizeV2Workflow) -> WorkflowResult:
+        pf = self.preflight()
+        captured.append(self.spool_executor)
+        report = self.deliver("done")
+        return WorkflowResult(
+            verdict="done",
+            workspace=self.workspace,
+            report_path=report,
+            preflight=pf,
+            frontier_version=1,
+            e2e_reconcile_owed=0,
+        )
+
+    monkeypatch.setattr(PerfOptimizeV2Workflow, "run", _capture_run)
+
+    # 1. PERFOPT_MOUNT_MAP set on non-broker cluster -> MountedSharedSpoolExecutor.
+    site_ssh, task_ssh = _write_configs("slurm_ssh", "sshfs")
+    monkeypatch.setenv(ENV_LEASE_JOB_ID, "22001")
+    monkeypatch.setenv(ENV_MOUNT_MAP, f"/cluster/shared={local_mnt}")
+    rc1 = run_cli(
+        [
+            "--task",
+            str(task_ssh),
+            "--site",
+            str(site_ssh),
+            "--workspace",
+            str(tmp_path / "ws1"),
+            "--skip-commit-check",
+        ]
+    )
+    assert rc1 == 0
+    assert isinstance(captured[-1], MountedSharedSpoolExecutor)
+    assert captured[-1].mount_map.to_local("/cluster/shared/a") == local_mnt / "a"
+    assert captured[-1].config.lease_job_id == "22001"
+
+    # 2. lease.provider == "slurm_broker" (even without PERFOPT_MOUNT_MAP) -> MountedSharedSpoolExecutor.
+    site_br, task_br = _write_configs("slurm_broker", "broker")
+    monkeypatch.delenv(ENV_MOUNT_MAP, raising=False)
+    monkeypatch.delenv(ENV_LEASE_JOB_ID, raising=False)
+    rc2 = run_cli(
+        [
+            "--task",
+            str(task_br),
+            "--site",
+            str(site_br),
+            "--workspace",
+            str(tmp_path / "ws2"),
+            "--skip-commit-check",
+        ]
+    )
+    assert rc2 == 0
+    assert isinstance(captured[-1], MountedSharedSpoolExecutor)
+    assert captured[-1].config.container_image == "docker://nvcr.io/nvidia/pytorch:26.07-py3"
+
+    # 3. Standard slurm_ssh without PERFOPT_MOUNT_MAP -> original SlurmRemoteSpoolExecutor unchanged.
+    monkeypatch.setenv(ENV_LEASE_JOB_ID, "22002")
+    rc3 = run_cli(
+        [
+            "--task",
+            str(task_ssh),
+            "--site",
+            str(site_ssh),
+            "--workspace",
+            str(tmp_path / "ws3"),
+            "--skip-commit-check",
+        ]
+    )
+    assert rc3 == 0
+    assert isinstance(captured[-1], SlurmRemoteSpoolExecutor)
+    assert captured[-1].config.lease_job_id == "22002"

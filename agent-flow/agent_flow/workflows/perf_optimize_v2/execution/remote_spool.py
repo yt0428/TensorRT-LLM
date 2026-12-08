@@ -29,6 +29,7 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -54,8 +55,10 @@ from .lease_bridge import (
     is_enroot_registry_uri,
     normalize_enroot_image,
 )
+from .spool_adapter import poll_spool_job
 
 ENV_REMOTE_ROOT = "PERFOPT_REMOTE_ROOT"
+ENV_MOUNT_MAP = "PERFOPT_MOUNT_MAP"
 ENV_CONTAINER_IMAGE = "PERFOPT_CONTAINER_IMAGE"
 ENV_GOLDEN_SQSH_NFS = "PERFOPT_GOLDEN_SQSH_NFS"
 ENV_GOLDEN_SQSH_SHA256 = "PERFOPT_GOLDEN_SQSH_SHA256"
@@ -604,6 +607,7 @@ class RemoteSpoolConfig:
     build_root: str = ""
     container_repo_path: str = DEFAULT_CONTAINER_REPO_PATH
     remote_spoolctl_path: str = ""
+    spool_dir: str = ""
 
     def __post_init__(self) -> None:
         if not str(self.lease_job_id).strip():
@@ -627,6 +631,12 @@ class RemoteSpoolConfig:
             _validate_compute_host_path(
                 self.build_root,
                 label="build_root",
+                forbidden_prefixes=self.forbidden_compute_mount_prefixes,
+            )
+        if self.spool_dir.strip():
+            _validate_compute_host_path(
+                self.spool_dir,
+                label="spool_dir",
                 forbidden_prefixes=self.forbidden_compute_mount_prefixes,
             )
         if self.container_image.strip() and not is_enroot_registry_uri(self.container_image):
@@ -820,8 +830,9 @@ class RemoteSpoolConfig:
 
         raw_image = str(
             env_cfg.get("container_image") or _env_str(ENV_CONTAINER_IMAGE, DEFAULT_CONTAINER_IMAGE)
-        )
-        normalized_image = normalize_enroot_image(raw_image)
+        ).strip()
+        is_broker = str(lease_cfg.get("provider") or "").strip() == "slurm_broker"
+        normalized_image = raw_image if is_broker else normalize_enroot_image(raw_image)
         if (
             remote_root is None
             and not env_root_override
@@ -912,6 +923,22 @@ class RemoteSpoolConfig:
             if storage_mode is not None
             else (lease_cfg.get("storage_mode") or env_cfg.get("storage_mode") or "node_local")
         )
+        resolved_spool = str(env_cfg.get("spool") or "").strip()
+        if not resolved_spool:
+            sessions = [s for s in (env_cfg.get("sessions") or ()) if isinstance(s, Mapping)]
+            bench_sess = next(
+                (
+                    s
+                    for s in sessions
+                    if str(s.get("pool") or s.get("role") or "").strip().lower()
+                    in ("bench", "gates")
+                    and str(s.get("spool") or "").strip()
+                ),
+                None,
+            )
+            chosen_sess = bench_sess or (sessions[0] if sessions else None)
+            if chosen_sess is not None:
+                resolved_spool = str(chosen_sess.get("spool") or "").strip()
         return cls(
             lease_job_id=str(lease_job_id),
             remote_root=resolved_root,
@@ -974,6 +1001,7 @@ class RemoteSpoolConfig:
             extra_build_args=tuple(str(a) for a in extra_build_args if str(a).strip()),
             build_root=resolved_build,
             container_repo_path=container_repo_path,
+            spool_dir=resolved_spool,
         )
 
 
@@ -1080,7 +1108,683 @@ class RemoteJobHandle:
         }
 
 
-class SlurmRemoteSpoolExecutor:
+def _write_bytes_atomic_local(path: Path, payload: bytes, *, mode: int = 0o644) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        os.chmod(staging, mode)
+        os.replace(staging, path)
+    finally:
+        staging.unlink(missing_ok=True)
+    return path
+
+
+@dataclass(frozen=True)
+class MountPathMapper:
+    """Bidirectional prefix mapper between remote shared-FS paths and local mount points.
+
+    Parses ``PERFOPT_MOUNT_MAP="<remote_prefix>=<local_prefix>[,...]"`` and matches the
+    longest normalized path prefix respecting POSIX directory boundaries.
+    """
+
+    entries: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        normalized: list[tuple[str, str]] = []
+        for raw_remote, raw_local in self.entries:
+            remote = _norm_posix(str(raw_remote))
+            local = _norm_posix(str(raw_local))
+            if not remote.startswith("/") or not local.startswith("/"):
+                raise ValueError(
+                    "MountPathMapper prefixes must be absolute POSIX paths, "
+                    f"got ({raw_remote!r}, {raw_local!r})"
+                )
+            normalized.append((remote, local))
+        object.__setattr__(self, "entries", tuple(normalized))
+
+    @classmethod
+    def parse(cls, spec: str) -> MountPathMapper:
+        """Parse ``"<remote_prefix>=<local_prefix>[,...]"`` into a :class:`MountPathMapper`."""
+        cleaned = spec.strip()
+        if not cleaned:
+            return cls(())
+        pairs: list[tuple[str, str]] = []
+        for raw_item in cleaned.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            if "=" not in item:
+                raise ValueError(
+                    f"invalid mount mapping entry {item!r}; expected '<remote_prefix>=<local_prefix>'"
+                )
+            remote, local = item.split("=", 1)
+            remote = remote.strip()
+            local = local.strip()
+            if not remote or not local:
+                raise ValueError(
+                    f"mount mapping entry {item!r} must have non-empty remote and local prefixes"
+                )
+            pairs.append((remote, local))
+        return cls(tuple(pairs))
+
+    @classmethod
+    def from_env(cls, env_var: str = ENV_MOUNT_MAP) -> MountPathMapper:
+        """Construct a :class:`MountPathMapper` from environment variable ``PERFOPT_MOUNT_MAP``."""
+        return cls.parse(os.environ.get(env_var, ""))
+
+    def __bool__(self) -> bool:
+        return bool(self.entries)
+
+    def has_remote(self, remote_path: str | Path) -> bool:
+        """Return True if ``remote_path`` is covered by any configured remote prefix."""
+        norm = _norm_posix(str(remote_path))
+        return any(_is_under_prefix(norm, r_pref) for r_pref, _ in self.entries)
+
+    def has_local(self, local_path: str | Path) -> bool:
+        """Return True if ``local_path`` is covered by any configured local prefix."""
+        norm = _norm_posix(str(local_path))
+        return any(_is_under_prefix(norm, l_pref) for _, l_pref in self.entries)
+
+    def to_local(self, remote_path: str | Path, *, strict: bool = True) -> Path:
+        """Translate a canonical remote shared-FS path to its local mounted :class:`Path`."""
+        norm = _norm_posix(str(remote_path))
+        ordered = sorted(self.entries, key=lambda pair: len(pair[0]), reverse=True)
+        for remote_prefix, local_prefix in ordered:
+            if not _is_under_prefix(norm, remote_prefix):
+                continue
+            if norm == remote_prefix:
+                return Path(local_prefix)
+            rel = norm[len(remote_prefix.rstrip("/")) + 1 :]
+            return Path(local_prefix) / rel
+        if strict:
+            prefixes = [r for r, _ in self.entries]
+            raise ValueError(
+                f"no mount mapping covers remote path {str(remote_path)!r} "
+                f"(configured remote prefixes: {prefixes})"
+            )
+        return Path(norm)
+
+    def to_remote(self, local_path: str | Path, *, strict: bool = True) -> str:
+        """Translate a local mounted path back to its canonical remote shared-FS POSIX path."""
+        norm = _norm_posix(str(local_path))
+        ordered = sorted(self.entries, key=lambda pair: len(pair[1]), reverse=True)
+        for remote_prefix, local_prefix in ordered:
+            if not _is_under_prefix(norm, local_prefix):
+                continue
+            if norm == local_prefix:
+                return remote_prefix
+            rel = norm[len(local_prefix.rstrip("/")) + 1 :]
+            return f"{remote_prefix.rstrip('/')}/{rel}"
+        if strict:
+            prefixes = [loc for _, loc in self.entries]
+            raise ValueError(
+                f"no mount mapping covers local path {str(local_path)!r} "
+                f"(configured local prefixes: {prefixes})"
+            )
+        return norm
+
+
+def _parse_preflight_output(
+    stdout: str,
+    *,
+    default_expected_shards: int,
+) -> tuple[str, list[str], int, int, int, list[str], bool]:
+    hostname = ""
+    gpu_lines: list[str] = []
+    gpu_count = 0
+    shards_present = 0
+    expected_shards = default_expected_shards
+    missing_files: list[str] = []
+    image_present = False
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if line.startswith("HOSTNAME="):
+            hostname = line.split("=", 1)[1].strip()
+        elif line.startswith("GPU_LINE="):
+            gpu_lines.append(line.split("=", 1)[1].strip())
+        elif line.startswith("GPU_COUNT="):
+            val = line.split("=", 1)[1].strip()
+            if val.isdigit():
+                gpu_count = int(val)
+        elif line.startswith("MODEL_SHARDS_PRESENT="):
+            val = line.split("=", 1)[1].strip()
+            if val.isdigit():
+                shards_present = int(val)
+        elif line.startswith("MODEL_SHARDS_EXPECTED="):
+            val = line.split("=", 1)[1].strip()
+            if val.isdigit():
+                expected_shards = int(val)
+        elif line.startswith("MODEL_MISSING="):
+            missing = line.split("=", 1)[1].strip()
+            if missing:
+                missing_files.append(missing)
+        elif line.startswith("CONTAINER_IMAGE_PRESENT="):
+            image_present = line.split("=", 1)[1].strip() == "1"
+    if gpu_count == 0 and gpu_lines:
+        gpu_count = len(gpu_lines)
+    return (
+        hostname,
+        gpu_lines,
+        gpu_count,
+        shards_present,
+        expected_shards,
+        missing_files,
+        image_present,
+    )
+
+
+class _BaseRemoteSpoolExecutor:
+    """Shared workflow execution contract for remote Slurm and mounted shared-FS executors."""
+
+    config: RemoteSpoolConfig
+    poll_interval_s: float
+    job_timeout_s: float
+    active_container_image: str
+    active_src_remote_dir: str
+    _submitted_jobs: dict[str, RemoteJobHandle]
+
+    @property
+    def remote_root(self) -> str:
+        """Normalized remote root directory."""
+        return self.config.remote_root.rstrip("/")
+
+    @property
+    def default_spool_dir(self) -> str:
+        """Default remote spool directory."""
+        if self.config.spool_dir.strip():
+            return self.config.spool_dir.strip().rstrip("/")
+        return f"{self.remote_root}/spools"
+
+    def free_gpus(self) -> int:
+        """Report node GPU capacity for ``PerfOptimizeV2Workflow`` scheduling."""
+        return self.config.gpus_per_node
+
+    def _assert_not_protected(self, target_path: str) -> None:
+        overlap = _paths_overlap_protected(target_path, self.config.protected_paths())
+        if overlap is not None:
+            raise ValueError(
+                f"refusing to modify protected compute-node path {target_path!r} "
+                f"(overlaps {overlap!r})"
+            )
+
+    def _resolve_container_path(self, remote_path: str) -> str:
+        return remote_path
+
+    def _resolve_container_repo_workdir(self, src_remote_dir: str | None) -> str:
+        del src_remote_dir
+        return self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR
+
+    def _render_preflight_script(
+        self,
+        manifest_entries: Sequence[tuple[str, int]],
+        expected_shards: int,
+    ) -> str:
+        root = self.remote_root
+        models_dir = self.config.models_dir_remote.strip()
+        image = self.config.container_image.strip()
+        lines = [
+            "set -euo pipefail",
+            (
+                f"mkdir -p {shlex.quote(root + '/stage')} {shlex.quote(root + '/src')} "
+                f"{shlex.quote(root + '/build')} {shlex.quote(root + '/cache/autotuner')} "
+                f"{shlex.quote(root + '/cache/triton')} {shlex.quote(root + '/cache/deepgemm')} "
+                f"{shlex.quote(root + '/cache/flashinfer')} {shlex.quote(root + '/cache/pycache')} "
+                f"{shlex.quote(root + '/spools/jobs')} {shlex.quote(root + '/spools/running')} "
+                f"{shlex.quote(root + '/spools/done')} {shlex.quote(root + '/spools/logs')} "
+                f"{shlex.quote(root + '/runs')}"
+            ),
+            'echo "HOSTNAME=$(hostname)"',
+            (
+                "gpu_out=$(nvidia-smi --query-gpu=index,name,memory.total,pci.bus_id "
+                "--format=csv,noheader)"
+            ),
+            'gpu_count=0; while IFS= read -r gline; do [ -z "$gline" ] && continue; '
+            'gpu_count=$((gpu_count + 1)); echo "GPU_LINE=$gline"; done <<< "$gpu_out"',
+            'echo "GPU_COUNT=$gpu_count"',
+            f'echo "MODEL_SHARDS_EXPECTED={int(expected_shards)}"',
+        ]
+        if manifest_entries and models_dir:
+            lines.append("present=0")
+            for rel_name, expected_size in manifest_entries:
+                shard_path = f"{models_dir.rstrip('/')}/{rel_name}"
+                if expected_size > 0:
+                    lines.append(
+                        f"if [ -f {shlex.quote(shard_path)} ] && "
+                        f'[ "$(stat -c %s {shlex.quote(shard_path)})" -eq {expected_size} ]; '
+                        f"then present=$((present + 1)); "
+                        f'else echo "MODEL_MISSING="{shlex.quote(rel_name)}; fi'
+                    )
+                else:
+                    lines.append(
+                        f"if [ -s {shlex.quote(shard_path)} ]; then present=$((present + 1)); "
+                        f'else echo "MODEL_MISSING="{shlex.quote(rel_name)}; fi'
+                    )
+            lines.append('echo "MODEL_SHARDS_PRESENT=$present"')
+        elif models_dir:
+            lines.append(
+                f"if [ -d {shlex.quote(models_dir)} ]; then "
+                f'present=$(find {shlex.quote(models_dir)} -maxdepth 1 -type f | wc -l | tr -d " "); '
+                "else present=0; fi"
+            )
+            lines.append('echo "MODEL_SHARDS_PRESENT=$present"')
+        else:
+            lines.append('echo "MODEL_SHARDS_PRESENT=0"')
+        if image:
+            if is_enroot_registry_uri(image):
+                lines.append("echo CONTAINER_IMAGE_PRESENT=1")
+            else:
+                lines.append(
+                    f"if [ -s {shlex.quote(image)} ]; then echo CONTAINER_IMAGE_PRESENT=1; "
+                    "else echo CONTAINER_IMAGE_PRESENT=0; fi"
+                )
+        else:
+            lines.append("echo CONTAINER_IMAGE_PRESENT=0")
+        return "\n".join(lines)
+
+    def _task_slug(self, task: Any, prefix: str) -> str:
+        raw_id = ""
+        if isinstance(task, Mapping):
+            raw_id = str(task.get("id") or task.get("task_id") or "")
+        else:
+            raw_id = str(getattr(task, "id", "") or getattr(task, "task_id", "") or "")
+        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_id.strip()).strip("-.")
+        tag = f"{prefix}-{cleaned or 'task'}-{uuid.uuid4().hex[:6]}"
+        return _validate_job_id(tag[:120])
+
+    def _collect_runner_files(
+        self,
+        runner_dir: Path,
+        *,
+        overlay_path: Path | None = None,
+        extra_files: Mapping[str, bytes] | None = None,
+    ) -> dict[str, bytes]:
+        rdir = Path(runner_dir)
+        if not rdir.is_dir():
+            raise ValueError(f"runner_dir does not exist or is not a directory: {rdir}")
+        bundle: dict[str, bytes] = {}
+        for item in sorted(rdir.iterdir()):
+            if item.is_file():
+                bundle[f"runner/{item.name}"] = item.read_bytes()
+        if overlay_path is not None:
+            ov = Path(overlay_path)
+            if not ov.is_file():
+                raise ValueError(f"overlay_path does not exist: {ov}")
+            bundle["overlay/candidate_overlay.yaml"] = ov.read_bytes()
+        if extra_files:
+            for rel, data in extra_files.items():
+                bundle[rel] = data
+        return bundle
+
+    def _provenance_probe_command(
+        self,
+        remote_out_dir: str,
+        *,
+        commit_sha: str = "",
+        repo_dir: str = "",
+    ) -> str:
+        resolved_repo_dir = (
+            repo_dir.strip() or self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR
+        )
+        probe_py = (
+            "import importlib.util, json, os, sys; from pathlib import Path; "
+            "out_path, repo_dir, exp_sha = sys.argv[1:4]; "
+            "spec = importlib.util.find_spec('tensorrt_llm'); "
+            "origin = os.path.realpath(spec.origin) if (spec and spec.origin) else ''; "
+            "sha_file = Path(repo_dir) / '.staged_commit_sha'; "
+            "staged = sha_file.read_text(encoding='utf-8').strip() if sha_file.is_file() else ''; "
+            "origin_ok = bool(origin and origin.startswith(os.path.realpath(repo_dir))); "
+            "sha_ok = (not exp_sha) or (not staged) or staged.startswith(exp_sha) or exp_sha.startswith(staged); "
+            "payload = {'ok': bool(origin_ok and sha_ok), 'origin': origin, 'repo_dir': repo_dir, "
+            "'expected_commit_sha': exp_sha, 'staged_commit_sha': staged}; "
+            "Path(out_path).parent.mkdir(parents=True, exist_ok=True); "
+            "Path(out_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + '\\n', encoding='utf-8')"
+        )
+        return (
+            f"{shlex.quote(self.config.python)} -c {shlex.quote(probe_py)} "
+            f"{shlex.quote(remote_out_dir + '/provenance.json')} "
+            f"{shlex.quote(resolved_repo_dir)} {shlex.quote(commit_sha)}"
+        )
+
+    def _stage_bundle_to_remote(
+        self,
+        files: Mapping[str, bytes],
+        remote_dir: str,
+        *,
+        executable_names: frozenset[str] = frozenset(),
+    ) -> None:
+        raise NotImplementedError
+
+    def submit_job(
+        self,
+        job_id: str,
+        command: str,
+        *,
+        gpus: int = 4,
+        workdir: str = DEFAULT_REMOTE_WORKDIR,
+        extra_env: Mapping[str, str] | None = None,
+        src_remote_dir: str | None = None,
+        spool: str | None = None,
+        extra_mounts: Sequence[str] = (),
+    ) -> RemoteJobHandle:
+        raise NotImplementedError
+
+    def poll_job(
+        self,
+        task: Any,
+        job_id: str,
+        spool: str = "",
+    ) -> JobPollResult:
+        raise NotImplementedError
+
+    def fetch_artifacts(
+        self,
+        remote_dir: str,
+        local_dir: Path,
+        *,
+        nfs_stage_dir: Path | None = None,
+        timeout_s: int = 600,
+        keep_archive: bool = False,
+    ) -> Path:
+        raise NotImplementedError
+
+    def _wait_for_handle(
+        self,
+        task: Any,
+        handle: RemoteJobHandle,
+        *,
+        timeout_s: float | None = None,
+    ) -> JobPollResult:
+        eff_timeout = self.job_timeout_s if timeout_s is None else max(0.01, float(timeout_s))
+        deadline = time.monotonic() + eff_timeout
+        while True:
+            polled = self.poll_job(task, handle.job_id, handle.spool_dir)
+            if polled.done:
+                return polled
+            if time.monotonic() >= deadline:
+                return JobPollResult(
+                    done=False,
+                    rc=124,
+                    detail=f"timed out after {eff_timeout:g}s waiting for remote job {handle.job_id!r}",
+                )
+            if self.poll_interval_s > 0:
+                time.sleep(self.poll_interval_s)
+
+    def _inspect_fetched_outputs(
+        self,
+        out_dir: Path,
+        *,
+        expected_commit: str = "",
+    ) -> tuple[bool, list[str], str | None, dict[str, str]]:
+        provenance_ok = False
+        prov_candidates = sorted(out_dir.rglob("provenance.json"))
+        if prov_candidates:
+            try:
+                prov = json.loads(prov_candidates[0].read_text(encoding="utf-8"))
+                if isinstance(prov, Mapping):
+                    ok_flag = bool(prov.get("ok", False))
+                    staged_sha = str(prov.get("staged_commit_sha") or "").strip()
+                    sha_ok = (
+                        not expected_commit
+                        or not staged_sha
+                        or staged_sha.startswith(expected_commit)
+                        or expected_commit.startswith(staged_sha)
+                    )
+                    provenance_ok = ok_flag and sha_ok
+            except (OSError, ValueError):
+                provenance_ok = False
+
+        raw_results: list[str] = []
+        logits_result_path: str | None = None
+        artifacts: dict[str, str] = {}
+        for path in sorted(out_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = str(path.relative_to(out_dir))
+            if rel.startswith(".stage/"):
+                continue
+            artifacts[rel] = str(path)
+            name = path.name
+            if name == "l1_logits_check.json" and logits_result_path is None:
+                logits_result_path = str(path)
+            elif (
+                name.startswith("bench_result")
+                or name.startswith("profile_export")
+                or name == "l2_accuracy_results.json"
+                or name.endswith((".nsys-rep", ".sqlite", ".ncu-rep"))
+            ):
+                raw_results.append(str(path))
+        return provenance_ok, raw_results, logits_result_path, artifacts
+
+    def _execute_standard_remote_job(
+        self,
+        task: Any,
+        *,
+        job_prefix: str,
+        command: str,
+        runner_dir: Path,
+        out_dir: Path,
+        overlay_path: Path | None = None,
+        extra_files: Mapping[str, bytes] | None = None,
+        extra_env: Mapping[str, str] | None = None,
+        commit_sha: str = "",
+        gpus: int | None = None,
+    ) -> dict[str, Any]:
+        safe_id = self._task_slug(task, job_prefix)
+        local_out = Path(out_dir)
+        local_out.mkdir(parents=True, exist_ok=True)
+        remote_run_dir = f"{self.remote_root}/runs/{safe_id}"
+        remote_out_dir = f"{remote_run_dir}/out"
+
+        bundle = self._collect_runner_files(
+            runner_dir,
+            overlay_path=overlay_path,
+            extra_files=extra_files,
+        )
+        self._stage_bundle_to_remote(bundle, remote_run_dir)
+
+        src_remote_dir = self.active_src_remote_dir or (
+            f"{self.remote_root}/src/{commit_sha[:10]}" if commit_sha.strip() else None
+        )
+        repo_workdir = self._resolve_container_repo_workdir(src_remote_dir)
+        container_run_dir = self._resolve_container_path(remote_run_dir)
+        container_out_dir = self._resolve_container_path(remote_out_dir)
+        full_command = "\n".join(
+            [
+                f"mkdir -p {shlex.quote(container_out_dir)}",
+                self._provenance_probe_command(
+                    container_out_dir,
+                    commit_sha=commit_sha,
+                    repo_dir=repo_workdir,
+                ),
+                command.replace("__REMOTE_RUN_DIR__", container_run_dir).replace(
+                    "__REMOTE_OUT_DIR__", container_out_dir
+                ),
+            ]
+        )
+        handle = self.submit_job(
+            safe_id,
+            full_command,
+            gpus=self.config.gpus_per_node if gpus is None else gpus,
+            workdir=repo_workdir,
+            extra_env=extra_env,
+            src_remote_dir=src_remote_dir,
+        )
+        polled = self._wait_for_handle(task, handle)
+        rc = 124 if polled.rc is None else int(polled.rc)
+
+        fetch_error = ""
+        try:
+            self.fetch_artifacts(
+                remote_out_dir,
+                local_out,
+                nfs_stage_dir=(
+                    None if self.config.storage_mode == "shared_fs" else (local_out / ".stage")
+                ),
+            )
+        except Exception as exc:
+            fetch_error = str(exc)
+
+        provenance_ok, raw_results, logits_path, artifacts = self._inspect_fetched_outputs(
+            local_out,
+            expected_commit=commit_sha,
+        )
+        artifacts.setdefault("job_id", handle.job_id)
+        artifacts.setdefault("spool_dir", handle.spool_dir)
+        artifacts.setdefault("log_path", handle.log_path)
+        artifacts.setdefault("out_dir", str(local_out))
+        artifacts.setdefault("remote_out_dir", remote_out_dir)
+
+        ok = polled.done and rc == 0 and not fetch_error
+        detail = polled.detail
+        if fetch_error:
+            detail = f"{detail}; artifact fetch failed: {fetch_error}" if detail else fetch_error
+
+        return {
+            "ok": ok,
+            "rc": rc,
+            "provenance_ok": provenance_ok,
+            "raw_result_paths": raw_results,
+            "logits_result_path": logits_path,
+            "artifacts": artifacts,
+            "detail": detail,
+        }
+
+    def run_profile_capture(
+        self,
+        task: Any,
+        *,
+        runner_dir: Path,
+        out_dir: Path,
+        extra_env: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Execute ``run_profile.sh`` remotely and return a standardized artifact report."""
+        profile_cmd = (
+            'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh" '
+            '--out-dir "__REMOTE_OUT_DIR__/server" '
+            '--wait-cmd \'bash "__REMOTE_RUN_DIR__/runner/run_profile.sh" '
+            '--out-dir "__REMOTE_OUT_DIR__/profile" -- '
+            'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
+            '--out-dir "__REMOTE_OUT_DIR__/bench"\''
+        )
+        return self._execute_standard_remote_job(
+            task,
+            job_prefix="profile",
+            command=profile_cmd,
+            runner_dir=runner_dir,
+            out_dir=out_dir,
+            extra_env=extra_env,
+        )
+
+    def run_sweep_plan(
+        self,
+        task: Any,
+        *,
+        sweep_points: Sequence[Mapping[str, Any]],
+        runner_dir: Path,
+        out_dir: Path,
+    ) -> dict[str, Any]:
+        """Execute a frontier sweep plan remotely across ``sweep_points`` and collect results."""
+        if not sweep_points:
+            raise ValueError("sweep_points must be non-empty")
+        serialized_plan = json.dumps([dict(pt) for pt in sweep_points], indent=2, sort_keys=True)
+        point_cmds: list[str] = []
+        for idx, pt in enumerate(sweep_points):
+            raw_pid = str(pt.get("point_id") or pt.get("name") or f"pt_{idx}")
+            safe_pid = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_pid).strip("_") or f"pt_{idx}"
+            conc = pt.get("concurrency")
+            conc_flag = f" --concurrency {shlex.quote(str(conc))}" if conc is not None else ""
+            point_cmds.append(
+                f'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
+                f'--out-dir "__REMOTE_OUT_DIR__/points/{safe_pid}"{conc_flag}'
+            )
+        wait_script = " && ".join(point_cmds)
+        sweep_cmd = (
+            'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh" '
+            '--out-dir "__REMOTE_OUT_DIR__/server" '
+            f"--wait-cmd {shlex.quote(wait_script)}"
+        )
+        return self._execute_standard_remote_job(
+            task,
+            job_prefix="sweep",
+            command=sweep_cmd,
+            runner_dir=runner_dir,
+            out_dir=out_dir,
+            extra_files={"sweep_plan.json": (serialized_plan + "\n").encode("utf-8")},
+        )
+
+    def run_bench_candidate(
+        self,
+        task: Any,
+        *,
+        commit_sha: str,
+        runner_dir: Path,
+        overlay_path: Path | None,
+        out_dir: Path,
+        run_l1_logits: bool = True,
+    ) -> dict[str, Any]:
+        """Run a candidate benchmark (+ optional L1 logits/greedy check) remotely and collect outputs."""
+        overlay_flag = (
+            ' --overlay "__REMOTE_RUN_DIR__/overlay/candidate_overlay.yaml"'
+            if overlay_path is not None
+            else ""
+        )
+        wait_steps = [
+            'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" --out-dir "__REMOTE_OUT_DIR__/bench"'
+        ]
+        if run_l1_logits:
+            wait_steps.append(
+                'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
+                '--mode l1 --out-dir "__REMOTE_OUT_DIR__/l1"'
+            )
+        wait_cmd = " && ".join(wait_steps)
+        bench_cmd = (
+            f'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh"{overlay_flag} '
+            '--out-dir "__REMOTE_OUT_DIR__/server" '
+            f"--wait-cmd {shlex.quote(wait_cmd)}"
+        )
+        return self._execute_standard_remote_job(
+            task,
+            job_prefix="bench",
+            command=bench_cmd,
+            runner_dir=runner_dir,
+            out_dir=out_dir,
+            overlay_path=overlay_path,
+            commit_sha=commit_sha,
+        )
+
+    def run_milestone_reconcile(
+        self,
+        task: Any,
+        *,
+        commit_sha: str,
+        runner_dir: Path,
+        out_dir: Path,
+    ) -> dict[str, Any]:
+        """Run an uncontaminated L2 accuracy + E2E milestone reconciliation remotely."""
+        wait_cmd = (
+            'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
+            '--mode l2 --out-dir "__REMOTE_OUT_DIR__/l2"'
+        )
+        reconcile_cmd = (
+            "env -u TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS "
+            'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh" '
+            '--out-dir "__REMOTE_OUT_DIR__/server" '
+            f"--wait-cmd {shlex.quote(wait_cmd)}"
+        )
+        return self._execute_standard_remote_job(
+            task,
+            job_prefix="milestone",
+            command=reconcile_cmd,
+            runner_dir=runner_dir,
+            out_dir=out_dir,
+            commit_sha=commit_sha,
+        )
+
+
+class SlurmRemoteSpoolExecutor(_BaseRemoteSpoolExecutor):
     """Bridges ``perf_optimize_v2`` onto node-local or shared-FS Slurm storage."""
 
     def __init__(
@@ -1105,20 +1809,6 @@ class SlurmRemoteSpoolExecutor:
         self.active_src_remote_dir: str = ""
         self._submitted_jobs: dict[str, RemoteJobHandle] = {}
 
-    @property
-    def remote_root(self) -> str:
-        """Normalized remote root directory."""
-        return self.config.remote_root.rstrip("/")
-
-    @property
-    def default_spool_dir(self) -> str:
-        """Default remote spool directory."""
-        return f"{self.remote_root}/spools"
-
-    def free_gpus(self) -> int:
-        """Report node GPU capacity for ``PerfOptimizeV2Workflow`` scheduling."""
-        return self.config.gpus_per_node
-
     def resource_snapshot(self) -> dict[str, Any]:
         """Return a snapshot compatible with ``PerfOptimizeV2Workflow._resource_snapshot``."""
         return {
@@ -1132,14 +1822,6 @@ class SlurmRemoteSpoolExecutor:
             "active_src_remote_dir": self.active_src_remote_dir,
             "environment_kind": "slurm_lease_spool",
         }
-
-    def _assert_not_protected(self, target_path: str) -> None:
-        overlap = _paths_overlap_protected(target_path, self.config.protected_paths())
-        if overlap is not None:
-            raise ValueError(
-                f"refusing to modify protected compute-node path {target_path!r} "
-                f"(overlaps {overlap!r})"
-            )
 
     def _run_remote(
         self,
@@ -1472,73 +2154,6 @@ class SlurmRemoteSpoolExecutor:
             cpm_cache_staged_path=cpm_staged,
             errors=tuple(errors),
         )
-
-    def _render_preflight_script(
-        self,
-        manifest_entries: Sequence[tuple[str, int]],
-        expected_shards: int,
-    ) -> str:
-        root = self.remote_root
-        models_dir = self.config.models_dir_remote.strip()
-        image = self.config.container_image.strip()
-        lines = [
-            "set -euo pipefail",
-            (
-                f"mkdir -p {shlex.quote(root + '/stage')} {shlex.quote(root + '/src')} "
-                f"{shlex.quote(root + '/build')} {shlex.quote(root + '/cache/autotuner')} "
-                f"{shlex.quote(root + '/cache/triton')} {shlex.quote(root + '/cache/deepgemm')} "
-                f"{shlex.quote(root + '/cache/flashinfer')} {shlex.quote(root + '/cache/pycache')} "
-                f"{shlex.quote(root + '/spools/jobs')} {shlex.quote(root + '/spools/running')} "
-                f"{shlex.quote(root + '/spools/done')} {shlex.quote(root + '/spools/logs')} "
-                f"{shlex.quote(root + '/runs')}"
-            ),
-            'echo "HOSTNAME=$(hostname)"',
-            (
-                "gpu_out=$(nvidia-smi --query-gpu=index,name,memory.total,pci.bus_id "
-                "--format=csv,noheader)"
-            ),
-            'gpu_count=0; while IFS= read -r gline; do [ -z "$gline" ] && continue; '
-            'gpu_count=$((gpu_count + 1)); echo "GPU_LINE=$gline"; done <<< "$gpu_out"',
-            'echo "GPU_COUNT=$gpu_count"',
-            f'echo "MODEL_SHARDS_EXPECTED={int(expected_shards)}"',
-        ]
-        if manifest_entries and models_dir:
-            lines.append("present=0")
-            for rel_name, expected_size in manifest_entries:
-                shard_path = f"{models_dir.rstrip('/')}/{rel_name}"
-                if expected_size > 0:
-                    lines.append(
-                        f"if [ -f {shlex.quote(shard_path)} ] && "
-                        f'[ "$(stat -c %s {shlex.quote(shard_path)})" -eq {expected_size} ]; '
-                        f"then present=$((present + 1)); "
-                        f'else echo "MODEL_MISSING="{shlex.quote(rel_name)}; fi'
-                    )
-                else:
-                    lines.append(
-                        f"if [ -s {shlex.quote(shard_path)} ]; then present=$((present + 1)); "
-                        f'else echo "MODEL_MISSING="{shlex.quote(rel_name)}; fi'
-                    )
-            lines.append('echo "MODEL_SHARDS_PRESENT=$present"')
-        elif models_dir:
-            lines.append(
-                f"if [ -d {shlex.quote(models_dir)} ]; then "
-                f'present=$(find {shlex.quote(models_dir)} -maxdepth 1 -type f | wc -l | tr -d " "); '
-                "else present=0; fi"
-            )
-            lines.append('echo "MODEL_SHARDS_PRESENT=$present"')
-        else:
-            lines.append('echo "MODEL_SHARDS_PRESENT=0"')
-        if image:
-            if is_enroot_registry_uri(image):
-                lines.append("echo CONTAINER_IMAGE_PRESENT=1")
-            else:
-                lines.append(
-                    f"if [ -s {shlex.quote(image)} ]; then echo CONTAINER_IMAGE_PRESENT=1; "
-                    "else echo CONTAINER_IMAGE_PRESENT=0; fi"
-                )
-        else:
-            lines.append("echo CONTAINER_IMAGE_PRESENT=0")
-        return "\n".join(lines)
 
     def _render_sqsh_verify_script(self, staged_sqsh: str) -> str:
         lines = [
@@ -2428,16 +3043,6 @@ class SlurmRemoteSpoolExecutor:
         return dest_dir
 
     # ---------------------------------------------- 6. Standard Workflow Execution Methods
-    def _task_slug(self, task: Any, prefix: str) -> str:
-        raw_id = ""
-        if isinstance(task, Mapping):
-            raw_id = str(task.get("id") or task.get("task_id") or "")
-        else:
-            raw_id = str(getattr(task, "id", "") or getattr(task, "task_id", "") or "")
-        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_id.strip()).strip("-.")
-        tag = f"{prefix}-{cleaned or 'task'}-{uuid.uuid4().hex[:6]}"
-        return _validate_job_id(tag[:120])
-
     def _stage_bundle_to_remote(
         self,
         files: Mapping[str, bytes],
@@ -2475,331 +3080,654 @@ class SlurmRemoteSpoolExecutor:
                 f"{res.stderr.strip() or res.stdout.strip()}"
             )
 
-    def _collect_runner_files(
+
+class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
+    """Mounted shared-FS spool executor driven by ``PERFOPT_MOUNT_MAP``.
+
+    Executes all campaign steps through the container-resident ``session_spool`` protocol
+    by reading/writing the shared spool directory over a local POSIX/SSHFS mount:
+
+    - Zero login-node ``sh -c`` calls.
+    - Zero ``srun --overlap`` or ``sbcast`` invocations.
+    - Zero broker ``job exec`` timeouts or stdout truncation.
+    - Stages ``git archive`` tarballs into the mounted directory and unpacks them via a
+      lightweight compute-node spool job to avoid SSHFS small-file storms.
+    """
+
+    def __init__(
         self,
-        runner_dir: Path,
+        config: RemoteSpoolConfig,
         *,
-        overlay_path: Path | None = None,
-        extra_files: Mapping[str, bytes] | None = None,
-    ) -> dict[str, bytes]:
-        rdir = Path(runner_dir)
-        if not rdir.is_dir():
-            raise ValueError(f"runner_dir does not exist or is not a directory: {rdir}")
-        bundle: dict[str, bytes] = {}
-        for item in sorted(rdir.iterdir()):
-            if item.is_file():
-                bundle[f"runner/{item.name}"] = item.read_bytes()
-        if overlay_path is not None:
-            ov = Path(overlay_path)
-            if not ov.is_file():
-                raise ValueError(f"overlay_path does not exist: {ov}")
-            bundle["overlay/candidate_overlay.yaml"] = ov.read_bytes()
-        if extra_files:
-            for rel, data in extra_files.items():
-                bundle[rel] = data
-        return bundle
+        mount_map: MountPathMapper | str | None = None,
+        spool_dir: str | None = None,
+        poll_interval_s: float = 2.0,
+        job_timeout_s: float = 3600.0,
+    ) -> None:
+        self.config = config
+        if isinstance(mount_map, MountPathMapper):
+            self.mount_map = mount_map
+        elif isinstance(mount_map, str):
+            self.mount_map = MountPathMapper.parse(mount_map)
+        else:
+            self.mount_map = MountPathMapper.from_env()
+        self._spool_dir_override = (spool_dir or "").strip().rstrip("/")
+        self.poll_interval_s = max(0.0, float(poll_interval_s))
+        self.job_timeout_s = max(1.0, float(job_timeout_s))
+        self.active_container_image: str = config.container_image.strip()
+        self.active_src_remote_dir: str = ""
+        self._submitted_jobs: dict[str, RemoteJobHandle] = {}
+        self._job_tokens: dict[str, str] = {}
 
-    def _provenance_probe_command(self, remote_out_dir: str, *, commit_sha: str = "") -> str:
-        repo_dir = self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR
-        probe_py = (
-            "import importlib.util, json, os, sys; from pathlib import Path; "
-            "out_path, repo_dir, exp_sha = sys.argv[1:4]; "
-            "spec = importlib.util.find_spec('tensorrt_llm'); "
-            "origin = os.path.realpath(spec.origin) if (spec and spec.origin) else ''; "
-            "sha_file = Path(repo_dir) / '.staged_commit_sha'; "
-            "staged = sha_file.read_text(encoding='utf-8').strip() if sha_file.is_file() else ''; "
-            "origin_ok = bool(origin and origin.startswith(os.path.realpath(repo_dir))); "
-            "sha_ok = (not exp_sha) or (not staged) or staged.startswith(exp_sha) or exp_sha.startswith(staged); "
-            "payload = {'ok': bool(origin_ok and sha_ok), 'origin': origin, 'repo_dir': repo_dir, "
-            "'expected_commit_sha': exp_sha, 'staged_commit_sha': staged}; "
-            "Path(out_path).parent.mkdir(parents=True, exist_ok=True); "
-            "Path(out_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + '\\n', encoding='utf-8')"
-        )
-        return (
-            f"{shlex.quote(self.config.python)} -c {shlex.quote(probe_py)} "
-            f"{shlex.quote(remote_out_dir + '/provenance.json')} "
-            f"{shlex.quote(repo_dir)} {shlex.quote(commit_sha)}"
-        )
+    @property
+    def default_spool_dir(self) -> str:
+        """Default remote spool directory watched by the compute container."""
+        if self._spool_dir_override:
+            return self._spool_dir_override
+        return super().default_spool_dir
 
-    def _wait_for_handle(self, task: Any, handle: RemoteJobHandle) -> JobPollResult:
-        deadline = time.monotonic() + self.job_timeout_s
-        while True:
-            polled = self.poll_job(task, handle.job_id, handle.spool_dir)
-            if polled.done:
-                return polled
-            if time.monotonic() >= deadline:
-                return JobPollResult(
-                    done=False,
-                    rc=124,
-                    detail=f"timed out after {self.job_timeout_s:g}s waiting for remote job {handle.job_id!r}",
-                )
-            if self.poll_interval_s > 0:
-                time.sleep(self.poll_interval_s)
+    def _to_local(self, remote_path: str) -> Path:
+        return self.mount_map.to_local(remote_path, strict=bool(self.mount_map))
 
-    def _inspect_fetched_outputs(
-        self,
-        out_dir: Path,
-        *,
-        expected_commit: str = "",
-    ) -> tuple[bool, list[str], str | None, dict[str, str]]:
-        provenance_ok = False
-        prov_candidates = sorted(out_dir.rglob("provenance.json"))
-        if prov_candidates:
-            try:
-                prov = json.loads(prov_candidates[0].read_text(encoding="utf-8"))
-                if isinstance(prov, Mapping):
-                    ok_flag = bool(prov.get("ok", False))
-                    staged_sha = str(prov.get("staged_commit_sha") or "").strip()
-                    sha_ok = (
-                        not expected_commit
-                        or not staged_sha
-                        or staged_sha.startswith(expected_commit)
-                        or expected_commit.startswith(staged_sha)
-                    )
-                    provenance_ok = ok_flag and sha_ok
-            except (OSError, ValueError):
-                provenance_ok = False
-
-        raw_results: list[str] = []
-        logits_result_path: str | None = None
-        artifacts: dict[str, str] = {}
-        for path in sorted(out_dir.rglob("*")):
-            if not path.is_file():
+    def _resolve_container_path(self, remote_path: str) -> str:
+        norm_target = _norm_posix(remote_path)
+        matches: list[tuple[int, str, str]] = []
+        for raw_mount in self.config.mounts:
+            parts = raw_mount.strip().split(":")
+            if not parts or not parts[0].strip():
                 continue
-            rel = str(path.relative_to(out_dir))
-            if rel.startswith(".stage/"):
-                continue
-            artifacts[rel] = str(path)
-            name = path.name
-            if name == "l1_logits_check.json" and logits_result_path is None:
-                logits_result_path = str(path)
-            elif (
-                name.startswith("bench_result")
-                or name.startswith("profile_export")
-                or name == "l2_accuracy_results.json"
-                or name.endswith((".nsys-rep", ".sqlite", ".ncu-rep"))
-            ):
-                raw_results.append(str(path))
-        return provenance_ok, raw_results, logits_result_path, artifacts
+            src = _norm_posix(parts[0])
+            dst = _norm_posix(parts[1]) if len(parts) >= 2 and parts[1].strip() else src
+            if _is_under_prefix(norm_target, src):
+                matches.append((len(src), src, dst))
+        if not matches:
+            return norm_target
+        _, src, dst = max(matches, key=lambda item: item[0])
+        if norm_target == src:
+            return dst
+        rel = norm_target[len(src.rstrip("/")) + 1 :]
+        return f"{dst.rstrip('/')}/{rel}"
 
-    def _execute_standard_remote_job(
-        self,
-        task: Any,
-        *,
-        job_prefix: str,
-        command: str,
-        runner_dir: Path,
-        out_dir: Path,
-        overlay_path: Path | None = None,
-        extra_files: Mapping[str, bytes] | None = None,
-        extra_env: Mapping[str, str] | None = None,
-        commit_sha: str = "",
-        gpus: int | None = None,
-    ) -> dict[str, Any]:
-        safe_id = self._task_slug(task, job_prefix)
-        local_out = Path(out_dir)
-        local_out.mkdir(parents=True, exist_ok=True)
-        remote_run_dir = f"{self.remote_root}/runs/{safe_id}"
-        remote_out_dir = f"{remote_run_dir}/out"
+    def _resolve_container_repo_workdir(self, src_remote_dir: str | None) -> str:
+        if src_remote_dir and src_remote_dir.strip():
+            local_src = self._to_local(src_remote_dir)
+            if local_src.is_dir():
+                return self._resolve_container_path(src_remote_dir)
+        return self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR
 
-        bundle = self._collect_runner_files(
-            runner_dir,
-            overlay_path=overlay_path,
-            extra_files=extra_files,
-        )
-        self._stage_bundle_to_remote(bundle, remote_run_dir)
+    def _resolve_stage_remote_dir(self) -> str:
+        candidate = f"{self.remote_root}/stage"
+        if not self.config.mounts or _mounts_cover_writable(self.config.mounts, candidate):
+            return candidate
+        return f"{self.default_spool_dir}/_stage"
 
-        src_remote_dir = self.active_src_remote_dir or (
-            f"{self.remote_root}/src/{commit_sha[:10]}" if commit_sha.strip() else None
-        )
-        repo_workdir = self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR
-        full_command = "\n".join(
-            [
-                f"mkdir -p {shlex.quote(remote_out_dir)}",
-                self._provenance_probe_command(remote_out_dir, commit_sha=commit_sha),
-                command.replace("__REMOTE_RUN_DIR__", remote_run_dir).replace(
-                    "__REMOTE_OUT_DIR__", remote_out_dir
-                ),
-            ]
-        )
-        handle = self.submit_job(
-            safe_id,
-            full_command,
-            gpus=self.config.gpus_per_node if gpus is None else gpus,
-            workdir=repo_workdir,
-            extra_env=extra_env,
-            src_remote_dir=src_remote_dir,
-        )
-        polled = self._wait_for_handle(task, handle)
-        rc = 124 if polled.rc is None else int(polled.rc)
-
-        fetch_error = ""
-        try:
-            self.fetch_artifacts(
-                remote_out_dir,
-                local_out,
-                nfs_stage_dir=(
-                    None if self.config.storage_mode == "shared_fs" else (local_out / ".stage")
-                ),
-            )
-        except Exception as exc:
-            fetch_error = str(exc)
-
-        provenance_ok, raw_results, logits_path, artifacts = self._inspect_fetched_outputs(
-            local_out,
-            expected_commit=commit_sha,
-        )
-        artifacts.setdefault("job_id", handle.job_id)
-        artifacts.setdefault("spool_dir", handle.spool_dir)
-        artifacts.setdefault("log_path", handle.log_path)
-        artifacts.setdefault("out_dir", str(local_out))
-        artifacts.setdefault("remote_out_dir", remote_out_dir)
-
-        ok = polled.done and rc == 0 and not fetch_error
-        detail = polled.detail
-        if fetch_error:
-            detail = f"{detail}; artifact fetch failed: {fetch_error}" if detail else fetch_error
-
+    def resource_snapshot(self) -> dict[str, Any]:
+        """Return a snapshot compatible with ``PerfOptimizeV2Workflow._resource_snapshot``."""
         return {
-            "ok": ok,
-            "rc": rc,
-            "provenance_ok": provenance_ok,
-            "raw_result_paths": raw_results,
-            "logits_result_path": logits_path,
-            "artifacts": artifacts,
-            "detail": detail,
+            "free_gpus": self.free_gpus(),
+            "lease_job_id": self.config.lease_job_id,
+            "remote_root": self.remote_root,
+            "build_root": self.config.resolved_build_root,
+            "spool_dir": self.default_spool_dir,
+            "storage_mode": "shared_fs",
+            "use_gres": self.config.use_gres,
+            "container_image": self.active_container_image,
+            "active_src_remote_dir": self.active_src_remote_dir,
+            "mount_map": [list(pair) for pair in self.mount_map.entries],
+            "executor": "mounted_shared_spool",
+            "environment_kind": "slurm_lease_spool",
         }
 
-    def run_profile_capture(
+    def _read_job_log(self, handle: RemoteJobHandle) -> str:
+        try:
+            log_path = self._to_local(handle.log_path)
+            if log_path.is_file():
+                return log_path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+        return ""
+
+    def preflight_node(
         self,
-        task: Any,
         *,
-        runner_dir: Path,
-        out_dir: Path,
-        extra_env: Mapping[str, str] | None = None,
-    ) -> dict[str, Any]:
-        """Execute ``run_profile.sh`` remotely and return a standardized artifact report."""
-        profile_cmd = (
-            'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh" '
-            '--out-dir "__REMOTE_OUT_DIR__/server" '
-            '--wait-cmd \'bash "__REMOTE_RUN_DIR__/runner/run_profile.sh" '
-            '--out-dir "__REMOTE_OUT_DIR__/profile" -- '
-            'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
-            '--out-dir "__REMOTE_OUT_DIR__/bench"\''
-        )
-        return self._execute_standard_remote_job(
-            task,
-            job_prefix="profile",
-            command=profile_cmd,
-            runner_dir=runner_dir,
-            out_dir=out_dir,
-            extra_env=extra_env,
+        gpus: int | None = None,
+        stage_caches: bool = True,
+    ) -> NodePreflightReport:
+        """Probe compute node GPUs, checkpoint shards, and image via a spool job."""
+        target_gpus = self.config.gpus_per_node if gpus is None else int(gpus)
+        if target_gpus < 1:
+            raise ValueError(f"preflight gpus must be >= 1, got {target_gpus}")
+
+        manifest_entries = _load_official_model_files(self.config.official_metadata_nfs)
+        expected_shards = (
+            len(manifest_entries) if manifest_entries else self.config.expected_model_shards
         )
 
-    def run_sweep_plan(
-        self,
-        task: Any,
-        *,
-        sweep_points: Sequence[Mapping[str, Any]],
-        runner_dir: Path,
-        out_dir: Path,
-    ) -> dict[str, Any]:
-        """Execute a frontier sweep plan remotely across ``sweep_points`` and collect results."""
-        if not sweep_points:
-            raise ValueError("sweep_points must be non-empty")
-        serialized_plan = json.dumps([dict(pt) for pt in sweep_points], indent=2, sort_keys=True)
-        point_cmds: list[str] = []
-        for idx, pt in enumerate(sweep_points):
-            raw_pid = str(pt.get("point_id") or pt.get("name") or f"pt_{idx}")
-            safe_pid = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_pid).strip("_") or f"pt_{idx}"
-            conc = pt.get("concurrency")
-            conc_flag = f" --concurrency {shlex.quote(str(conc))}" if conc is not None else ""
-            point_cmds.append(
-                f'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
-                f'--out-dir "__REMOTE_OUT_DIR__/points/{safe_pid}"{conc_flag}'
+        probe_script = self._render_preflight_script(manifest_entries, expected_shards)
+        job_id = _validate_job_id(f"preflight-{uuid.uuid4().hex[:8]}")
+        handle = self.submit_job(
+            job_id,
+            probe_script,
+            gpus=target_gpus,
+            workdir="",
+        )
+        polled = self._wait_for_handle(None, handle, timeout_s=min(self.job_timeout_s, 120.0))
+        probe_ok = polled.done and polled.rc == 0
+        stdout = self._read_job_log(handle)
+
+        hostname = ""
+        gpu_lines: list[str] = []
+        gpu_count = 0
+        shards_present = 0
+        missing_files: list[str] = []
+        image_present = False
+        errors: list[str] = []
+
+        if not probe_ok:
+            errors.append(
+                f"node preflight spool job failed (rc={polled.rc}): {polled.detail or stdout[:400]}"
             )
-        wait_script = " && ".join(point_cmds)
-        sweep_cmd = (
-            'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh" '
-            '--out-dir "__REMOTE_OUT_DIR__/server" '
-            f"--wait-cmd {shlex.quote(wait_script)}"
+        else:
+            (
+                hostname,
+                gpu_lines,
+                gpu_count,
+                shards_present,
+                expected_shards,
+                missing_files,
+                image_present,
+            ) = _parse_preflight_output(stdout, default_expected_shards=expected_shards)
+            if gpu_count < target_gpus:
+                errors.append(
+                    f"expected at least {target_gpus} GPUs from nvidia-smi, found {gpu_count}"
+                )
+            if expected_shards > 0 and (shards_present < expected_shards or missing_files):
+                errors.append(
+                    f"incomplete model checkpoint in {self.config.models_dir_remote}: "
+                    f"{shards_present}/{expected_shards} shards present"
+                )
+
+        needs_image = bool(
+            self.config.container_image.strip() or self.config.golden_sqsh_nfs.strip()
         )
-        return self._execute_standard_remote_job(
-            task,
-            job_prefix="sweep",
-            command=sweep_cmd,
-            runner_dir=runner_dir,
-            out_dir=out_dir,
-            extra_files={"sweep_plan.json": (serialized_plan + "\n").encode("utf-8")},
+        if probe_ok and needs_image and not image_present:
+            errors.append(
+                f"container image {self.config.container_image!r} missing on shared storage"
+            )
+
+        warm_staged = ""
+        cpm_staged = ""
+        if probe_ok and stage_caches:
+            stage_remote = self._resolve_stage_remote_dir()
+            stage_local = self._to_local(stage_remote)
+            if self.config.warm_cache_nfs.strip():
+                src_warm = Path(self.config.warm_cache_nfs)
+                warm_dst_remote = f"{stage_remote}/{src_warm.name}"
+                try:
+                    stage_local.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_warm, stage_local / src_warm.name)
+                    warm_staged = warm_dst_remote
+                except OSError as exc:
+                    errors.append(f"stage warm cache failed: {exc}")
+            if self.config.cpm_cache_nfs.strip():
+                src_cpm = Path(self.config.cpm_cache_nfs)
+                cpm_dst_remote = f"{stage_remote}/{src_cpm.name}"
+                try:
+                    stage_local.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_cpm, stage_local / src_cpm.name)
+                    cpm_staged = cpm_dst_remote
+                except OSError as exc:
+                    errors.append(f"stage CPM cache failed: {exc}")
+
+        ok = (
+            not errors
+            and probe_ok
+            and gpu_count >= target_gpus
+            and (expected_shards == 0 or (shards_present >= expected_shards and not missing_files))
+            and (not needs_image or image_present)
+        )
+        return NodePreflightReport(
+            ok=ok,
+            lease_job_id=self.config.lease_job_id,
+            hostname=hostname,
+            gpu_count=gpu_count,
+            gpu_lines=tuple(gpu_lines),
+            models_dir=self.config.models_dir_remote,
+            model_shards_present=shards_present,
+            model_shards_expected=expected_shards,
+            missing_model_files=tuple(missing_files),
+            container_image=self.config.container_image,
+            container_image_present=image_present,
+            container_image_staged=False,
+            warm_cache_staged_path=warm_staged,
+            cpm_cache_staged_path=cpm_staged,
+            errors=tuple(errors),
         )
 
-    def run_bench_candidate(
+    def stage_source_commit(
         self,
-        task: Any,
-        *,
+        local_repo: Path,
         commit_sha: str,
-        runner_dir: Path,
-        overlay_path: Path | None,
-        out_dir: Path,
-        run_l1_logits: bool = True,
-    ) -> dict[str, Any]:
-        """Run a candidate benchmark (+ optional L1 logits/greedy check) remotely and collect outputs."""
-        overlay_flag = (
-            ' --overlay "__REMOTE_RUN_DIR__/overlay/candidate_overlay.yaml"'
-            if overlay_path is not None
-            else ""
+        *,
+        nfs_stage_dir: Path | None = None,
+        unpack_timeout_s: float | None = None,
+    ) -> str:
+        """Write a single ``git archive`` tarball to the mount and unpack via a compute spool job."""
+        del nfs_stage_dir
+        repo = Path(local_repo)
+        if not repo.is_dir():
+            raise ValueError(f"local_repo does not exist or is not a directory: {repo}")
+        ref = commit_sha.strip()
+        if not ref:
+            raise ValueError("commit_sha must be non-empty")
+
+        rev_proc = subprocess.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "-C",
+                str(repo),
+                "rev-parse",
+                "--verify",
+                f"{ref}^{{commit}}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        wait_steps = [
-            'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" --out-dir "__REMOTE_OUT_DIR__/bench"'
+        if rev_proc.returncode != 0 or not rev_proc.stdout.strip():
+            raise RuntimeError(
+                f"failed to resolve commit {commit_sha!r} in {repo}: {rev_proc.stderr.strip()}"
+            )
+        full_sha = rev_proc.stdout.strip()
+        short_sha = full_sha[:10]
+        remote_src_dir = f"{self.remote_root}/src/{short_sha}"
+        remote_stage_dir = self._resolve_stage_remote_dir()
+        remote_tar = f"{remote_stage_dir}/src-{short_sha}.tar.gz"
+        self._assert_not_protected(remote_src_dir)
+        self._assert_not_protected(remote_stage_dir)
+        self._assert_not_protected(remote_tar)
+
+        local_stage_dir = self._to_local(remote_stage_dir)
+        local_tar = self._to_local(remote_tar)
+        local_stage_dir.mkdir(parents=True, exist_ok=True)
+
+        tmp_tar = local_stage_dir / f".src-{short_sha}.{uuid.uuid4().hex[:8]}.tar.gz.tmp"
+        try:
+            arc_proc = subprocess.run(
+                [
+                    "git",
+                    "--no-optional-locks",
+                    "-C",
+                    str(repo),
+                    "archive",
+                    "--format=tar.gz",
+                    "-o",
+                    str(tmp_tar),
+                    full_sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if arc_proc.returncode != 0 or not tmp_tar.is_file() or tmp_tar.stat().st_size == 0:
+                raise RuntimeError(
+                    f"git archive failed for {full_sha} in {repo}: {arc_proc.stderr.strip()}"
+                )
+            os.replace(tmp_tar, local_tar)
+        finally:
+            tmp_tar.unlink(missing_ok=True)
+
+        tar_sha256 = _sha256_file(local_tar)
+        container_tar = self._resolve_container_path(remote_tar)
+        container_src_dir = self._resolve_container_path(remote_src_dir)
+        unpack_script = "\n".join(
+            [
+                "set -euo pipefail",
+                f"echo {shlex.quote(f'{tar_sha256}  {container_tar}')} | sha256sum -c",
+                f"rm -rf {shlex.quote(container_src_dir)}",
+                f"mkdir -p {shlex.quote(container_src_dir)}",
+                f"tar -xzf {shlex.quote(container_tar)} -C {shlex.quote(container_src_dir)}",
+                f"printf '%s\\n' {shlex.quote(full_sha)} > "
+                f"{shlex.quote(container_src_dir + '/.staged_commit_sha')}",
+            ]
+        )
+        unpack_job_id = _validate_job_id(f"free-stage-{short_sha}-{uuid.uuid4().hex[:6]}")
+        handle = self.submit_job(
+            unpack_job_id,
+            unpack_script,
+            gpus=0,
+            workdir="",
+        )
+        eff_timeout = (
+            min(self.job_timeout_s, 600.0) if unpack_timeout_s is None else float(unpack_timeout_s)
+        )
+        polled = self._wait_for_handle(None, handle, timeout_s=eff_timeout)
+        if not polled.done or polled.rc != 0:
+            log_tail = self._read_job_log(handle)[-400:]
+            raise RuntimeError(
+                f"failed to unpack {remote_tar} -> {remote_src_dir} via spool job "
+                f"{unpack_job_id} (rc={polled.rc}): {polled.detail}; {log_tail}"
+            )
+
+        self.active_src_remote_dir = remote_src_dir
+        return remote_src_dir
+
+    def build_release(
+        self,
+        src_remote_dir: str,
+        *,
+        cuda_architectures: str | None = None,
+        gpus: int = 1,
+        timeout_s: int = 2400,
+        job_count: int = 120,
+        editable_install: bool = False,
+        required_artifacts: Sequence[str] | None = None,
+        extra_build_args: Sequence[str] | None = None,
+    ) -> RemoteCommandResult:
+        """Run an incremental ``-O3`` Release build via a compute-node spool job."""
+        if gpus < 1:
+            raise ValueError(f"build_release requires gpus >= 1, got {gpus}")
+        if timeout_s <= 0:
+            raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+        if job_count < 1:
+            raise ValueError(f"job_count must be >= 1, got {job_count}")
+        _validate_compute_host_path(
+            src_remote_dir,
+            label="src_remote_dir",
+            forbidden_prefixes=self.config.forbidden_compute_mount_prefixes,
+        )
+        self._assert_not_protected(src_remote_dir)
+
+        raw_arch = (
+            cuda_architectures if cuda_architectures is not None else self.config.cuda_architectures
+        )
+        arch = _normalize_cuda_arch(raw_arch) if raw_arch.strip() else ""
+        build_tag = f"sm{arch}-release" if arch else "release"
+        build_root = f"{self.config.resolved_build_root}/{build_tag}"
+        self._assert_not_protected(build_root)
+
+        container_build_root = self._resolve_container_path(build_root)
+        repo_workdir = self._resolve_container_path(src_remote_dir)
+
+        build_args = [
+            self.config.python,
+            "scripts/build_wheel.py",
+            "--no-venv",
+            "--yes",
+            "--build_type",
+            "Release",
         ]
-        if run_l1_logits:
-            wait_steps.append(
-                'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
-                '--mode l1 --out-dir "__REMOTE_OUT_DIR__/l1"'
-            )
-        wait_cmd = " && ".join(wait_steps)
-        bench_cmd = (
-            f'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh"{overlay_flag} '
-            '--out-dir "__REMOTE_OUT_DIR__/server" '
-            f"--wait-cmd {shlex.quote(wait_cmd)}"
+        if arch:
+            build_args.extend(["--cuda_architectures", arch])
+        build_args.extend(
+            [
+                "--skip_building_wheel",
+                "--skip-stubs",
+                "--build_root",
+                container_build_root,
+                "--job_count",
+                str(int(job_count)),
+                "--extra-cmake-vars",
+                "FAST_BUILD=OFF",
+                "--extra-cmake-vars",
+                "CMAKE_CXX_FLAGS_RELEASE=-O3",
+            ]
         )
-        return self._execute_standard_remote_job(
-            task,
-            job_prefix="bench",
-            command=bench_cmd,
-            runner_dir=runner_dir,
-            out_dir=out_dir,
-            overlay_path=overlay_path,
-            commit_sha=commit_sha,
+        build_args.extend(self.config.extra_build_args)
+        build_args.extend(str(a) for a in (extra_build_args or ()) if str(a).strip())
+        if editable_install:
+            build_args.append("--install")
+
+        import_probe = (
+            "import os, tensorrt_llm; "
+            "p = os.path.realpath(tensorrt_llm.__file__); "
+            f"assert p.startswith({(repo_workdir + '/tensorrt_llm')!r}), "
+            "f'unexpected import: {p}'; "
+            "print('EDITABLE_IMPORT_OK=' + p)"
+        )
+        cmake_cache = f"{container_build_root}/cpp-build/CMakeCache.txt"
+        artifacts_to_check = tuple(
+            required_artifacts
+            if required_artifacts is not None
+            else self.config.required_build_artifacts
         )
 
-    def run_milestone_reconcile(
+        script_lines = [
+            "set -euo pipefail",
+            f"mkdir -p {shlex.quote(container_build_root)}",
+            f"cd {shlex.quote(repo_workdir)}",
+            shlex.join(build_args),
+            (
+                f"if [ -f {shlex.quote(cmake_cache)} ] && "
+                f'grep -q "^FAST_BUILD:BOOL=ON" {shlex.quote(cmake_cache)}; then '
+                'echo "ERROR: FAST_BUILD must be OFF for Release build" >&2; exit 1; fi'
+            ),
+        ]
+        result_artifacts: dict[str, str] = {
+            "src_remote_dir": src_remote_dir,
+            "build_root": build_root,
+        }
+        for rel_art in artifacts_to_check:
+            rel_clean = rel_art.lstrip("/")
+            container_art = f"{repo_workdir}/{rel_clean}"
+            script_lines.append(f"test -s {shlex.quote(container_art)}")
+            key = Path(rel_clean).stem
+            result_artifacts[key] = f"{src_remote_dir.rstrip('/')}/{rel_clean}"
+        script_lines.append(
+            f"PYTHONPATH={shlex.quote(repo_workdir)} "
+            f"{shlex.quote(self.config.python)} -c {shlex.quote(import_probe)}"
+        )
+        if artifacts_to_check:
+            first_art = f"{repo_workdir}/{artifacts_to_check[0].lstrip('/')}"
+            script_lines.append(f"echo BUILD_VERIFIED_SO={shlex.quote(first_art)}")
+
+        start = time.monotonic()
+        build_job_id = _validate_job_id(f"build-{build_tag}-{uuid.uuid4().hex[:6]}")
+        handle = self.submit_job(
+            build_job_id,
+            "\n".join(script_lines),
+            gpus=gpus,
+            workdir=repo_workdir,
+            src_remote_dir=src_remote_dir,
+            wall_s=timeout_s,
+        )
+        polled = self._wait_for_handle(
+            None, handle, timeout_s=min(self.job_timeout_s, float(timeout_s))
+        )
+        elapsed = round(time.monotonic() - start, 3)
+        rc = 124 if polled.rc is None else int(polled.rc)
+        ok = polled.done and rc == 0
+        stdout = self._read_job_log(handle)
+        detail = (
+            f"Release build ({build_tag}) succeeded for {src_remote_dir}"
+            if ok
+            else f"Release build ({build_tag}) failed (rc={rc}): {polled.detail or stdout[:400]}"
+        )
+        return RemoteCommandResult(
+            argv=handle.launch_command,
+            returncode=rc,
+            stdout=stdout,
+            stderr="" if ok else polled.detail,
+            duration_s=elapsed,
+            detail=detail,
+            artifacts=result_artifacts,
+        )
+
+    def submit_job(
+        self,
+        job_id: str,
+        command: str,
+        *,
+        gpus: int = 4,
+        workdir: str = DEFAULT_REMOTE_WORKDIR,
+        extra_env: Mapping[str, str] | None = None,
+        src_remote_dir: str | None = None,
+        spool: str | None = None,
+        extra_mounts: Sequence[str] = (),
+        wall_s: float | str | None = None,
+        priority: int = 0,
+    ) -> RemoteJobHandle:
+        """Atomically enqueue ``<local_spool>/pending/<job_id>.sh`` via local POSIX mount."""
+        del extra_mounts
+        safe_id = _validate_job_id(job_id)
+        if not command or not command.strip():
+            raise ValueError("command must be non-empty")
+        if gpus < 0:
+            raise ValueError(f"submit_job requires gpus >= 0, got {gpus}")
+
+        spool_dir = (spool.strip() if spool and spool.strip() else self.default_spool_dir).rstrip(
+            "/"
+        )
+        _validate_compute_host_path(
+            spool_dir,
+            label="spool_dir",
+            forbidden_prefixes=self.config.forbidden_compute_mount_prefixes,
+        )
+        self._assert_not_protected(spool_dir)
+
+        local_spool = self._to_local(spool_dir)
+        for subdir in ("pending", "running", "done", "logs", "cancel"):
+            (local_spool / subdir).mkdir(parents=True, exist_ok=True)
+        (local_spool / "done" / f"{safe_id}.rc").unlink(missing_ok=True)
+        (local_spool / "done" / f"{safe_id}.json").unlink(missing_ok=True)
+        (local_spool / "cancel" / safe_id).unlink(missing_ok=True)
+
+        effective_src = (
+            src_remote_dir.strip()
+            if src_remote_dir and src_remote_dir.strip()
+            else self.active_src_remote_dir
+        ) or None
+        merged_env = self.config.effective_env(extra_env)
+        if workdir.strip():
+            merged_env.setdefault("PYTHONPATH", workdir.strip())
+        env_lines = _render_env_exports(merged_env)
+
+        token = uuid.uuid4().hex
+        header_tokens = [f"gpus={int(gpus)}", f"token={token}"]
+        if effective_src:
+            header_tokens.append(f"tree={self._resolve_container_path(effective_src)}")
+        elif workdir.strip():
+            header_tokens.append(f"tree={workdir.strip()}")
+        if wall_s is not None:
+            header_tokens.append(f"wall={wall_s}")
+        if priority:
+            header_tokens.append(f"priority={int(priority)}")
+
+        script_lines = [
+            "#!/bin/bash",
+            "set -u",
+            "#spool: " + " ".join(header_tokens),
+        ]
+        if workdir.strip():
+            script_lines.append(f"cd {shlex.quote(workdir.strip())} || exit 1")
+        script_lines.extend(env_lines)
+        script_lines.append(command.rstrip())
+        script_text = "\n".join(script_lines) + "\n"
+
+        local_pending = local_spool / "pending" / f"{safe_id}.sh"
+        _write_bytes_atomic_local(local_pending, script_text.encode("utf-8"), mode=0o755)
+
+        remote_pending = f"{spool_dir}/pending/{safe_id}.sh"
+        remote_log = f"{spool_dir}/logs/{safe_id}.log"
+        remote_rc = f"{spool_dir}/done/{safe_id}.rc"
+        handle = RemoteJobHandle(
+            job_id=safe_id,
+            lease_job_id=self.config.lease_job_id,
+            gpus=gpus,
+            workdir=workdir,
+            script_path=remote_pending,
+            log_path=remote_log,
+            rc_path=remote_rc,
+            spool_dir=spool_dir,
+            launch_command=("mounted-spool", "pending", remote_pending),
+        )
+        self._submitted_jobs[safe_id] = handle
+        self._job_tokens[safe_id] = token
+        return handle
+
+    def poll_job(
         self,
         task: Any,
+        job_id: str,
+        spool: str = "",
+    ) -> JobPollResult:
+        """Non-blocking poll of ``<local_spool>/done/<job_id>.{rc,json}`` via mount map."""
+        del task
+        safe_id = _validate_job_id(job_id)
+        if spool and spool.strip():
+            spool_dir = spool.strip().rstrip("/")
+        elif safe_id in self._submitted_jobs:
+            spool_dir = self._submitted_jobs[safe_id].spool_dir
+        else:
+            spool_dir = self.default_spool_dir
+
+        local_spool = self._to_local(spool_dir)
+        return poll_spool_job(local_spool, safe_id, token=self._job_tokens.get(safe_id))
+
+    def fetch_artifacts(
+        self,
+        remote_dir: str,
+        local_dir: Path,
         *,
-        commit_sha: str,
-        runner_dir: Path,
-        out_dir: Path,
-    ) -> dict[str, Any]:
-        """Run an uncontaminated L2 accuracy + E2E milestone reconciliation remotely."""
-        wait_cmd = (
-            'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
-            '--mode l2 --out-dir "__REMOTE_OUT_DIR__/l2"'
+        nfs_stage_dir: Path | None = None,
+        timeout_s: int = 600,
+        keep_archive: bool = False,
+    ) -> Path:
+        """Copy artifacts directly from the mounted shared directory into ``local_dir``."""
+        del nfs_stage_dir, timeout_s, keep_archive
+        _validate_compute_host_path(
+            remote_dir,
+            label="remote_dir",
+            forbidden_prefixes=self.config.forbidden_compute_mount_prefixes,
         )
-        reconcile_cmd = (
-            "env -u TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS "
-            'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh" '
-            '--out-dir "__REMOTE_OUT_DIR__/server" '
-            f"--wait-cmd {shlex.quote(wait_cmd)}"
-        )
-        return self._execute_standard_remote_job(
-            task,
-            job_prefix="milestone",
-            command=reconcile_cmd,
-            runner_dir=runner_dir,
-            out_dir=out_dir,
-            commit_sha=commit_sha,
-        )
+        src_root = self._to_local(remote_dir).resolve()
+        if not src_root.is_dir():
+            raise RuntimeError(f"mounted remote artifact directory does not exist: {src_root}")
+        dest_root = Path(local_dir).resolve()
+        dest_root.mkdir(parents=True, exist_ok=True)
+
+        copied_non_empty = 0
+        same_dir = src_root == dest_root
+        for path in sorted(src_root.rglob("*")):
+            if path.is_symlink():
+                resolved = path.resolve()
+                if resolved != src_root and src_root not in resolved.parents:
+                    raise ValueError(f"unsafe symlink escaping remote artifact dir: {path}")
+            if not path.is_file():
+                continue
+            rel = path.relative_to(src_root)
+            target = dest_root / rel
+            if not same_dir:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
+            if target.stat().st_size > 0:
+                copied_non_empty += 1
+
+        if copied_non_empty == 0:
+            raise RuntimeError(
+                f"fetched artifacts from {remote_dir} ({src_root}) contained no non-empty files"
+            )
+        return Path(local_dir)
+
+    def _stage_bundle_to_remote(
+        self,
+        files: Mapping[str, bytes],
+        remote_dir: str,
+        *,
+        executable_names: frozenset[str] = frozenset(),
+    ) -> None:
+        self._assert_not_protected(remote_dir)
+        local_root = self._to_local(remote_dir).resolve()
+        local_root.mkdir(parents=True, exist_ok=True)
+        for rel_name, payload in sorted(files.items()):
+            rel_path = Path(rel_name)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                raise ValueError(f"unsafe bundle member path rejected: {rel_name!r}")
+            dst = (local_root / rel_path).resolve()
+            if dst != local_root and local_root not in dst.parents:
+                raise ValueError(f"bundle member escapes target directory: {rel_name!r}")
+            mode = 0o755 if (rel_name in executable_names or rel_name.endswith(".sh")) else 0o644
+            _write_bytes_atomic_local(dst, payload, mode=mode)
 
 
 __all__ = [
@@ -2827,12 +3755,15 @@ __all__ = [
     "ENV_GOLDEN_SQSH_NFS",
     "ENV_GOLDEN_SQSH_SHA256",
     "ENV_MODELS_DIR_REMOTE",
+    "ENV_MOUNT_MAP",
     "ENV_NCCL_LD_PRELOAD",
     "ENV_OFFICIAL_METADATA_NFS",
     "ENV_REMOTE_ROOT",
     "ENV_WARM_CACHE_NFS",
     "FORBIDDEN_COMPUTE_MOUNT_PREFIXES",
     "PROTECTED_REMOTE_PATHS",
+    "MountPathMapper",
+    "MountedSharedSpoolExecutor",
     "NodePreflightReport",
     "RemoteCommandResult",
     "RemoteCommandRunner",

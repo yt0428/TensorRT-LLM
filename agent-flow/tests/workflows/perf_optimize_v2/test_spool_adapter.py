@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import (
+    COMPUTE_RUNTIME_DIRNAME,
     build_cache_env,
     build_nvme_cache_setup,
     check_session_ending,
@@ -25,6 +26,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import (
     project_to_modeling_v2_task,
     render_session_scripts,
     session_cli_main,
+    stage_compute_runtime,
     submit_spool_job,
     to_modeling_v2_session_specs,
     unmap_spool_role,
@@ -631,3 +633,83 @@ def test_check_session_ending_states(tmp_path: Path) -> None:
     assert stale.state == "SESSION_STALE"
     assert stale.alert == "SESSION_STALE"
     assert stale.needs_successor is True
+
+
+def test_stage_compute_runtime_and_self_contained_session_scripts(tmp_path: Path) -> None:
+    """Verify B2: <spool>/_compute/ runs standalone with zero agent_flow imports and valid bash."""
+    site_dict = _sample_site_dict(tmp_path)
+    spool_dir = tmp_path / "spools" / "bench"
+
+    # 1. stage_compute_runtime copies all pure-stdlib compute modules + files.py + resolvehook.
+    compute_dir = stage_compute_runtime(spool_dir)
+    assert compute_dir == spool_dir / COMPUTE_RUNTIME_DIRNAME
+    for required in (
+        "scheduler.py",
+        "spoolctl.py",
+        "provenance.py",
+        "rebuild.py",
+        "steps.py",
+        "files.py",
+        "resolvehook/sitecustomize.py",
+    ):
+        assert (compute_dir / required).is_file(), f"missing staged file: {required}"
+    for exe_name in ("scheduler.py", "spoolctl.py", "rebuild.py"):
+        assert bool((compute_dir / exe_name).stat().st_mode & stat.S_IXUSR)
+
+    # 2. Staged scheduler.py and spoolctl.py execute standalone with empty PYTHONPATH (zero agent_flow).
+    clean_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONPATH": "",
+    }
+    for script_name in ("scheduler.py", "spoolctl.py"):
+        proc = subprocess.run(
+            [sys.executable, str(compute_dir / script_name), "--help"],
+            cwd=str(tmp_path),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{script_name} standalone failed: {proc.stderr}"
+
+    # 3. Default self_contained_spool=True rewrites entry + lead scripts to "$SPOOL/_compute/scheduler.py".
+    sc_rendered = render_session_scripts(site_dict, "bench-vr200", self_contained_spool=True)
+    assert '"$SPOOL/_compute/scheduler.py"' in sc_rendered.entry_script
+    assert "trtllm_modeling_v2/infra/compute/scheduler.py" not in sc_rendered.entry_script
+    assert sc_rendered.lead_script is not None
+    assert '"$SPOOL/_compute/scheduler.py"' in sc_rendered.lead_script
+    assert "trtllm_modeling_v2/infra/compute/scheduler.py" not in sc_rendered.lead_script
+
+    for fname, content in (
+        ("sc_entry.sh", sc_rendered.entry_script),
+        ("sc_lead.sh", sc_rendered.lead_script),
+    ):
+        script_file = tmp_path / fname
+        script_file.write_text(content, encoding="utf-8")
+        syntax = subprocess.run(
+            ["bash", "-n", str(script_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert syntax.returncode == 0, f"{fname} syntax error: {syntax.stderr}"
+
+    # 4. Legacy mode self_contained_spool=False preserves original SCHEDULER_PATH verbatim.
+    legacy_rendered = render_session_scripts(site_dict, "bench-vr200", self_contained_spool=False)
+    assert '"$SPOOL/_compute/scheduler.py"' not in legacy_rendered.entry_script
+    assert "scheduler.py" in legacy_rendered.entry_script
+
+    # 5. install_session_scripts stages _compute/ automatically when self_contained_spool=True.
+    install_dir = tmp_path / "installed_self_contained"
+    installed = install_session_scripts(
+        site_dict,
+        "bench-vr200",
+        out_dir=install_dir,
+        self_contained_spool=True,
+    )
+    assert set(installed) == {"entry", "env", "lead"}
+    assert (install_dir / "_compute" / "scheduler.py").is_file()
+    assert (install_dir / "_compute" / "files.py").is_file()
+    assert (install_dir / "_compute" / "resolvehook" / "sitecustomize.py").is_file()
