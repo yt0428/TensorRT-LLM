@@ -1,0 +1,1338 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Event-driven graph orchestrator for ``perf_optimize_v2``.
+
+Single-threaded control plane invariants:
+- Only the main loop thread mutates and atomically persists ``graph.yaml`` and
+  ``planner_events.json`` (zero TTL event drops).
+- Workers returning ``WAITING_JOB`` immediately release their agent slot at
+  0 tokens, enter ``waiting_job``, and wake as soon as ``<spool>/done/<job>.rc``
+  (or an injected ``poll_job`` hook) signals completion — forwarding
+  ``fork_from`` and ``resume_hint``.
+- ``notify_planner`` (``on_done`` / ``on_any``) and mid-task
+  ``tasks/<id>/milestones.jsonl`` entries with ``wake_planner: true`` trigger
+  immediate ``urgent=True`` planner wakeups bypassing ``event_window_s``.
+- ``SPLIT_NEEDED``, ``HYPOTHESIS_FALSIFIED``, ``REGIME_SHIFTED``,
+  ``IMPLEMENTATION_FIXABLE``, ``REVISE``, ``ESCALATE_HUMAN``, and non-environment
+  ``BLOCKED`` always wake the planner urgently.
+- ``BLOCKED(reason=environment)`` and ``EmptyResponse`` / transient transport
+  errors auto-requeue without consuming task attempt budget.
+- ``DONE`` is vetoed if ``e2e_reconcile_owed > 0``, required tasks remain open,
+  or ``final_check`` fails.
+- Real-time operator intervention via ``<workspace>/inbox/`` (compatible with
+  ``trtllm_modeling_v2.run.inbox``) and lossless crash-restart recovery.
+"""
+
+from __future__ import annotations
+
+import copy
+import errno
+import json
+import os
+import re
+import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
+
+from ..agents import decisions as decision_mod
+from . import graph as graph_mod
+from .blackboard import BlackboardStore, FalsifiedEntry, FrontierState, write_text_atomic
+
+EVENTS_FILENAME = "planner_events.json"
+TASKS_DIRNAME = "tasks"
+MILESTONES_FILENAME = "milestones.jsonl"
+INBOX_DIRNAME = "inbox"
+INBOX_TAKEN_DIRNAME = "taken"
+OPERATOR_PREFIX = "message from the operator"
+URGENT_OPERATOR_PREFIX = f"{OPERATOR_PREFIX}, now"
+INBOX_NOW_SUFFIX = ".now"
+INBOX_MAX_CHARS = 1200
+
+DONE = "DONE"
+ESCALATE = "ESCALATE"
+GRAPH_UPDATED = "GRAPH_UPDATED"
+
+DEFAULT_MAX_PARALLEL_TASKS = 8
+DEFAULT_REVISION_CAP = 5
+DEFAULT_EVENT_WINDOW_S = 900.0
+DEFAULT_POLL_S = 2.0
+MAX_REFUSALS = 3
+MAX_PLANNER_FAILURES = 5
+PLANNER_RETRY_S = 30.0
+PLANNER_ENV_MAX_WAIT_S = 900.0
+DEFAULT_ENVIRONMENT_RETRIES = 10
+DEFAULT_INFRA_RETRIES = 1
+
+STORAGE_FULL = frozenset({errno.EDQUOT, errno.ENOSPC})
+
+ENVIRONMENT_FAILURE_RE = re.compile(
+    r"EmptyResponse|TransportClosed|closed stdout|sqlite|state (?:db|runtime)|"
+    r"serverOverloaded|overloaded|rate.?limit|\b(?:429|502|503|504)\b|"
+    r"Connection(?:Error|ResetError| reset| refused| aborted)|ECONNRESET|Broken pipe|"
+    r"not logged in|authenticat",
+    re.IGNORECASE,
+)
+_BLOCKED_ENV_RE = re.compile(r"\bblocked_reason\s*[:=]?\s*environment\b", re.IGNORECASE)
+
+FINISHING_DECISIONS: frozenset[str] = decision_mod.finishing_decisions() | {"DONE", "CHECKED"}
+SUSPENDING_DECISIONS: frozenset[str] = decision_mod.suspending_decisions()
+URGENT_DECISIONS: frozenset[str] = decision_mod.urgent_decisions()
+
+
+def post_feedback(workspace: str | Path, text: str, *, now: bool = False) -> Path:
+    """Write an operator message to ``<workspace>/inbox/`` (modeling_v2 compatible)."""
+    cleaned = text.strip()
+    if not cleaned:
+        raise ValueError("feedback message must be non-empty")
+    inbox = Path(workspace) / INBOX_DIRNAME
+    inbox.mkdir(parents=True, exist_ok=True)
+    clock_ns = time.time_ns()
+    stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(clock_ns / 1e9))
+    suffix = INBOX_NOW_SUFFIX if now else ""
+    path = inbox / f"{stamp}.{clock_ns % 10**9:09d}-{os.getpid()}{suffix}.md"
+    partial = inbox / f".{path.name}.partial"
+    with open(partial, "x", encoding="utf-8") as handle:
+        handle.write(cleaned + "\n")
+    os.replace(partial, path)
+    return path
+
+
+def take_feedback(
+    workspace: str | Path,
+    *,
+    settle_s: float = 0.0,
+    settle_max_s: float = 600.0,
+    now_immediate: bool = True,
+    now_epoch: float | None = None,
+) -> list[tuple[str, bool]]:
+    """Consume settled messages from ``<workspace>/inbox/`` into ``inbox/taken/``.
+
+    Returns a list of ``(event_text, is_urgent)`` pairs in oldest-first order.
+    """
+    inbox = Path(workspace) / INBOX_DIRNAME
+    if not inbox.is_dir():
+        return []
+    waiting = sorted(inbox.glob("*.md"))
+    if not waiting:
+        return []
+
+    current = time.time() if now_epoch is None else now_epoch
+    has_urgent = any(p.stem.endswith(INBOX_NOW_SUFFIX) for p in waiting)
+    if settle_s > 0 and not (now_immediate and has_urgent):
+        ages: list[float] = []
+        for path in waiting:
+            try:
+                ages.append(current - path.stat().st_mtime)
+            except OSError:
+                continue
+        if not ages or (min(ages) < settle_s and max(ages) < settle_max_s):
+            return []
+
+    taken = inbox / INBOX_TAKEN_DIRNAME
+    messages: list[tuple[str, bool]] = []
+    for path in waiting:
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+            taken.mkdir(exist_ok=True)
+            os.replace(path, taken / path.name)
+        except OSError:
+            continue
+        if not text:
+            continue
+        urgent = path.stem.endswith(INBOX_NOW_SUFFIX)
+        name = path.stem[: -len(INBOX_NOW_SUFFIX)] if urgent else path.stem
+        if len(text) > INBOX_MAX_CHARS:
+            text = (
+                f"{text[:INBOX_MAX_CHARS].rstrip()} ... [{len(text)} chars; full file: "
+                f"{taken / path.name}]"
+            )
+        prefix = URGENT_OPERATOR_PREFIX if urgent else OPERATOR_PREFIX
+        messages.append((f"{prefix} ({name}): {text}", urgent))
+    return messages
+
+
+@dataclass(frozen=True)
+class PerfEvent:
+    """One structured planner event persisted across process restarts."""
+
+    text: str
+    urgent: bool = False
+    kind: str = "info"
+    task_id: str = ""
+    attempt: int = 0
+    report: bool = False
+    quiet: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "text": self.text,
+            "urgent": self.urgent,
+            "kind": self.kind,
+            "task_id": self.task_id,
+            "attempt": self.attempt,
+            "report": self.report,
+            "quiet": self.quiet,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> PerfEvent:
+        if isinstance(data, str):
+            return cls(text=data, urgent=True)
+        if not isinstance(data, Mapping):
+            return cls(text=str(data), urgent=True)
+        return cls(
+            text=str(data.get("text", "")),
+            urgent=bool(data.get("urgent", False)),
+            kind=str(data.get("kind", "info")),
+            task_id=str(data.get("task_id", "")),
+            attempt=int(data.get("attempt", 0) or 0),
+            report=bool(data.get("report", False)),
+            quiet=bool(data.get("quiet", False)),
+        )
+
+
+@dataclass
+class WorkerOutcome:
+    """Structured result returned by a task worker or 0-token Python executor."""
+
+    decision: str
+    summary: str = ""
+    note: str = ""
+    payload: dict[str, Any] = field(default_factory=dict)
+    job_id: str = ""
+    spool: str = ""
+    fork_from: str = ""
+    resume_hint: str = ""
+    blocked_reason: str = ""
+    landed: bool = False
+
+    @classmethod
+    def from_raw(cls, raw: WorkerOutcome | Mapping[str, Any] | str) -> WorkerOutcome:
+        if isinstance(raw, WorkerOutcome):
+            return raw
+        if isinstance(raw, Mapping):
+            decision = str(raw.get("decision", "")).strip()
+            summary = str(raw.get("summary", "")).strip()
+            note = str(raw.get("note", "")).strip()
+            return cls(
+                decision=decision,
+                summary=summary,
+                note=note,
+                payload=dict(raw),
+                job_id=str(raw.get("job_id", "")).strip(),
+                spool=str(raw.get("spool", "")).strip(),
+                fork_from=str(raw.get("fork_from", "")).strip(),
+                resume_hint=str(raw.get("resume_hint", "")).strip(),
+                blocked_reason=str(raw.get("blocked_reason", "")).strip(),
+                landed=bool(raw.get("landed", False)),
+            )
+        head, _, tail = str(raw).partition("\n")
+        return cls(decision=head.strip(), note=tail.strip())
+
+
+@dataclass
+class PlannerTurn:
+    """Snapshot and accumulated events handed to one planner turn."""
+
+    events: list[PerfEvent]
+    graph: graph_mod.PerfGraph
+    frontier: FrontierState
+    refusals: list[str] = field(default_factory=list)
+    resources: dict[str, Any] = field(default_factory=dict)
+    e2e_reconcile_owed: int = 0
+
+    @property
+    def event_texts(self) -> list[str]:
+        return [ev.text for ev in self.events]
+
+
+@dataclass
+class PlannerAnswer:
+    """Result returned by one planner turn."""
+
+    decision: str
+    summary: str = ""
+    graph: graph_mod.PerfGraph | None = None
+    problem: str = ""
+
+
+@dataclass(frozen=True)
+class JobPollResult:
+    """Status returned when polling a ``waiting_job`` task's async GPU job."""
+
+    done: bool
+    rc: int | None = None
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class FinalCheckResult:
+    """Result of the final reconciliation check evaluated before honoring ``DONE``."""
+
+    passed: bool
+    reasons: tuple[str, ...] = ()
+
+
+@runtime_checkable
+class PerfServices(Protocol):
+    """Dependency-injection protocol enabling fast pure-CPU fakes and real backends."""
+
+    def plan(self, turn: PlannerTurn) -> PlannerAnswer:
+        """Run one planner turn and return its decision (and proposed graph)."""
+        ...
+
+    def run_task(
+        self,
+        task: graph_mod.PerfTask,
+        *,
+        resume_context: Mapping[str, Any] | None = None,
+    ) -> WorkerOutcome | Mapping[str, Any] | str:
+        """Execute one task turn or 0-token Python node and return its outcome."""
+        ...
+
+    def free_gpus(self) -> int:
+        """Return currently available GPU count for scheduling."""
+        ...
+
+
+@dataclass
+class CallbackPerfServices:
+    """Callable-based :class:`PerfServices` adapter for tests and workflow wiring."""
+
+    plan_fn: Callable[[PlannerTurn], PlannerAnswer]
+    run_task_fn: Callable[
+        [graph_mod.PerfTask, Mapping[str, Any] | None],
+        WorkerOutcome | Mapping[str, Any] | str,
+    ]
+    free_gpus_fn: Callable[[], int] = lambda: 8
+    poll_job_fn: (
+        Callable[[graph_mod.PerfTask, str, str], JobPollResult | tuple[bool, int | None] | bool]
+        | None
+    ) = None
+    final_check_fn: Callable[[], FinalCheckResult | Sequence[str]] | None = None
+    resource_snapshot_fn: Callable[[], dict[str, Any]] | None = None
+    stage_notes_fn: Callable[[], list[str]] | None = None
+    on_task_finished_fn: Callable[[graph_mod.PerfTask, WorkerOutcome], None] | None = None
+    log_fn: Callable[[str], None] = lambda msg: None
+    checkpoint_fn: Callable[[], None] = lambda: None
+
+    def plan(self, turn: PlannerTurn) -> PlannerAnswer:
+        return self.plan_fn(turn)
+
+    def run_task(
+        self,
+        task: graph_mod.PerfTask,
+        *,
+        resume_context: Mapping[str, Any] | None = None,
+    ) -> WorkerOutcome | Mapping[str, Any] | str:
+        return self.run_task_fn(task, resume_context)
+
+    def free_gpus(self) -> int:
+        return self.free_gpus_fn()
+
+    def poll_job(
+        self, task: graph_mod.PerfTask, job_id: str, spool: str
+    ) -> JobPollResult | tuple[bool, int | None] | bool | None:
+        if self.poll_job_fn is None:
+            return None
+        return self.poll_job_fn(task, job_id, spool)
+
+    def final_check(self) -> FinalCheckResult | Sequence[str] | None:
+        if self.final_check_fn is None:
+            return None
+        return self.final_check_fn()
+
+    def resource_snapshot(self) -> dict[str, Any]:
+        return self.resource_snapshot_fn() if self.resource_snapshot_fn is not None else {}
+
+    def stage_notes(self) -> list[str]:
+        return self.stage_notes_fn() if self.stage_notes_fn is not None else []
+
+    def on_task_finished(self, task: graph_mod.PerfTask, outcome: WorkerOutcome) -> None:
+        if self.on_task_finished_fn is not None:
+            self.on_task_finished_fn(task, outcome)
+
+    def log(self, message: str) -> None:
+        self.log_fn(message)
+
+    def checkpoint(self) -> None:
+        self.checkpoint_fn()
+
+
+def _is_env_or_empty_response(outcome: WorkerOutcome) -> bool:
+    decision = outcome.decision
+    if decision in ("EMPTY_RESPONSE", "EmptyResponse"):
+        return True
+    if decision == "BLOCKED":
+        reason = outcome.blocked_reason or str(outcome.payload.get("blocked_reason") or "")
+        if reason.strip().lower() == "environment":
+            return True
+        if _BLOCKED_ENV_RE.search(outcome.note) or _BLOCKED_ENV_RE.search(outcome.summary):
+            return True
+    if decision.startswith("raised "):
+        combined = f"{decision}\n{outcome.note}\n{outcome.summary}"
+        return bool(ENVIRONMENT_FAILURE_RE.search(combined))
+    return False
+
+
+def _is_infra_failure(outcome: WorkerOutcome) -> bool:
+    return outcome.decision.startswith("raised ") or outcome.decision == "INTEGRATION_FAILED"
+
+
+def _poll_spool_rc_file(spool: str, job_id: str) -> JobPollResult:
+    if not spool or not job_id:
+        return JobPollResult(done=False)
+    rc_path = Path(spool) / "done" / f"{job_id}.rc"
+    if not rc_path.is_file():
+        return JobPollResult(done=False)
+    try:
+        raw = rc_path.read_text(encoding="utf-8").strip()
+        rc = int(raw.splitlines()[0].strip()) if raw else 0
+    except (OSError, ValueError):
+        rc = 0
+    return JobPollResult(done=True, rc=rc, detail=f"rc file {rc_path}")
+
+
+def _normalize_poll_result(
+    raw: JobPollResult | tuple[bool, int | None] | bool | None,
+) -> JobPollResult:
+    if raw is None:
+        return JobPollResult(done=False)
+    if isinstance(raw, JobPollResult):
+        return raw
+    if isinstance(raw, tuple) and len(raw) == 2:
+        return JobPollResult(done=bool(raw[0]), rc=raw[1])
+    return JobPollResult(done=bool(raw), rc=0 if raw else None)
+
+
+def _normalize_final_check(
+    raw: FinalCheckResult | Sequence[str] | None,
+) -> FinalCheckResult:
+    if raw is None:
+        return FinalCheckResult(passed=True)
+    if isinstance(raw, FinalCheckResult):
+        return raw
+    reasons = tuple(str(r) for r in raw if str(r).strip())
+    return FinalCheckResult(passed=not reasons, reasons=reasons)
+
+
+class PerfGraphOrchestrator:
+    """Single-threaded event-driven orchestrator for ``perf_optimize_v2``."""
+
+    def __init__(
+        self,
+        services: PerfServices,
+        workspace: str | Path,
+        *,
+        blackboard: BlackboardStore | None = None,
+        revision_cap: int = DEFAULT_REVISION_CAP,
+        max_attempts: int = graph_mod.MAX_ATTEMPTS,
+        max_parallel: int = DEFAULT_MAX_PARALLEL_TASKS,
+        poll_s: float = DEFAULT_POLL_S,
+        event_window_s: float = DEFAULT_EVENT_WINDOW_S,
+        max_gpus: int | None = None,
+        denied_paths: Sequence[str] = (),
+        default_spool: str | Path | None = None,
+        environment_retries: int = DEFAULT_ENVIRONMENT_RETRIES,
+        infra_retries: int = DEFAULT_INFRA_RETRIES,
+        planner_retry_s: float = PLANNER_RETRY_S,
+        inbox_settle_s: float = 0.0,
+        inbox_now_immediate: bool = True,
+    ) -> None:
+        self.s = services
+        self.workspace = Path(workspace)
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        self.blackboard = blackboard or BlackboardStore(self.workspace)
+
+        self.revision_cap = max(1, int(revision_cap))
+        self.max_attempts = max(1, int(max_attempts))
+        self.max_parallel = max(1, int(max_parallel))
+        self.poll_s = max(0.001, float(poll_s))
+        self.event_window_s = max(0.0, float(event_window_s))
+        self.max_gpus = max_gpus
+        self.denied_paths = tuple(denied_paths)
+        self.default_spool = "" if default_spool is None else str(default_spool)
+        self.environment_retries = max(0, int(environment_retries))
+        self.infra_retries = max(0, int(infra_retries))
+        self.planner_retry_s = max(0.0, float(planner_retry_s))
+        self.inbox_settle_s = max(0.0, float(inbox_settle_s))
+        self.inbox_now_immediate = inbox_now_immediate
+
+        self._unwritten: dict[str, Callable[[], None]] = {}
+        self.graph_path = self.workspace / graph_mod.GRAPH_FILENAME
+        self.events_path = self.workspace / EVENTS_FILENAME
+
+        self.graph = (
+            graph_mod.PerfGraph.load(self.graph_path)
+            if self.graph_path.is_file()
+            else graph_mod.PerfGraph()
+        )
+        # Crash recovery: tasks left "running" belong to a dead process -> priority re-queue;
+        # tasks left "waiting_job" stay in "waiting_job" so we resume polling their spool jobs.
+        restarted = [t for t in self.graph.tasks if t.status == "running"]
+        for task in restarted:
+            task.status = "pending"
+        self._resumed: set[str] = {t.id for t in restarted}
+
+        saved: dict[str, Any] = {}
+        if self.events_path.is_file():
+            try:
+                loaded = json.loads(self.events_path.read_text(encoding="utf-8") or "{}")
+                if isinstance(loaded, dict):
+                    saved = loaded
+            except (OSError, ValueError):
+                saved = {}
+
+        self.events: list[PerfEvent] = [
+            PerfEvent.from_dict(item) for item in saved.get("events") or ()
+        ]
+        self.retries: dict[str, int] = {
+            str(k): int(v) for k, v in (saved.get("retries") or {}).items()
+        }
+        self.env_requeues: dict[str, int] = {
+            str(k): int(v) for k, v in (saved.get("env_requeues") or {}).items()
+        }
+        self.not_started_attempts: dict[str, list[int]] = {
+            str(k): sorted({int(n) for n in v})
+            for k, v in (saved.get("not_started_attempts") or {}).items()
+        }
+        self._milestone_offsets: dict[str, int] = {
+            str(k): int(v) for k, v in (saved.get("milestone_offsets") or {}).items()
+        }
+        self._resume_contexts: dict[str, dict[str, Any]] = {
+            str(k): dict(v)
+            for k, v in (saved.get("resume_contexts") or {}).items()
+            if isinstance(v, Mapping)
+        }
+        self._resumed |= {
+            tid
+            for tid in self._resume_contexts
+            if tid in self.graph.by_id() and self.graph.by_id()[tid].status == "pending"
+        }
+        self.revisions_since_progress: int = int(saved.get("revisions_since_progress", 0) or 0)
+        self._escalated: str = str(saved.get("escalated", ""))
+        self._urgent: bool = any(ev.urgent for ev in self.events) or bool(
+            saved.get("urgent", False)
+        )
+        self._first_event_at: float | None = time.monotonic() if self._loud() else None
+
+        self._planner: Future[PlannerAnswer] | None = None
+        self._turn_events: int = 0
+        self._turn_attempt: int = 0
+        self._planner_failures: int = 0
+        self._planner_env_failures: int = 0
+        self._planner_retry_at: float = 0.0
+        self._done_said: bool = False
+        self._running: dict[str, Future[WorkerOutcome]] = {}
+        self._ready_since: dict[str, float] = {}
+        self._last_owed_count: int = self.blackboard.provisional_owed_count()
+
+        if restarted:
+            self._save_graph()
+            self._log(
+                "[resume] re-queued interrupted running task(s): "
+                + ", ".join(t.id for t in restarted)
+            )
+        waiting_jobs = [t.id for t in self.graph.tasks if t.status == "waiting_job"]
+        if waiting_jobs:
+            self._log("[resume] polling persisted waiting_job task(s): " + ", ".join(waiting_jobs))
+
+    # ------------------------------------------------------------ service utils
+    def _log(self, message: str) -> None:
+        fn = getattr(self.s, "log", None)
+        if callable(fn):
+            fn(message)
+
+    def _checkpoint(self) -> None:
+        fn = getattr(self.s, "checkpoint", None)
+        if callable(fn):
+            fn()
+
+    def _stage_notes(self) -> list[str]:
+        fn = getattr(self.s, "stage_notes", None)
+        return list(fn()) if callable(fn) else []
+
+    def _resource_snapshot(self) -> dict[str, Any]:
+        fn = getattr(self.s, "resource_snapshot", None)
+        snap = fn() if callable(fn) else {}
+        return dict(snap) if isinstance(snap, Mapping) else {}
+
+    def _on_task_finished(self, task: graph_mod.PerfTask, outcome: WorkerOutcome) -> None:
+        fn = getattr(self.s, "on_task_finished", None)
+        if callable(fn):
+            fn(task, outcome)
+
+    def _poll_job(self, task: graph_mod.PerfTask, job_id: str, spool: str) -> JobPollResult:
+        fn = getattr(self.s, "poll_job", None)
+        if callable(fn):
+            custom = fn(task, job_id, spool)
+            if custom is not None:
+                return _normalize_poll_result(custom)
+        return _poll_spool_rc_file(spool or self.default_spool, job_id)
+
+    def _final_check(self) -> FinalCheckResult:
+        fn = getattr(self.s, "final_check", None)
+        if callable(fn):
+            return _normalize_final_check(fn())
+        return FinalCheckResult(passed=True)
+
+    # -------------------------------------------------------------- persistence
+    def _persist(self, what: str, write_fn: Callable[[], None]) -> None:
+        try:
+            write_fn()
+        except OSError as exc:
+            if exc.errno not in STORAGE_FULL:
+                raise
+            if not self._unwritten:
+                self._log(f"[storage] {what} write failed ({exc}): pausing new dispatches")
+            self._unwritten[what] = write_fn
+        else:
+            self._unwritten.pop(what, None)
+
+    def _flush_unwritten(self) -> bool:
+        if not self._unwritten:
+            return True
+        for what, write_fn in list(self._unwritten.items()):
+            self._persist(what, write_fn)
+        return not self._unwritten
+
+    def _write_events(self) -> None:
+        state = {
+            "events": [ev.to_dict() for ev in self.events],
+            "urgent": self._urgent,
+            "retries": self.retries,
+            "env_requeues": self.env_requeues,
+            "not_started_attempts": self.not_started_attempts,
+            "milestone_offsets": self._milestone_offsets,
+            "resume_contexts": self._resume_contexts,
+            "revisions_since_progress": self.revisions_since_progress,
+            "escalated": self._escalated,
+        }
+        write_text_atomic(self.events_path, json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+    def _save_events(self) -> None:
+        self._persist(EVENTS_FILENAME, self._write_events)
+
+    def _write_graph(self) -> None:
+        self.graph.save(self.graph_path)
+
+    def _save_graph(self) -> None:
+        self._persist(graph_mod.GRAPH_FILENAME, self._write_graph)
+
+    # ------------------------------------------------------------------ events
+    def _note(
+        self,
+        text: str,
+        *,
+        urgent: bool = False,
+        kind: str = "info",
+        task_id: str = "",
+        attempt: int = 0,
+        report: bool = False,
+        quiet: bool = False,
+    ) -> None:
+        self.events.append(
+            PerfEvent(
+                text=text,
+                urgent=urgent,
+                kind=kind,
+                task_id=task_id,
+                attempt=attempt,
+                report=report,
+                quiet=quiet,
+            )
+        )
+        if not quiet and self._first_event_at is None:
+            self._first_event_at = time.monotonic()
+        if urgent:
+            self._urgent = True
+
+    def _loud(self) -> bool:
+        return any(not ev.quiet for ev in self.events)
+
+    def _operator_waiting(self) -> bool:
+        return any(ev.kind == "operator" for ev in self.events)
+
+    def _events_due(self) -> bool:
+        if not self._loud():
+            return False
+        if self._urgent or self._first_event_at is None:
+            return True
+        return (time.monotonic() - self._first_event_at) >= self.event_window_s
+
+    # ----------------------------------------------- async hooks & polling
+    def _milestones_path(self, task_id: str) -> Path:
+        return self.workspace / TASKS_DIRNAME / task_id / MILESTONES_FILENAME
+
+    def _poll_milestones_for(self, task: graph_mod.PerfTask) -> bool:
+        path = self._milestones_path(task.id)
+        if not path.is_file():
+            return False
+        try:
+            raw_bytes = path.read_bytes()
+        except OSError:
+            return False
+        offset = self._milestone_offsets.get(task.id, 0)
+        if offset > len(raw_bytes):
+            offset = 0
+        chunk = raw_bytes[offset:]
+        if not chunk:
+            return False
+        # Only consume complete newline-terminated lines so partial writes never corrupt JSON.
+        last_nl = chunk.rfind(b"\n")
+        if last_nl == -1:
+            return False
+        consumed = chunk[: last_nl + 1]
+        self._milestone_offsets[task.id] = offset + len(consumed)
+
+        changed = False
+        for raw_line in consumed.decode("utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, Mapping):
+                continue
+            wake = bool(entry.get("wake_planner", False))
+            label = str(
+                entry.get("event") or entry.get("summary") or entry.get("message") or "milestone"
+            ).strip()
+            metrics = entry.get("metrics")
+            extra = f" | metrics={json.dumps(metrics, sort_keys=True)}" if metrics else ""
+            self._note(
+                f"milestone from task {task.id} ({task.kind}): {label}{extra}",
+                urgent=wake,
+                kind="milestone",
+                task_id=task.id,
+                attempt=task.attempts,
+                report=True,
+                quiet=False,
+            )
+            changed = True
+        return changed
+
+    def _poll_all_milestones(self) -> None:
+        dirty = False
+        for task in self.graph.tasks:
+            if task.status in ("running", "waiting_job"):
+                if self._poll_milestones_for(task):
+                    dirty = True
+        if dirty:
+            self._save_events()
+
+    def _poll_waiting_jobs(self) -> None:
+        woken: list[str] = []
+        for task in self.graph.tasks:
+            if task.status != "waiting_job" or not task.waiting_job_id:
+                continue
+            res = self._poll_job(task, task.waiting_job_id, task.waiting_spool)
+            if not res.done:
+                continue
+            job_id = task.waiting_job_id
+            spool = task.waiting_spool or self.default_spool
+            self._resume_contexts[task.id] = {
+                "job_id": job_id,
+                "spool": spool,
+                "rc": res.rc,
+                "detail": res.detail,
+                "fork_from": task.fork_from,
+                "resume_hint": task.resume_hint,
+            }
+            task.status = "pending"
+            task.waiting_job_id = ""
+            task.waiting_spool = ""
+            self._resumed.add(task.id)
+            woken.append(task.id)
+            self._log(
+                f"[wake] task {task.id} job {job_id} finished (rc={res.rc}); "
+                f"re-queued with fork_from={task.fork_from!r}"
+            )
+            if task.notify_planner == "on_any":
+                self._note(
+                    f"task {task.id} ({task.kind}) async job {job_id} completed (rc={res.rc}); "
+                    "resuming worker",
+                    urgent=True,
+                    kind="task_woken",
+                    task_id=task.id,
+                    attempt=task.attempts,
+                )
+        if woken:
+            self._save_events()
+            self._save_graph()
+
+    def _poll_inbox_and_notes(self) -> None:
+        dirty = False
+        for text, urgent in take_feedback(
+            self.workspace,
+            settle_s=self.inbox_settle_s,
+            now_immediate=self.inbox_now_immediate,
+        ):
+            self._note(text, urgent=urgent, kind="operator", report=True)
+            dirty = True
+        for note in self._stage_notes():
+            urgent = note.startswith(URGENT_OPERATOR_PREFIX) or not note.startswith(OPERATOR_PREFIX)
+            self._note(note, urgent=urgent, kind="operator", report=True)
+            dirty = True
+        if dirty:
+            self._save_events()
+
+    # ------------------------------------------------------------ task runner
+    def _run_task_thread(
+        self,
+        task_snapshot: graph_mod.PerfTask,
+        resume_context: dict[str, Any] | None,
+    ) -> WorkerOutcome:
+        try:
+            raw = self.s.run_task(task_snapshot, resume_context=resume_context)
+        except Exception as exc:
+            return WorkerOutcome(
+                decision=f"raised {type(exc).__name__}",
+                note=str(exc),
+            )
+        return WorkerOutcome.from_raw(raw)
+
+    def _handle_task_outcome(self, task: graph_mod.PerfTask, outcome: WorkerOutcome) -> None:
+        # Drain any milestones emitted just before the worker returned.
+        self._poll_milestones_for(task)
+        decision = outcome.decision
+        note_text = outcome.summary or outcome.note
+
+        # 1. WAITING_JOB: 0-token async suspension releasing agent slot.
+        if decision in SUSPENDING_DECISIONS:
+            job_id = outcome.job_id or str(outcome.payload.get("job_id") or "").strip()
+            if not job_id:
+                task.status = "failed"
+                self._note(
+                    f"task {task.id} ({task.kind}) returned WAITING_JOB without job_id",
+                    urgent=True,
+                    kind="task_failed",
+                    task_id=task.id,
+                    attempt=task.attempts,
+                )
+            else:
+                task.status = "waiting_job"
+                task.waiting_job_id = job_id
+                task.waiting_spool = (
+                    outcome.spool or str(outcome.payload.get("spool") or "").strip()
+                )
+                task.fork_from = (
+                    outcome.fork_from or str(outcome.payload.get("fork_from") or "").strip()
+                )
+                task.resume_hint = (
+                    outcome.resume_hint or str(outcome.payload.get("resume_hint") or "").strip()
+                )
+                self._resume_contexts.pop(task.id, None)
+                self._log(
+                    f"[suspend] task {task.id} yielded slot at 0 tokens waiting on job {job_id}"
+                )
+                if task.notify_planner == "on_any":
+                    self._note(
+                        f"task {task.id} ({task.kind}) suspended on async job {job_id}",
+                        urgent=True,
+                        kind="task_waiting",
+                        task_id=task.id,
+                        attempt=task.attempts,
+                    )
+            self._save_events()
+            self._save_graph()
+            self._on_task_finished(task, outcome)
+            return
+
+        # Clear resume context once the resumed execution produced a non-waiting outcome.
+        self._resume_contexts.pop(task.id, None)
+
+        # 2. Environment block or EmptyResponse -> auto-requeue without deducting retry budget.
+        if decision not in FINISHING_DECISIONS and _is_env_or_empty_response(outcome):
+            env_count = self.env_requeues.get(task.id, 0)
+            if env_count < self.environment_retries:
+                self.env_requeues[task.id] = env_count + 1
+                task.status = "pending"
+                self._resumed.add(task.id)
+                self._log(
+                    f"[env-retry] task {task.id} hit transient/environment failure "
+                    f"({decision}: {note_text}); auto-requeued without deducting attempts "
+                    f"({env_count + 1}/{self.environment_retries})"
+                )
+                if task.notify_planner == "on_any":
+                    self._note(
+                        f"task {task.id} ({task.kind}) hit environment/EmptyResponse "
+                        f"({decision}); auto-requeued without deducting attempt budget",
+                        urgent=True,
+                        kind="info",
+                        task_id=task.id,
+                        attempt=task.attempts,
+                    )
+                self._save_events()
+                self._save_graph()
+                self._on_task_finished(task, outcome)
+                return
+            unstarted = self.not_started_attempts.setdefault(task.id, [])
+            if task.attempts not in unstarted:
+                unstarted.append(task.attempts)
+
+        # 3. Ordinary infrastructure exception retry (up to infra_retries per attempt).
+        run_key = f"{task.id}@{task.attempts}"
+        infra_done = self.retries.get(run_key, 0)
+        if (
+            decision not in FINISHING_DECISIONS
+            and _is_infra_failure(outcome)
+            and not _is_env_or_empty_response(outcome)
+            and infra_done < self.infra_retries
+        ):
+            self.retries[run_key] = infra_done + 1
+            task.status = "pending"
+            self._resumed.add(task.id)
+            self._note(
+                f"task {task.id} ({task.kind}) hit infrastructure error ({decision}: {note_text}); "
+                f"re-queued (retry {infra_done + 1}/{self.infra_retries})",
+                urgent=task.notify_planner == "on_any",
+                kind="info",
+                task_id=task.id,
+                attempt=task.attempts,
+            )
+            self._save_events()
+            self._save_graph()
+            self._on_task_finished(task, outcome)
+            return
+
+        # 4. Terminal finishing outcome (CANDIDATE_READY / ANALYSIS_READY / OK / DONE).
+        if decision in FINISHING_DECISIONS:
+            task.status = "done"
+            self.revisions_since_progress = 0
+            urgent = task.notify_planner in ("on_done", "on_any")
+            quiet = task.notify_planner == "silent"
+            summary_tail = f": {note_text}" if note_text else ""
+            self._note(
+                f"task {task.id} ({task.kind}) completed with {decision}{summary_tail}",
+                urgent=urgent,
+                kind="task_done",
+                task_id=task.id,
+                attempt=task.attempts,
+                report=bool(note_text),
+                quiet=quiet,
+            )
+            self.blackboard.record_task_artifact(
+                task.id,
+                kind=task.kind,
+                status="done",
+                summary=note_text,
+            )
+        else:
+            # 5. Non-finishing strategic or failure decision.
+            if decision == "HYPOTHESIS_FALSIFIED":
+                hyp_id = str(outcome.payload.get("hypothesis_id") or task.ref or task.id)
+                evidence = outcome.payload.get("evidence")
+                self.blackboard.append_falsified(
+                    FalsifiedEntry(
+                        hypothesis_id=hyp_id,
+                        task_id=task.id,
+                        summary=note_text or f"{task.id} falsified hypothesis",
+                        evidence=evidence if isinstance(evidence, dict) else {"detail": evidence},
+                    )
+                )
+
+            task.status = "abandoned" if task.priority == "nice_to_have" else "failed"
+            blocks_work = task.priority != "nice_to_have" and any(
+                task.id in other.depends_on and other.status == "pending"
+                for other in self.graph.tasks
+            )
+            strategic_urgent = decision in URGENT_DECISIONS
+            urgent = strategic_urgent or blocks_work or task.notify_planner == "on_any"
+            summary_tail = f": {note_text}" if note_text else ""
+            self._note(
+                f"task {task.id} ({task.kind}) ended {decision or 'NO_DECISION'} "
+                f"(status={task.status}){summary_tail}",
+                urgent=urgent,
+                kind="task_failed",
+                task_id=task.id,
+                attempt=task.attempts,
+                report=bool(note_text),
+                quiet=False,
+            )
+            self.blackboard.record_task_artifact(
+                task.id,
+                kind=task.kind,
+                status=task.status,
+                summary=note_text,
+            )
+
+        current_owed = self.blackboard.provisional_owed_count()
+        if current_owed < self._last_owed_count:
+            self.revisions_since_progress = 0
+        self._last_owed_count = current_owed
+
+        self._save_events()
+        self._save_graph()
+        self._persist("checkpoint", self._checkpoint)
+        self._on_task_finished(task, outcome)
+
+    # --------------------------------------------------------------- planner
+    def _wake_planner(self, pool: ThreadPoolExecutor, refusals: Sequence[str] = ()) -> None:
+        self._turn_attempt = self._turn_attempt + 1 if refusals else 1
+        self._turn_events = len(self.events)
+        self._urgent = False
+        self._first_event_at = None
+        turn = PlannerTurn(
+            events=list(self.events),
+            graph=copy.deepcopy(self.graph),
+            frontier=self.blackboard.load_frontier(),
+            refusals=list(refusals),
+            resources=self._resource_snapshot(),
+            e2e_reconcile_owed=self.blackboard.provisional_owed_count(),
+        )
+        self._planner = pool.submit(self.s.plan, turn)
+
+    def _consume_turn_events(self) -> None:
+        del self.events[: self._turn_events]
+        self._turn_events = 0
+        self._urgent = any(ev.urgent for ev in self.events)
+        self._first_event_at = time.monotonic() if self._loud() else None
+        self._save_events()
+
+    def _planner_returned(self, pool: ThreadPoolExecutor) -> str | None:
+        assert self._planner is not None
+        future, self._planner = self._planner, None
+        try:
+            answer = future.result()
+        except Exception as exc:
+            return self._planner_raised(exc)
+
+        self._planner_failures = 0
+        self._planner_env_failures = 0
+        self._done_said = answer.decision == DONE
+        self._escalated = answer.summary if answer.decision == ESCALATE else ""
+
+        if answer.decision in (DONE, ESCALATE):
+            self._consume_turn_events()
+            if answer.decision == ESCALATE:
+                self._log(f"[planner] escalated: {answer.summary}")
+                self._save_events()
+            return None
+
+        if answer.decision != GRAPH_UPDATED:
+            refusals = [
+                f"unknown planner decision {answer.decision!r}; "
+                f"expected one of ({GRAPH_UPDATED!r}, {ESCALATE!r}, {DONE!r})"
+            ]
+        elif answer.graph is None:
+            refusals = [answer.problem or "GRAPH_UPDATED returned without a graph"]
+        else:
+            adopted, refusals = graph_mod.apply_revision(
+                self.graph,
+                answer.graph,
+                answer.summary,
+                not_started_attempts=self.not_started_attempts,
+                max_attempts=self.max_attempts,
+                max_gpus=self.max_gpus,
+                denied_paths=self.denied_paths,
+            )
+            if not refusals:
+                self._consume_turn_events()
+                self.graph = adopted
+                self.revisions_since_progress += 1
+                self._save_graph()
+                self._save_events()
+                self._persist("checkpoint", self._checkpoint)
+                return None
+
+        self._log("[planner] graph refused: " + "; ".join(refusals))
+        if self._turn_attempt >= MAX_REFUSALS:
+            return "planner-refused"
+        self._wake_planner(pool, refusals)
+        return None
+
+    def _planner_raised(self, exc: Exception) -> str | None:
+        what = f"{type(exc).__name__}: {exc}"
+        if ENVIRONMENT_FAILURE_RE.search(what):
+            self._planner_env_failures += 1
+            wait_s = min(
+                self.planner_retry_s * (2 ** (self._planner_env_failures - 1)),
+                PLANNER_ENV_MAX_WAIT_S,
+            )
+            self._planner_retry_at = time.monotonic() + wait_s
+            self._log(
+                f"[planner] transient/environment error ({self._planner_env_failures} in a row, "
+                f"not counted against planner failure cap): {what}"
+            )
+            self._save_events()
+            return None
+
+        self._planner_failures += 1
+        self._log(
+            f"[planner] turn raised ({self._planner_failures}/{MAX_PLANNER_FAILURES}): {what}"
+        )
+        if self._planner_failures >= MAX_PLANNER_FAILURES:
+            return f"planner-failed: {what}"
+        wait_s = self.planner_retry_s * (2 ** (self._planner_failures - 1))
+        self._planner_retry_at = time.monotonic() + wait_s
+        self._note(
+            f"previous planner turn raised {what}; retrying with preserved events",
+            urgent=True,
+            kind="info",
+        )
+        self._save_events()
+        return None
+
+    # ------------------------------------------------------------ DONE checks
+    def _done_veto_reasons(self) -> list[str]:
+        reasons: list[str] = []
+        open_required = [
+            t.id
+            for t in self.graph.tasks
+            if t.priority == "required" and t.status in ("pending", "running", "waiting_job")
+        ]
+        if open_required:
+            reasons.append(f"required task(s) still open: {', '.join(open_required)}")
+
+        owed = self.blackboard.provisional_owed_count()
+        if owed > 0:
+            reasons.append(
+                f"e2e_reconcile_owed={owed} > 0: reconcile provisional commits at L2 "
+                "(milestone_reconcile) before ending the campaign"
+            )
+
+        final_res = self._final_check()
+        if not final_res.passed:
+            reasons.extend(final_res.reasons or ("final verification check did not pass",))
+        return reasons
+
+    # -------------------------------------------------------------- main loop
+    def _has_waiting_jobs(self) -> bool:
+        return any(t.status == "waiting_job" for t in self.graph.tasks)
+
+    def _in_flight_futures(self) -> list[Future[Any]]:
+        futures: list[Future[Any]] = list(self._running.values())
+        if self._planner is not None:
+            futures.append(self._planner)
+        return futures
+
+    def _wait_timeout(self) -> float:
+        timeout = self.poll_s
+        if (
+            self._loud()
+            and self._planner is None
+            and not self._urgent
+            and self._first_event_at is not None
+        ):
+            left = self._first_event_at + self.event_window_s - time.monotonic()
+            timeout = min(timeout, max(left, 0.0))
+        if self._planner is None and self._planner_retry_at > time.monotonic():
+            left = self._planner_retry_at - time.monotonic()
+            timeout = min(timeout, max(left, 0.0))
+        return max(timeout, 0.0)
+
+    def _wait_step(self) -> None:
+        futures = self._in_flight_futures()
+        timeout = self._wait_timeout()
+        if futures:
+            wait(futures, timeout=timeout, return_when=FIRST_COMPLETED)
+        elif timeout > 0:
+            time.sleep(timeout)
+
+    def _record_finished(self) -> None:
+        for tid, future in list(self._running.items()):
+            task = self.graph.by_id().get(tid)
+            if task is None or not future.done():
+                continue
+            try:
+                outcome = future.result()
+            except Exception as exc:
+                outcome = WorkerOutcome(decision=f"raised {type(exc).__name__}", note=str(exc))
+            try:
+                self._handle_task_outcome(task, outcome)
+            except Exception as exc:
+                self._log(f"[loop] failed recording outcome for {tid}: {exc}")
+
+    def run(self) -> str:
+        """Drive the optimization campaign to a terminal verdict.
+
+        Returns one of ``"done"``, ``"escalated"``, ``"planner-stalled"``,
+        ``"planner-refused"``, or ``"planner-failed: ..."``.
+        """
+        task_pool = ThreadPoolExecutor(
+            max_workers=max(1, self.max_parallel), thread_name_prefix="perfv2-task"
+        )
+        planner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="perfv2-planner")
+        crashed = False
+        try:
+            return self._drive(task_pool, planner_pool)
+        except (Exception, KeyboardInterrupt):
+            crashed = True
+            self._record_finished()
+            raise
+        finally:
+            planner_pool.shutdown(wait=not crashed, cancel_futures=crashed)
+            task_pool.shutdown(wait=not crashed, cancel_futures=crashed)
+
+    def _drive(self, task_pool: ThreadPoolExecutor, planner_pool: ThreadPoolExecutor) -> str:
+        self._running = {}
+        if not self.graph.tasks:
+            self._wake_planner(planner_pool)
+
+        while True:
+            # 1. Reap completed worker futures.
+            for tid, future in list(self._running.items()):
+                if not future.done():
+                    continue
+                del self._running[tid]
+                task = self.graph.by_id().get(tid)
+                if task is None:
+                    continue
+                try:
+                    outcome = future.result()
+                except Exception as exc:
+                    outcome = WorkerOutcome(decision=f"raised {type(exc).__name__}", note=str(exc))
+                self._handle_task_outcome(task, outcome)
+
+            # 2. Poll async waiting jobs, mid-task milestones, and operator inbox.
+            self._poll_waiting_jobs()
+            self._poll_all_milestones()
+            self._poll_inbox_and_notes()
+
+            # 3. Reap planner turn if finished.
+            if self._planner is not None and self._planner.done():
+                verdict = self._planner_returned(planner_pool)
+                if verdict is not None:
+                    return verdict
+
+            if not self._flush_unwritten():
+                self._wait_step()
+                continue
+
+            # 4. Schedule ready tasks (leaving 1 reserved slot for planner when max_parallel > 1).
+            free_gpus = self.s.free_gpus()
+            worker_cap = max(1, self.max_parallel - 1) if self.max_parallel > 1 else 1
+            active_agent_workers = sum(
+                1
+                for tid in self._running
+                if (
+                    self.graph.by_id().get(tid) is not None
+                    and self.graph.by_id()[tid].kind not in graph_mod.PYTHON_ONLY_KINDS
+                )
+            )
+            slots_free = max(worker_cap - active_agent_workers, 0)
+
+            self._resumed &= {t.id for t in self.graph.tasks if t.status == "pending"}
+            ready_now = graph_mod.ready_tasks(self.graph)
+            now_mono = time.monotonic()
+            ready_ids = {t.id for t in ready_now}
+            self._ready_since = {tid: self._ready_since.get(tid, now_mono) for tid in ready_ids}
+
+            chosen = graph_mod.next_to_start(
+                self.graph,
+                free_gpus,
+                resumed=self._resumed,
+                waited={tid: (now_mono - since) / 60.0 for tid, since in self._ready_since.items()},
+            )
+            python_chosen = [t for t in chosen if t.kind in graph_mod.PYTHON_ONLY_KINDS]
+            agent_chosen = [t for t in chosen if t.kind not in graph_mod.PYTHON_ONLY_KINDS][
+                :slots_free
+            ]
+            started = python_chosen + agent_chosen
+
+            for task in started:
+                task.status = "running"
+                self._resumed.discard(task.id)
+                resume_ctx = (
+                    copy.deepcopy(self._resume_contexts[task.id])
+                    if task.id in self._resume_contexts
+                    else None
+                )
+                task_copy = copy.deepcopy(task)
+                self._running[task.id] = task_pool.submit(
+                    self._run_task_thread, task_copy, resume_ctx
+                )
+            if started:
+                self._save_graph()
+
+            # 5. Evaluate completion / DONE veto / planner wakeup.
+            waiting_jobs = self._has_waiting_jobs()
+            spent = not self._running and not waiting_jobs and self._planner is None
+
+            if spent:
+                if self._done_said:
+                    veto_reasons = self._done_veto_reasons()
+                    if not veto_reasons and not self._operator_waiting():
+                        return "done"
+                    if veto_reasons:
+                        self.revisions_since_progress += 1
+                        self._note(
+                            "planner said DONE, but campaign cannot close:\n"
+                            + "\n".join(f"- {r}" for r in veto_reasons),
+                            urgent=True,
+                            kind="policy",
+                        )
+                        self._save_events()
+                    self._done_said = False
+
+                blocked_ready = graph_mod.ready_tasks(self.graph)
+                if blocked_ready and not self._escalated:
+                    desc = ", ".join(f"{t.id} ({t.gpus} GPUs)" for t in blocked_ready)
+                    self._note(
+                        f"ready tasks cannot start on {free_gpus} free GPU(s): {desc}",
+                        urgent=True,
+                        kind="info",
+                    )
+                    self.revisions_since_progress += 1
+                    self._save_events()
+
+            if self._planner is None:
+                if self._escalated and spent and not self._loud():
+                    return "escalated"
+                if self._loud() and self._first_event_at is None:
+                    self._first_event_at = time.monotonic()
+
+                retry_due = time.monotonic() >= self._planner_retry_at
+                if retry_due and (spent or self._events_due()):
+                    if spent and graph_mod.stalled(
+                        self.revisions_since_progress, self.revision_cap
+                    ):
+                        return "planner-stalled"
+                    self._wake_planner(planner_pool)
+
+            self._wait_step()
+
+
+__all__ = [
+    "CallbackPerfServices",
+    "DEFAULT_ENVIRONMENT_RETRIES",
+    "DEFAULT_EVENT_WINDOW_S",
+    "DEFAULT_INFRA_RETRIES",
+    "DEFAULT_MAX_PARALLEL_TASKS",
+    "DEFAULT_POLL_S",
+    "DEFAULT_REVISION_CAP",
+    "DONE",
+    "ENVIRONMENT_FAILURE_RE",
+    "ESCALATE",
+    "EVENTS_FILENAME",
+    "FINISHING_DECISIONS",
+    "FinalCheckResult",
+    "GRAPH_UPDATED",
+    "INBOX_DIRNAME",
+    "INBOX_MAX_CHARS",
+    "INBOX_NOW_SUFFIX",
+    "INBOX_TAKEN_DIRNAME",
+    "JobPollResult",
+    "MAX_PLANNER_FAILURES",
+    "MAX_REFUSALS",
+    "MILESTONES_FILENAME",
+    "OPERATOR_PREFIX",
+    "PerfEvent",
+    "PerfGraphOrchestrator",
+    "PerfServices",
+    "PlannerAnswer",
+    "PlannerTurn",
+    "SUSPENDING_DECISIONS",
+    "TASKS_DIRNAME",
+    "URGENT_DECISIONS",
+    "URGENT_OPERATOR_PREFIX",
+    "WorkerOutcome",
+    "post_feedback",
+    "take_feedback",
+]

@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Two-layer execution interfaces: overlays, runner bootstrap, and harness adapters."""
+
+from __future__ import annotations
+
+from .harness_adapters import (
+    HarnessKind,
+    HarnessParseError,
+    HarnessResult,
+    parse_aiperf_agentx,
+    parse_aiperf_agentx_json,
+    parse_custom_cmd,
+    parse_custom_cmd_json,
+    parse_harness_result,
+    parse_ibc_trtllm,
+    parse_ibc_trtllm_result,
+    parse_trtllm_bench,
+    parse_trtllm_bench_json,
+)
+from .overlay import (
+    FORBIDDEN_CLIENT_PATCH_KEYS,
+    FORBIDDEN_ENV_EXACT,
+    FORBIDDEN_ENV_PREFIXES,
+    OVERLAY_KNOWN_KEYS,
+    CandidateOverlay,
+    MergedServerRuntime,
+    OverlayValidationError,
+    load_and_validate_overlay,
+    merge_server_runtime,
+    validate_overlay_mapping,
+)
+from .runner_bootstrap import (
+    REQUIRED_RUNNER_SCRIPTS,
+    AdapterCheckResult,
+    RunnerManifest,
+    RunnerUpgradePlan,
+    RunnerValidationError,
+    bootstrap_runner_manifest,
+    check_adapter_unchanged,
+    compute_adapter_sha1,
+    compute_script_sha1s,
+    plan_runner_upgrade,
+    validate_runner_dir,
+)
+
+__all__ = [
+    "AdapterCheckResult",
+    "CandidateOverlay",
+    "FORBIDDEN_CLIENT_PATCH_KEYS",
+    "FORBIDDEN_ENV_EXACT",
+    "FORBIDDEN_ENV_PREFIXES",
+    "HarnessKind",
+    "HarnessParseError",
+    "HarnessResult",
+    "MergedServerRuntime",
+    "OVERLAY_KNOWN_KEYS",
+    "OverlayValidationError",
+    "REQUIRED_RUNNER_SCRIPTS",
+    "RunnerManifest",
+    "RunnerUpgradePlan",
+    "RunnerValidationError",
+    "bootstrap_runner_manifest",
+    "check_adapter_unchanged",
+    "compute_adapter_sha1",
+    "compute_script_sha1s",
+    "load_and_validate_overlay",
+    "merge_server_runtime",
+    "parse_aiperf_agentx",
+    "parse_aiperf_agentx_json",
+    "parse_custom_cmd",
+    "parse_custom_cmd_json",
+    "parse_harness_result",
+    "parse_ibc_trtllm",
+    "parse_ibc_trtllm_result",
+    "parse_trtllm_bench",
+    "parse_trtllm_bench_json",
+    "plan_runner_upgrade",
+    "validate_overlay_mapping",
+    "validate_runner_dir",
+]

@@ -1,0 +1,454 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Single-source closed-set turn decision protocol for ``perf_optimize_v2``.
+
+One table (:data:`DECISIONS`) drives all three consumers that must never drift:
+1. Prompt rendering (:func:`render_ending_section`),
+2. Strict closed-key YAML payload validation (:func:`validate_decision_payload`),
+3. Orchestrator status and wakeup routing (:func:`decision_spec`,
+   :func:`finishing_decisions`, :func:`suspending_decisions`,
+   :func:`urgent_decisions`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+import yaml
+
+from ..spec.site_schema import reject_unknown_keys
+
+DECISION_REMINDER = "Before ending your turn, write your decision YAML to the path below."
+
+
+class DecisionValidationError(ValueError):
+    """Raised when an agent's decision payload violates the closed decision schema."""
+
+
+@dataclass(frozen=True)
+class Decision:
+    """One closed-set turn decision belonging to one workflow role."""
+
+    name: str
+    when: str
+    then: str
+    #: ``True`` ends the task ``done``; ``False`` returns control to the planner
+    #: (or suspends for ``WAITING_JOB``); ``None`` for planner turns.
+    finishes: bool | None = None
+    #: ``True`` releases the agent slot at 0 tokens while polling an async GPU job.
+    suspends: bool = False
+    #: ``True`` immediately wakes the planner (bypassing the event batching window).
+    urgent: bool = False
+    #: Extra keys required beside ``decision`` and ``summary``.
+    required_keys: tuple[str, ...] = ()
+    #: Extra optional keys permitted beside ``decision`` and ``summary``.
+    optional_keys: tuple[str, ...] = ()
+
+
+DECISIONS: dict[str, tuple[Decision, ...]] = {
+    "optimizer": (
+        Decision(
+            name="CANDIDATE_READY",
+            when=(
+                "the candidate change is committed with `git commit -s` in the task worktree "
+                "and ready for static hygiene, receipt verification, and serial rebase integration"
+            ),
+            then="the task completes and triggers `verify_and_land` or records completion",
+            finishes=True,
+            urgent=False,
+            optional_keys=("commit_sha", "overlay_path", "bench_receipt_path", "note", "artifacts"),
+        ),
+        Decision(
+            name="WAITING_JOB",
+            when=(
+                "you submitted an async GPU job via `spoolctl submit --async` and have no further "
+                "local work until it completes; name `job_id` (and optional `spool`, `fork_from`, "
+                "`resume_hint`)"
+            ),
+            then=(
+                "the worker releases its agent slot at 0 tokens, enters `waiting_job`, and the "
+                "orchestrator wakes it as soon as `<spool>/done/<job_id>.rc` appears"
+            ),
+            finishes=False,
+            suspends=True,
+            urgent=False,
+            required_keys=("job_id",),
+            optional_keys=("spool", "fork_from", "resume_hint", "note"),
+        ),
+        Decision(
+            name="SPLIT_NEEDED",
+            when=(
+                "the optimization conflicts across regimes or cleanly decomposes into independent "
+                "subtasks; describe the split in `summary` (and optional `subtasks` / `regimes`)"
+            ),
+            then="the planner is woken immediately (`urgent=True`) to reshape the task graph",
+            finishes=False,
+            urgent=True,
+            optional_keys=("subtasks", "regimes", "evidence", "note"),
+        ),
+        Decision(
+            name="HYPOTHESIS_FALSIFIED",
+            when=(
+                "measurement or profiling disproved the optimization hypothesis; cite concrete "
+                "numbers or artifact paths in `evidence`"
+            ),
+            then=(
+                "the finding is logged to `blackboard/falsified.jsonl` and the planner is woken "
+                "immediately (`urgent=True`)"
+            ),
+            finishes=False,
+            urgent=True,
+            optional_keys=("hypothesis_id", "evidence", "metrics", "note"),
+        ),
+        Decision(
+            name="BLOCKED",
+            when=(
+                "progress cannot continue in this turn: set `blocked_reason: environment` for "
+                "transient infrastructure/session failures, or `approval_required` / `prerequisite` "
+                "/ `knowledge_gap` otherwise"
+            ),
+            then=(
+                "environment blocks re-queue automatically without burning retry budget; all other "
+                "blocks wake the planner immediately (`urgent=True`)"
+            ),
+            finishes=False,
+            urgent=True,
+            optional_keys=("blocked_reason", "missing_dependency", "approval_paths", "note"),
+        ),
+    ),
+    "analyst": (
+        Decision(
+            name="ANALYSIS_READY",
+            when=(
+                "the requested analysis, SOL consensus, sweep plan, or bottleneck frontier is "
+                "written to disk with evidence paths"
+            ),
+            then="the task ends `done` and its artifacts are indexed on the blackboard",
+            finishes=True,
+            urgent=False,
+            optional_keys=(
+                "artifacts",
+                "sweep_plan",
+                "bottleneck_frontier",
+                "recommended_actions",
+                "note",
+            ),
+        ),
+        Decision(
+            name="IMPLEMENTATION_FIXABLE",
+            when=(
+                "a postmortem shows the underlying hypothesis remains sound but the candidate "
+                "implementation has a concrete, fixable bug; name `root_cause` and `fix_proposal`"
+            ),
+            then="the planner is woken immediately (`urgent=True`) to schedule a targeted fix",
+            finishes=False,
+            urgent=True,
+            optional_keys=("root_cause", "fix_proposal", "affected_files", "evidence", "note"),
+        ),
+        Decision(
+            name="HYPOTHESIS_FALSIFIED",
+            when=(
+                "SOL / microarchitectural analysis falsifies the optimization hypothesis; record "
+                "quantitative evidence"
+            ),
+            then=(
+                "the hypothesis is appended to `blackboard/falsified.jsonl` and the planner is "
+                "woken immediately (`urgent=True`)"
+            ),
+            finishes=False,
+            urgent=True,
+            optional_keys=("hypothesis_id", "evidence", "sol_gap", "note"),
+        ),
+        Decision(
+            name="REGIME_SHIFTED",
+            when=(
+                "new profiling or frontier data shows the dominant bottleneck or optimal operating "
+                "regime has shifted"
+            ),
+            then="the planner is woken immediately (`urgent=True`) to retarget the campaign",
+            finishes=False,
+            urgent=True,
+            optional_keys=("new_regime", "bottleneck_frontier", "evidence", "note"),
+        ),
+        Decision(
+            name="BLOCKED",
+            when=(
+                "analysis cannot proceed due to missing traces or environment failure; set "
+                "`blocked_reason`"
+            ),
+            then=(
+                "environment blocks re-queue without deducting retries; non-environment blocks "
+                "wake the planner immediately (`urgent=True`)"
+            ),
+            finishes=False,
+            urgent=True,
+            optional_keys=("blocked_reason", "missing_artifact", "note"),
+        ),
+    ),
+    "challenger": (
+        Decision(
+            name="OK",
+            when=(
+                "adversarial fresh-eyes review found no gate-weakening, accuracy risk, or "
+                "unaddressed sibling-kernel bug"
+            ),
+            then="the review gate passes",
+            finishes=True,
+            urgent=False,
+            optional_keys=("checks_passed", "sibling_audit", "note"),
+        ),
+        Decision(
+            name="REVISE",
+            when=(
+                "actionable defects, measurement artifacts, or sibling-kernel issues must be "
+                "resolved before promotion; list concrete items in `objections`"
+            ),
+            then="promotion is blocked and the planner is woken immediately (`urgent=True`)",
+            finishes=False,
+            urgent=True,
+            required_keys=("objections",),
+            optional_keys=("required_followups", "sibling_audit", "note"),
+        ),
+        Decision(
+            name="ESCALATE_HUMAN",
+            when=(
+                "the change requires a Human-on-the-Loop gate decision (Gate H2 shared-core blast "
+                "radius, Gate H3 heavy low-ROI prune, or Gate H4 upstream merge)"
+            ),
+            then="the planner is woken immediately (`urgent=True`) to escalate to the operator",
+            finishes=False,
+            urgent=True,
+            optional_keys=("gate", "objections", "evidence", "note"),
+        ),
+    ),
+    "planner": (
+        Decision(
+            name="GRAPH_UPDATED",
+            when=(
+                "an updated task graph is written; `summary` states the revision rationale in one "
+                "concise paragraph"
+            ),
+            then="the orchestrator validates and adopts the revision, or returns refusal reasons",
+            finishes=None,
+            urgent=False,
+            optional_keys=("graph_path", "note"),
+        ),
+        Decision(
+            name="ESCALATE",
+            when=(
+                "an explicit human gate (H1/H2/H3/H4) or unresolved blocker needs operator input; "
+                "state the exact question and evidence"
+            ),
+            then=(
+                "independent work continues until idle, then the run pauses as `escalated` "
+                "awaiting `perf-opt-v2 feedback`"
+            ),
+            finishes=None,
+            urgent=True,
+            optional_keys=("gate", "question", "evidence", "note"),
+        ),
+        Decision(
+            name="DONE",
+            when=(
+                "all campaign targets are satisfied, all provisional commits are reconciled at L2, "
+                "and final verification is ready"
+            ),
+            then=(
+                "the orchestrator checks `e2e_reconcile_owed == 0` and final verification; any "
+                "outstanding debt vetoes `DONE` back to the planner"
+            ),
+            finishes=None,
+            urgent=False,
+            optional_keys=("final_report_path", "note"),
+        ),
+    ),
+}
+
+DECISIONS_BY_ROLE: dict[str, tuple[str, ...]] = {
+    role: tuple(item.name for item in entries) for role, entries in DECISIONS.items()
+}
+
+_DECISION_LOOKUP: dict[tuple[str, str], Decision] = {
+    (role, item.name): item for role, entries in DECISIONS.items() for item in entries
+}
+
+
+def names(role: str) -> tuple[str, ...]:
+    """Return the closed tuple of legal decision names for ``role``."""
+    if role not in DECISIONS_BY_ROLE:
+        raise KeyError(f"unknown role {role!r}; expected one of {sorted(DECISIONS_BY_ROLE)}")
+    return DECISIONS_BY_ROLE[role]
+
+
+def decision_spec(role: str, name: str) -> Decision:
+    """Look up the :class:`Decision` descriptor for ``(role, name)``."""
+    try:
+        return _DECISION_LOOKUP[(role, name)]
+    except KeyError as exc:
+        valid = DECISIONS_BY_ROLE.get(role)
+        if valid is None:
+            raise KeyError(
+                f"unknown role {role!r}; expected one of {sorted(DECISIONS_BY_ROLE)}"
+            ) from exc
+        raise KeyError(
+            f"unknown decision {name!r} for role {role!r}; expected one of {list(valid)}"
+        ) from exc
+
+
+def finishing_decisions(role: str | None = None) -> frozenset[str]:
+    """Decision names that mark a worker task ``done``."""
+    tables = (DECISIONS[role],) if role is not None else tuple(DECISIONS.values())
+    return frozenset(d.name for table in tables for d in table if d.finishes is True)
+
+
+def suspending_decisions(role: str | None = None) -> frozenset[str]:
+    """Decision names that suspend a task at 0 tokens (``WAITING_JOB``)."""
+    tables = (DECISIONS[role],) if role is not None else tuple(DECISIONS.values())
+    return frozenset(d.name for table in tables for d in table if d.suspends)
+
+
+def urgent_decisions(role: str | None = None) -> frozenset[str]:
+    """Decision names that wake the planner immediately."""
+    tables = (DECISIONS[role],) if role is not None else tuple(DECISIONS.values())
+    return frozenset(d.name for table in tables for d in table if d.urgent)
+
+
+def render_decision_list(role: str) -> str:
+    """Render ``role``'s closed decisions as a Markdown bullet list."""
+    if role not in DECISIONS:
+        raise KeyError(f"unknown role {role!r}; expected one of {sorted(DECISIONS)}")
+    lines: list[str] = []
+    for item in DECISIONS[role]:
+        req = (
+            f" Required keys: {', '.join(f'`{k}`' for k in item.required_keys)}."
+            if item.required_keys
+            else ""
+        )
+        lines.append(f"- `{item.name}`: {item.when}.{req} Then {item.then}.")
+    return "\n".join(lines)
+
+
+def render_ending_section(
+    role: str,
+    extra: str = "",
+    *,
+    heading: str = "Ending your turn",
+) -> str:
+    """Render the prompt's turn-ending protocol directly from :data:`DECISIONS`."""
+    body = (
+        f"## {heading}\n\n"
+        f"{DECISION_REMINDER}\n\n"
+        f"Your decision YAML must include `summary` and a `decision` from:\n\n"
+        f"{render_decision_list(role)}"
+    )
+    return f"{body}\n\n{extra.strip()}" if extra.strip() else body
+
+
+def validate_decision_payload(role: str, payload: Any) -> dict[str, Any]:
+    """Strictly validate a parsed decision YAML mapping against :data:`DECISIONS`.
+
+    Returns a normalized copy of the mapping, or raises :class:`DecisionValidationError`.
+    """
+    if role not in DECISIONS:
+        raise DecisionValidationError(f"unknown role {role!r}; expected one of {sorted(DECISIONS)}")
+    if not isinstance(payload, Mapping):
+        raise DecisionValidationError("decision payload must be a YAML mapping")
+
+    raw_decision = payload.get("decision")
+    if not isinstance(raw_decision, str) or not raw_decision.strip():
+        raise DecisionValidationError(
+            f"missing or empty 'decision' for role {role!r}; "
+            f"expected one of {list(DECISIONS_BY_ROLE[role])}"
+        )
+    decision_name = raw_decision.strip()
+    if decision_name not in DECISIONS_BY_ROLE[role]:
+        raise DecisionValidationError(
+            f"illegal decision {decision_name!r} for role {role!r}; "
+            f"expected one of {list(DECISIONS_BY_ROLE[role])}"
+        )
+
+    spec = decision_spec(role, decision_name)
+    errors: list[str] = []
+
+    allowed_keys = ("decision", "summary", *spec.required_keys, *spec.optional_keys)
+    reject_unknown_keys(payload, allowed_keys, errors, where=f"{role}.{decision_name}")
+
+    summary = payload.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        errors.append(
+            f"'{role}.{decision_name}.summary' is required and must be a non-empty string"
+        )
+
+    for req_key in spec.required_keys:
+        val = payload.get(req_key)
+        if (
+            val is None
+            or (isinstance(val, str) and not val.strip())
+            or (isinstance(val, (list, dict)) and not val)
+        ):
+            errors.append(f"'{role}.{decision_name}.{req_key}' is required and must be non-empty")
+
+    if "job_id" in payload and payload["job_id"] is not None:
+        if not isinstance(payload["job_id"], str) or not payload["job_id"].strip():
+            errors.append(f"'{role}.{decision_name}.job_id' must be a non-empty string")
+
+    if "objections" in payload and payload["objections"] is not None:
+        objs = payload["objections"]
+        if (
+            not isinstance(objs, list)
+            or not objs
+            or not all(isinstance(item, str) and item.strip() for item in objs)
+        ):
+            errors.append(
+                f"'{role}.{decision_name}.objections' must be a non-empty list of strings"
+            )
+
+    if "blocked_reason" in payload and payload["blocked_reason"] is not None:
+        br = payload["blocked_reason"]
+        if not isinstance(br, str) or not br.strip():
+            errors.append(f"'{role}.{decision_name}.blocked_reason' must be a non-empty string")
+
+    if errors:
+        raise DecisionValidationError(
+            f"invalid decision payload for {role}/{decision_name}:\n  - " + "\n  - ".join(errors)
+        )
+
+    normalized = dict(payload)
+    normalized["decision"] = decision_name
+    normalized["summary"] = str(summary).strip()
+    if "job_id" in normalized and isinstance(normalized["job_id"], str):
+        normalized["job_id"] = normalized["job_id"].strip()
+    if "blocked_reason" in normalized and isinstance(normalized["blocked_reason"], str):
+        normalized["blocked_reason"] = normalized["blocked_reason"].strip()
+    return normalized
+
+
+def load_decision_file(path: str | Path, role: str) -> dict[str, Any]:
+    """Read a YAML decision file from disk and validate it for ``role``."""
+    file_path = Path(path)
+    try:
+        raw = yaml.safe_load(file_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise DecisionValidationError(f"failed to read decision file '{file_path}': {exc}") from exc
+    return validate_decision_payload(role, raw)
+
+
+__all__ = [
+    "DECISIONS",
+    "DECISIONS_BY_ROLE",
+    "DECISION_REMINDER",
+    "Decision",
+    "DecisionValidationError",
+    "decision_spec",
+    "finishing_decisions",
+    "load_decision_file",
+    "names",
+    "render_decision_list",
+    "render_ending_section",
+    "suspending_decisions",
+    "urgent_decisions",
+    "validate_decision_payload",
+]

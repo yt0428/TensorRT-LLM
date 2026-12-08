@@ -8,11 +8,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from .config import CLAUDE_CODE_DEFAULT_MODEL, CODEX_DEFAULT_MODEL, BackendKind
+from .config import CLAUDE_CODE_DEFAULT_MODEL, CODEX_DEFAULT_MODEL, DEVIN_DEFAULT_MODEL, BackendKind
 
 AGENTS_FIELD = "agents"
 _FIELDS = frozenset({"backend", "model", "reasoning_effort", "extra_mcp_servers"})
-_BACKENDS = frozenset({"claude-code", "codex"})
+_BACKENDS = frozenset({"claude-code", "codex", "devin"})
+_DEFAULT_MODELS: dict[BackendKind, str] = {
+    "claude-code": CLAUDE_CODE_DEFAULT_MODEL,
+    "codex": CODEX_DEFAULT_MODEL,
+    "devin": DEVIN_DEFAULT_MODEL,
+}
 
 
 @dataclass(frozen=True)
@@ -63,7 +68,7 @@ def _validate_block(value: Any, path: str, errors: list[str]) -> None:
         errors.append(f"'{path}' has unknown field(s) {sorted(unknown)}")
     backend = value.get("backend")
     if backend is not None and backend not in _BACKENDS:
-        errors.append(f"'{path}.backend' must be 'claude-code' or 'codex'")
+        errors.append(f"'{path}.backend' must be 'claude-code', 'codex', or 'devin'")
     for field in ("model", "reasoning_effort"):
         item = value.get(field)
         if item is not None and (not isinstance(item, str) or not item.strip()):
@@ -101,7 +106,7 @@ def resolve_agent_config(
         elif backend == default_backend and "backend" not in defaults and "backend" not in override:
             model = default_model
         else:
-            model = CODEX_DEFAULT_MODEL if backend == "codex" else CLAUDE_CODE_DEFAULT_MODEL
+            model = _DEFAULT_MODELS.get(backend, CLAUDE_CODE_DEFAULT_MODEL)
 
     servers = override.get("extra_mcp_servers", defaults.get("extra_mcp_servers"))
     return AgentConfig(
