@@ -550,7 +550,7 @@ def test_workflow_e2e_python_check_runner_hmac_and_l2_challenger(tmp_path: Path)
         raise AssertionError(f"unexpected role: {role}")
 
     class _FakeSpoolExecutor:
-        """Implements the Track [U] executor contract without touching private workflow state."""
+        """Implements the standard executor contract without touching private workflow state."""
 
         def free_gpus(self) -> int:
             return 8
@@ -1275,10 +1275,10 @@ def test_workflow_waiting_job_crash_adoption_and_rebase_conflict_passthrough(
     assert "return x * 15" in (repo / "models" / "fast_op.py").read_text(encoding="utf-8")
 
 
-def test_workflow_gate_rejects_d27_fake_test_and_triggers_postmortem_and_challenger(
+def test_workflow_gate_rejects_source_text_fake_test_and_triggers_postmortem_and_challenger(
     tmp_path: Path,
 ) -> None:
-    """Verify pre-integrate gate blocks D27 fake tests and analyst postmortem receives 4-pillar bundle."""
+    """Verify pre-integrate gate blocks source-text fake tests and postmortem gets 4-pillar bundle."""
     repo = _make_signed_repo(tmp_path)
     ws = tmp_path / "ws"
     site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
@@ -1382,8 +1382,8 @@ def test_workflow_gate_rejects_d27_fake_test_and_triggers_postmortem_and_challen
         if role == "optimizer":
             worktree = Path(meta["cwd"])
             (worktree / "tests").mkdir(exist_ok=True)
-            (worktree / "tests" / "test_d27.py").write_text(
-                "from pathlib import Path\n\ndef test_d27():\n"
+            (worktree / "tests" / "test_source_text.py").write_text(
+                "from pathlib import Path\n\ndef test_source_text():\n"
                 "    assert 'run_op' in Path('models/fast_op.py').read_text()\n",
                 encoding="utf-8",
             )
@@ -1392,7 +1392,7 @@ def test_workflow_gate_rejects_d27_fake_test_and_triggers_postmortem_and_challen
                 encoding="utf-8",
             )
             _git(worktree, "add", "-A")
-            _git(worktree, "commit", "-s", "-m", "add d27 fake test")
+            _git(worktree, "commit", "-s", "-m", "add source-text fake test")
             dec_path.write_text(
                 yaml.safe_dump(
                     {
@@ -1411,9 +1411,9 @@ def test_workflow_gate_rejects_d27_fake_test_and_triggers_postmortem_and_challen
                 yaml.safe_dump(
                     {
                         "decision": "HYPOTHESIS_FALSIFIED",
-                        "summary": "D27 test failed static hygiene and hypothesis yields no gain.",
+                        "summary": "Source-text assertion test failed static hygiene and hypothesis yields no gain.",
                         "hypothesis_id": "hyp-spec-rewrite",
-                        "evidence": {"hygiene": "d27_source_text_test"},
+                        "evidence": {"hygiene": "source_text_assertion_test"},
                     }
                 ),
                 encoding="utf-8",

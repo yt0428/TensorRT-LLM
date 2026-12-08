@@ -1074,7 +1074,7 @@ def test_shared_fs_mode_stdin_tar_watcher_dispatch_poll_and_stdout_fetch(tmp_pat
 
 
 def test_standard_workflow_execution_methods_mocked_e2e(tmp_path: Path) -> None:
-    """Verify all 4 standard track-[W] methods on SlurmRemoteSpoolExecutor via mocked command_runner."""
+    """Verify all 4 standard workflow methods on SlurmRemoteSpoolExecutor via mocked runner."""
     runner_dir = tmp_path / "runner"
     runner_dir.mkdir()
     for name in ("launch_server.sh", "run_bench.sh", "run_profile.sh", "run_accuracy.sh"):

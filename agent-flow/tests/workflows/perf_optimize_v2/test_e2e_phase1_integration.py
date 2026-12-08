@@ -224,20 +224,20 @@ def test_phase1_e2e_cli_gates_integration_and_ledger(
     assert outcome_no_receipt.gate_rejected
     assert "BenchReceipt" in outcome_no_receipt.detail
 
-    # 3b. D27 source-text fake test is blocked by 30s hygiene gate before merge.
-    tree_d27 = integrator.open("opt-d27")
-    (tree_d27 / "tests").mkdir(exist_ok=True)
-    (tree_d27 / "tests" / "test_fast_op.py").write_text(
+    # 3b. Source-text-inspection fake test is blocked by 30s hygiene gate before merge.
+    tree_src_test = integrator.open("opt-src-test")
+    (tree_src_test / "tests").mkdir(exist_ok=True)
+    (tree_src_test / "tests" / "test_fast_op.py").write_text(
         "from pathlib import Path\n\ndef test_source_text():\n"
         "    src = Path('models/fast_op.py').read_text()\n"
         "    assert 'run_op' in src\n",
         encoding="utf-8",
     )
-    _git(tree_d27, "add", "-A")
-    _git(tree_d27, "commit", "-s", "-m", "add d27 fake test")
-    outcome_d27 = integrator.integrate("opt-d27")
-    assert not outcome_d27.merged
-    assert "hygiene" in outcome_d27.detail.lower()
+    _git(tree_src_test, "add", "-A")
+    _git(tree_src_test, "commit", "-s", "-m", "add source-text fake test")
+    outcome_src_test = integrator.integrate("opt-src-test")
+    assert not outcome_src_test.merged
+    assert "hygiene" in outcome_src_test.detail.lower()
 
     # 3c. Valid code + real behavioral test + signed Tier-1 receipt merges as provisional!
     tree_ok = integrator.open("opt-valid-1")

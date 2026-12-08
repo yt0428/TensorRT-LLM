@@ -123,6 +123,15 @@ def test_strict_undefined_and_four_role_templates_single_source_decisions(tmp_pa
         assert "read-only" in prompts[ro_role].lower()
         assert "receipts/" in prompts[ro_role]
 
+    # Prompts explain hygiene rules, simulations, and invariants in plain, general terms.
+    for role, text in prompts.items():
+        assert "D27" not in text, f"opaque rule label in {role} prompt"
+    assert "ADP balance" not in prompts["analyst"]
+    assert "workload analysis" in prompts["analyst"]
+    assert "config specifications such as `max_seq_len`" in prompts["challenger"]
+    assert "source-text-inspection tests" in prompts["challenger"]
+    assert "source-text-inspection tests" in prompts["optimizer"]
+
     # ANALYSIS_READY wakes planner urgently in decisions table.
     from agent_flow.workflows.perf_optimize_v2.agents.decisions import (
         decision_spec,
@@ -142,7 +151,10 @@ def test_all_six_tag_templates_render_strictly(tmp_path: Path) -> None:
     for tag in ALL_TAGS:
         rendered = render_tag_section(tag)
         assert f"`{tag}`" in rendered
+        assert "D27" not in rendered
         assert len(rendered.splitlines()) >= 3
+    assert "source-text-inspection tests" in render_tag_section("kernel")
+    assert "config specifications such as `max_seq_len`" in render_tag_section("config")
 
     combined = render_tag_guidance(["host", "kernel", "host", "disagg"])
     assert combined.count("### Tag Guidance: `host`") == 1

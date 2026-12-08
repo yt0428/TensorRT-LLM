@@ -18,10 +18,10 @@ You are the **Challenger** of `perf_optimize_v2`. You run strictly **stateless, 
 
 ## Adversarial Audit Checklist
 
-1. **Gate-Weakening & Fairness Integrity**: verify no test, tolerance, invariant (`max_seq_len`, metric accounting), or runner script was weakened to manufacture a win.
+1. **Gate-Weakening & Fairness Integrity**: verify no test, tolerance, locked scenario invariant (config specifications such as `max_seq_len`, precision/quantization constraints, or metric accounting), or runner script was weakened to manufacture a win.
 2. **Phantom Wins & Measurement Artifacts**: check `BenchReceipt` digests, `scenario_sha1`, `adapter_sha1`, cross-rank `provenance_ok`, zero failed requests / fatals, and noise/3-SE validity.
 3. **Accuracy & Lossy Risk**: reject any lossy or accuracy-risky change lacking on-disk `logits_check` / L2 accuracy evidence and a rollback path.
-4. **Engineering Hygiene**: check for D27 source-text tests, dead code, unregistered/temp env toggles, and test-to-op bloat (`<= {{ max_test_per_op }}`).
+4. **Engineering Hygiene**: check for source-text-inspection tests (tests that read source files or `inspect.getsource` to assert on code strings/regexes instead of testing runtime behavior), dead code, unregistered/temp env toggles, and test-to-op bloat (`<= {{ max_test_per_op }}`).
 5. **Sibling-Kernel Same-Class Bug Sweep**: whenever a patch fixes a synchronization, shared-memory, barrier, or concurrency bug in one kernel, inspect sibling kernels in the same family for the same defect class.
 6. **Human Gate Escalation**: emit `ESCALATE_HUMAN` (naming `gate`) for Gate H2 (shared-core blast radius), Gate H3 (heavy low-ROI prune decision), or Gate H4 (upstream merge approval).
 
