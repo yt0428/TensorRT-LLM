@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
+import hmac
+import inspect
 import json
 import os
 import re
@@ -28,16 +31,32 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from ..spec.task_schema import CodePolicySpec
 from .blackboard import write_text_atomic
 
 WORKTREES_DIRNAME = "worktrees"
 INTEGRATED_FILENAME = "integrated.json"
+CONFLICTS_FILENAME = "conflicts.json"
 DEFAULT_MAX_REBASE_RETRIES = 2
 LOCK_RETRIES = 5
 LOCK_RETRY_S = 1.0
+
+DEFAULT_DISTRIBUTED_ENV_VARS: tuple[str, ...] = (
+    "RANK",
+    "WORLD_SIZE",
+    "LOCAL_RANK",
+    "LOCAL_WORLD_SIZE",
+    "NODE_RANK",
+    "CUDA_VISIBLE_DEVICES",
+    "OMPI_COMM_WORLD_RANK",
+    "OMPI_COMM_WORLD_SIZE",
+    "OMPI_COMM_WORLD_LOCAL_RANK",
+    "SLURM_PROCID",
+    "SLURM_LOCALID",
+    "SLURM_NTASKS",
+)
 
 SANDBOX_PLACEHOLDER_NAMES: frozenset[str] = frozenset({".mcp.json"})
 SANDBOX_PLACEHOLDER_DIRS: frozenset[str] = frozenset({".claude", ".cc-writes"})
@@ -55,6 +74,8 @@ class PreIntegrateGateResult:
     repairable: bool = False
     evidence_tier: str = ""
     receipt_id: str = ""
+    approval_required_paths: tuple[str, ...] = ()
+    sibling_hints: tuple[str, ...] = ()
 
 
 PreIntegrateGate = Callable[
@@ -76,6 +97,8 @@ class IntegrationOutcome:
     repairable: bool = False
     gate_rejected: bool = False
     conflict_retries_exhausted: bool = False
+    approval_required_paths: tuple[str, ...] = ()
+    sibling_hints: tuple[str, ...] = ()
 
 
 def _git_run(
@@ -137,6 +160,23 @@ def _repo_flock(repo: Path) -> Iterator[None]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def _compute_hmac_fallback(receipt: Any, hmac_key: bytes) -> str:
+    payload = dict(receipt.to_dict() if not isinstance(receipt, Mapping) else receipt)
+    payload.pop("digest", None)
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hmac.new(hmac_key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _verify_hmac_fallback(receipt: Any, hmac_key: bytes) -> bool:
+    digest = str(getattr(receipt, "digest", "") or "")
+    if not digest:
+        return False
+    expected = _compute_hmac_fallback(receipt, hmac_key)
+    return hmac.compare_digest(digest, expected) or hmac.compare_digest(
+        digest, f"hmac-sha256:{expected}"
+    )
+
+
 class PerfIntegration:
     """Single-lock serial ``rebase --ff-only`` integrator with mandatory evidence gate."""
 
@@ -166,7 +206,23 @@ class PerfIntegration:
         self.require_gate = require_gate
         self.max_rebase_retries = max(0, int(max_rebase_retries))
         self._lock = threading.Lock()
-        self._conflict_counts: dict[str, int] = {}
+        self._conflict_counts: dict[str, int] = self._load_conflict_counts()
+
+    def _load_conflict_counts(self) -> dict[str, int]:
+        path = self.root / CONFLICTS_FILENAME
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): int(v) for k, v in data.items() if isinstance(v, (int, float))}
+
+    def _save_conflict_counts(self) -> None:
+        write_text_atomic(
+            self.root / CONFLICTS_FILENAME,
+            json.dumps(self._conflict_counts, indent=2, sort_keys=True) + "\n",
+        )
 
     def branch(self, task_id: str) -> str:
         return f"{self.prefix}/{task_id}"
@@ -179,7 +235,9 @@ class PerfIntegration:
         return self._conflict_counts.get(task_id, 0)
 
     def reset_conflict_count(self, task_id: str) -> None:
-        self._conflict_counts.pop(task_id, None)
+        if task_id in self._conflict_counts:
+            self._conflict_counts.pop(task_id, None)
+            self._save_conflict_counts()
 
     def open(self, task_id: str) -> Path:
         """Create or reuse an isolated git worktree on ``<prefix>/<task_id>``."""
@@ -239,8 +297,9 @@ class PerfIntegration:
         branch: str,
         *,
         approved_paths: Iterable[str] = (),
-    ) -> list[str]:
+    ) -> tuple[list[str], list[str]]:
         findings: list[str] = []
+        approval_hits: list[str] = []
         approved_set = {p.lstrip("./") for p in approved_paths}
         rev_range = f"{head}..{branch}"
 
@@ -276,10 +335,8 @@ class PerfIntegration:
                 elif tier == "outside":
                     findings.append(f"path {path!r} is outside auto_allowed_paths")
                 elif tier == "approval_required" and path.lstrip("./") not in approved_set:
-                    findings.append(
-                        f"path {path!r} touches approval_required_paths (Gate H2 approval needed)"
-                    )
-        return findings
+                    approval_hits.append(path)
+        return findings, approval_hits
 
     def integrate(
         self,
@@ -325,7 +382,9 @@ class PerfIntegration:
                     True, "nothing to integrate", commits=0, base=head, head=head
                 )
 
-            audit_errors = self._audit_branch(tree, head, branch, approved_paths=approved_paths)
+            audit_errors, approval_hits = self._audit_branch(
+                tree, head, branch, approved_paths=approved_paths
+            )
             if audit_errors:
                 return IntegrationOutcome(
                     False,
@@ -336,6 +395,15 @@ class PerfIntegration:
                 )
 
             if self.pre_integrate_gate is None:
+                if approval_hits:
+                    return IntegrationOutcome(
+                        False,
+                        "Gate H2 approval required for shared paths: " + ", ".join(approval_hits),
+                        base=head,
+                        repairable=False,
+                        gate_rejected=True,
+                        approval_required_paths=tuple(approval_hits),
+                    )
                 if self.require_gate:
                     return IntegrationOutcome(
                         False,
@@ -349,12 +417,25 @@ class PerfIntegration:
                     self.pre_integrate_gate(task_id, tree, head, branch)
                 )
                 if not gate_res.passed:
+                    combined_approvals = gate_res.approval_required_paths or tuple(approval_hits)
                     return IntegrationOutcome(
                         False,
                         f"pre-integrate gate rejected {branch}: {gate_res.detail or 'failed'}",
                         base=head,
                         repairable=gate_res.repairable,
                         gate_rejected=True,
+                        approval_required_paths=combined_approvals,
+                        sibling_hints=gate_res.sibling_hints,
+                    )
+                if approval_hits:
+                    return IntegrationOutcome(
+                        False,
+                        "Gate H2 approval required for shared paths: " + ", ".join(approval_hits),
+                        base=head,
+                        repairable=False,
+                        gate_rejected=True,
+                        approval_required_paths=tuple(approval_hits),
+                        sibling_hints=gate_res.sibling_hints,
                     )
 
             rebased = _git_run(tree, "rebase", head, env=self.env)
@@ -365,6 +446,7 @@ class PerfIntegration:
                 _git_run(tree, "rebase", "--abort", env=self.env)
                 count = self._conflict_counts.get(task_id, 0) + 1
                 self._conflict_counts[task_id] = count
+                self._save_conflict_counts()
                 exhausted = count > self.max_rebase_retries
                 conflict_summary = ", ".join(conflicts) or rebased.stderr.strip()[-300:]
                 return IntegrationOutcome(
@@ -392,7 +474,9 @@ class PerfIntegration:
 
             new_head = _git_checked(self.repo, "rev-parse", "HEAD")
             self._record_integrated(task_id, new_head)
-            self._conflict_counts.pop(task_id, None)
+            if task_id in self._conflict_counts:
+                self._conflict_counts.pop(task_id, None)
+                self._save_conflict_counts()
             self.log(f"{task_id}: integrated {ahead} commit(s) onto {new_head[:10]}")
             return IntegrationOutcome(
                 True,
@@ -421,14 +505,20 @@ def make_default_pre_integrate_gate(
     forbid_temp_toggles: bool = False,
     max_test_per_op: float = 3.0,
     overlay_filename: str = "candidate_overlay.yaml",
+    hmac_key: bytes | None = None,
+    require_hmac: bool = False,
+    trusted_receipts_dir: str | Path | None = None,
+    site_env_vars: Iterable[str] = (),
+    approved_paths: Iterable[str] = (),
 ) -> PreIntegrateGate:
     """Build a deterministic pre-integration gate wiring ``gates.hygiene`` + ``gates.receipt``.
 
     Enforces two mandatory checks before any branch is rebased onto integration ``HEAD``:
     1. 30s CPU static engineering-debt check (D27 fake tests, dead code, hot-path/unregistered
        env vars, path policy & Gate H2 shared-core boundary);
-    2. Signed machine-readable ``BenchReceipt`` verification matching branch tip commit,
-       frozen ``scenario_sha1``, ``adapter_sha1``, and cross-rank ``provenance_ok``.
+    2. HMAC-verified machine-readable ``BenchReceipt`` check strictly outside the worker worktree
+       (and inside ``trusted_receipts_dir`` when configured), matching branch tip commit, frozen
+       ``scenario_sha1``, ``adapter_sha1``, and cross-rank ``provenance_ok``.
     """
     from ..gates.hygiene import run_static_hygiene_gate
     from ..gates.receipt import (
@@ -438,19 +528,37 @@ def make_default_pre_integrate_gate(
         verify_receipt_for_integration,
     )
 
+    site_env_tuple = tuple(str(k).strip() for k in site_env_vars if str(k).strip())
+    registered_env = set(DEFAULT_DISTRIBUTED_ENV_VARS) | set(site_env_tuple)
+    approved_set = {str(p).lstrip("./") for p in approved_paths}
+    hygiene_sig = inspect.signature(run_static_hygiene_gate)
+    hygiene_supports_site_env = "site_env_vars" in hygiene_sig.parameters
+    verify_sig = inspect.signature(verify_receipt_for_integration)
+    supports_hmac = "hmac_key" in verify_sig.parameters
+    supports_require_hmac = "require_hmac" in verify_sig.parameters
+    supports_receipt_path = "receipt_path" in verify_sig.parameters
+    supports_trusted_dir = "trusted_receipts_dir" in verify_sig.parameters
+
     def _gate(task_id: str, tree: Path, head: str, branch: str) -> PreIntegrateGateResult:
         overlay_path = tree / overlay_filename
-        hygiene = run_static_hygiene_gate(
-            tree,
-            base_ref=head,
-            head_ref=branch,
-            auto_allowed_paths=code_policy.auto_allowed_paths if code_policy else (),
-            approval_required_paths=code_policy.approval_required_paths if code_policy else (),
-            denied_paths=code_policy.denied_paths if code_policy else (),
-            overlay_path=overlay_path if overlay_path.is_file() else None,
-            forbid_temp_toggles=forbid_temp_toggles,
-            max_test_per_op=max_test_per_op,
-            allow_co_authors=bool(code_policy and code_policy.allow_co_authors),
+        hygiene_kwargs: dict[str, Any] = {
+            "base_ref": head,
+            "head_ref": branch,
+            "auto_allowed_paths": code_policy.auto_allowed_paths if code_policy else (),
+            "approval_required_paths": code_policy.approval_required_paths if code_policy else (),
+            "denied_paths": code_policy.denied_paths if code_policy else (),
+            "registered_env_vars": registered_env,
+            "overlay_path": overlay_path if overlay_path.is_file() else None,
+            "forbid_temp_toggles": forbid_temp_toggles,
+            "max_test_per_op": max_test_per_op,
+            "allow_co_authors": bool(code_policy and code_policy.allow_co_authors),
+        }
+        if hygiene_supports_site_env:
+            hygiene_kwargs["site_env_vars"] = site_env_tuple
+        hygiene = run_static_hygiene_gate(tree, **hygiene_kwargs)
+        raw_siblings = getattr(hygiene, "sibling_hints", ()) or ()
+        sibling_hints = tuple(
+            str(getattr(s, "path", s)) for s in raw_siblings if str(getattr(s, "path", s)).strip()
         )
         if not hygiene.passed:
             msgs = "; ".join(f"[{v.rule}] {v.path}: {v.detail}" for v in hygiene.violations)
@@ -458,13 +566,19 @@ def make_default_pre_integrate_gate(
                 passed=False,
                 detail=f"static hygiene gate failed: {msgs}",
                 repairable=True,
+                sibling_hints=sibling_hints,
             )
-        if hygiene.requires_human_approval:
-            paths = ", ".join(hygiene.approval_required_paths)
+        unapproved = tuple(
+            p for p in hygiene.approval_required_paths if p.lstrip("./") not in approved_set
+        )
+        if unapproved:
+            paths = ", ".join(unapproved)
             return PreIntegrateGateResult(
                 passed=False,
                 detail=f"Gate H2 approval required for shared paths: {paths}",
                 repairable=False,
+                approval_required_paths=unapproved,
+                sibling_hints=sibling_hints,
             )
 
         receipt_path = receipt_locator(task_id, tree)
@@ -473,8 +587,38 @@ def make_default_pre_integrate_gate(
                 passed=False,
                 detail="missing BenchReceipt (0-evidence merge is forbidden)",
                 repairable=True,
+                sibling_hints=sibling_hints,
             )
-        rp = Path(receipt_path)
+        raw_rp = Path(receipt_path)
+        if raw_rp.is_symlink():
+            return PreIntegrateGateResult(
+                passed=False,
+                detail=f"untrusted symlink BenchReceipt is forbidden: {raw_rp}",
+                repairable=False,
+                sibling_hints=sibling_hints,
+            )
+        rp = raw_rp.resolve()
+        resolved_tree = tree.resolve()
+        if rp.is_relative_to(resolved_tree):
+            return PreIntegrateGateResult(
+                passed=False,
+                detail=f"untrusted BenchReceipt inside worker worktree is forbidden: {rp}",
+                repairable=False,
+                sibling_hints=sibling_hints,
+            )
+        if trusted_receipts_dir is not None:
+            trusted_root = Path(trusted_receipts_dir).resolve()
+            if not rp.is_relative_to(trusted_root):
+                return PreIntegrateGateResult(
+                    passed=False,
+                    detail=(
+                        f"untrusted BenchReceipt {rp} is outside "
+                        f"trusted_receipts_dir {trusted_root}"
+                    ),
+                    repairable=False,
+                    sibling_hints=sibling_hints,
+                )
+
         try:
             raw = (
                 read_receipt_yaml(rp)
@@ -486,22 +630,72 @@ def make_default_pre_integrate_gate(
                 passed=False,
                 detail=f"invalid BenchReceipt at {rp}: {exc}",
                 repairable=True,
+                sibling_hints=sibling_hints,
             )
         if not isinstance(raw, BenchReceipt):
             return PreIntegrateGateResult(
                 passed=False,
                 detail=f"expected BenchReceipt, got {type(raw).__name__}",
                 repairable=True,
+                sibling_hints=sibling_hints,
             )
 
         tip_sha = _git_checked(tree, "rev-parse", branch)
-        ver = verify_receipt_for_integration(
-            raw,
-            expected_commit_sha=tip_sha,
-            expected_scenario_sha1=expected_scenario_sha1,
-            expected_adapter_sha1=expected_adapter_sha1,
-            require_tier2=require_tier2,
-        )
+        if supports_hmac:
+            verify_kwargs: dict[str, Any] = {
+                "expected_commit_sha": tip_sha,
+                "expected_scenario_sha1": expected_scenario_sha1,
+                "expected_adapter_sha1": expected_adapter_sha1,
+                "require_tier2": require_tier2,
+                "hmac_key": hmac_key,
+            }
+            if supports_require_hmac:
+                verify_kwargs["require_hmac"] = require_hmac
+            if supports_receipt_path:
+                verify_kwargs["receipt_path"] = raw_rp
+            if supports_trusted_dir:
+                verify_kwargs["trusted_receipts_dir"] = trusted_receipts_dir
+            ver = verify_receipt_for_integration(raw, **verify_kwargs)
+        else:
+            if require_hmac and hmac_key is None:
+                return PreIntegrateGateResult(
+                    passed=False,
+                    detail="receipt verification failed: HMAC key required when require_hmac=True",
+                    repairable=False,
+                    evidence_tier=raw.tier,
+                    receipt_id=raw.receipt_id,
+                    sibling_hints=sibling_hints,
+                )
+            if hmac_key is not None:
+                if not _verify_hmac_fallback(raw, hmac_key):
+                    return PreIntegrateGateResult(
+                        passed=False,
+                        detail=(
+                            "receipt verification failed: HMAC digest mismatch "
+                            "(forged or tampered BenchReceipt)"
+                        ),
+                        repairable=False,
+                        evidence_tier=raw.tier,
+                        receipt_id=raw.receipt_id,
+                        sibling_hints=sibling_hints,
+                    )
+                ver = verify_receipt_for_integration(
+                    raw,
+                    expected_commit_sha=tip_sha,
+                    expected_scenario_sha1=expected_scenario_sha1,
+                    expected_adapter_sha1=expected_adapter_sha1,
+                    require_tier2=require_tier2,
+                    verify_digest=False,
+                )
+            else:
+                ver = verify_receipt_for_integration(
+                    raw,
+                    expected_commit_sha=tip_sha,
+                    expected_scenario_sha1=expected_scenario_sha1,
+                    expected_adapter_sha1=expected_adapter_sha1,
+                    require_tier2=require_tier2,
+                )
+
         if not ver.accepted:
             return PreIntegrateGateResult(
                 passed=False,
@@ -509,18 +703,22 @@ def make_default_pre_integrate_gate(
                 repairable=True,
                 evidence_tier=ver.tier,
                 receipt_id=raw.receipt_id,
+                sibling_hints=sibling_hints,
             )
         return PreIntegrateGateResult(
             passed=True,
             detail=f"accepted ({ver.land_status}, e2e_reconcile_owed={ver.e2e_reconcile_owed})",
             evidence_tier=ver.tier,
             receipt_id=raw.receipt_id,
+            sibling_hints=sibling_hints,
         )
 
     return _gate
 
 
 __all__ = [
+    "CONFLICTS_FILENAME",
+    "DEFAULT_DISTRIBUTED_ENV_VARS",
     "DEFAULT_MAX_REBASE_RETRIES",
     "INTEGRATED_FILENAME",
     "IntegrationOutcome",

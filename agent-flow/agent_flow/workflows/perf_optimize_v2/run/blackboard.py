@@ -15,6 +15,7 @@ All shared campaign truth lives outside LLM context under
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -23,7 +24,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import yaml
 
@@ -239,7 +240,13 @@ class BlackboardStore:
     def __init__(self, workspace: str | Path) -> None:
         self.workspace = Path(workspace)
         self.root = self.workspace / BLACKBOARD_DIRNAME
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[None]:
+        """Hold this store's re-entrant lock across multi-step read-modify-write ops."""
+        with self._lock:
+            yield
 
     @property
     def frontier_path(self) -> Path:
@@ -282,6 +289,36 @@ class BlackboardStore:
             write_text_atomic(self.frontier_path, text)
             return self.frontier_path
 
+    def update_frontier(
+        self,
+        mutator: Callable[[FrontierState], None],
+        *,
+        bump_version: bool = False,
+    ) -> Path:
+        """Atomically load, mutate, and save ``frontier.yaml`` under ``self._lock``."""
+        with self._lock:
+            state = self.load_frontier()
+            mutator(state)
+            return self.save_frontier(state, bump_version=bump_version)
+
+    def upsert_point(
+        self,
+        point: OperatingPoint,
+        *,
+        commit_sha: str | None = None,
+        recompute: bool = True,
+        bump_version: bool = True,
+    ) -> Path:
+        """Atomically upsert an operating point in ``frontier.yaml`` under ``self._lock``."""
+        with self._lock:
+            state = self.load_frontier()
+            if commit_sha:
+                state.commit_sha = commit_sha
+            state.upsert_point(point)
+            if recompute:
+                state.recompute_pareto_front()
+            return self.save_frontier(state, bump_version=bump_version)
+
     # ---------------------------------------------------------------- ledger
     def load_ledger(self) -> dict[str, Any]:
         """Load ``ledger.yaml`` (returns ``{"items": []}`` when absent)."""
@@ -304,23 +341,32 @@ class BlackboardStore:
             write_text_atomic(self.ledger_path, text)
             return self.ledger_path
 
+    def update_ledger(self, mutator: Callable[[dict[str, Any]], None]) -> Path:
+        """Atomically load, mutate, and save ``ledger.yaml`` under ``self._lock``."""
+        with self._lock:
+            ledger = self.load_ledger()
+            mutator(ledger)
+            return self.save_ledger(ledger)
+
     def provisional_owed_count(self) -> int:
         """Count ledger items still owing L2 end-to-end reconciliation."""
-        ledger = self.load_ledger()
-        explicit = ledger.get("e2e_reconcile_owed")
-        items = ledger.get("items") or []
-        item_count = sum(
-            1
-            for item in items
-            if isinstance(item, Mapping)
-            and (
-                bool(item.get("e2e_reconcile_owed"))
-                or str(item.get("status", "")).strip() == "provisional"
+        with self._lock:
+            ledger = self.load_ledger()
+            explicit = ledger.get("e2e_reconcile_owed")
+            items = ledger.get("items") or []
+            item_count = sum(
+                1
+                for item in items
+                if isinstance(item, Mapping)
+                and (
+                    bool(item.get("e2e_reconcile_owed"))
+                    or str(item.get("land_status") or item.get("status") or "").strip()
+                    == "provisional"
+                )
             )
-        )
-        if isinstance(explicit, int) and not isinstance(explicit, bool):
-            return max(explicit, item_count)
-        return item_count
+            if isinstance(explicit, int) and not isinstance(explicit, bool):
+                return max(explicit, item_count)
+            return item_count
 
     # ------------------------------------------------------------- falsified
     def append_falsified(self, entry: FalsifiedEntry | Mapping[str, Any]) -> Path:
@@ -378,27 +424,79 @@ class BlackboardStore:
             write_text_atomic(self.index_path, text)
             return self.index_path
 
+    def update_index(self, mutator: Callable[[dict[str, Any]], None]) -> Path:
+        """Atomically load, mutate, and save ``index.yaml`` under ``self._lock``."""
+        with self._lock:
+            index = self.load_index()
+            mutator(index)
+            return self.save_index(index)
+
     def record_task_artifact(
         self,
         task_id: str,
         *,
-        kind: str,
-        status: str,
+        kind: str = "",
+        status: str = "",
         paths: Sequence[str] = (),
         summary: str = "",
+        artifacts: Sequence[str] = (),
+        extra: Mapping[str, Any] | None = None,
     ) -> Path:
-        """Update one task's entry in ``index.yaml`` atomically."""
-        index = self.load_index()
-        tasks = dict(index.get("tasks") or {})
-        tasks[task_id] = {
-            "kind": kind,
-            "status": status,
-            "paths": [str(p) for p in paths],
-            "summary": summary,
-            "updated_at": utc_now(),
-        }
-        index["tasks"] = tasks
-        return self.save_index(index)
+        """Deep-merge one task's entry in ``index.yaml`` atomically without clobbering fields."""
+
+        def _merge_unique(existing: Any, incoming: Sequence[str]) -> list[str]:
+            out: list[str] = []
+            if isinstance(existing, (list, tuple)):
+                for item in existing:
+                    s = str(item).strip()
+                    if s and s not in out:
+                        out.append(s)
+            for item in incoming:
+                s = str(item).strip()
+                if s and s not in out:
+                    out.append(s)
+            return out
+
+        with self._lock:
+            index = self.load_index()
+            tasks = dict(index.get("tasks") or {})
+            raw_existing = tasks.get(task_id)
+            entry: dict[str, Any] = (
+                copy.deepcopy(dict(raw_existing)) if isinstance(raw_existing, Mapping) else {}
+            )
+
+            merged_paths = _merge_unique(entry.get("paths"), paths)
+            merged_artifacts = _merge_unique(entry.get("artifacts"), artifacts)
+
+            if kind:
+                entry["kind"] = kind
+            elif "kind" not in entry:
+                entry["kind"] = ""
+            if status:
+                entry["status"] = status
+            elif "status" not in entry:
+                entry["status"] = ""
+            entry["paths"] = merged_paths
+            if merged_artifacts or "artifacts" in entry:
+                entry["artifacts"] = merged_artifacts
+            if summary:
+                entry["summary"] = summary
+            elif "summary" not in entry:
+                entry["summary"] = ""
+            if isinstance(extra, Mapping):
+                for key, val in extra.items():
+                    if val is None or (isinstance(val, str) and not val.strip()):
+                        entry.setdefault(str(key), val)
+                    elif isinstance(val, Mapping) and isinstance(entry.get(key), Mapping):
+                        nested = dict(entry[key])
+                        nested.update(copy.deepcopy(dict(val)))
+                        entry[str(key)] = nested
+                    else:
+                        entry[str(key)] = copy.deepcopy(val)
+            entry["updated_at"] = utc_now()
+            tasks[task_id] = entry
+            index["tasks"] = tasks
+            return self.save_index(index)
 
     # -------------------------------------------------------------- pitfalls
     def read_pitfalls(self) -> str:

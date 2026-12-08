@@ -107,10 +107,30 @@ def test_strict_undefined_and_four_role_templates_single_source_decisions(tmp_pa
         assert "## Evidence Discipline" in text
         assert "## Citation Discipline" in text
         assert "## Ending your turn" in text
-        assert "spoolctl submit" in text
+        assert "spoolctl" in text
+        assert "spoolctl submit --async" not in text
         assert "no_lossy_quant" in text
         for decision_name in DECISIONS_BY_ROLE[role]:
             assert f"`{decision_name}`" in text
+
+    # Optimizer explicitly uses `spoolctl launch` and forbids self-signing BenchReceipt.
+    assert "spoolctl launch" in prompts["optimizer"]
+    assert "Never Self-Sign `BenchReceipt`" in prompts["optimizer"]
+    assert "CheckRunner" in prompts["optimizer"]
+
+    # Read-only roles explicitly forbid editing repo files and writing receipts/.
+    for ro_role in ("analyst", "challenger"):
+        assert "read-only" in prompts[ro_role].lower()
+        assert "receipts/" in prompts[ro_role]
+
+    # ANALYSIS_READY wakes planner urgently in decisions table.
+    from agent_flow.workflows.perf_optimize_v2.agents.decisions import (
+        decision_spec,
+        urgent_decisions,
+    )
+
+    assert decision_spec("analyst", "ANALYSIS_READY").urgent is True
+    assert "ANALYSIS_READY" in urgent_decisions()
 
     # Unknown role fails explicitly.
     with pytest.raises(ValueError, match="unknown role"):
@@ -355,7 +375,27 @@ def test_build_optimizer_and_challenger_prompts(tmp_path: Path) -> None:
     assert "hyp-cuda-graph-pad" in opt_prompt
     assert str(bb.index_path) in opt_prompt
     assert "decision: WAITING_JOB" in opt_prompt
+    assert "spoolctl launch" in opt_prompt
+    assert "spoolctl submit --async" not in opt_prompt
+    assert "CheckRunner" in opt_prompt
     assert "optimizer-a1-002.yaml" in opt_prompt
+
+    # Rebase conflict resume_context renders exact conflicting files.
+    conflict_prompt = build_optimizer_prompt(
+        task,
+        workspace=ws,
+        decision_path=ws / "tasks" / "opt-moe" / "decisions" / "optimizer-a1-003.yaml",
+        resume_context={
+            "rebase_conflict": True,
+            "base": "deadbeef1234",
+            "conflicts": ["tensorrt_llm/_torch/moe/router.py", "tests/test_router.py"],
+            "detail": "conflict 1/2",
+        },
+    )
+    assert "## Rebase Conflict Resolution Required" in conflict_prompt
+    assert "tensorrt_llm/_torch/moe/router.py" in conflict_prompt
+    assert "tests/test_router.py" in conflict_prompt
+    assert "deadbeef1234" in conflict_prompt
 
     ch_prompt = build_challenger_prompt(
         target_id="opt-moe",

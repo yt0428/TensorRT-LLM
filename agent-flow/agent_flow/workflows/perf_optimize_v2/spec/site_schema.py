@@ -16,20 +16,23 @@ from __future__ import annotations
 import copy
 import difflib
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import yaml
 
 ENVIRONMENT_KINDS: tuple[str, ...] = ("local", "session_spool", "slurm_lease_spool")
 POOL_ROLES: tuple[str, ...] = ("bench", "dev", "any")
+STORAGE_MODES: tuple[str, ...] = ("node_local", "shared_fs")
+StorageMode = Literal["node_local", "shared_fs"]
+DEFAULT_CONTAINER_REPO_PATH: str = "/workspace/TensorRT-LLM"
 LEASE_PROVIDERS: tuple[str, ...] = ("native_slurm", "slurm_ssh", "custom")
 LEASE_PROVIDER_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 AGENT_BACKENDS: tuple[str, ...] = ("devin", "claude-code", "codex")
 
 ARCH_PATTERN = re.compile(r"^sm_\d+$")
-SESSION_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+SESSION_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 DURATION_PATTERN = re.compile(r"^(\d+(?:\.\d+)?[smhd]?|\d{1,3}:\d{2}:\d{2})$", re.IGNORECASE)
 
 SITE_TOP_LEVEL_KEYS: tuple[str, ...] = (
@@ -49,10 +52,13 @@ ENVIRONMENT_KEYS: tuple[str, ...] = (
     "kind",
     "python",
     "container_image",
+    "container_repo_path",
     "mounts",
     "step_args",
     "autotuner_cache_dir",
     "triton_cache_dir",
+    "flashinfer_cache_dir",
+    "storage_mode",
     "env",
     "setup",
     "spool",
@@ -83,6 +89,11 @@ LEASE_KEYS: tuple[str, ...] = (
     "time_limit",
     "handover_lead",
     "extra_args",
+    "use_gres",
+    "job_name",
+    "job_name_prefix",
+    "helper_extra_args",
+    "storage_mode",
 )
 AGENTS_TOP_KEYS: tuple[str, ...] = ("defaults", "roles")
 AGENT_ENTRY_KEYS: tuple[str, ...] = (
@@ -243,6 +254,26 @@ class SessionPoolSpec:
         return out
 
 
+def normalize_autotuner_cache_path(path: str) -> str:
+    """Return a JSON file path suitable for ``TLLM_AUTOTUNER_CACHE_PATH``."""
+    cleaned = path.strip()
+    if not cleaned:
+        return ""
+    if cleaned.endswith(".json"):
+        return cleaned
+    return f"{cleaned.rstrip('/')}/cache.json"
+
+
+def _is_valid_container_image(value: Any) -> bool:
+    """Return True for absolute image paths or Enroot registry URIs (e.g. ``docker://...``, ``host#repo``)."""
+    if not _is_non_empty_str(value):
+        return False
+    cleaned = str(value).strip()
+    if any(ch.isspace() for ch in cleaned):
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class LeaseSpec:
     """Outer Slurm lease provisioner configuration."""
@@ -254,11 +285,18 @@ class LeaseSpec:
     time_limit: str | None = None
     handover_lead: str | None = None
     extra_args: tuple[str, ...] = ()
+    use_gres: bool = True
+    job_name: str = ""
+    job_name_prefix: str = ""
+    helper_extra_args: tuple[str, ...] = ()
+    storage_mode: StorageMode = "node_local"
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "provider": self.provider,
             "max_nodes": self.max_nodes,
+            "use_gres": self.use_gres,
+            "storage_mode": self.storage_mode,
         }
         if self.partition:
             out["partition"] = self.partition
@@ -270,6 +308,12 @@ class LeaseSpec:
             out["handover_lead"] = self.handover_lead
         if self.extra_args:
             out["extra_args"] = list(self.extra_args)
+        if self.job_name:
+            out["job_name"] = self.job_name
+        if self.job_name_prefix:
+            out["job_name_prefix"] = self.job_name_prefix
+        if self.helper_extra_args:
+            out["helper_extra_args"] = list(self.helper_extra_args)
         return out
 
 
@@ -280,10 +324,13 @@ class EnvironmentSpec:
     kind: str
     python: str = "python3"
     container_image: str | None = None
+    container_repo_path: str = DEFAULT_CONTAINER_REPO_PATH
     mounts: tuple[str, ...] = ()
     step_args: tuple[str, ...] = ()
     autotuner_cache_dir: str | None = None
     triton_cache_dir: str | None = None
+    flashinfer_cache_dir: str | None = None
+    storage_mode: StorageMode = "node_local"
     env: dict[str, str] = field(default_factory=dict)
     setup: tuple[str, ...] = ()
     spool: str | None = None
@@ -301,12 +348,19 @@ class EnvironmentSpec:
         return tuple(s for s in self.sessions if s.pool in ("dev", "any"))
 
     def effective_env(self) -> dict[str, str]:
-        """Environment variables including persistent AutoTuner/Triton cache paths."""
+        """Environment variables including persistent AutoTuner/Triton/FlashInfer cache paths."""
         merged: dict[str, str] = {}
         if self.autotuner_cache_dir:
-            merged["TLLM_AUTOTUNER_CACHE_DIR"] = self.autotuner_cache_dir
+            at_raw = self.autotuner_cache_dir.strip()
+            at_dir = str(Path(at_raw).parent) if at_raw.endswith(".json") else at_raw
+            merged["TLLM_AUTOTUNER_CACHE_DIR"] = at_dir
+            merged["TLLM_AUTOTUNER_CACHE_PATH"] = normalize_autotuner_cache_path(at_raw)
         if self.triton_cache_dir:
-            merged["TRITON_CACHE_DIR"] = self.triton_cache_dir
+            merged["TRITON_CACHE_DIR"] = self.triton_cache_dir.strip()
+        if self.flashinfer_cache_dir:
+            fi_dir = self.flashinfer_cache_dir.strip()
+            merged["FLASHINFER_WORKSPACE_DIR"] = fi_dir
+            merged["FLASHINFER_WORKSPACE_BASE"] = fi_dir
         merged.update(self.env)
         return merged
 
@@ -318,11 +372,18 @@ class EnvironmentSpec:
         if self.container_image:
             lines.append(f"Container image: `{self.container_image}`.")
         if self.autotuner_cache_dir:
-            lines.append(f"Persistent AutoTuner cache: `{self.autotuner_cache_dir}`.")
+            lines.append(
+                f"Persistent AutoTuner cache: `{normalize_autotuner_cache_path(self.autotuner_cache_dir)}`."
+            )
         if self.triton_cache_dir:
             lines.append(f"Persistent Triton cache: `{self.triton_cache_dir}`.")
+        if self.flashinfer_cache_dir:
+            lines.append(f"Persistent FlashInfer cache: `{self.flashinfer_cache_dir}`.")
         if self.sessions:
-            lines.append("Submit GPU work exclusively via `spoolctl submit` to declared pools:")
+            lines.append(
+                "Submit GPU work exclusively via `spoolctl launch` (async) or `spoolctl submit` "
+                "(sync) to declared pools:"
+            )
             for session in self.sessions:
                 excl = "exclusive" if session.exclusive else "shared"
                 lines.append(
@@ -334,18 +395,23 @@ class EnvironmentSpec:
             )
         elif self.spool:
             lines.append(
-                f"Submit GPU work via `spoolctl submit --spool {self.spool}`; "
+                f"Submit GPU work via `spoolctl launch --spool {self.spool}` (or `spoolctl submit`); "
                 "do not invoke `sbatch` or override `CUDA_VISIBLE_DEVICES`."
             )
         if self.lease is not None:
             lines.append(
                 f"Outer lease provisioner: provider=`{self.lease.provider}`, "
-                f"max_nodes={self.lease.max_nodes}."
+                f"max_nodes={self.lease.max_nodes}, storage_mode=`{self.lease.storage_mode}`."
             )
         return "\n".join(lines)
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"kind": self.kind, "python": self.python}
+        out: dict[str, Any] = {
+            "kind": self.kind,
+            "python": self.python,
+            "container_repo_path": self.container_repo_path,
+            "storage_mode": self.storage_mode,
+        }
         if self.container_image is not None:
             out["container_image"] = self.container_image
         if self.mounts:
@@ -356,6 +422,8 @@ class EnvironmentSpec:
             out["autotuner_cache_dir"] = self.autotuner_cache_dir
         if self.triton_cache_dir is not None:
             out["triton_cache_dir"] = self.triton_cache_dir
+        if self.flashinfer_cache_dir is not None:
+            out["flashinfer_cache_dir"] = self.flashinfer_cache_dir
         if self.env:
             out["env"] = dict(self.env)
         if self.setup:
@@ -609,6 +677,42 @@ def _validate_lease(block: Any, errors: list[str], *, where: str) -> LeaseSpec |
         _check_duration(handover_lead, f"{where}.handover_lead", errors)
     extra_args = _check_str_list(block.get("extra_args"), f"{where}.extra_args", errors)
 
+    raw_use_gres = block.get("use_gres", True)
+    if not isinstance(raw_use_gres, bool):
+        errors.append(f"'{where}.use_gres' must be true or false")
+        use_gres = True
+    else:
+        use_gres = raw_use_gres
+
+    job_name = block.get("job_name", "")
+    if job_name is None:
+        job_name = ""
+    elif not isinstance(job_name, str):
+        errors.append(f"'{where}.job_name' must be a string")
+        job_name = ""
+
+    job_name_prefix = block.get("job_name_prefix", "")
+    if job_name_prefix is None:
+        job_name_prefix = ""
+    elif not isinstance(job_name_prefix, str):
+        errors.append(f"'{where}.job_name_prefix' must be a string")
+        job_name_prefix = ""
+
+    helper_extra_args = _check_str_list(
+        block.get("helper_extra_args"), f"{where}.helper_extra_args", errors
+    )
+
+    raw_storage_mode = block.get("storage_mode", "node_local")
+    if raw_storage_mode is None:
+        storage_mode: StorageMode = "node_local"
+    elif not isinstance(raw_storage_mode, str) or raw_storage_mode not in STORAGE_MODES:
+        errors.append(
+            f"'{where}.storage_mode' must be one of {STORAGE_MODES}; got {raw_storage_mode!r}"
+        )
+        storage_mode = "node_local"
+    else:
+        storage_mode = raw_storage_mode  # type: ignore[assignment]
+
     if not provider_str:
         return None
     return LeaseSpec(
@@ -619,6 +723,11 @@ def _validate_lease(block: Any, errors: list[str], *, where: str) -> LeaseSpec |
         time_limit=None if time_limit is None else str(time_limit),
         handover_lead=None if handover_lead is None else str(handover_lead),
         extra_args=extra_args,
+        use_gres=use_gres,
+        job_name=job_name.strip(),
+        job_name_prefix=job_name_prefix.strip(),
+        helper_extra_args=helper_extra_args,
+        storage_mode=storage_mode,
     )
 
 
@@ -646,9 +755,23 @@ def validate_environment_block(
         python = "python3"
 
     container_image = block.get("container_image")
-    if container_image is not None and not _is_non_empty_str(container_image):
-        errors.append(f"'{where}.container_image' must be a non-empty string")
+    if container_image is not None and not _is_valid_container_image(container_image):
+        errors.append(
+            f"'{where}.container_image' must be a non-empty path or Enroot registry URI "
+            "(without whitespace)"
+        )
         container_image = None
+
+    container_repo_path = block.get("container_repo_path", DEFAULT_CONTAINER_REPO_PATH)
+    if container_repo_path is None:
+        container_repo_path = DEFAULT_CONTAINER_REPO_PATH
+    elif not isinstance(container_repo_path, str) or not container_repo_path.strip().startswith(
+        "/"
+    ):
+        errors.append(f"'{where}.container_repo_path' must be an absolute container path")
+        container_repo_path = DEFAULT_CONTAINER_REPO_PATH
+    else:
+        container_repo_path = container_repo_path.strip()
 
     mounts = _check_str_list(block.get("mounts"), f"{where}.mounts", errors)
     step_args = _check_str_list(block.get("step_args"), f"{where}.step_args", errors)
@@ -662,6 +785,23 @@ def validate_environment_block(
     if triton_cache_dir is not None and not _is_non_empty_str(triton_cache_dir):
         errors.append(f"'{where}.triton_cache_dir' must be a non-empty path string")
         triton_cache_dir = None
+
+    flashinfer_cache_dir = block.get("flashinfer_cache_dir")
+    if flashinfer_cache_dir is not None and not _is_non_empty_str(flashinfer_cache_dir):
+        errors.append(f"'{where}.flashinfer_cache_dir' must be a non-empty path string")
+        flashinfer_cache_dir = None
+
+    raw_env_storage_mode = block.get("storage_mode")
+    env_storage_mode_explicit = raw_env_storage_mode is not None
+    env_storage_mode: StorageMode = "node_local"
+    if env_storage_mode_explicit:
+        if not isinstance(raw_env_storage_mode, str) or raw_env_storage_mode not in STORAGE_MODES:
+            errors.append(
+                f"'{where}.storage_mode' must be one of {STORAGE_MODES}; "
+                f"got {raw_env_storage_mode!r}"
+            )
+        else:
+            env_storage_mode = raw_env_storage_mode  # type: ignore[assignment]
 
     env = _check_env_mapping(block.get("env"), f"{where}.env", errors)
     setup = _check_str_list(block.get("setup"), f"{where}.setup", errors)
@@ -698,7 +838,21 @@ def validate_environment_block(
                 if parsed is not None:
                     sessions.append(parsed)
 
-    lease = _validate_lease(block.get("lease"), errors, where=f"{where}.lease")
+    raw_lease = block.get("lease")
+    lease = _validate_lease(raw_lease, errors, where=f"{where}.lease")
+    if lease is not None:
+        lease_sm_explicit = (
+            isinstance(raw_lease, Mapping) and raw_lease.get("storage_mode") is not None
+        )
+        if not env_storage_mode_explicit:
+            env_storage_mode = lease.storage_mode
+        elif not lease_sm_explicit:
+            lease = replace(lease, storage_mode=env_storage_mode)
+        elif lease.storage_mode != env_storage_mode:
+            errors.append(
+                f"'{where}.storage_mode' ({env_storage_mode!r}) conflicts with "
+                f"'{where}.lease.storage_mode' ({lease.storage_mode!r})"
+            )
 
     if kind_str == "session_spool" and not sessions and not spool:
         errors.append(
@@ -716,12 +870,17 @@ def validate_environment_block(
         kind=kind_str,
         python=str(python).strip(),
         container_image=None if container_image is None else str(container_image).strip(),
+        container_repo_path=container_repo_path,
         mounts=mounts,
         step_args=step_args,
         autotuner_cache_dir=(
             None if autotuner_cache_dir is None else str(autotuner_cache_dir).strip()
         ),
         triton_cache_dir=None if triton_cache_dir is None else str(triton_cache_dir).strip(),
+        flashinfer_cache_dir=(
+            None if flashinfer_cache_dir is None else str(flashinfer_cache_dir).strip()
+        ),
+        storage_mode=env_storage_mode,
         env=env,
         setup=setup,
         spool=spool,
@@ -866,6 +1025,19 @@ def merge_site_into_task(
                 **(task_env.get("env") or {}),
             }
             combined = {**base_env, **task_env}
+            if isinstance(base_env.get("lease"), Mapping) and isinstance(
+                task_env.get("lease"), Mapping
+            ):
+                combined["lease"] = {**dict(base_env["lease"]), **dict(task_env["lease"])}
+            if (
+                "storage_mode" in task_env
+                and isinstance(combined.get("lease"), dict)
+                and not (
+                    isinstance(task_env.get("lease"), Mapping)
+                    and "storage_mode" in task_env["lease"]
+                )
+            ):
+                combined["lease"]["storage_mode"] = task_env["storage_mode"]
             if combined_env_vars:
                 combined["env"] = combined_env_vars
             merged["environment"] = combined
@@ -904,6 +1076,7 @@ __all__ = [
     "AGENT_ENTRY_KEYS",
     "AGENTS_TOP_KEYS",
     "ARCH_PATTERN",
+    "DEFAULT_CONTAINER_REPO_PATH",
     "DEVICE_KEYS",
     "DeviceSpec",
     "ENVIRONMENT_KEYS",
@@ -917,11 +1090,14 @@ __all__ = [
     "SESSION_NAME_PATTERN",
     "SESSION_POOL_KEYS",
     "SITE_TOP_LEVEL_KEYS",
+    "STORAGE_MODES",
     "SessionPoolSpec",
     "SiteSchemaError",
     "SiteSpec",
+    "StorageMode",
     "load_and_validate_site_yaml",
     "merge_site_into_task",
+    "normalize_autotuner_cache_path",
     "reject_unknown_keys",
     "validate_agents_block",
     "validate_device_block",

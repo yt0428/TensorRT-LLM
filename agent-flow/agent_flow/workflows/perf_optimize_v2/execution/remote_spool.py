@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import inspect
+import io
 import json
 import os
 import posixpath
@@ -30,6 +31,7 @@ import re
 import shlex
 import subprocess
 import tarfile
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -38,7 +40,20 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from ..run.orchestrator import JobPollResult
-from .lease_bridge import CommandOutput, default_slurm_helper, default_slurm_python
+from ..spec.site_schema import (
+    DEFAULT_CONTAINER_REPO_PATH,
+    STORAGE_MODES,
+    StorageMode,
+    normalize_autotuner_cache_path,
+)
+from .lease_bridge import (
+    CommandOutput,
+    default_slurm_helper,
+    default_slurm_helper_args,
+    default_slurm_python,
+    is_enroot_registry_uri,
+    normalize_enroot_image,
+)
 
 ENV_REMOTE_ROOT = "PERFOPT_REMOTE_ROOT"
 ENV_CONTAINER_IMAGE = "PERFOPT_CONTAINER_IMAGE"
@@ -119,7 +134,9 @@ def default_remote_env(
         "TRTLLM_CACHE_DIR": cache_root,
         "TRTLLM_DG_CACHE_DIR": f"{cache_root}/deepgemm",
         "FLASHINFER_WORKSPACE_BASE": f"{cache_root}/flashinfer",
+        "FLASHINFER_WORKSPACE_DIR": f"{cache_root}/flashinfer",
         "TLLM_AUTOTUNER_CACHE_DIR": f"{cache_root}/autotuner",
+        "TLLM_AUTOTUNER_CACHE_PATH": f"{cache_root}/autotuner/cache.json",
         "TRITON_CACHE_DIR": f"{cache_root}/triton",
         "PYTHONPYCACHEPREFIX": f"{cache_root}/pycache",
         "LLM_MODELS_ROOT": models_root,
@@ -353,15 +370,19 @@ def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> list[Path]:
     return extracted
 
 
-def _runner_accepts_timeout(runner: RemoteCommandRunner) -> bool:
+def _runner_accepts_param(runner: RemoteCommandRunner, param_name: str) -> bool:
     try:
         sig = inspect.signature(runner)
     except (TypeError, ValueError):
         return False
     for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "timeout_s":
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == param_name:
             return True
     return False
+
+
+def _runner_accepts_timeout(runner: RemoteCommandRunner) -> bool:
+    return _runner_accepts_param(runner, "timeout_s")
 
 
 def make_slurm_remote_runner(
@@ -370,23 +391,36 @@ def make_slurm_remote_runner(
     python_bin: str | Path | None = None,
     target: str = "login",
     default_timeout_s: int = 120,
+    helper_extra_args: Sequence[str] | None = None,
 ) -> RemoteCommandRunner:
     """Create a timeout-aware runner via an optional SSH helper or local Slurm CLI.
 
     When ``helper_path`` (or ``PERFOPT_SLURM_HELPER``) is configured, remote commands
-    are executed via ``<python> <helper> exec --target <target> --timeout-seconds <N> -- ...``.
-    Otherwise commands are invoked directly on the local Slurm host.
+    are executed via ``<python> <helper> exec [helper_extra_args...] --target <target>
+    --timeout-seconds <N> -- ...``. Otherwise commands are invoked directly on the
+    local Slurm host.
     """
     helper = str(helper_path).strip() if helper_path is not None else default_slurm_helper()
     py = str(python_bin).strip() if python_bin is not None else default_slurm_python()
+    extra = (
+        tuple(str(a) for a in helper_extra_args if str(a).strip())
+        if helper_extra_args is not None
+        else default_slurm_helper_args()
+    )
 
-    def _run(remote_argv: Sequence[str], *, timeout_s: int | None = None) -> CommandOutput:
+    def _run(
+        remote_argv: Sequence[str],
+        *,
+        timeout_s: int | None = None,
+        stdin_bytes: bytes | None = None,
+    ) -> CommandOutput:
         eff_timeout = max(5, int(default_timeout_s if timeout_s is None else timeout_s))
         if helper:
             cmd = [
                 py,
                 helper,
                 "exec",
+                *extra,
                 "--target",
                 target,
                 "--timeout-seconds",
@@ -397,6 +431,19 @@ def make_slurm_remote_runner(
         else:
             cmd = [str(arg) for arg in remote_argv]
         try:
+            if stdin_bytes is not None:
+                proc_bin = subprocess.run(
+                    cmd,
+                    input=stdin_bytes,
+                    capture_output=True,
+                    timeout=eff_timeout + 10,
+                    check=False,
+                )
+                return CommandOutput(
+                    returncode=proc_bin.returncode,
+                    stdout=proc_bin.stdout.decode("utf-8", errors="replace"),
+                    stderr=proc_bin.stderr.decode("utf-8", errors="replace"),
+                )
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -419,6 +466,108 @@ def make_slurm_remote_runner(
             return CommandOutput(returncode=2, stdout="", stderr=str(exc))
 
     return _run
+
+
+def _mounts_cover_writable(entries: Sequence[str], path: str) -> bool:
+    """Return True if an existing writable ``src:dst`` mount covers ``path`` at the same path."""
+    norm_target = _norm_posix(path)
+    for spec in entries:
+        parts = spec.strip().split(":")
+        if not parts or not parts[0].strip():
+            continue
+        opts = parts[2].strip().split(",") if len(parts) >= 3 else []
+        if "ro" in opts:
+            continue
+        src = _norm_posix(parts[0])
+        dst = _norm_posix(parts[1]) if len(parts) >= 2 and parts[1].strip() else src
+        if src == dst and _is_under_prefix(norm_target, src):
+            return True
+    return False
+
+
+def _root_from_subdir_path(path: str, markers: Sequence[str]) -> str:
+    norm = _norm_posix(path)
+    if not norm.startswith("/"):
+        return ""
+    parts = [p for p in norm.split("/") if p]
+    for marker in markers:
+        if marker in parts:
+            idx = parts.index(marker)
+            if idx > 0:
+                return "/" + "/".join(parts[:idx])
+    parent = posixpath.dirname(norm)
+    return parent if parent and parent != "/" else ""
+
+
+def _derive_remote_root_and_build(
+    env_cfg: Mapping[str, Any],
+    *,
+    checkpoint_mount: str,
+    container_repo_path: str,
+) -> tuple[str, str, str]:
+    """Derive ``(remote_root, build_root, models_dir_remote)`` from ``environment`` config."""
+    candidates: list[str] = []
+    build_root = ""
+    models_dir = ""
+
+    sessions = env_cfg.get("sessions") or ()
+    for item in sessions:
+        if (
+            isinstance(item, Mapping)
+            and isinstance(item.get("spool"), str)
+            and item["spool"].strip()
+        ):
+            derived = _root_from_subdir_path(item["spool"], ("spools", "spool"))
+            if derived:
+                candidates.append(derived)
+            break
+
+    raw_spool = env_cfg.get("spool")
+    if isinstance(raw_spool, str) and raw_spool.strip():
+        derived = _root_from_subdir_path(raw_spool, ("spools", "spool"))
+        if derived:
+            candidates.append(derived)
+
+    raw_mounts = env_cfg.get("mounts") or ()
+    norm_ckpt = _norm_posix(checkpoint_mount)
+    norm_repo = _norm_posix(container_repo_path)
+    for mount in raw_mounts:
+        if not isinstance(mount, str) or not mount.strip():
+            continue
+        parts = mount.strip().split(":")
+        src = _norm_posix(parts[0])
+        dst = _norm_posix(parts[1]) if len(parts) >= 2 and parts[1].strip() else src
+        opts = parts[2].strip().split(",") if len(parts) >= 3 else []
+        if dst == norm_ckpt and not models_dir:
+            models_dir = src
+            continue
+        if "ro" in opts:
+            continue
+        base_name = posixpath.basename(src)
+        if dst == norm_repo and base_name == "src":
+            parent = posixpath.dirname(src)
+            if parent and parent != "/":
+                candidates.append(parent)
+        elif base_name == "build":
+            build_root = src
+            parent = posixpath.dirname(src)
+            if parent and parent != "/":
+                candidates.append(parent)
+        elif base_name in ("spools", "spool", "cache", "runs", "stage"):
+            parent = posixpath.dirname(src)
+            if parent and parent != "/":
+                candidates.append(parent)
+
+    for cache_key in ("autotuner_cache_dir", "triton_cache_dir", "flashinfer_cache_dir"):
+        cval = env_cfg.get(cache_key)
+        if isinstance(cval, str) and cval.strip():
+            derived = _root_from_subdir_path(cval, ("cache", "caches"))
+            if derived:
+                candidates.append(derived)
+
+    resolved_root = next((c for c in candidates if c and c != "/"), DEFAULT_REMOTE_ROOT)
+    resolved_build = build_root or f"{resolved_root.rstrip('/')}/build"
+    return resolved_root, resolved_build, models_dir
 
 
 @dataclass(frozen=True)
@@ -448,6 +597,13 @@ class RemoteSpoolConfig:
     forbidden_stage_prefixes: tuple[str, ...] = ()
     cuda_architectures: str = ""
     required_build_artifacts: tuple[str, ...] = DEFAULT_REQUIRED_BUILD_ARTIFACTS
+    use_gres: bool = True
+    helper_extra_args: tuple[str, ...] = ()
+    storage_mode: StorageMode = "node_local"
+    extra_build_args: tuple[str, ...] = ()
+    build_root: str = ""
+    container_repo_path: str = DEFAULT_CONTAINER_REPO_PATH
+    remote_spoolctl_path: str = ""
 
     def __post_init__(self) -> None:
         if not str(self.lease_job_id).strip():
@@ -458,12 +614,22 @@ class RemoteSpoolConfig:
             raise ValueError(
                 f"expected_model_shards must be >= 0, got {self.expected_model_shards}"
             )
+        if self.storage_mode not in STORAGE_MODES:
+            raise ValueError(
+                f"invalid storage_mode {self.storage_mode!r}; expected one of {STORAGE_MODES}"
+            )
         _validate_compute_host_path(
             self.remote_root,
             label="remote_root",
             forbidden_prefixes=self.forbidden_compute_mount_prefixes,
         )
-        if self.container_image.strip():
+        if self.build_root.strip():
+            _validate_compute_host_path(
+                self.build_root,
+                label="build_root",
+                forbidden_prefixes=self.forbidden_compute_mount_prefixes,
+            )
+        if self.container_image.strip() and not is_enroot_registry_uri(self.container_image):
             _validate_compute_host_path(
                 self.container_image,
                 label="container_image",
@@ -496,13 +662,25 @@ class RemoteSpoolConfig:
                 "(preserve Slurm-assigned GPU indices)"
             )
 
+    @property
+    def resolved_build_root(self) -> str:
+        """Normalized host path storing persistent incremental C++/CUDA build outputs."""
+        if self.build_root.strip():
+            return self.build_root.strip().rstrip("/")
+        return f"{self.remote_root.rstrip('/')}/build"
+
     def protected_paths(self) -> tuple[str, ...]:
         """Return node-local paths that must never be deleted or overwritten in place."""
         seen: list[str] = []
+        image_path = (
+            self.container_image
+            if self.container_image.strip() and not is_enroot_registry_uri(self.container_image)
+            else ""
+        )
         for candidate in (
             *self.protected_remote_paths,
             self.models_dir_remote,
-            self.container_image,
+            image_path,
         ):
             if not candidate or not candidate.strip():
                 continue
@@ -532,7 +710,7 @@ class RemoteSpoolConfig:
         src_remote_dir: str | None = None,
         extra_mounts: Sequence[str] = (),
     ) -> tuple[str, ...]:
-        """Return validated, deduplicated ``--container-mounts`` entries."""
+        """Return validated, deduplicated ``--container-mounts`` covering build/stage/spools/runs."""
         entries: list[str] = []
         target_map: dict[str, int] = {}
 
@@ -555,13 +733,25 @@ class RemoteSpoolConfig:
         )
         for item in base_mounts:
             _upsert(item)
+
+        root = self.remote_root.rstrip("/")
+        for required_dir in (
+            self.resolved_build_root,
+            f"{root}/stage",
+            f"{root}/spools",
+            f"{root}/runs",
+        ):
+            if not _mounts_cover_writable(entries, required_dir):
+                _upsert(f"{required_dir}:{required_dir}")
+
         if src_remote_dir is not None and src_remote_dir.strip():
             _validate_compute_host_path(
                 src_remote_dir,
                 label="src_remote_dir",
                 forbidden_prefixes=self.forbidden_compute_mount_prefixes,
             )
-            _upsert(f"{src_remote_dir.rstrip('/')}:{DEFAULT_REMOTE_WORKDIR}")
+            repo_dst = self.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR
+            _upsert(f"{src_remote_dir.rstrip('/')}:{repo_dst}")
         for item in extra_mounts:
             _upsert(item)
         return tuple(entries)
@@ -573,6 +763,7 @@ class RemoteSpoolConfig:
         lease_job_id: str,
         *,
         remote_root: str | None = None,
+        build_root: str | None = None,
         golden_sqsh_nfs: str | None = None,
         golden_sqsh_sha256: str | None = None,
         models_dir_remote: str | None = None,
@@ -585,25 +776,76 @@ class RemoteSpoolConfig:
         protected_remote_paths: Sequence[str] = (),
         expected_model_shards: int = DEFAULT_EXPECTED_MODEL_SHARDS,
         required_build_artifacts: Sequence[str] | None = None,
+        extra_build_args: Sequence[str] = (),
+        storage_mode: StorageMode | None = None,
+        use_gres: bool | None = None,
+        helper_extra_args: Sequence[str] | None = None,
     ) -> RemoteSpoolConfig:
         """Build a :class:`RemoteSpoolConfig` from a validated ``TaskSpec`` (+ ``site.yaml``)."""
         raw = task_spec.to_dict() if hasattr(task_spec, "to_dict") else dict(task_spec)
         env_cfg = raw.get("environment") or {}
+        lease_cfg = env_cfg.get("lease") or {}
         dev_cfg = raw.get("device") or {}
         ident_cfg = raw.get("identity") or {}
 
-        resolved_root = (
-            remote_root.strip()
-            if remote_root is not None and remote_root.strip()
-            else _env_str(ENV_REMOTE_ROOT, DEFAULT_REMOTE_ROOT)
-        )
-        resolved_models = (
-            models_dir_remote.strip()
-            if models_dir_remote is not None
-            else _env_str(ENV_MODELS_DIR_REMOTE, DEFAULT_MODELS_DIR_REMOTE)
-        )
         ckpt_path = str(ident_cfg.get("checkpoint_path") or "").strip()
         checkpoint_mount = ckpt_path if ckpt_path.startswith("/") else DEFAULT_CHECKPOINT_MOUNT
+        container_repo_path = (
+            str(env_cfg.get("container_repo_path") or DEFAULT_CONTAINER_REPO_PATH).strip()
+            or DEFAULT_CONTAINER_REPO_PATH
+        )
+
+        derived_root, derived_build, derived_models = _derive_remote_root_and_build(
+            env_cfg,
+            checkpoint_mount=checkpoint_mount,
+            container_repo_path=container_repo_path,
+        )
+        env_root_override = _env_str(ENV_REMOTE_ROOT, "")
+        if remote_root is not None and remote_root.strip():
+            resolved_root = remote_root.strip().rstrip("/")
+        elif env_root_override:
+            resolved_root = env_root_override.rstrip("/")
+        else:
+            resolved_root = derived_root.rstrip("/")
+
+        resolved_build = (
+            build_root.strip().rstrip("/")
+            if build_root is not None and build_root.strip()
+            else (
+                derived_build
+                if resolved_root == derived_root.rstrip("/")
+                else f"{resolved_root}/build"
+            )
+        )
+
+        raw_image = str(
+            env_cfg.get("container_image") or _env_str(ENV_CONTAINER_IMAGE, DEFAULT_CONTAINER_IMAGE)
+        )
+        normalized_image = normalize_enroot_image(raw_image)
+        if (
+            remote_root is None
+            and not env_root_override
+            and normalized_image
+            and not is_enroot_registry_uri(normalized_image)
+            and _paths_overlap_protected(resolved_root, (normalized_image,)) is not None
+        ):
+            resolved_root = f"{resolved_root}/work"
+            if build_root is None:
+                resolved_build = f"{resolved_root}/build"
+
+        if models_dir_remote is not None:
+            resolved_models = models_dir_remote.strip()
+        else:
+            env_models = _env_str(ENV_MODELS_DIR_REMOTE, "")
+            if env_models:
+                resolved_models = env_models
+            elif (
+                derived_models
+                and _paths_overlap_protected(resolved_root, (derived_models,)) is None
+            ):
+                resolved_models = derived_models
+            else:
+                resolved_models = ""
 
         raw_mounts = tuple(str(m) for m in (env_cfg.get("mounts") or ()))
         mounts = raw_mounts or _default_remote_mounts(
@@ -620,6 +862,20 @@ class RemoteSpoolConfig:
             checkpoint_mount=checkpoint_mount,
             ld_preload=resolved_ld_preload,
         )
+        at_cache = env_cfg.get("autotuner_cache_dir")
+        if isinstance(at_cache, str) and at_cache.strip():
+            at_raw = at_cache.strip()
+            env["TLLM_AUTOTUNER_CACHE_DIR"] = (
+                str(Path(at_raw).parent) if at_raw.endswith(".json") else at_raw
+            )
+            env["TLLM_AUTOTUNER_CACHE_PATH"] = normalize_autotuner_cache_path(at_raw)
+        triton_cache = env_cfg.get("triton_cache_dir")
+        if isinstance(triton_cache, str) and triton_cache.strip():
+            env["TRITON_CACHE_DIR"] = triton_cache.strip()
+        fi_cache = env_cfg.get("flashinfer_cache_dir")
+        if isinstance(fi_cache, str) and fi_cache.strip():
+            env["FLASHINFER_WORKSPACE_DIR"] = fi_cache.strip()
+            env["FLASHINFER_WORKSPACE_BASE"] = fi_cache.strip()
         for key, val in env_vars.items():
             env[str(key)] = str(val)
 
@@ -641,13 +897,25 @@ class RemoteSpoolConfig:
             if forbidden_stage_prefixes is not None
             else _env_prefix_tuple(ENV_FORBIDDEN_STAGE_PREFIXES)
         )
+        resolved_use_gres = (
+            bool(use_gres) if use_gres is not None else bool(lease_cfg.get("use_gres", True))
+        )
+        resolved_helper_extra = (
+            tuple(str(a).strip() for a in helper_extra_args if str(a).strip())
+            if helper_extra_args is not None
+            else tuple(
+                str(a).strip() for a in (lease_cfg.get("helper_extra_args") or ()) if str(a).strip()
+            )
+        )
+        resolved_storage_mode: StorageMode = (
+            storage_mode
+            if storage_mode is not None
+            else (lease_cfg.get("storage_mode") or env_cfg.get("storage_mode") or "node_local")
+        )
         return cls(
             lease_job_id=str(lease_job_id),
             remote_root=resolved_root,
-            container_image=str(
-                env_cfg.get("container_image")
-                or _env_str(ENV_CONTAINER_IMAGE, DEFAULT_CONTAINER_IMAGE)
-            ),
+            container_image=normalized_image,
             golden_sqsh_nfs=(
                 golden_sqsh_nfs
                 if golden_sqsh_nfs is not None
@@ -700,6 +968,12 @@ class RemoteSpoolConfig:
                 if required_build_artifacts is not None
                 else DEFAULT_REQUIRED_BUILD_ARTIFACTS
             ),
+            use_gres=resolved_use_gres,
+            helper_extra_args=resolved_helper_extra,
+            storage_mode=resolved_storage_mode,
+            extra_build_args=tuple(str(a) for a in extra_build_args if str(a).strip()),
+            build_root=resolved_build,
+            container_repo_path=container_repo_path,
         )
 
 
@@ -807,31 +1081,38 @@ class RemoteJobHandle:
 
 
 class SlurmRemoteSpoolExecutor:
-    """Bridges ``perf_optimize_v2`` onto node-local Slurm storage via ``srun``/``sbcast``."""
+    """Bridges ``perf_optimize_v2`` onto node-local or shared-FS Slurm storage."""
 
     def __init__(
         self,
         config: RemoteSpoolConfig,
         *,
         command_runner: RemoteCommandRunner | None = None,
+        poll_interval_s: float = 2.0,
+        job_timeout_s: float = 3600.0,
     ) -> None:
         self.config = config
         self.command_runner: RemoteCommandRunner = (
-            command_runner if command_runner is not None else make_slurm_remote_runner()
+            command_runner
+            if command_runner is not None
+            else make_slurm_remote_runner(helper_extra_args=config.helper_extra_args or None)
         )
         self._runner_has_timeout = _runner_accepts_timeout(self.command_runner)
-        self.active_container_image: str = config.container_image
+        self._runner_has_stdin = _runner_accepts_param(self.command_runner, "stdin_bytes")
+        self.poll_interval_s = max(0.0, float(poll_interval_s))
+        self.job_timeout_s = max(1.0, float(job_timeout_s))
+        self.active_container_image: str = normalize_enroot_image(config.container_image)
         self.active_src_remote_dir: str = ""
         self._submitted_jobs: dict[str, RemoteJobHandle] = {}
 
     @property
     def remote_root(self) -> str:
-        """Normalized node-local root directory."""
+        """Normalized remote root directory."""
         return self.config.remote_root.rstrip("/")
 
     @property
     def default_spool_dir(self) -> str:
-        """Default node-local spool directory."""
+        """Default remote spool directory."""
         return f"{self.remote_root}/spools"
 
     def free_gpus(self) -> int:
@@ -844,6 +1125,9 @@ class SlurmRemoteSpoolExecutor:
             "free_gpus": self.free_gpus(),
             "lease_job_id": self.config.lease_job_id,
             "remote_root": self.remote_root,
+            "build_root": self.config.resolved_build_root,
+            "storage_mode": self.config.storage_mode,
+            "use_gres": self.config.use_gres,
             "container_image": self.active_container_image,
             "active_src_remote_dir": self.active_src_remote_dir,
             "environment_kind": "slurm_lease_spool",
@@ -862,15 +1146,18 @@ class SlurmRemoteSpoolExecutor:
         argv: Sequence[str],
         *,
         timeout_s: int = 120,
+        stdin_bytes: bytes | None = None,
     ) -> RemoteCommandResult:
         cmd_tuple = tuple(str(arg) for arg in argv)
         if "--gres=none" in cmd_tuple:
             raise ValueError("forbidden --gres=none detected in remote srun command")
         start = time.monotonic()
+        kwargs: dict[str, Any] = {}
         if self._runner_has_timeout:
-            out = self.command_runner(cmd_tuple, timeout_s=timeout_s)
-        else:
-            out = self.command_runner(cmd_tuple)
+            kwargs["timeout_s"] = timeout_s
+        if stdin_bytes is not None and self._runner_has_stdin:
+            kwargs["stdin_bytes"] = stdin_bytes
+        out = self.command_runner(cmd_tuple, **kwargs)
         elapsed = round(time.monotonic() - start, 3)
         return RemoteCommandResult(
             argv=cmd_tuple,
@@ -893,6 +1180,8 @@ class SlurmRemoteSpoolExecutor:
         """Build an ``srun --jobid=<lease_id> --overlap`` command prefix.
 
         Never emits ``--gres=none`` or any forbidden compute-node container mount.
+        When ``config.use_gres`` is ``False`` (whole-node exclusive clusters), omits
+        ``--gres=gpu:...``.
         """
         cmd = [
             "srun",
@@ -906,17 +1195,19 @@ class SlurmRemoteSpoolExecutor:
                 raise ValueError(
                     f"gpus must be >= 1 for GPU/container steps (never use --gres=none), got {gpus}"
                 )
-            cmd.append(f"--gres=gpu:{gpus}")
+            if self.config.use_gres:
+                cmd.append(f"--gres=gpu:{gpus}")
 
         if container:
-            image = (container_image or self.active_container_image).strip()
+            image = normalize_enroot_image((container_image or self.active_container_image).strip())
             if not image:
                 raise ValueError("container_image must be configured for container srun steps")
-            _validate_compute_host_path(
-                image,
-                label="container_image",
-                forbidden_prefixes=self.config.forbidden_compute_mount_prefixes,
-            )
+            if not is_enroot_registry_uri(image):
+                _validate_compute_host_path(
+                    image,
+                    label="container_image",
+                    forbidden_prefixes=self.config.forbidden_compute_mount_prefixes,
+                )
             mounts = self.config.resolved_mounts(
                 src_remote_dir=src_remote_dir,
                 extra_mounts=extra_mounts,
@@ -1110,38 +1401,50 @@ class SlurmRemoteSpoolExecutor:
             stage_dir = f"{self.remote_root}/stage"
             if self.config.warm_cache_nfs.strip():
                 warm_dst = f"{stage_dir}/{posixpath.basename(self.config.warm_cache_nfs)}"
-                warm_res = self._run_remote(
-                    self.build_sbcast_command(
+                if self.config.storage_mode == "shared_fs":
+                    warm_cmd = [
+                        "sh",
+                        "-c",
+                        f"mkdir -p {shlex.quote(stage_dir)} && "
+                        f"cp -f {shlex.quote(self.config.warm_cache_nfs)} {shlex.quote(warm_dst)}",
+                    ]
+                else:
+                    warm_cmd = self.build_sbcast_command(
                         self.config.warm_cache_nfs,
                         warm_dst,
                         force=True,
                         timeout_s=300,
-                    ),
-                    timeout_s=360,
-                )
+                    )
+                warm_res = self._run_remote(warm_cmd, timeout_s=360)
                 if warm_res.ok:
                     warm_staged = warm_dst
                 else:
                     errors.append(
-                        f"sbcast warm cache failed (rc={warm_res.returncode}): "
+                        f"stage warm cache failed (rc={warm_res.returncode}): "
                         f"{warm_res.stderr.strip() or warm_res.stdout.strip()}"
                     )
             if self.config.cpm_cache_nfs.strip():
                 cpm_dst = f"{stage_dir}/{posixpath.basename(self.config.cpm_cache_nfs)}"
-                cpm_res = self._run_remote(
-                    self.build_sbcast_command(
+                if self.config.storage_mode == "shared_fs":
+                    cpm_cmd = [
+                        "sh",
+                        "-c",
+                        f"mkdir -p {shlex.quote(stage_dir)} && "
+                        f"cp -f {shlex.quote(self.config.cpm_cache_nfs)} {shlex.quote(cpm_dst)}",
+                    ]
+                else:
+                    cpm_cmd = self.build_sbcast_command(
                         self.config.cpm_cache_nfs,
                         cpm_dst,
                         force=True,
                         timeout_s=180,
-                    ),
-                    timeout_s=240,
-                )
+                    )
+                cpm_res = self._run_remote(cpm_cmd, timeout_s=240)
                 if cpm_res.ok:
                     cpm_staged = cpm_dst
                 else:
                     errors.append(
-                        f"sbcast CPM cache failed (rc={cpm_res.returncode}): "
+                        f"stage CPM cache failed (rc={cpm_res.returncode}): "
                         f"{cpm_res.stderr.strip() or cpm_res.stdout.strip()}"
                     )
 
@@ -1226,10 +1529,13 @@ class SlurmRemoteSpoolExecutor:
         else:
             lines.append('echo "MODEL_SHARDS_PRESENT=0"')
         if image:
-            lines.append(
-                f"if [ -s {shlex.quote(image)} ]; then echo CONTAINER_IMAGE_PRESENT=1; "
-                "else echo CONTAINER_IMAGE_PRESENT=0; fi"
-            )
+            if is_enroot_registry_uri(image):
+                lines.append("echo CONTAINER_IMAGE_PRESENT=1")
+            else:
+                lines.append(
+                    f"if [ -s {shlex.quote(image)} ]; then echo CONTAINER_IMAGE_PRESENT=1; "
+                    "else echo CONTAINER_IMAGE_PRESENT=0; fi"
+                )
         else:
             lines.append("echo CONTAINER_IMAGE_PRESENT=0")
         return "\n".join(lines)
@@ -1250,20 +1556,21 @@ class SlurmRemoteSpoolExecutor:
         local_repo: Path,
         commit_sha: str,
         *,
-        nfs_stage_dir: Path,
+        nfs_stage_dir: Path | None = None,
     ) -> str:
-        """Archive ``commit_sha`` locally, ``sbcast --force`` to node, and unpack under ``src/``."""
+        """Archive ``commit_sha`` locally and stage to ``<remote_root>/src/<short_sha>``.
+
+        - In ``shared_fs`` mode: streams ``tar.gz`` over stdin directly into the shared
+          filesystem on the login node (zero ``sbcast``, zero VM-shared NFS needed).
+        - In ``node_local`` mode: writes archive under ``nfs_stage_dir`` and ``sbcast --force``
+          transfers it to compute node local storage with SHA-256 verification.
+        """
         repo = Path(local_repo)
         if not repo.is_dir():
             raise ValueError(f"local_repo does not exist or is not a directory: {repo}")
         ref = commit_sha.strip()
         if not ref:
             raise ValueError("commit_sha must be non-empty")
-        stage_dir = _validate_nfs_stage_dir(
-            nfs_stage_dir,
-            forbidden_prefixes=self.config.forbidden_stage_prefixes,
-        )
-        stage_dir.mkdir(parents=True, exist_ok=True)
 
         rev_proc = subprocess.run(
             [
@@ -1285,6 +1592,69 @@ class SlurmRemoteSpoolExecutor:
             )
         full_sha = rev_proc.stdout.strip()
         short_sha = full_sha[:10]
+        remote_src_dir = f"{self.remote_root}/src/{short_sha}"
+        self._assert_not_protected(remote_src_dir)
+
+        if self.config.storage_mode == "shared_fs":
+            arc_bin = subprocess.run(
+                [
+                    "git",
+                    "--no-optional-locks",
+                    "-C",
+                    str(repo),
+                    "archive",
+                    "--format=tar.gz",
+                    full_sha,
+                ],
+                capture_output=True,
+                check=False,
+            )
+            if arc_bin.returncode != 0 or not arc_bin.stdout:
+                err_txt = arc_bin.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"git archive failed for {full_sha} in {repo}: {err_txt}")
+            tar_bytes = arc_bin.stdout
+            if self._runner_has_stdin:
+                unpack_cmd = (
+                    "set -euo pipefail; "
+                    f"rm -rf {shlex.quote(remote_src_dir)}; "
+                    f"mkdir -p {shlex.quote(remote_src_dir)}; "
+                    f"tar -xzf - -C {shlex.quote(remote_src_dir)}; "
+                    f"printf '%s\\n' {shlex.quote(full_sha)} > "
+                    f"{shlex.quote(remote_src_dir + '/.staged_commit_sha')}"
+                )
+                stream_res = self._run_remote(
+                    ["sh", "-c", unpack_cmd],
+                    timeout_s=600,
+                    stdin_bytes=tar_bytes,
+                )
+            else:
+                encoded = base64.b64encode(tar_bytes).decode("ascii")
+                unpack_cmd = (
+                    "set -euo pipefail; "
+                    f"rm -rf {shlex.quote(remote_src_dir)}; "
+                    f"mkdir -p {shlex.quote(remote_src_dir)}; "
+                    f"printf '%s' {shlex.quote(encoded)} | base64 -d | "
+                    f"tar -xzf - -C {shlex.quote(remote_src_dir)}; "
+                    f"printf '%s\\n' {shlex.quote(full_sha)} > "
+                    f"{shlex.quote(remote_src_dir + '/.staged_commit_sha')}"
+                )
+                stream_res = self._run_remote(["sh", "-c", unpack_cmd], timeout_s=600)
+            if not stream_res.ok:
+                raise RuntimeError(
+                    f"failed to stream commit {short_sha} to shared_fs {remote_src_dir} "
+                    f"(rc={stream_res.returncode}): "
+                    f"{stream_res.stderr.strip() or stream_res.stdout.strip()}"
+                )
+            self.active_src_remote_dir = remote_src_dir
+            return remote_src_dir
+
+        if nfs_stage_dir is None:
+            raise ValueError("nfs_stage_dir is required in node_local storage_mode")
+        stage_dir = _validate_nfs_stage_dir(
+            nfs_stage_dir,
+            forbidden_prefixes=self.config.forbidden_stage_prefixes,
+        )
+        stage_dir.mkdir(parents=True, exist_ok=True)
 
         tar_path = stage_dir / f"src-{short_sha}.tar.gz"
         tmp_tar = stage_dir / f".src-{short_sha}.{uuid.uuid4().hex[:8]}.tar.gz.tmp"
@@ -1316,10 +1686,8 @@ class SlurmRemoteSpoolExecutor:
         tar_sha256 = _sha256_file(tar_path)
         remote_stage_dir = f"{self.remote_root}/stage"
         remote_tar = f"{remote_stage_dir}/src-{short_sha}.tar.gz"
-        remote_src_dir = f"{self.remote_root}/src/{short_sha}"
         self._assert_not_protected(remote_stage_dir)
         self._assert_not_protected(remote_tar)
-        self._assert_not_protected(remote_src_dir)
 
         prep_res = self._run_remote(
             self.build_srun_prefix(container=False)
@@ -1377,13 +1745,14 @@ class SlurmRemoteSpoolExecutor:
         job_count: int = 120,
         editable_install: bool = False,
         required_artifacts: Sequence[str] | None = None,
+        extra_build_args: Sequence[str] | None = None,
     ) -> RemoteCommandResult:
         """Run an incremental ``-O3`` Release build inside the compute container.
 
-        Always passes ``--gres=gpu:<gpus>`` (never ``--gres=none``), enforces
+        Always enforces ``gpus >= 1`` (never ``--gres=none``), enforces
         ``FAST_BUILD=OFF`` and ``-O3``, optionally mounts a pre-staged CPM cmake cache,
-        reuses ``<remote_root>/build/``, and verifies required shared libraries plus
-        source import resolution.
+        reuses ``config.resolved_build_root``, forwards ``extra_build_args``, and verifies
+        required shared libraries plus source import resolution.
         """
         if gpus < 1:
             raise ValueError(f"build_release requires gpus >= 1 (never --gres=none), got {gpus}")
@@ -1403,7 +1772,7 @@ class SlurmRemoteSpoolExecutor:
         )
         arch = _normalize_cuda_arch(raw_arch) if raw_arch.strip() else ""
         build_tag = f"sm{arch}-release" if arch else "release"
-        build_root = f"{self.remote_root}/build/{build_tag}"
+        build_root = f"{self.config.resolved_build_root}/{build_tag}"
         self._assert_not_protected(build_root)
 
         env_lines = _render_env_exports(self.config.effective_env())
@@ -1431,13 +1800,19 @@ class SlurmRemoteSpoolExecutor:
                 "CMAKE_CXX_FLAGS_RELEASE=-O3",
             ]
         )
+        combined_extra_build = [
+            *self.config.extra_build_args,
+            *(str(a) for a in (extra_build_args or ()) if str(a).strip()),
+        ]
+        build_args.extend(combined_extra_build)
         if editable_install:
             build_args.append("--install")
 
+        repo_workdir = self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR
         import_probe = (
             "import os, tensorrt_llm; "
             "p = os.path.realpath(tensorrt_llm.__file__); "
-            f"assert p.startswith({(DEFAULT_REMOTE_WORKDIR + '/tensorrt_llm')!r}), "
+            f"assert p.startswith({(repo_workdir + '/tensorrt_llm')!r}), "
             "f'unexpected import: {p}'; "
             "print('EDITABLE_IMPORT_OK=' + p)"
         )
@@ -1480,7 +1855,7 @@ class SlurmRemoteSpoolExecutor:
 
         script_lines.extend(
             [
-                f"cd {shlex.quote(DEFAULT_REMOTE_WORKDIR)}",
+                f"cd {shlex.quote(repo_workdir)}",
                 shlex.join(build_args),
                 (
                     f"if [ -f {shlex.quote(cmake_cache)} ] && "
@@ -1495,22 +1870,22 @@ class SlurmRemoteSpoolExecutor:
         }
         for rel_art in artifacts_to_check:
             rel_clean = rel_art.lstrip("/")
-            container_art = f"{DEFAULT_REMOTE_WORKDIR}/{rel_clean}"
+            container_art = f"{repo_workdir}/{rel_clean}"
             script_lines.append(f"test -s {shlex.quote(container_art)}")
             key = Path(rel_clean).stem
             result_artifacts[key] = f"{src_remote_dir.rstrip('/')}/{rel_clean}"
         script_lines.append(
-            f"PYTHONPATH={shlex.quote(DEFAULT_REMOTE_WORKDIR)} "
+            f"PYTHONPATH={shlex.quote(repo_workdir)} "
             f"{shlex.quote(self.config.python)} -c {shlex.quote(import_probe)}"
         )
         if artifacts_to_check:
-            first_art = f"{DEFAULT_REMOTE_WORKDIR}/{artifacts_to_check[0].lstrip('/')}"
+            first_art = f"{repo_workdir}/{artifacts_to_check[0].lstrip('/')}"
             script_lines.append(f"echo BUILD_VERIFIED_SO={shlex.quote(first_art)}")
 
         cmd = self.build_srun_prefix(
             gpus=gpus,
             container=True,
-            workdir=DEFAULT_REMOTE_WORKDIR,
+            workdir=repo_workdir,
             src_remote_dir=src_remote_dir,
             extra_mounts=tuple(extra_mounts),
         ) + ["bash", "-c", "\n".join(script_lines)]
@@ -1545,7 +1920,16 @@ class SlurmRemoteSpoolExecutor:
         spool: str | None = None,
         extra_mounts: Sequence[str] = (),
     ) -> RemoteJobHandle:
-        """Write ``<spool>/jobs/<job_id>.sh`` on node and launch detached inside container."""
+        """Queue/launch a remote GPU job.
+
+        - In ``shared_fs`` mode: writes/reads the shared spool directly via the login
+          node (no ``srun --overlap`` for staging) and, if a live ``session_spool``
+          watcher exists on ``spool_dir``, dispatches via ``spoolctl launch`` (or
+          atomic ``pending/<job_id>.sh`` enqueue) for GPU mutual exclusion and
+          ``resolvehook`` provenance; otherwise falls back to detached container ``srun``.
+        - In ``node_local`` mode: stages ``<spool>/jobs/<job_id>.sh`` via ``srun``
+          and launches detached inside the container with guaranteed spool bind mount.
+        """
         safe_id = _validate_job_id(job_id)
         if not command or not command.strip():
             raise ValueError("command must be non-empty")
@@ -1576,6 +1960,121 @@ class SlurmRemoteSpoolExecutor:
         merged_env = self.config.effective_env(extra_env)
         merged_env.setdefault("PYTHONPATH", workdir)
         env_lines = _render_env_exports(merged_env)
+
+        if self.config.storage_mode == "shared_fs":
+            token = uuid.uuid4().hex
+            spool_tree = effective_src or workdir
+            spool_job_lines = [
+                "#!/bin/bash",
+                "set -u",
+                f"#spool: gpus={int(gpus)} token={token} tree={spool_tree}",
+                f"cd {shlex.quote(workdir)} || exit 1",
+                *env_lines,
+                command.rstrip(),
+            ]
+            spool_job_encoded = base64.b64encode(
+                ("\n".join(spool_job_lines) + "\n").encode("utf-8")
+            ).decode("ascii")
+            pending_path = f"{spool_dir}/pending/{safe_id}.sh"
+            spoolctl_bin = self.config.remote_spoolctl_path.strip()
+
+            watcher_probe_lines = [
+                "set -euo pipefail",
+                "has_watcher=0",
+                f"if [ -d {shlex.quote(spool_dir + '/watchers')} ] && "
+                f"ls {shlex.quote(spool_dir + '/watchers')}/*.json >/dev/null 2>&1; then has_watcher=1; "
+                f"elif [ -f {shlex.quote(spool_dir + '/status.json')} ]; then has_watcher=1; fi",
+                'if [ "$has_watcher" -eq 1 ]; then',
+            ]
+            if spoolctl_bin:
+                launch_cmd_str = shlex.join(
+                    [
+                        "env",
+                        f"SPOOL={spool_dir}",
+                        self.config.python,
+                        spoolctl_bin,
+                        "launch",
+                        "--gpus",
+                        str(int(gpus)),
+                        "--tree",
+                        spool_tree,
+                        safe_id,
+                        command.rstrip(),
+                    ]
+                )
+                watcher_probe_lines.extend(
+                    [
+                        f"  if [ -f {shlex.quote(spoolctl_bin)} ]; then",
+                        f"    {launch_cmd_str}",
+                        '    echo "DISPATCH=SPOOLCTL"',
+                        "    exit 0",
+                        "  fi",
+                    ]
+                )
+            watcher_probe_lines.extend(
+                [
+                    (
+                        f"  mkdir -p {shlex.quote(spool_dir + '/pending')} "
+                        f"{shlex.quote(spool_dir + '/running')} "
+                        f"{shlex.quote(spool_dir + '/done')} "
+                        f"{shlex.quote(spool_dir + '/logs')}"
+                    ),
+                    f"  rm -f {shlex.quote(rc_path)} {shlex.quote(pid_path)}",
+                    f"  tmp_sh={shlex.quote(pending_path)}.tmp.$$",
+                    f"  printf '%s' {shlex.quote(spool_job_encoded)} | base64 -d > \"$tmp_sh\"",
+                    '  chmod 0755 "$tmp_sh"',
+                    f'  mv -f "$tmp_sh" {shlex.quote(pending_path)}',
+                    '  echo "DISPATCH=PENDING"',
+                    "else",
+                    '  echo "DISPATCH=NO_WATCHER"',
+                    "fi",
+                ]
+            )
+            dispatch_res = self._run_remote(
+                ["sh", "-c", "\n".join(watcher_probe_lines)],
+                timeout_s=60,
+            )
+            if not dispatch_res.ok:
+                raise RuntimeError(
+                    f"failed to dispatch shared_fs job {safe_id} (rc={dispatch_res.returncode}): "
+                    f"{dispatch_res.stderr.strip() or dispatch_res.stdout.strip()}"
+                )
+            dispatched_via_watcher = any(
+                line.strip() in ("DISPATCH=SPOOLCTL", "DISPATCH=PENDING")
+                for line in dispatch_res.stdout.splitlines()
+            )
+            if dispatched_via_watcher:
+                launch_tuple = (
+                    (
+                        "spoolctl",
+                        "launch",
+                        "--spool",
+                        spool_dir,
+                        "--gpus",
+                        str(int(gpus)),
+                        "--tree",
+                        spool_tree,
+                        safe_id,
+                    )
+                    if any(
+                        line.strip() == "DISPATCH=SPOOLCTL"
+                        for line in dispatch_res.stdout.splitlines()
+                    )
+                    else ("spoolctl", "launch", "--spool", spool_dir, safe_id)
+                )
+                handle = RemoteJobHandle(
+                    job_id=safe_id,
+                    lease_job_id=self.config.lease_job_id,
+                    gpus=gpus,
+                    workdir=workdir,
+                    script_path=pending_path,
+                    log_path=log_path,
+                    rc_path=rc_path,
+                    spool_dir=spool_dir,
+                    launch_command=launch_tuple,
+                )
+                self._submitted_jobs[safe_id] = handle
+                return handle
 
         wrapper_lines = [
             "#!/usr/bin/env bash",
@@ -1630,10 +2129,13 @@ class SlurmRemoteSpoolExecutor:
                 f'mv -f "$tmp_sh" {shlex.quote(script_path)}',
             ]
         )
-        stage_res = self._run_remote(
-            self.build_srun_prefix(container=False) + ["bash", "-c", write_script],
-            timeout_s=60,
-        )
+        if self.config.storage_mode == "shared_fs":
+            stage_res = self._run_remote(["sh", "-c", write_script], timeout_s=60)
+        else:
+            stage_res = self._run_remote(
+                self.build_srun_prefix(container=False) + ["bash", "-c", write_script],
+                timeout_s=60,
+            )
         if not stage_res.ok:
             raise RuntimeError(
                 f"failed to write remote job script {script_path} (rc={stage_res.returncode}): "
@@ -1641,7 +2143,11 @@ class SlurmRemoteSpoolExecutor:
             )
 
         all_extra_mounts = list(extra_mounts)
-        if spool_dir != self.default_spool_dir:
+        existing_mounts = self.config.resolved_mounts(
+            src_remote_dir=effective_src,
+            extra_mounts=tuple(all_extra_mounts),
+        )
+        if not _mounts_cover_writable(existing_mounts, spool_dir):
             all_extra_mounts.append(f"{spool_dir}:{spool_dir}")
 
         container_srun = self.build_srun_prefix(
@@ -1652,19 +2158,34 @@ class SlurmRemoteSpoolExecutor:
             extra_mounts=tuple(all_extra_mounts),
         ) + ["bash", script_path]
 
-        fallback_rc_cmd = self.build_srun_prefix(container=False) + [
-            "bash",
-            "-c",
-            (
-                f"if [ ! -f {shlex.quote(rc_path)} ]; then "
-                f"mkdir -p {shlex.quote(spool_dir + '/done')}; "
-                f'printf "%s\\n" "$1" > {shlex.quote(rc_path)}.tmp.$$; '
-                f"mv -f {shlex.quote(rc_path)}.tmp.$$ {shlex.quote(rc_path)}; "
-                f"rm -f {shlex.quote(pid_path)}; fi"
-            ),
-            "_",
-            "$srun_rc",
-        ]
+        if self.config.storage_mode == "shared_fs":
+            fallback_rc_cmd = [
+                "sh",
+                "-c",
+                (
+                    f"if [ ! -f {shlex.quote(rc_path)} ]; then "
+                    f"mkdir -p {shlex.quote(spool_dir + '/done')}; "
+                    f'printf "%s\\n" "$1" > {shlex.quote(rc_path)}.tmp.$$; '
+                    f"mv -f {shlex.quote(rc_path)}.tmp.$$ {shlex.quote(rc_path)}; "
+                    f"rm -f {shlex.quote(pid_path)}; fi"
+                ),
+                "_",
+                "$srun_rc",
+            ]
+        else:
+            fallback_rc_cmd = self.build_srun_prefix(container=False) + [
+                "bash",
+                "-c",
+                (
+                    f"if [ ! -f {shlex.quote(rc_path)} ]; then "
+                    f"mkdir -p {shlex.quote(spool_dir + '/done')}; "
+                    f'printf "%s\\n" "$1" > {shlex.quote(rc_path)}.tmp.$$; '
+                    f"mv -f {shlex.quote(rc_path)}.tmp.$$ {shlex.quote(rc_path)}; "
+                    f"rm -f {shlex.quote(pid_path)}; fi"
+                ),
+                "_",
+                "$srun_rc",
+            ]
         detached_inner = (
             f"{shlex.join(container_srun)}; srun_rc=$?; "
             f'if [ "$srun_rc" -ne 0 ]; then '
@@ -1712,6 +2233,8 @@ class SlurmRemoteSpoolExecutor:
 
         rc_path = f"{spool_dir}/done/{safe_id}.rc"
         pid_path = f"{spool_dir}/running/{safe_id}.pid"
+        running_sh = f"{spool_dir}/running/{safe_id}.sh"
+        pending_sh = f"{spool_dir}/pending/{safe_id}.sh"
         script_path = f"{spool_dir}/jobs/{safe_id}.sh"
         log_path = f"{spool_dir}/logs/{safe_id}.log"
 
@@ -1726,19 +2249,22 @@ class SlurmRemoteSpoolExecutor:
                 "  else",
                 '    echo "STATE=WRITING_RC"',
                 "  fi",
-                f"elif [ -f {shlex.quote(pid_path)} ]; then",
+                f"elif [ -f {shlex.quote(pid_path)} ] || [ -f {shlex.quote(running_sh)} ]; then",
                 '  echo "STATE=RUNNING"',
-                f"elif [ -f {shlex.quote(script_path)} ]; then",
+                f"elif [ -f {shlex.quote(pending_sh)} ] || [ -f {shlex.quote(script_path)} ]; then",
                 '  echo "STATE=PENDING"',
                 "else",
                 '  echo "STATE=UNKNOWN"',
                 "fi",
             ]
         )
-        res = self._run_remote(
-            self.build_srun_prefix(container=False) + ["bash", "-c", probe_script],
-            timeout_s=60,
-        )
+        if self.config.storage_mode == "shared_fs":
+            res = self._run_remote(["sh", "-c", probe_script], timeout_s=60)
+        else:
+            res = self._run_remote(
+                self.build_srun_prefix(container=False) + ["bash", "-c", probe_script],
+                timeout_s=60,
+            )
         if not res.ok:
             return JobPollResult(
                 done=False,
@@ -1785,23 +2311,75 @@ class SlurmRemoteSpoolExecutor:
         remote_dir: str,
         local_dir: Path,
         *,
-        nfs_stage_dir: Path,
+        nfs_stage_dir: Path | None = None,
         timeout_s: int = 600,
         keep_archive: bool = False,
     ) -> Path:
-        """Pack ``remote_dir`` via single-node ``srun tar`` to NFS staging and extract locally."""
+        """Fetch ``remote_dir`` artifacts into ``local_dir`` with safe extraction.
+
+        - In ``shared_fs`` mode: packs ``remote_dir`` directly on the login node and
+          streams the tarball over stdout (base64-encoded for text-safe SSH helpers),
+          requiring neither ``srun`` nor VM-shared NFS.
+        - In ``node_local`` mode: packs ``remote_dir`` via single-node ``srun tar``
+          into ``nfs_stage_dir`` and extracts locally.
+        """
         _validate_compute_host_path(
             remote_dir,
             label="remote_dir",
             forbidden_prefixes=self.config.forbidden_compute_mount_prefixes,
         )
+        dest_dir = Path(local_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        if self.config.storage_mode == "shared_fs":
+            pack_cmd = (
+                "set -euo pipefail; "
+                f"test -d {shlex.quote(remote_dir)}; "
+                f'test -n "$(find {shlex.quote(remote_dir)} -mindepth 1 -type f -size +0c -print -quit)"; '
+                f"tar -C {shlex.quote(remote_dir)} -czf - . | base64"
+            )
+            res = self._run_remote(["sh", "-c", pack_cmd], timeout_s=timeout_s)
+            if not res.ok:
+                raise RuntimeError(
+                    f"failed to stream artifacts from shared_fs {remote_dir} "
+                    f"(rc={res.returncode}): {res.stderr.strip() or res.stdout.strip()}"
+                )
+            b64_payload = "".join(res.stdout.split())
+            if not b64_payload:
+                raise RuntimeError(f"streamed artifact archive from {remote_dir} was empty")
+            try:
+                raw_tar_bytes = base64.b64decode(b64_payload, validate=True)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"invalid base64 artifact stream from {remote_dir}: {exc}"
+                ) from exc
+            with tempfile.NamedTemporaryFile(
+                prefix="perfopt-artifacts-",
+                suffix=".tar.gz",
+                dir=str(dest_dir),
+                delete=False,
+            ) as tmp_f:
+                tmp_tar_path = Path(tmp_f.name)
+                tmp_f.write(raw_tar_bytes)
+            try:
+                extracted = _safe_extract_tar_gz(tmp_tar_path, dest_dir)
+            finally:
+                if not keep_archive:
+                    tmp_tar_path.unlink(missing_ok=True)
+            non_empty = [p for p in extracted if p.is_file() and p.stat().st_size > 0]
+            if not non_empty:
+                raise RuntimeError(
+                    f"fetched artifact archive from {remote_dir} contained no non-empty files"
+                )
+            return dest_dir
+
+        if nfs_stage_dir is None:
+            raise ValueError("nfs_stage_dir is required in node_local storage_mode")
         stage_dir = _validate_nfs_stage_dir(
             nfs_stage_dir,
             forbidden_prefixes=self.config.forbidden_stage_prefixes,
         )
         stage_dir.mkdir(parents=True, exist_ok=True)
-        dest_dir = Path(local_dir)
-        dest_dir.mkdir(parents=True, exist_ok=True)
 
         attempt = _new_attempt_tag()
         stage_tar = stage_dir / f"artifacts-{attempt}.tar.gz"
@@ -1848,6 +2426,380 @@ class SlurmRemoteSpoolExecutor:
                 f"fetched artifact archive from {remote_dir} contained no non-empty files"
             )
         return dest_dir
+
+    # ---------------------------------------------- 6. Standard Workflow Execution Methods
+    def _task_slug(self, task: Any, prefix: str) -> str:
+        raw_id = ""
+        if isinstance(task, Mapping):
+            raw_id = str(task.get("id") or task.get("task_id") or "")
+        else:
+            raw_id = str(getattr(task, "id", "") or getattr(task, "task_id", "") or "")
+        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_id.strip()).strip("-.")
+        tag = f"{prefix}-{cleaned or 'task'}-{uuid.uuid4().hex[:6]}"
+        return _validate_job_id(tag[:120])
+
+    def _stage_bundle_to_remote(
+        self,
+        files: Mapping[str, bytes],
+        remote_dir: str,
+        *,
+        executable_names: frozenset[str] = frozenset(),
+    ) -> None:
+        self._assert_not_protected(remote_dir)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for rel_name, payload in sorted(files.items()):
+                info = tarfile.TarInfo(name=rel_name)
+                info.size = len(payload)
+                info.mode = (
+                    0o755 if (rel_name in executable_names or rel_name.endswith(".sh")) else 0o644
+                )
+                tf.addfile(info, io.BytesIO(payload))
+        encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+        unpack = (
+            "set -euo pipefail; "
+            f"mkdir -p {shlex.quote(remote_dir)}; "
+            f"printf '%s' {shlex.quote(encoded)} | base64 -d | "
+            f"tar -xzf - -C {shlex.quote(remote_dir)}"
+        )
+        if self.config.storage_mode == "shared_fs":
+            res = self._run_remote(["sh", "-c", unpack], timeout_s=120)
+        else:
+            res = self._run_remote(
+                self.build_srun_prefix(container=False) + ["bash", "-c", unpack],
+                timeout_s=120,
+            )
+        if not res.ok:
+            raise RuntimeError(
+                f"failed to stage runner bundle into {remote_dir} (rc={res.returncode}): "
+                f"{res.stderr.strip() or res.stdout.strip()}"
+            )
+
+    def _collect_runner_files(
+        self,
+        runner_dir: Path,
+        *,
+        overlay_path: Path | None = None,
+        extra_files: Mapping[str, bytes] | None = None,
+    ) -> dict[str, bytes]:
+        rdir = Path(runner_dir)
+        if not rdir.is_dir():
+            raise ValueError(f"runner_dir does not exist or is not a directory: {rdir}")
+        bundle: dict[str, bytes] = {}
+        for item in sorted(rdir.iterdir()):
+            if item.is_file():
+                bundle[f"runner/{item.name}"] = item.read_bytes()
+        if overlay_path is not None:
+            ov = Path(overlay_path)
+            if not ov.is_file():
+                raise ValueError(f"overlay_path does not exist: {ov}")
+            bundle["overlay/candidate_overlay.yaml"] = ov.read_bytes()
+        if extra_files:
+            for rel, data in extra_files.items():
+                bundle[rel] = data
+        return bundle
+
+    def _provenance_probe_command(self, remote_out_dir: str, *, commit_sha: str = "") -> str:
+        repo_dir = self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR
+        probe_py = (
+            "import importlib.util, json, os, sys; from pathlib import Path; "
+            "out_path, repo_dir, exp_sha = sys.argv[1:4]; "
+            "spec = importlib.util.find_spec('tensorrt_llm'); "
+            "origin = os.path.realpath(spec.origin) if (spec and spec.origin) else ''; "
+            "sha_file = Path(repo_dir) / '.staged_commit_sha'; "
+            "staged = sha_file.read_text(encoding='utf-8').strip() if sha_file.is_file() else ''; "
+            "origin_ok = bool(origin and origin.startswith(os.path.realpath(repo_dir))); "
+            "sha_ok = (not exp_sha) or (not staged) or staged.startswith(exp_sha) or exp_sha.startswith(staged); "
+            "payload = {'ok': bool(origin_ok and sha_ok), 'origin': origin, 'repo_dir': repo_dir, "
+            "'expected_commit_sha': exp_sha, 'staged_commit_sha': staged}; "
+            "Path(out_path).parent.mkdir(parents=True, exist_ok=True); "
+            "Path(out_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + '\\n', encoding='utf-8')"
+        )
+        return (
+            f"{shlex.quote(self.config.python)} -c {shlex.quote(probe_py)} "
+            f"{shlex.quote(remote_out_dir + '/provenance.json')} "
+            f"{shlex.quote(repo_dir)} {shlex.quote(commit_sha)}"
+        )
+
+    def _wait_for_handle(self, task: Any, handle: RemoteJobHandle) -> JobPollResult:
+        deadline = time.monotonic() + self.job_timeout_s
+        while True:
+            polled = self.poll_job(task, handle.job_id, handle.spool_dir)
+            if polled.done:
+                return polled
+            if time.monotonic() >= deadline:
+                return JobPollResult(
+                    done=False,
+                    rc=124,
+                    detail=f"timed out after {self.job_timeout_s:g}s waiting for remote job {handle.job_id!r}",
+                )
+            if self.poll_interval_s > 0:
+                time.sleep(self.poll_interval_s)
+
+    def _inspect_fetched_outputs(
+        self,
+        out_dir: Path,
+        *,
+        expected_commit: str = "",
+    ) -> tuple[bool, list[str], str | None, dict[str, str]]:
+        provenance_ok = False
+        prov_candidates = sorted(out_dir.rglob("provenance.json"))
+        if prov_candidates:
+            try:
+                prov = json.loads(prov_candidates[0].read_text(encoding="utf-8"))
+                if isinstance(prov, Mapping):
+                    ok_flag = bool(prov.get("ok", False))
+                    staged_sha = str(prov.get("staged_commit_sha") or "").strip()
+                    sha_ok = (
+                        not expected_commit
+                        or not staged_sha
+                        or staged_sha.startswith(expected_commit)
+                        or expected_commit.startswith(staged_sha)
+                    )
+                    provenance_ok = ok_flag and sha_ok
+            except (OSError, ValueError):
+                provenance_ok = False
+
+        raw_results: list[str] = []
+        logits_result_path: str | None = None
+        artifacts: dict[str, str] = {}
+        for path in sorted(out_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = str(path.relative_to(out_dir))
+            if rel.startswith(".stage/"):
+                continue
+            artifacts[rel] = str(path)
+            name = path.name
+            if name == "l1_logits_check.json" and logits_result_path is None:
+                logits_result_path = str(path)
+            elif (
+                name.startswith("bench_result")
+                or name.startswith("profile_export")
+                or name == "l2_accuracy_results.json"
+                or name.endswith((".nsys-rep", ".sqlite", ".ncu-rep"))
+            ):
+                raw_results.append(str(path))
+        return provenance_ok, raw_results, logits_result_path, artifacts
+
+    def _execute_standard_remote_job(
+        self,
+        task: Any,
+        *,
+        job_prefix: str,
+        command: str,
+        runner_dir: Path,
+        out_dir: Path,
+        overlay_path: Path | None = None,
+        extra_files: Mapping[str, bytes] | None = None,
+        extra_env: Mapping[str, str] | None = None,
+        commit_sha: str = "",
+        gpus: int | None = None,
+    ) -> dict[str, Any]:
+        safe_id = self._task_slug(task, job_prefix)
+        local_out = Path(out_dir)
+        local_out.mkdir(parents=True, exist_ok=True)
+        remote_run_dir = f"{self.remote_root}/runs/{safe_id}"
+        remote_out_dir = f"{remote_run_dir}/out"
+
+        bundle = self._collect_runner_files(
+            runner_dir,
+            overlay_path=overlay_path,
+            extra_files=extra_files,
+        )
+        self._stage_bundle_to_remote(bundle, remote_run_dir)
+
+        src_remote_dir = self.active_src_remote_dir or (
+            f"{self.remote_root}/src/{commit_sha[:10]}" if commit_sha.strip() else None
+        )
+        repo_workdir = self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR
+        full_command = "\n".join(
+            [
+                f"mkdir -p {shlex.quote(remote_out_dir)}",
+                self._provenance_probe_command(remote_out_dir, commit_sha=commit_sha),
+                command.replace("__REMOTE_RUN_DIR__", remote_run_dir).replace(
+                    "__REMOTE_OUT_DIR__", remote_out_dir
+                ),
+            ]
+        )
+        handle = self.submit_job(
+            safe_id,
+            full_command,
+            gpus=self.config.gpus_per_node if gpus is None else gpus,
+            workdir=repo_workdir,
+            extra_env=extra_env,
+            src_remote_dir=src_remote_dir,
+        )
+        polled = self._wait_for_handle(task, handle)
+        rc = 124 if polled.rc is None else int(polled.rc)
+
+        fetch_error = ""
+        try:
+            self.fetch_artifacts(
+                remote_out_dir,
+                local_out,
+                nfs_stage_dir=(
+                    None if self.config.storage_mode == "shared_fs" else (local_out / ".stage")
+                ),
+            )
+        except Exception as exc:
+            fetch_error = str(exc)
+
+        provenance_ok, raw_results, logits_path, artifacts = self._inspect_fetched_outputs(
+            local_out,
+            expected_commit=commit_sha,
+        )
+        artifacts.setdefault("job_id", handle.job_id)
+        artifacts.setdefault("spool_dir", handle.spool_dir)
+        artifacts.setdefault("log_path", handle.log_path)
+        artifacts.setdefault("out_dir", str(local_out))
+        artifacts.setdefault("remote_out_dir", remote_out_dir)
+
+        ok = polled.done and rc == 0 and not fetch_error
+        detail = polled.detail
+        if fetch_error:
+            detail = f"{detail}; artifact fetch failed: {fetch_error}" if detail else fetch_error
+
+        return {
+            "ok": ok,
+            "rc": rc,
+            "provenance_ok": provenance_ok,
+            "raw_result_paths": raw_results,
+            "logits_result_path": logits_path,
+            "artifacts": artifacts,
+            "detail": detail,
+        }
+
+    def run_profile_capture(
+        self,
+        task: Any,
+        *,
+        runner_dir: Path,
+        out_dir: Path,
+        extra_env: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Execute ``run_profile.sh`` remotely and return a standardized artifact report."""
+        profile_cmd = (
+            'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh" '
+            '--out-dir "__REMOTE_OUT_DIR__/server" '
+            '--wait-cmd \'bash "__REMOTE_RUN_DIR__/runner/run_profile.sh" '
+            '--out-dir "__REMOTE_OUT_DIR__/profile" -- '
+            'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
+            '--out-dir "__REMOTE_OUT_DIR__/bench"\''
+        )
+        return self._execute_standard_remote_job(
+            task,
+            job_prefix="profile",
+            command=profile_cmd,
+            runner_dir=runner_dir,
+            out_dir=out_dir,
+            extra_env=extra_env,
+        )
+
+    def run_sweep_plan(
+        self,
+        task: Any,
+        *,
+        sweep_points: Sequence[Mapping[str, Any]],
+        runner_dir: Path,
+        out_dir: Path,
+    ) -> dict[str, Any]:
+        """Execute a frontier sweep plan remotely across ``sweep_points`` and collect results."""
+        if not sweep_points:
+            raise ValueError("sweep_points must be non-empty")
+        serialized_plan = json.dumps([dict(pt) for pt in sweep_points], indent=2, sort_keys=True)
+        point_cmds: list[str] = []
+        for idx, pt in enumerate(sweep_points):
+            raw_pid = str(pt.get("point_id") or pt.get("name") or f"pt_{idx}")
+            safe_pid = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_pid).strip("_") or f"pt_{idx}"
+            conc = pt.get("concurrency")
+            conc_flag = f" --concurrency {shlex.quote(str(conc))}" if conc is not None else ""
+            point_cmds.append(
+                f'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
+                f'--out-dir "__REMOTE_OUT_DIR__/points/{safe_pid}"{conc_flag}'
+            )
+        wait_script = " && ".join(point_cmds)
+        sweep_cmd = (
+            'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh" '
+            '--out-dir "__REMOTE_OUT_DIR__/server" '
+            f"--wait-cmd {shlex.quote(wait_script)}"
+        )
+        return self._execute_standard_remote_job(
+            task,
+            job_prefix="sweep",
+            command=sweep_cmd,
+            runner_dir=runner_dir,
+            out_dir=out_dir,
+            extra_files={"sweep_plan.json": (serialized_plan + "\n").encode("utf-8")},
+        )
+
+    def run_bench_candidate(
+        self,
+        task: Any,
+        *,
+        commit_sha: str,
+        runner_dir: Path,
+        overlay_path: Path | None,
+        out_dir: Path,
+        run_l1_logits: bool = True,
+    ) -> dict[str, Any]:
+        """Run a candidate benchmark (+ optional L1 logits/greedy check) remotely and collect outputs."""
+        overlay_flag = (
+            ' --overlay "__REMOTE_RUN_DIR__/overlay/candidate_overlay.yaml"'
+            if overlay_path is not None
+            else ""
+        )
+        wait_steps = [
+            'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" --out-dir "__REMOTE_OUT_DIR__/bench"'
+        ]
+        if run_l1_logits:
+            wait_steps.append(
+                'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
+                '--mode l1 --out-dir "__REMOTE_OUT_DIR__/l1"'
+            )
+        wait_cmd = " && ".join(wait_steps)
+        bench_cmd = (
+            f'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh"{overlay_flag} '
+            '--out-dir "__REMOTE_OUT_DIR__/server" '
+            f"--wait-cmd {shlex.quote(wait_cmd)}"
+        )
+        return self._execute_standard_remote_job(
+            task,
+            job_prefix="bench",
+            command=bench_cmd,
+            runner_dir=runner_dir,
+            out_dir=out_dir,
+            overlay_path=overlay_path,
+            commit_sha=commit_sha,
+        )
+
+    def run_milestone_reconcile(
+        self,
+        task: Any,
+        *,
+        commit_sha: str,
+        runner_dir: Path,
+        out_dir: Path,
+    ) -> dict[str, Any]:
+        """Run an uncontaminated L2 accuracy + E2E milestone reconciliation remotely."""
+        wait_cmd = (
+            'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
+            '--mode l2 --out-dir "__REMOTE_OUT_DIR__/l2"'
+        )
+        reconcile_cmd = (
+            "env -u TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS "
+            'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh" '
+            '--out-dir "__REMOTE_OUT_DIR__/server" '
+            f"--wait-cmd {shlex.quote(wait_cmd)}"
+        )
+        return self._execute_standard_remote_job(
+            task,
+            job_prefix="milestone",
+            command=reconcile_cmd,
+            runner_dir=runner_dir,
+            out_dir=out_dir,
+            commit_sha=commit_sha,
+        )
 
 
 __all__ = [

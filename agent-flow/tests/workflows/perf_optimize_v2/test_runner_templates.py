@@ -112,26 +112,38 @@ def test_generate_runner_dir_syntax_and_manifest_freeze(tmp_path: Path) -> None:
         )
         assert check.returncode == 0, f"{name} failed bash -n: {check.stderr}"
 
+    # Verify ZERO container-side agent_flow imports across all 4 scripts.
+    for name in REQUIRED_RUNNER_SCRIPTS:
+        txt = (runner_dir / name).read_text(encoding="utf-8")
+        assert "import agent_flow" not in txt, f"{name} must not import agent_flow"
+        assert "from agent_flow" not in txt, f"{name} must not import from agent_flow"
+        assert "-m agent_flow" not in txt, f"{name} must not run -m agent_flow"
+
     # Verify key operational contracts across the 4 rendered scripts.
     launch_txt = (runner_dir / "launch_server.sh").read_text(encoding="utf-8")
-    assert "execution.overlay" in launch_txt
+    assert 'TP_SIZE="${TP_SIZE:-4}"' in launch_txt
     assert "TLLM_WORKER_USE_SINGLE_PROCESS" in launch_txt
     assert "trtllm-llmapi-launch" in launch_txt
     assert "trap cleanup EXIT INT TERM" in launch_txt
     assert "/health" in launch_txt
+    assert "OMPI_COMM_WORLD_RANK" in launch_txt
+    assert "SLURM_PROCID" in launch_txt
 
     bench_txt = (runner_dir / "run_bench.sh").read_text(encoding="utf-8")
     assert "IDLE_SETTLE_S" in bench_txt
     assert "benchmark_serving.py" in bench_txt
+    assert "/workspace/TensorRT-LLM" in bench_txt
+    assert str(tmp_path / "trtllm") not in bench_txt
     assert "aiperf" in bench_txt
 
     profile_txt = (runner_dir / "run_profile.sh").read_text(encoding="utf-8")
     assert "TLLM_PROFILE_START_STOP" in profile_txt
+    assert 'NSYS_TRACE="${NSYS_TRACE:-cuda,nvtx,osrt}"' in profile_txt
     assert "nsys" in profile_txt
     assert "ncu" in profile_txt
 
     acc_txt = (runner_dir / "run_accuracy.sh").read_text(encoding="utf-8")
-    assert "perf_optimize_v2.gates.logits_check" in acc_txt
+    assert "--no-logprobs-fallback" in acc_txt
     assert "gsm8k" in acc_txt
 
 
@@ -485,3 +497,263 @@ def test_run_accuracy_l1_against_mock_openai_server(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_runner_scripts_zero_agent_flow_import_dspark_fallback_and_l2_guards(
+    tmp_path: Path,
+) -> None:
+    """Verify container isolation (no agent_flow), dedup --backend, G6 NSYS_TRACE, L1 fallback, L2 guards."""
+    task, site = _sample_task_and_site(tmp_path)
+    task["scenario"]["harness_config"]["extra_args"] = [
+        "--backend",
+        "openai",
+        "--random-range-ratio",
+        "0.0",
+    ]
+    task["scenario"]["invariants"]["max_draft_len"] = 3
+    task["scenario"]["invariants"]["kv_cache_dtype"] = "fp8_ds_mla"
+    site["environment"]["container_repo_path"] = "/workspace/custom-trtllm"
+    site["environment"]["autotuner_cache_dir"] = str(tmp_path / "at_cache")
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+
+    # Poison agent_flow on PYTHONPATH to guarantee container scripts NEVER import it!
+    poison_dir = tmp_path / "poison_py"
+    poison_dir.mkdir()
+    (poison_dir / "agent_flow.py").write_text(
+        "raise ImportError('agent_flow is not installed inside compute containers!')\n",
+        encoding="utf-8",
+    )
+    isolated_env = {
+        **os.environ,
+        "PYTHON_BIN": sys.executable,
+        "PYTHONPATH": str(poison_dir),
+    }
+
+    # 1. launch_server.sh rejects nested invariant bypass and dangerous env without agent_flow.
+    base_cfg = tmp_path / "base.yaml"
+    base_cfg.write_text(
+        "max_seq_len: 1048576\nkv_cache_config:\n  dtype: fp8_ds_mla\nspeculative_config:\n  max_draft_len: 3\n",
+        encoding="utf-8",
+    )
+    for idx, bad_text in enumerate(
+        (
+            "serving_config_patch:\n  speculative_config:\n    max_draft_len: 1\n",
+            "serving_config_patch:\n  kv_cache_config: null\n",
+            "env:\n  LD_PRELOAD: /tmp/evil.so\n",
+            "env:\n  TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '99.0'\n",
+            "pre_launch_hooks:\n  - 'unset CUDA_VISIBLE_DEVICES; export LD_PRELOAD=/tmp/e.so'\n",
+        )
+    ):
+        ov = tmp_path / f"bad_{idx}.yaml"
+        ov.write_text(bad_text, encoding="utf-8")
+        res = subprocess.run(
+            [
+                str(runner_dir / "launch_server.sh"),
+                "--base-config",
+                str(base_cfg),
+                "--overlay",
+                str(ov),
+                "--out-dir",
+                str(tmp_path / f"bad_out_{idx}"),
+            ],
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0
+        assert "not installed inside compute containers" not in res.stderr
+
+    # 2. run_bench.sh does not duplicate --backend openai when already in extra_args.
+    args_dump = tmp_path / "bench_args.json"
+    stub_bench = tmp_path / "stub_bench.py"
+    stub_bench.write_text(
+        "import json, sys; from pathlib import Path\n"
+        f"Path({str(args_dump)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    res_b = subprocess.run(
+        [str(runner_dir / "run_bench.sh"), "--out-dir", str(tmp_path / "b_out")],
+        env={
+            **isolated_env,
+            "IDLE_SETTLE_S": "0",
+            "TRTLLM_BENCH_SERVING_SCRIPT": str(stub_bench),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_b.returncode == 0, res_b.stderr
+    recorded_args = json.loads(args_dump.read_text(encoding="utf-8"))
+    assert recorded_args.count("--backend") == 1
+    assert "/workspace/custom-trtllm" in (runner_dir / "run_bench.sh").read_text(encoding="utf-8")
+
+    # 3. run_profile.sh honors NSYS_TRACE env override (G6).
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_nsys = fake_bin / "nsys"
+    fake_nsys.write_text('#!/usr/bin/env bash\necho "ARGS=$*"\n', encoding="utf-8")
+    fake_nsys.chmod(0o755)
+    res_p = subprocess.run(
+        [str(runner_dir / "run_profile.sh"), "--out-dir", str(tmp_path / "p_out"), "--", "true"],
+        env={**isolated_env, "NSYS_BIN": str(fake_nsys), "NSYS_TRACE": "cuda-sw,nvtx"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_p.returncode == 0, res_p.stderr
+    assert "--trace=cuda-sw,nvtx" in res_p.stdout
+
+    # 4. run_accuracy.sh --mode l1 auto-falls back to greedy OSL=1 when server rejects logprobs,
+    #    and fails hard with --no-logprobs-fallback (zero agent_flow import!).
+    class _NoLogprobsHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            if "logprobs" in req:
+                err = json.dumps({"error": "return_generation_logits not supported"}).encode(
+                    "utf-8"
+                )
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            resp = {"choices": [{"text": " Paris", "index": 0}]}
+            payload = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _NoLogprobsHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        prompts_file = tmp_path / "prompts.json"
+        prompts_file.write_text(json.dumps(["The capital of France is"]), encoding="utf-8")
+        ctrl_path = tmp_path / "ctrl_greedy.json"
+        fb_out = tmp_path / "l1_fb"
+
+        r_ctrl = subprocess.run(
+            [
+                str(runner_dir / "run_accuracy.sh"),
+                "--mode",
+                "l1",
+                "--base-url",
+                base_url,
+                "--out-dir",
+                str(fb_out),
+                "--prompts-file",
+                str(prompts_file),
+                "--record-control",
+                str(ctrl_path),
+            ],
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_ctrl.returncode == 0, r_ctrl.stderr
+
+        r_verify = subprocess.run(
+            [
+                str(runner_dir / "run_accuracy.sh"),
+                "--mode",
+                "l1",
+                "--base-url",
+                base_url,
+                "--out-dir",
+                str(fb_out),
+                "--prompts-file",
+                str(prompts_file),
+                "--control",
+                str(ctrl_path),
+            ],
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_verify.returncode == 0, r_verify.stderr
+        fb_report = json.loads((fb_out / "l1_logits_check.json").read_text(encoding="utf-8"))
+        assert fb_report["passed"] is True
+        assert fb_report["logprobs_fallback"] is True
+        assert fb_report["mode"] == "greedy_token_only"
+        assert fb_report["top1_match_rate"] == 1.0
+
+        # --no-logprobs-fallback must fail non-zero!
+        r_strict = subprocess.run(
+            [
+                str(runner_dir / "run_accuracy.sh"),
+                "--mode",
+                "l1",
+                "--base-url",
+                base_url,
+                "--out-dir",
+                str(tmp_path / "l1_strict"),
+                "--prompts-file",
+                str(prompts_file),
+                "--no-logprobs-fallback",
+            ],
+            env=isolated_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_strict.returncode != 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # 5. run_accuracy.sh --mode l2 rejects forced acceptance env contamination and isolates extra suites.
+    l2_env_bad = {**isolated_env, "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "1.772"}
+    r_l2_bad = subprocess.run(
+        [
+            str(runner_dir / "run_accuracy.sh"),
+            "--mode",
+            "l2",
+            "--out-dir",
+            str(tmp_path / "l2_bad"),
+        ],
+        env=l2_env_bad,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_l2_bad.returncode == 2
+    assert "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" in r_l2_bad.stderr
+
+    # Stub lm_eval module in poison_dir to capture --tasks and confirm passkey is NOT passed to lm_eval.
+    lm_tasks_dump = tmp_path / "lm_eval_args.json"
+    (poison_dir / "lm_eval.py").write_text(
+        "import json, sys; from pathlib import Path\n"
+        f"Path({str(lm_tasks_dump)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    l2_clean_env = {
+        k: v for k, v in isolated_env.items() if k != "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"
+    }
+    l2_out = tmp_path / "l2_clean"
+    r_l2_ok = subprocess.run(
+        [str(runner_dir / "run_accuracy.sh"), "--mode", "l2", "--out-dir", str(l2_out)],
+        env=l2_clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_l2_ok.returncode == 0, r_l2_ok.stderr
+    lm_args = json.loads(lm_tasks_dump.read_text(encoding="utf-8"))
+    tasks_val = lm_args[lm_args.index("--tasks") + 1]
+    assert tasks_val == "gsm8k"
+    assert "passkey" not in tasks_val
+    skipped = json.loads((l2_out / "l2_extra_suites_skipped.json").read_text(encoding="utf-8"))
+    assert skipped["skipped_extra_suites"] == ["passkey"]

@@ -154,6 +154,9 @@ class ParetoFrontierDiff:
     added_point_ids: tuple[str, ...]
     dominated_baseline_ids: tuple[str, ...]
     advances_frontier: bool
+    strictly_dominating_cand_ids: tuple[str, ...] = ()
+    newly_added_frontier_ids: tuple[str, ...] = ()
+    regressed_base_ids: tuple[str, ...] = ()
 
 
 def _signed_rel_delta_pct(control: float, candidate: float, *, higher_is_better: bool) -> float:
@@ -660,27 +663,83 @@ def compute_pareto_frontier(
     return frontier
 
 
+def _pareto_weakly_dominates(a: BenchSample, b: BenchSample, *, eps: float = 0.0) -> bool:
+    """Return True if stable ``a`` matches or beats ``b`` on both axes within ``eps``."""
+    if not a.is_stable:
+        return False
+    if not b.is_stable:
+        return True
+    return (a.x_value >= b.x_value - eps) and (a.y_value >= b.y_value - eps)
+
+
 def compare_pareto_frontiers(
     baseline_points: Sequence[BenchSample],
     candidate_points: Sequence[BenchSample],
     *,
     eps: float = 0.0,
 ) -> ParetoFrontierDiff:
-    """Compare baseline and candidate operating points on the combined Pareto frontier."""
+    """Compare baseline and candidate operating points on the combined Pareto frontier.
+
+    Baseline and candidate samples are tagged internally by origin ``("base"|"cand", index)``
+    so shared ``point_id`` values never collide or cancel out during dominance comparison.
+    """
     base_frontier = compute_pareto_frontier(baseline_points, eps=eps)
-    base_ids = {p.point_id for p in base_frontier}
-    cand_ids = {p.point_id for p in candidate_points if p.is_stable}
+    stable_cands = [p for p in candidate_points if p.is_stable]
 
-    combined = compute_pareto_frontier([*base_frontier, *candidate_points], eps=eps)
-    combined_ids = {p.point_id for p in combined}
+    tagged_base: list[tuple[Literal["base"], int, BenchSample]] = [
+        ("base", idx, sample) for idx, sample in enumerate(base_frontier)
+    ]
+    tagged_cand: list[tuple[Literal["cand"], int, BenchSample]] = [
+        ("cand", idx, sample) for idx, sample in enumerate(stable_cands)
+    ]
 
-    added = tuple(sorted(cand_ids & combined_ids - base_ids))
-    dominated_base = tuple(sorted(base_ids - combined_ids))
+    surviving_cands = [
+        item
+        for item in tagged_cand
+        if not any(_pareto_weakly_dominates(b, item[2], eps=eps) for _, _, b in tagged_base)
+        and not any(
+            other_idx != item[1] and pareto_dominates(other_c, item[2], eps=eps)
+            for _, other_idx, other_c in tagged_cand
+        )
+    ]
+
+    dominated_base = [
+        item
+        for item in tagged_base
+        if any(pareto_dominates(c, item[2], eps=eps) for _, _, c in surviving_cands)
+    ]
+    surviving_base = [
+        item
+        for item in tagged_base
+        if not any(pareto_dominates(c, item[2], eps=eps) for _, _, c in surviving_cands)
+    ]
+
+    strictly_dominating_cands = [
+        c
+        for _, _, c in surviving_cands
+        if any(pareto_dominates(c, b, eps=eps) for _, _, b in tagged_base)
+    ]
+    regressed_base = [
+        b
+        for _, _, b in surviving_base
+        if not any(_pareto_weakly_dominates(c, b, eps=eps) for _, _, c in tagged_cand)
+    ]
+
+    combined = [sample for _, _, sample in (*surviving_base, *surviving_cands)]
+    combined.sort(key=lambda p: (p.x_value, -p.y_value, p.point_id))
+
+    newly_added = tuple(sorted({c.point_id for _, _, c in surviving_cands}))
+    strictly_dominating = tuple(sorted({c.point_id for c in strictly_dominating_cands}))
+    dominated_base_ids = tuple(sorted({b.point_id for _, _, b in dominated_base}))
+    regressed_base_ids = tuple(sorted({b.point_id for b in regressed_base}))
     return ParetoFrontierDiff(
         frontier_points=tuple(combined),
-        added_point_ids=added,
-        dominated_baseline_ids=dominated_base,
-        advances_frontier=bool(added),
+        added_point_ids=newly_added,
+        dominated_baseline_ids=dominated_base_ids,
+        advances_frontier=bool(surviving_cands),
+        strictly_dominating_cand_ids=strictly_dominating,
+        newly_added_frontier_ids=newly_added,
+        regressed_base_ids=regressed_base_ids,
     )
 
 

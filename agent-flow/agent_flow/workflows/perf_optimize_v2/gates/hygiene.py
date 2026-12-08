@@ -10,7 +10,7 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Collection, Literal, Mapping, Sequence
+from typing import Any, Collection, Iterable, Literal, Mapping, Sequence
 
 import yaml
 
@@ -31,6 +31,7 @@ DEFAULT_HOT_PATH_FUNCTIONS: tuple[str, ...] = (
 DEFAULT_DEAD_CODE_ALLOWLIST_DECORATORS: tuple[str, ...] = (
     "register",
     "fixture",
+    "parametrize",
     "overload",
     "property",
     "abstractmethod",
@@ -39,6 +40,25 @@ DEFAULT_DEAD_CODE_ALLOWLIST_DECORATORS: tuple[str, ...] = (
     "jit",
     "kernel",
     "custom_op",
+)
+
+DEFAULT_PUBLIC_DEAD_CODE_ALLOWLIST_NAMES: tuple[str, ...] = ("main",)
+
+DEFAULT_STANDARD_ENV_VARS: tuple[str, ...] = (
+    "RANK",
+    "WORLD_SIZE",
+    "LOCAL_RANK",
+    "LOCAL_WORLD_SIZE",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "CUDA_VISIBLE_DEVICES",
+    "OMPI_COMM_WORLD_RANK",
+    "OMPI_COMM_WORLD_SIZE",
+    "OMPI_COMM_WORLD_LOCAL_RANK",
+    "SLURM_PROCID",
+    "SLURM_LOCALID",
+    "SLURM_NTASKS",
+    "SLURM_NODEID",
 )
 
 SANDBOX_PLACEHOLDER_NAMES: tuple[str, ...] = (
@@ -93,6 +113,22 @@ _NON_SOURCE_DATA_SUFFIXES: tuple[str, ...] = (
     ".toml",
     ".ini",
     ".cfg",
+)
+
+_SOURCE_FILE_SUFFIXES: tuple[str, ...] = (
+    ".py",
+    ".pyi",
+    ".cu",
+    ".cuh",
+    ".cpp",
+    ".cc",
+    ".cxx",
+    ".c",
+    ".h",
+    ".hpp",
+    ".hh",
+    ".j2",
+    ".sh",
 )
 
 _TEMP_PATH_IDENTIFIERS: frozenset[str] = frozenset(
@@ -310,6 +346,35 @@ def _best_pattern_match(rel_path: str, patterns: Sequence[str]) -> tuple[int, st
             best_score = score
             best_pat = pat
     return best_score, best_pat
+
+
+def _classify_boundary_path(
+    rel_path: str,
+    *,
+    denied_paths: Sequence[str],
+    approval_required_paths: Sequence[str],
+    auto_allowed_paths: Sequence[str],
+) -> tuple[Literal["denied", "approval_required", "auto_allowed", "outside"], str]:
+    """Classify a repo-relative path matching ``CodePolicySpec.classify_path`` precedence.
+
+    Strict precedence: ``denied_paths`` > ``approval_required_paths`` > ``auto_allowed_paths``.
+    """
+    denied_score, denied_pat = _best_pattern_match(rel_path, denied_paths)
+    if denied_score > 0:
+        return "denied", denied_pat
+
+    approval_score, approval_pat = _best_pattern_match(rel_path, approval_required_paths)
+    if approval_score > 0:
+        return "approval_required", approval_pat
+
+    if not auto_allowed_paths:
+        return "auto_allowed", ""
+
+    auto_score, auto_pat = _best_pattern_match(rel_path, auto_allowed_paths)
+    if auto_score > 0:
+        return "auto_allowed", auto_pat
+
+    return "outside", ""
 
 
 def check_upstream_drift(
@@ -865,7 +930,7 @@ def _check_env_discipline(
                         line=access.line,
                         detail=(
                             f"Environment variable {access.env_name!r} is not registered in "
-                            "candidate_overlay.yaml."
+                            "candidate_overlay.yaml or site/task env."
                         ),
                     )
                 )
@@ -993,6 +1058,8 @@ def _is_decorator_allowlisted(
     allow_lower = tuple(d.lower() for d in allowlist_decorators)
     for dec in dec_names:
         low = dec.lower()
+        if low == "pytest.mark" or low.startswith("pytest.mark."):
+            return True
         for pat in allow_lower:
             if low == pat or low.endswith("." + pat) or pat in low.split(".")[-1]:
                 return True
@@ -1006,7 +1073,8 @@ def _check_dead_code(
     *,
     allowlist_decorators: Collection[str],
     allowlist_names: Collection[str],
-    check_public_symbols: bool = False,
+    check_public_symbols: bool = True,
+    fail_on_public_dead_code: bool = False,
 ) -> list[HygieneViolation]:
     # Precompute cross-file references per file so a module-level helper imported by another
     # changed file in the same commit counts as live.
@@ -1014,6 +1082,7 @@ def _check_dead_code(
         path: _collect_references_excluding(tree) for path, tree in parsed_files.items()
     }
     allow_names = set(allowlist_names)
+    public_allow_names = set(DEFAULT_PUBLIC_DEAD_CODE_ALLOWLIST_NAMES)
     violations: list[HygieneViolation] = []
 
     for rel_path, tree in sorted(parsed_files.items()):
@@ -1044,13 +1113,22 @@ def _check_dead_code(
                 continue
 
             is_private = sym.name.startswith("_")
-            should_check = (
-                sym.scope == "local"
-                or (sym.scope == "class" and is_private)
-                or (sym.scope == "module" and (is_private or check_public_symbols))
-            )
-            if not should_check:
-                continue
+            is_public_module_symbol = sym.scope == "module" and not is_private
+            if is_public_module_symbol:
+                if not check_public_symbols:
+                    continue
+                if sym.name in public_allow_names or sym.name.startswith("test_"):
+                    continue
+                if isinstance(sym.node, ast.ClassDef) and sym.name.startswith("Test"):
+                    continue
+            else:
+                should_check = (
+                    sym.scope == "local"
+                    or (sym.scope == "class" and is_private)
+                    or (sym.scope == "module" and is_private)
+                )
+                if not should_check:
+                    continue
 
             same_file_refs = _collect_references_excluding(tree, exclude_node=sym.node)
             if sym.name in same_file_refs:
@@ -1058,22 +1136,259 @@ def _check_dead_code(
             if sym.scope != "local" and sym.name in other_file_refs:
                 continue
 
+            if is_public_module_symbol:
+                sym_kind = "class" if isinstance(sym.node, ast.ClassDef) else "function"
+                severity: Severity = "error" if fail_on_public_dead_code else "warning"
+                detail = (
+                    f"Newly added public {sym_kind} {sym.qualname!r} has 0 references in this "
+                    "module or diff (export via __all__, register via decorator, or remove)."
+                )
+            else:
+                severity = "error"
+                detail = f"Newly added {sym.scope} symbol {sym.qualname!r} has 0 references."
+
             violations.append(
                 HygieneViolation(
                     rule="dead_code",
-                    severity="error",
+                    severity=severity,
                     path=rel_path,
                     line=sym.node.lineno,
-                    detail=f"Newly added {sym.scope} symbol {sym.qualname!r} has 0 references.",
+                    detail=detail,
                 )
             )
     return violations
 
 
-def _expr_references_temp_or_data(node: ast.AST, temp_vars: set[str]) -> bool:
-    """Return True if ``node`` looks like a temp fixture or non-source data path."""
+@dataclass(frozen=True)
+class _D27ImportAliases:
+    inspect_modules: frozenset[str]
+    getsource_funcs: frozenset[str]
+    getfile_funcs: frozenset[str]
+    tokenize_modules: frozenset[str]
+    tokenize_open_funcs: frozenset[str]
+    linecache_modules: frozenset[str]
+    linecache_funcs: frozenset[str]
+    io_modules: frozenset[str]
+    io_open_funcs: frozenset[str]
+    re_modules: frozenset[str]
+    re_search_funcs: frozenset[str]
+
+
+def _extract_d27_import_aliases(tree: ast.AST) -> _D27ImportAliases:
+    inspect_modules: set[str] = {"inspect"}
+    getsource_funcs: set[str] = {"getsource", "getsourcelines"}
+    getfile_funcs: set[str] = set()
+    tokenize_modules: set[str] = {"tokenize"}
+    tokenize_open_funcs: set[str] = set()
+    linecache_modules: set[str] = {"linecache"}
+    linecache_funcs: set[str] = set()
+    io_modules: set[str] = {"io", "codecs"}
+    io_open_funcs: set[str] = {"open"}
+    re_modules: set[str] = {"re"}
+    re_search_funcs: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if alias.name == "inspect":
+                    inspect_modules.add(local)
+                elif alias.name == "tokenize":
+                    tokenize_modules.add(local)
+                elif alias.name == "linecache":
+                    linecache_modules.add(local)
+                elif alias.name in ("io", "codecs"):
+                    io_modules.add(local)
+                elif alias.name == "re":
+                    re_modules.add(local)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if node.module == "inspect":
+                    if alias.name in ("getsource", "getsourcelines"):
+                        getsource_funcs.add(local)
+                    elif alias.name in ("getfile", "getsourcefile"):
+                        getfile_funcs.add(local)
+                elif node.module == "tokenize" and alias.name == "open":
+                    tokenize_open_funcs.add(local)
+                elif node.module == "linecache" and alias.name in ("getlines", "getline"):
+                    linecache_funcs.add(local)
+                elif node.module in ("io", "codecs") and alias.name == "open":
+                    io_open_funcs.add(local)
+                elif node.module == "re" and alias.name in (
+                    "search",
+                    "match",
+                    "findall",
+                    "finditer",
+                    "fullmatch",
+                ):
+                    re_search_funcs.add(local)
+
+    return _D27ImportAliases(
+        inspect_modules=frozenset(inspect_modules),
+        getsource_funcs=frozenset(getsource_funcs),
+        getfile_funcs=frozenset(getfile_funcs),
+        tokenize_modules=frozenset(tokenize_modules),
+        tokenize_open_funcs=frozenset(tokenize_open_funcs),
+        linecache_modules=frozenset(linecache_modules),
+        linecache_funcs=frozenset(linecache_funcs),
+        io_modules=frozenset(io_modules),
+        io_open_funcs=frozenset(io_open_funcs),
+        re_modules=frozenset(re_modules),
+        re_search_funcs=frozenset(re_search_funcs),
+    )
+
+
+def _assign_target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: list[str] = []
+        for elt in target.elts:
+            names.extend(_assign_target_names(elt))
+        return names
+    if isinstance(target, ast.Starred):
+        return _assign_target_names(target.value)
+    return []
+
+
+def _is_write_open_mode(call: ast.Call, mode_pos_index: int) -> bool:
+    mode_node = (
+        call.args[mode_pos_index] if len(call.args) > mode_pos_index else _kwarg_value(call, "mode")
+    )
+    mode_str = _str_constant(mode_node)
+    return bool(mode_str and mode_str[0] in ("w", "a", "x"))
+
+
+def _extract_open_target(
+    call: ast.Call,
+    aliases: _D27ImportAliases,
+) -> tuple[bool, ast.AST | None, bool]:
+    """Return ``(is_read_open, path_expr, is_explicit_source_api)`` for a file-open call."""
+    func = call.func
+    if isinstance(func, ast.Name):
+        if func.id in aliases.tokenize_open_funcs:
+            target = call.args[0] if call.args else _kwarg_value(call, "filename")
+            return True, target, True
+        if func.id in aliases.io_open_funcs:
+            if _is_write_open_mode(call, 1):
+                return False, None, False
+            target = (
+                call.args[0]
+                if call.args
+                else (_kwarg_value(call, "file") or _kwarg_value(call, "filename"))
+            )
+            return True, target, False
+    elif isinstance(func, ast.Attribute) and func.attr == "open":
+        if isinstance(func.value, ast.Name) and func.value.id in aliases.tokenize_modules:
+            target = call.args[0] if call.args else _kwarg_value(call, "filename")
+            return True, target, True
+        if isinstance(func.value, ast.Name) and func.value.id in aliases.io_modules:
+            if _is_write_open_mode(call, 1):
+                return False, None, False
+            target = (
+                call.args[0]
+                if call.args
+                else (_kwarg_value(call, "file") or _kwarg_value(call, "filename"))
+            )
+            return True, target, False
+        if _is_write_open_mode(call, 0):
+            return False, None, False
+        return True, func.value, False
+    return False, None, False
+
+
+def _collect_written_vars(func_node: ast.AST, aliases: _D27ImportAliases) -> set[str]:
+    written: set[str] = set()
+    for sub in ast.walk(func_node):
+        if not isinstance(sub, ast.Call):
+            continue
+        func = sub.func
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr in ("write_text", "write_bytes")
+            and isinstance(func.value, ast.Name)
+        ):
+            written.add(func.value.id)
+        elif (
+            isinstance(func, ast.Attribute)
+            and func.attr == "open"
+            and isinstance(func.value, ast.Name)
+            and func.value.id not in aliases.tokenize_modules
+            and func.value.id not in aliases.io_modules
+            and _is_write_open_mode(sub, 0)
+        ):
+            written.add(func.value.id)
+        elif (
+            (isinstance(func, ast.Name) and func.id in aliases.io_open_funcs)
+            or (
+                isinstance(func, ast.Attribute)
+                and func.attr == "open"
+                and isinstance(func.value, ast.Name)
+                and func.value.id in aliases.io_modules
+            )
+        ) and _is_write_open_mode(sub, 1):
+            target = sub.args[0] if sub.args else _kwarg_value(sub, "file")
+            if isinstance(target, ast.Name):
+                written.add(target.id)
+    return written
+
+
+def _expr_targets_source_file(
+    node: ast.AST,
+    source_path_vars: set[str],
+    aliases: _D27ImportAliases,
+) -> bool:
     for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and sub.id in (temp_vars | _TEMP_PATH_IDENTIFIERS):
+        if isinstance(sub, ast.Name) and (sub.id == "__file__" or sub.id in source_path_vars):
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr == "__file__":
+            return True
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            low = sub.value.lower()
+            if any(low.endswith(suf) for suf in _SOURCE_FILE_SUFFIXES):
+                return True
+        if isinstance(sub, ast.Call):
+            fn = sub.func
+            if isinstance(fn, ast.Name) and fn.id in aliases.getfile_funcs:
+                return True
+            if (
+                isinstance(fn, ast.Attribute)
+                and fn.attr in ("getfile", "getsourcefile")
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id in aliases.inspect_modules
+            ):
+                return True
+    return False
+
+
+def _expr_references_temp_or_written(
+    node: ast.AST,
+    temp_vars: set[str],
+    written_vars: set[str],
+) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in (
+            temp_vars | written_vars | _TEMP_PATH_IDENTIFIERS
+        ):
+            return True
+    return False
+
+
+def _expr_references_temp_or_data(
+    node: ast.AST,
+    temp_vars: set[str],
+    written_vars: set[str],
+    fixture_vars: set[str],
+    source_path_vars: set[str],
+    aliases: _D27ImportAliases,
+) -> bool:
+    """Return True if ``node`` looks like a temp fixture, test-written file, or non-source data path."""
+    if _expr_targets_source_file(node, source_path_vars, aliases):
+        return _expr_references_temp_or_written(node, temp_vars, written_vars)
+    exempt_names = temp_vars | written_vars | fixture_vars | _TEMP_PATH_IDENTIFIERS
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in exempt_names:
             return True
         if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
             low = sub.value.lower()
@@ -1086,57 +1401,78 @@ def _is_source_read_expr(
     node: ast.AST,
     open_source_handles: set[str],
     temp_vars: set[str],
+    written_vars: set[str],
+    fixture_vars: set[str],
+    source_path_vars: set[str],
+    aliases: _D27ImportAliases,
 ) -> bool:
-    """Detect ``read_text()``, ``open(...).read()``, or ``inspect.getsource(...)`` on source files."""
+    """Detect source-reading calls on repository source files.
+
+    Covers ``read_text``, ``read_bytes``, ``open``, ``tokenize.open``,
+    ``linecache.getlines``, and ``inspect.getsource`` (including aliased imports).
+    """
     if not isinstance(node, ast.Call):
         return False
     func = node.func
 
-    # inspect.getsource(...)
+    # inspect.getsource(...) / inspect.getsourcelines(...)
     if (
         isinstance(func, ast.Attribute)
-        and func.attr == "getsource"
+        and func.attr in ("getsource", "getsourcelines")
         and isinstance(func.value, ast.Name)
-        and func.value.id == "inspect"
+        and func.value.id in aliases.inspect_modules
     ):
         return True
-    if isinstance(func, ast.Name) and func.id == "getsource":
+    if isinstance(func, ast.Name) and func.id in aliases.getsource_funcs:
         return True
 
-    # path.read_text(...)
-    if isinstance(func, ast.Attribute) and func.attr == "read_text":
-        return not _expr_references_temp_or_data(func.value, temp_vars)
+    # linecache.getlines(...) / linecache.getline(...)
+    if (
+        isinstance(func, ast.Attribute)
+        and func.attr in ("getlines", "getline")
+        and isinstance(func.value, ast.Name)
+        and func.value.id in aliases.linecache_modules
+    ) or (isinstance(func, ast.Name) and func.id in aliases.linecache_funcs):
+        target = node.args[0] if node.args else _kwarg_value(node, "filename")
+        return target is None or not _expr_references_temp_or_written(
+            target, temp_vars, written_vars
+        )
 
-    # open(...).read(...) or handle.read(...)
-    if isinstance(func, ast.Attribute) and func.attr in ("read", "readlines"):
+    # path.read_text(...) / path.read_bytes(...)
+    if isinstance(func, ast.Attribute) and func.attr in ("read_text", "read_bytes"):
+        return not _expr_references_temp_or_data(
+            func.value, temp_vars, written_vars, fixture_vars, source_path_vars, aliases
+        )
+
+    # open(...).read(...) / tokenize.open(...).read(...) / path.open(...).read(...) / handle.read(...)
+    if isinstance(func, ast.Attribute) and func.attr in ("read", "readlines", "readline"):
         recv = func.value
         if isinstance(recv, ast.Name) and recv.id in open_source_handles:
             return True
-        if (
-            isinstance(recv, ast.Call)
-            and isinstance(recv.func, ast.Name)
-            and recv.func.id == "open"
-        ):
-            target = recv.args[0] if recv.args else _kwarg_value(recv, "file")
-            return target is None or not _expr_references_temp_or_data(target, temp_vars)
-        if (
-            isinstance(recv, ast.Call)
-            and isinstance(recv.func, ast.Attribute)
-            and recv.func.attr == "open"
-        ):
-            return not _expr_references_temp_or_data(recv.func.value, temp_vars)
+        if isinstance(recv, ast.Call):
+            is_open, target, is_explicit = _extract_open_target(recv, aliases)
+            if is_open:
+                if is_explicit:
+                    return target is None or not _expr_references_temp_or_written(
+                        target, temp_vars, written_vars
+                    )
+                return target is None or not _expr_references_temp_or_data(
+                    target, temp_vars, written_vars, fixture_vars, source_path_vars, aliases
+                )
     return False
 
 
-def _is_regex_search_call(node: ast.AST) -> bool:
+def _is_regex_search_call(node: ast.AST, aliases: _D27ImportAliases) -> bool:
     if not isinstance(node, ast.Call):
         return False
     func = node.func
+    if isinstance(func, ast.Name) and func.id in aliases.re_search_funcs:
+        return True
     if (
         isinstance(func, ast.Attribute)
         and func.attr in ("search", "match", "findall", "finditer", "fullmatch")
         and isinstance(func.value, ast.Name)
-        and func.value.id == "re"
+        and func.value.id in aliases.re_modules
     ):
         return True
     return isinstance(func, ast.Attribute) and func.attr in (
@@ -1153,11 +1489,23 @@ def _node_uses_tainted(
     tainted_vars: set[str],
     open_source_handles: set[str],
     temp_vars: set[str],
+    written_vars: set[str],
+    fixture_vars: set[str],
+    source_path_vars: set[str],
+    aliases: _D27ImportAliases,
 ) -> bool:
     for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and sub.id in tainted_vars:
+        if isinstance(sub, ast.Name) and (sub.id in tainted_vars or sub.id in open_source_handles):
             return True
-        if _is_source_read_expr(sub, open_source_handles, temp_vars):
+        if _is_source_read_expr(
+            sub,
+            open_source_handles,
+            temp_vars,
+            written_vars,
+            fixture_vars,
+            source_path_vars,
+            aliases,
+        ):
             return True
     return False
 
@@ -1168,38 +1516,159 @@ def _expr_is_d27_assertion(
     regex_result_vars: set[str],
     open_source_handles: set[str],
     temp_vars: set[str],
+    written_vars: set[str],
+    fixture_vars: set[str],
+    source_path_vars: set[str],
+    aliases: _D27ImportAliases,
 ) -> bool:
-    """Return True if ``expr`` asserts over source code strings/regexes."""
+    """Return True if ``expr`` asserts over source code strings/bytes/regexes."""
     if isinstance(expr, ast.Name) and expr.id in regex_result_vars:
         return True
     if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
         return _expr_is_d27_assertion(
-            expr.operand, tainted_vars, regex_result_vars, open_source_handles, temp_vars
+            expr.operand,
+            tainted_vars,
+            regex_result_vars,
+            open_source_handles,
+            temp_vars,
+            written_vars,
+            fixture_vars,
+            source_path_vars,
+            aliases,
         )
     if isinstance(expr, ast.BoolOp):
         return any(
             _expr_is_d27_assertion(
-                v, tainted_vars, regex_result_vars, open_source_handles, temp_vars
+                v,
+                tainted_vars,
+                regex_result_vars,
+                open_source_handles,
+                temp_vars,
+                written_vars,
+                fixture_vars,
+                source_path_vars,
+                aliases,
             )
             for v in expr.values
         )
     if isinstance(expr, ast.Compare):
         if any(
-            isinstance(op, (ast.In, ast.NotIn, ast.Eq, ast.NotEq, ast.IsNot, ast.Is))
+            isinstance(
+                op,
+                (
+                    ast.In,
+                    ast.NotIn,
+                    ast.Eq,
+                    ast.NotEq,
+                    ast.IsNot,
+                    ast.Is,
+                    ast.Gt,
+                    ast.GtE,
+                    ast.Lt,
+                    ast.LtE,
+                ),
+            )
             for op in expr.ops
         ):
-            if _node_uses_tainted(expr, tainted_vars, open_source_handles, temp_vars):
+            if _node_uses_tainted(
+                expr,
+                tainted_vars,
+                open_source_handles,
+                temp_vars,
+                written_vars,
+                fixture_vars,
+                source_path_vars,
+                aliases,
+            ):
                 return True
             for sub in ast.walk(expr):
                 if isinstance(sub, ast.Name) and sub.id in regex_result_vars:
                     return True
-    if _is_regex_search_call(expr) and _node_uses_tainted(
-        expr, tainted_vars, open_source_handles, temp_vars
+    if _is_regex_search_call(expr, aliases) and _node_uses_tainted(
+        expr,
+        tainted_vars,
+        open_source_handles,
+        temp_vars,
+        written_vars,
+        fixture_vars,
+        source_path_vars,
+        aliases,
     ):
         return True
-    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
-        if expr.func.attr in ("find", "count", "startswith", "endswith", "index"):
-            if _node_uses_tainted(expr.func.value, tainted_vars, open_source_handles, temp_vars):
+    if isinstance(expr, ast.Call):
+        if isinstance(expr.func, ast.Name) and expr.func.id in ("any", "all") and expr.args:
+            arg0 = expr.args[0]
+            if isinstance(arg0, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+                comp_tainted = set(tainted_vars)
+                for gen in arg0.generators:
+                    if _node_uses_tainted(
+                        gen.iter,
+                        comp_tainted,
+                        open_source_handles,
+                        temp_vars,
+                        written_vars,
+                        fixture_vars,
+                        source_path_vars,
+                        aliases,
+                    ):
+                        comp_tainted.update(_assign_target_names(gen.target))
+                if _expr_is_d27_assertion(
+                    arg0.elt,
+                    comp_tainted,
+                    regex_result_vars,
+                    open_source_handles,
+                    temp_vars,
+                    written_vars,
+                    fixture_vars,
+                    source_path_vars,
+                    aliases,
+                ):
+                    return True
+                for gen in arg0.generators:
+                    if any(
+                        _expr_is_d27_assertion(
+                            if_clause,
+                            comp_tainted,
+                            regex_result_vars,
+                            open_source_handles,
+                            temp_vars,
+                            written_vars,
+                            fixture_vars,
+                            source_path_vars,
+                            aliases,
+                        )
+                        for if_clause in gen.ifs
+                    ):
+                        return True
+        if isinstance(expr.func, ast.Name) and expr.func.id == "bool" and expr.args:
+            return _expr_is_d27_assertion(
+                expr.args[0],
+                tainted_vars,
+                regex_result_vars,
+                open_source_handles,
+                temp_vars,
+                written_vars,
+                fixture_vars,
+                source_path_vars,
+                aliases,
+            )
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr in (
+            "find",
+            "count",
+            "startswith",
+            "endswith",
+            "index",
+        ):
+            if _node_uses_tainted(
+                expr.func.value,
+                tainted_vars,
+                open_source_handles,
+                temp_vars,
+                written_vars,
+                fixture_vars,
+                source_path_vars,
+                aliases,
+            ):
                 return True
     return False
 
@@ -1217,6 +1686,14 @@ def _iter_stmts_in_order(node: ast.AST) -> list[ast.AST]:
     return ordered
 
 
+def _function_fixture_params(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    params: set[str] = set()
+    for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+        if arg.arg not in ("self", "cls") and arg.arg not in _TEMP_PATH_IDENTIFIERS:
+            params.add(arg.arg)
+    return params
+
+
 def _check_anti_d27_in_test_file(
     rel_path: str,
     tree: ast.AST,
@@ -1224,68 +1701,156 @@ def _check_anti_d27_in_test_file(
     added_line_numbers: set[int] | None,
 ) -> list[HygieneViolation]:
     violations: list[HygieneViolation] = []
+    aliases = _extract_d27_import_aliases(tree)
 
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         temp_vars: set[str] = set()
+        written_vars = _collect_written_vars(node, aliases)
+        fixture_vars = _function_fixture_params(node)
+        source_path_vars: set[str] = set()
         open_source_handles: set[str] = set()
         tainted_vars: set[str] = set()
         regex_result_vars: set[str] = set()
         ordered_nodes = _iter_stmts_in_order(node)
 
         for stmt in ordered_nodes:
-            if isinstance(stmt, ast.Assign):
-                targets = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
-                if _expr_references_temp_or_data(stmt.value, temp_vars):
-                    temp_vars.update(targets)
-                elif (
-                    isinstance(stmt.value, ast.Call)
-                    and isinstance(stmt.value.func, ast.Name)
-                    and stmt.value.func.id == "open"
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                value = stmt.value
+                if value is None:
+                    continue
+                if isinstance(stmt, ast.Assign):
+                    targets: list[str] = []
+                    for tgt in stmt.targets:
+                        targets.extend(_assign_target_names(tgt))
+                else:
+                    targets = _assign_target_names(stmt.target)
+
+                if _is_source_read_expr(
+                    value,
+                    open_source_handles,
+                    temp_vars,
+                    written_vars,
+                    fixture_vars,
+                    source_path_vars,
+                    aliases,
                 ):
-                    arg0 = (
-                        stmt.value.args[0] if stmt.value.args else _kwarg_value(stmt.value, "file")
-                    )
-                    if arg0 is None or not _expr_references_temp_or_data(arg0, temp_vars):
-                        open_source_handles.update(targets)
-                elif _is_source_read_expr(stmt.value, open_source_handles, temp_vars):
                     tainted_vars.update(targets)
-                elif _is_regex_search_call(stmt.value) and _node_uses_tainted(
-                    stmt.value, tainted_vars, open_source_handles, temp_vars
+                elif isinstance(value, ast.Call) and _extract_open_target(value, aliases)[0]:
+                    _, target_expr, is_explicit = _extract_open_target(value, aliases)
+                    is_exempt = (
+                        target_expr is not None
+                        and _expr_references_temp_or_written(target_expr, temp_vars, written_vars)
+                        if is_explicit
+                        else (
+                            target_expr is not None
+                            and _expr_references_temp_or_data(
+                                target_expr,
+                                temp_vars,
+                                written_vars,
+                                fixture_vars,
+                                source_path_vars,
+                                aliases,
+                            )
+                        )
+                    )
+                    if not is_exempt:
+                        open_source_handles.update(targets)
+                elif _is_regex_search_call(value, aliases) and _node_uses_tainted(
+                    value,
+                    tainted_vars,
+                    open_source_handles,
+                    temp_vars,
+                    written_vars,
+                    fixture_vars,
+                    source_path_vars,
+                    aliases,
                 ):
                     regex_result_vars.update(targets)
-                elif _node_uses_tainted(stmt.value, tainted_vars, open_source_handles, temp_vars):
+                elif _node_uses_tainted(
+                    value,
+                    tainted_vars,
+                    open_source_handles,
+                    temp_vars,
+                    written_vars,
+                    fixture_vars,
+                    source_path_vars,
+                    aliases,
+                ):
                     tainted_vars.update(targets)
+                elif _expr_targets_source_file(value, source_path_vars, aliases):
+                    if _expr_references_temp_or_written(value, temp_vars, written_vars):
+                        temp_vars.update(targets)
+                    else:
+                        source_path_vars.update(targets)
+                elif _expr_references_temp_or_written(value, temp_vars, written_vars):
+                    temp_vars.update(targets)
+                elif _expr_references_temp_or_data(
+                    value,
+                    temp_vars,
+                    written_vars,
+                    fixture_vars,
+                    source_path_vars,
+                    aliases,
+                ):
+                    fixture_vars.update(targets)
 
-            elif isinstance(stmt, ast.With):
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 for item in stmt.items:
                     ctx = item.context_expr
                     var = item.optional_vars
-                    if not isinstance(var, ast.Name):
+                    if not isinstance(var, ast.Name) or not isinstance(ctx, ast.Call):
                         continue
-                    if (
-                        isinstance(ctx, ast.Call)
-                        and isinstance(ctx.func, ast.Name)
-                        and ctx.func.id == "open"
-                    ):
-                        arg0 = ctx.args[0] if ctx.args else _kwarg_value(ctx, "file")
-                        if arg0 is None or not _expr_references_temp_or_data(arg0, temp_vars):
-                            open_source_handles.add(var.id)
-                    elif (
-                        isinstance(ctx, ast.Call)
-                        and isinstance(ctx.func, ast.Attribute)
-                        and ctx.func.attr == "open"
-                        and not _expr_references_temp_or_data(ctx.func.value, temp_vars)
-                    ):
+                    is_open, target_expr, is_explicit = _extract_open_target(ctx, aliases)
+                    if not is_open:
+                        continue
+                    is_exempt = (
+                        target_expr is not None
+                        and _expr_references_temp_or_written(target_expr, temp_vars, written_vars)
+                        if is_explicit
+                        else (
+                            target_expr is not None
+                            and _expr_references_temp_or_data(
+                                target_expr,
+                                temp_vars,
+                                written_vars,
+                                fixture_vars,
+                                source_path_vars,
+                                aliases,
+                            )
+                        )
+                    )
+                    if not is_exempt:
                         open_source_handles.add(var.id)
+
+            elif isinstance(stmt, ast.For):
+                if _node_uses_tainted(
+                    stmt.iter,
+                    tainted_vars,
+                    open_source_handles,
+                    temp_vars,
+                    written_vars,
+                    fixture_vars,
+                    source_path_vars,
+                    aliases,
+                ):
+                    tainted_vars.update(_assign_target_names(stmt.target))
 
         for stmt in ordered_nodes:
             if isinstance(stmt, ast.Assert):
                 if added_line_numbers is not None and stmt.lineno not in added_line_numbers:
                     continue
                 if _expr_is_d27_assertion(
-                    stmt.test, tainted_vars, regex_result_vars, open_source_handles, temp_vars
+                    stmt.test,
+                    tainted_vars,
+                    regex_result_vars,
+                    open_source_handles,
+                    temp_vars,
+                    written_vars,
+                    fixture_vars,
+                    source_path_vars,
+                    aliases,
                 ):
                     violations.append(
                         HygieneViolation(
@@ -1307,7 +1872,16 @@ def _check_anti_d27_in_test_file(
                 if added_line_numbers is not None and stmt.lineno not in added_line_numbers:
                     continue
                 if any(
-                    _node_uses_tainted(arg, tainted_vars, open_source_handles, temp_vars)
+                    _node_uses_tainted(
+                        arg,
+                        tainted_vars,
+                        open_source_handles,
+                        temp_vars,
+                        written_vars,
+                        fixture_vars,
+                        source_path_vars,
+                        aliases,
+                    )
                     for arg in stmt.args
                 ):
                     violations.append(
@@ -1422,6 +1996,8 @@ def run_static_hygiene_gate(
     approval_required_paths: Sequence[str] = (),
     denied_paths: Sequence[str] = (),
     registered_env_vars: Collection[str] = (),
+    site_env_vars: Iterable[str] = (),
+    include_standard_env_vars: bool = True,
     overlay_path: str | Path | None = None,
     require_registered_env: bool = True,
     hot_path_functions: Collection[str] = DEFAULT_HOT_PATH_FUNCTIONS,
@@ -1429,6 +2005,8 @@ def run_static_hygiene_gate(
     temp_toggle_vars: Collection[str] = (),
     dead_code_allowlist_decorators: Collection[str] = DEFAULT_DEAD_CODE_ALLOWLIST_DECORATORS,
     dead_code_allowlist_names: Collection[str] = (),
+    check_public_symbols: bool = True,
+    fail_on_public_dead_code: bool = False,
     max_test_per_op: float = 3.0,
     fail_on_test_bloat: bool = False,
     fail_on_drift: bool = False,
@@ -1441,9 +2019,9 @@ def run_static_hygiene_gate(
 
     Checks performed:
       1. Gate 0 upstream drift against ``base_ref`` (when in a git repo).
-      2. Code boundary & approval tier classification (denied / Gate H2 / auto).
+      2. Code boundary & approval tier classification (denied > approval > auto).
       3. AST environment variable discipline (hot-path reads, registration, temp toggles).
-      4. AST dead-code detection on newly added private/local helpers.
+      4. AST dead-code detection on newly added private/local and unreferenced public helpers.
       5. Anti-D27 source-text-assertion fake test detection & test bloat ratio.
       6. Commit hygiene (DCO sign-off, no Co-authored-by, no symlinks/placeholders/debug paths).
       7. Optional sibling-kernel pattern scan for challenger sweeps.
@@ -1504,23 +2082,23 @@ def run_static_hygiene_gate(
                 )
             )
 
-        denied_score, denied_pat = _best_pattern_match(rel_path, denied_paths)
-        if denied_score > 0:
+        tier, matched_pat = _classify_boundary_path(
+            rel_path,
+            denied_paths=denied_paths,
+            approval_required_paths=approval_required_paths,
+            auto_allowed_paths=auto_allowed_paths,
+        )
+        if tier == "denied":
             violations.append(
                 HygieneViolation(
                     rule="boundary_denied",
                     severity="error",
                     path=rel_path,
                     line=None,
-                    detail=f"Path {rel_path!r} matches denied boundary {denied_pat!r}.",
+                    detail=f"Path {rel_path!r} matches denied boundary {matched_pat!r}.",
                 )
             )
-            continue
-
-        approval_score, approval_pat = _best_pattern_match(rel_path, approval_required_paths)
-        auto_score, _ = _best_pattern_match(rel_path, auto_allowed_paths)
-
-        if approval_score > 0 and approval_score >= auto_score:
+        elif tier == "approval_required":
             approval_hits.append(rel_path)
             violations.append(
                 HygieneViolation(
@@ -1529,12 +2107,12 @@ def run_static_hygiene_gate(
                     path=rel_path,
                     line=None,
                     detail=(
-                        f"Path {rel_path!r} matches approval-required boundary {approval_pat!r} "
+                        f"Path {rel_path!r} matches approval-required boundary {matched_pat!r} "
                         "(requires Gate H2 human authorization)."
                     ),
                 )
             )
-        elif auto_allowed_paths and auto_score == 0:
+        elif tier == "outside":
             violations.append(
                 HygieneViolation(
                     rule="boundary_outside_allowed",
@@ -1549,7 +2127,12 @@ def run_static_hygiene_gate(
             )
 
     # 3-5. Parse Python files and run AST checks + debug comment check
-    all_registered_env = set(registered_env_vars) | _load_overlay_env_vars(overlay_path)
+    all_registered_env = (
+        set(registered_env_vars)
+        | {str(k) for k in site_env_vars if str(k).strip()}
+        | _load_overlay_env_vars(overlay_path)
+        | (set(DEFAULT_STANDARD_ENV_VARS) if include_standard_env_vars else set())
+    )
     parsed_files: dict[str, ast.AST] = {}
     base_parsed_files: dict[str, ast.AST] = {}
     added_line_numbers_map: dict[str, set[int] | None] = {}
@@ -1629,6 +2212,8 @@ def run_static_hygiene_gate(
             added_line_numbers_map,
             allowlist_decorators=dead_code_allowlist_decorators,
             allowlist_names=dead_code_allowlist_names,
+            check_public_symbols=check_public_symbols,
+            fail_on_public_dead_code=fail_on_public_dead_code,
         )
     )
 
@@ -1726,6 +2311,8 @@ def run_static_hygiene_gate(
 __all__ = [
     "DEFAULT_DEAD_CODE_ALLOWLIST_DECORATORS",
     "DEFAULT_HOT_PATH_FUNCTIONS",
+    "DEFAULT_PUBLIC_DEAD_CODE_ALLOWLIST_NAMES",
+    "DEFAULT_STANDARD_ENV_VARS",
     "DriftReport",
     "HygieneReport",
     "HygieneViolation",

@@ -214,6 +214,28 @@ def test_evaluate_heavy_item_roi_policy() -> None:
     assert ev_prune.requires_gate_h3 is True
     assert ev_prune.stop_campaign is False
 
+    # Explicit opt-in low_roi_action='stop' emits STOP_CAMPAIGN with stop_campaign=True.
+    ev_stop = evaluate_heavy_item_roi(
+        heavy,
+        remaining_marginal_gain_pct=0.73,
+        min_marginal_roi_pct=1.5,
+        heavy_loc_threshold=2000,
+        low_roi_action="stop",
+    )
+    assert ev_stop.verdict == "STOP_CAMPAIGN"
+    assert ev_stop.requires_gate_h3 is True
+    assert ev_stop.stop_campaign is True
+
+    # Lightweight item stays KEEP with stop_campaign=False even when low_roi_action='stop'.
+    ev_light_stop = evaluate_heavy_item_roi(
+        light,
+        remaining_marginal_gain_pct=0.2,
+        min_marginal_roi_pct=1.5,
+        low_roi_action="stop",
+    )
+    assert ev_light_stop.verdict == "KEEP"
+    assert ev_light_stop.stop_campaign is False
+
     # Heavy item still carrying strong marginal gain -> KEEP.
     ev_keep = evaluate_heavy_item_roi(
         heavy,

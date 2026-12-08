@@ -2,19 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """Executable ``<workspace>/runner/`` script generator for ``perf_optimize_v2``.
 
-Renders the four task-adapter shell scripts required by :mod:`.runner_bootstrap`:
+Renders the four self-contained task-adapter shell scripts required by
+:mod:`.runner_bootstrap` with **zero** runtime ``agent_flow`` import dependencies
+inside compute containers:
 
-- ``launch_server.sh``: merges ``candidate_overlay.yaml`` via :mod:`.overlay` (enforcing locked
-  invariants), launches single-GPU (``TLLM_WORKER_USE_SINGLE_PROCESS=1``) or single-node
-  multi-GPU (``trtllm-llmapi-launch trtllm-serve``), polls ``/health``, and cleans up its entire
-  process group on ``EXIT``/``INT``/``TERM`` via ``trap``.
-- ``run_bench.sh``: enforces ``IDLE_SETTLE_S`` warmup settle and drives ``trtllm_bench``
-  (``benchmark_serving.py``) or ``aiperf_agentx`` (plus ``ibc_trtllm`` / ``custom_cmd``), saving
-  result JSON under ``--out-dir``.
-- ``run_profile.sh``: steady-state ``TLLM_PROFILE_START_STOP`` capture wrapper for ``nsys``
-  (and optional ``ncu``).
-- ``run_accuracy.sh``: ``--mode l1`` (:mod:`..gates.logits_check` short/medium/long prompt KL
-  check) and ``--mode l2`` (full ``l2_milestone`` accuracy evaluation).
+- ``launch_server.sh``: validates and merges ``candidate_overlay.yaml`` via an
+  inline stdlib + PyYAML script (mirroring :mod:`.overlay` security policies),
+  isolates ``TLLM_AUTOTUNER_CACHE_PATH`` per rank, defaults ``TP_SIZE`` to
+  ``gpus_per_node``, launches single-GPU (``TLLM_WORKER_USE_SINGLE_PROCESS=1``)
+  or single-node multi-GPU (``trtllm-llmapi-launch trtllm-serve``), polls
+  ``/health``, and cleans up its entire process group on ``EXIT``/``INT``/``TERM``.
+- ``run_bench.sh``: enforces ``IDLE_SETTLE_S`` warmup settle, locates
+  ``benchmark_serving.py`` inside ``container_repo_path`` (never control-host VM
+  paths), avoids duplicate ``--backend`` flags, and drives ``trtllm_bench``,
+  ``aiperf_agentx``, ``ibc_trtllm``, or ``custom_cmd``.
+- ``run_profile.sh``: steady-state ``TLLM_PROFILE_START_STOP`` capture wrapper
+  for ``nsys`` (honoring ``NSYS_TRACE`` env overrides such as ``cuda-sw,nvtx``)
+  and optional ``ncu``.
+- ``run_accuracy.sh``: ``--mode l1`` (standalone stdlib top-k logprobs KL and
+  greedy ``OSL=1`` ``top1_match`` fallback for speculative-decoding servers that
+  reject ``logprobs``) and ``--mode l2`` (enforcing clean server env without
+  forced acceptance length and separating custom extra suites from ``lm_eval``).
 """
 
 from __future__ import annotations
@@ -28,6 +36,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from ..spec.site_schema import DEFAULT_CONTAINER_REPO_PATH, normalize_autotuner_cache_path
+from .overlay import (
+    ALLOWED_PRE_LAUNCH_HOOK_COMMANDS,
+    FORBIDDEN_CLIENT_PATCH_KEYS,
+    FORBIDDEN_ENV_EXACT,
+    FORBIDDEN_ENV_PREFIXES,
+    FORBIDDEN_HOOK_METACHARS,
+    INVARIANT_KEY_ALIASES,
+    OVERLAY_KNOWN_KEYS,
+)
 from .runner_bootstrap import (
     REQUIRED_RUNNER_SCRIPTS,
     RunnerManifest,
@@ -63,6 +81,744 @@ def _write_executable_atomic(path: Path, text: str) -> Path:
     return path
 
 
+def _inline_overlay_merger_script() -> str:
+    """Return a self-contained stdlib + PyYAML overlay validator/merger (no agent_flow import)."""
+    known_keys = json.dumps(list(OVERLAY_KNOWN_KEYS))
+    forb_env_exact = json.dumps(sorted(FORBIDDEN_ENV_EXACT))
+    forb_env_prefixes = json.dumps(list(FORBIDDEN_ENV_PREFIXES))
+    forb_client_keys = json.dumps(sorted(FORBIDDEN_CLIENT_PATCH_KEYS))
+    inv_aliases = json.dumps({k: list(v) for k, v in INVARIANT_KEY_ALIASES.items()}, sort_keys=True)
+    allowed_hooks = json.dumps(sorted(ALLOWED_PRE_LAUNCH_HOOK_COMMANDS))
+    forb_meta = json.dumps(list(FORBIDDEN_HOOK_METACHARS))
+
+    return f"""import copy, json, re, shlex, sys
+from pathlib import Path
+from typing import Any, Mapping
+import yaml
+
+KNOWN_KEYS = set({known_keys})
+FORBIDDEN_ENV_EXACT = set({forb_env_exact})
+FORBIDDEN_ENV_PREFIXES = tuple({forb_env_prefixes})
+FORBIDDEN_CLIENT_KEYS = set({forb_client_keys})
+INVARIANT_KEY_ALIASES = {inv_aliases}
+ALLOWED_HOOKS = set({allowed_hooks})
+FORBIDDEN_METACHARS = tuple({forb_meta})
+
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+ULIMIT_FLAG_RE = re.compile(r"^-[a-zA-Z]$")
+ULIMIT_VAL_RE = re.compile(r"^(?:\\d+|unlimited|soft|hard)$")
+NUMACTL_VAL_RE = re.compile(r"^(?:[0-9,+.-]+|all|local)$")
+NUMACTL_VALUE_FLAGS = {{"--cpunodebind", "--membind", "--interleave", "--preferred", "--physcpubind"}}
+NUMACTL_BARE_FLAGS = {{"--localalloc", "--show", "--hardware"}}
+TASKSET_MASK_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F,-]+$")
+
+def expand_locked(locked: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {{}}
+    rev: dict[str, list[str]] = {{}}
+    for sk, targets in INVARIANT_KEY_ALIASES.items():
+        for t in targets:
+            rev.setdefault(t, []).append(sk)
+    for k, v in locked.items():
+        ks = str(k)
+        out[ks] = v
+        for a in INVARIANT_KEY_ALIASES.get(ks, ()):
+            out.setdefault(a, v)
+        for sa in rev.get(ks, ()):
+            out.setdefault(sa, v)
+    return out
+
+def lookup_dotted(mapping: Mapping[str, Any], dotted: str) -> tuple[bool, Any]:
+    cur: Any = mapping
+    for part in dotted.split("."):
+        if not isinstance(cur, Mapping) or part not in cur:
+            return False, None
+        cur = cur[part]
+    return True, cur
+
+def collect_locked(mapping: Mapping[str, Any], expanded: Mapping[str, Any], prefix: str = "") -> list[tuple[str, Any]]:
+    found: list[tuple[str, Any]] = []
+    for rk, val in mapping.items():
+        k = str(rk)
+        d = f"{{prefix}}.{{k}}" if prefix else k
+        if d in expanded:
+            found.append((d, expanded[d]))
+        elif k in expanded:
+            found.append((d, expanded[k]))
+        if isinstance(val, Mapping):
+            found.extend(collect_locked(val, expanded, d))
+    return found
+
+def has_locked_descendant(dotted: str, expanded: Mapping[str, Any]) -> str | None:
+    pref = dotted + "."
+    for ik in expanded:
+        if ik.startswith(pref):
+            return ik
+    return None
+
+def check_patch(mapping: Mapping[str, Any], prefix: str, errors: list[str], expanded: Mapping[str, Any]) -> None:
+    for rk, val in mapping.items():
+        k = str(rk)
+        d = f"{{prefix}}.{{k}}" if prefix else k
+        if k in FORBIDDEN_CLIENT_KEYS:
+            errors.append(f"serving_config_patch.{{d}}: client/evaluation parameter {{k!r}} forbidden")
+        if expanded:
+            if d in expanded and val != expanded[d]:
+                errors.append(
+                    f"serving_config_patch.{{d}}: cannot modify locked invariant "
+                    f"(locked={{expanded[d]!r}}, got={{val!r}})"
+                )
+            elif k in expanded and val != expanded[k]:
+                errors.append(
+                    f"serving_config_patch.{{d}}: cannot modify locked invariant "
+                    f"{{k!r}} (locked={{expanded[k]!r}}, got={{val!r}})"
+                )
+            desc = has_locked_descendant(d, expanded)
+            if desc is not None and (val is None or not isinstance(val, Mapping) or len(val) == 0):
+                errors.append(
+                    f"serving_config_patch.{{d}}: cannot clear or nullify subtree "
+                    f"containing locked invariant {{desc!r}}"
+                )
+        if isinstance(val, Mapping):
+            check_patch(val, d, errors, expanded)
+
+def check_hook(hook: Any, idx: int, errors: list[str]) -> str | None:
+    if not isinstance(hook, str) or not hook.strip():
+        errors.append(f"pre_launch_hooks[{{idx}}] must be a non-empty string")
+        return None
+    raw = hook.strip()
+    for ch in FORBIDDEN_METACHARS:
+        if ch in raw:
+            errors.append(f"pre_launch_hooks[{{idx}}] contains forbidden shell metacharacter {{ch!r}}")
+            return None
+    try:
+        tokens = shlex.split(raw)
+    except ValueError as exc:
+        errors.append(f"pre_launch_hooks[{{idx}}] malformed quoting: {{exc}}")
+        return None
+    if not tokens:
+        errors.append(f"pre_launch_hooks[{{idx}}] empty command")
+        return None
+    first = tokens[0]
+    if first in ("export", "unset", "env") or ENV_ASSIGN_RE.match(first):
+        errors.append(f"pre_launch_hooks[{{idx}}] attempts to overwrite a forbidden environment variable")
+        return None
+    if first not in ALLOWED_HOOKS:
+        errors.append(f"pre_launch_hooks[{{idx}}] command {{first!r}} not in allowed hook whitelist")
+        return None
+    args = tokens[1:]
+    if first == "ulimit":
+        if not args or any(not (ULIMIT_FLAG_RE.match(t) or ULIMIT_VAL_RE.match(t)) for t in args):
+            errors.append(f"pre_launch_hooks[{{idx}}] invalid ulimit args")
+            return None
+    elif first == "numactl":
+        if not args:
+            errors.append(f"pre_launch_hooks[{{idx}}] numactl requires flags")
+            return None
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok in NUMACTL_BARE_FLAGS:
+                i += 1
+            elif "=" in tok:
+                fl, vl = tok.split("=", 1)
+                if fl not in NUMACTL_VALUE_FLAGS or not NUMACTL_VAL_RE.match(vl):
+                    errors.append(f"pre_launch_hooks[{{idx}}] invalid numactl flag {{tok!r}}")
+                    return None
+                i += 1
+            elif tok in NUMACTL_VALUE_FLAGS and i + 1 < len(args) and NUMACTL_VAL_RE.match(args[i + 1]):
+                i += 2
+            else:
+                errors.append(f"pre_launch_hooks[{{idx}}] disallowed numactl arg {{tok!r}}")
+                return None
+    elif first == "taskset":
+        if not args or any(t not in ("-c", "-p", "--cpu-list") and not TASKSET_MASK_RE.match(t) for t in args):
+            errors.append(f"pre_launch_hooks[{{idx}}] disallowed taskset arg")
+            return None
+    elif first == "echo":
+        if any(ENV_ASSIGN_RE.match(t) for t in args):
+            errors.append(f"pre_launch_hooks[{{idx}}] echo must not contain env assignment")
+            return None
+    return raw
+
+def deep_merge(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(dict(base))
+    for k, v in patch.items():
+        if isinstance(v, Mapping) and isinstance(out.get(k), Mapping):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+base_path, overlay_path, inv_json, out_cfg, out_env, out_hooks = sys.argv[1:7]
+invariants = json.loads(inv_json) if inv_json else {{}}
+expanded = expand_locked(invariants)
+
+base_cfg: dict[str, Any] = {{}}
+if base_path and Path(base_path).is_file():
+    loaded_base = yaml.safe_load(Path(base_path).read_text(encoding="utf-8"))
+    if isinstance(loaded_base, Mapping):
+        base_cfg = dict(loaded_base)
+
+raw_overlay: dict[str, Any] = {{}}
+if overlay_path and Path(overlay_path).is_file():
+    loaded_ov = yaml.safe_load(Path(overlay_path).read_text(encoding="utf-8"))
+    if loaded_ov is not None:
+        if not isinstance(loaded_ov, Mapping):
+            sys.stderr.write("overlay validation error: candidate overlay must be a YAML mapping\\n")
+            sys.exit(1)
+        raw_overlay = dict(loaded_ov)
+
+errors: list[str] = []
+for k in sorted(set(raw_overlay) - KNOWN_KEYS):
+    errors.append(f"unknown overlay key {{k!r}}")
+
+patch_raw = raw_overlay.get("serving_config_patch")
+patch: dict[str, Any] = {{}}
+if patch_raw is not None:
+    if not isinstance(patch_raw, Mapping):
+        errors.append("'serving_config_patch' must be a mapping")
+    else:
+        patch = copy.deepcopy(dict(patch_raw))
+        check_patch(patch, "", errors, expanded)
+
+env_raw = raw_overlay.get("env")
+clean_env: dict[str, str] = {{}}
+inv_lower = {{str(k).lower(): str(k) for k in invariants}}
+if env_raw is not None:
+    if not isinstance(env_raw, Mapping):
+        errors.append("'env' must be a mapping")
+    else:
+        for rk, rv in env_raw.items():
+            k = str(rk)
+            if not ENV_NAME_RE.match(k):
+                errors.append(f"invalid env key {{k!r}}")
+            elif k in FORBIDDEN_ENV_EXACT or any(k.startswith(p) for p in FORBIDDEN_ENV_PREFIXES):
+                errors.append(f"env var {{k!r}} is forbidden from candidate overrides")
+            elif k.lower() in inv_lower:
+                errors.append(f"env var {{k!r}} matches locked invariant {{inv_lower[k.lower()]!r}}")
+            elif rv is None or isinstance(rv, (list, dict, tuple, set)):
+                errors.append(f"env[{{k!r}}] must be scalar")
+            else:
+                clean_env[k] = str(rv)
+
+build_req = raw_overlay.get("build_required", False)
+if not isinstance(build_req, bool):
+    errors.append("'build_required' must be a boolean")
+
+hooks_raw = raw_overlay.get("pre_launch_hooks")
+clean_hooks: list[str] = []
+if hooks_raw is not None:
+    if not isinstance(hooks_raw, (list, tuple)):
+        errors.append("'pre_launch_hooks' must be a list")
+    else:
+        for idx, h in enumerate(hooks_raw):
+            ch = check_hook(h, idx, errors)
+            if ch is not None:
+                clean_hooks.append(ch)
+
+base_locked = collect_locked(base_cfg, expanded) if expanded else []
+for lp, _exp in base_locked:
+    parts = lp.split(".")
+    for i in range(1, len(parts)):
+        ancestor = ".".join(parts[:i])
+        p_in, p_val = lookup_dotted(patch, ancestor)
+        if p_in and (p_val is None or not isinstance(p_val, Mapping) or len(p_val) == 0):
+            errors.append(
+                f"serving_config_patch.{{ancestor}}: cannot clear parent subtree of locked invariant {{lp!r}}"
+            )
+
+if errors:
+    sys.stderr.write("overlay validation error: " + "; ".join(errors) + "\\n")
+    sys.exit(1)
+
+merged = deep_merge(base_cfg, patch)
+if expanded:
+    for lp, exp in base_locked:
+        present, actual = lookup_dotted(merged, lp)
+        if not present or actual != exp:
+            sys.stderr.write(
+                f"overlay validation error: merged serving_config violated locked invariant "
+                f"{{lp!r}} (expected={{exp!r}}, got={{actual!r}}, present={{present}})\\n"
+            )
+            sys.exit(1)
+    for mp, exp in collect_locked(merged, expanded):
+        present, actual = lookup_dotted(merged, mp)
+        if not present or actual != exp:
+            sys.stderr.write(
+                f"overlay validation error: merged serving_config violated locked invariant "
+                f"{{mp!r}} (expected={{exp!r}}, got={{actual!r}})\\n"
+            )
+            sys.exit(1)
+
+Path(out_cfg).write_text(yaml.safe_dump(merged, sort_keys=True), encoding="utf-8")
+Path(out_env).write_text(
+    "\\n".join(f"export {{k}}={{shlex.quote(v)}}" for k, v in sorted(clean_env.items())) + "\\n",
+    encoding="utf-8",
+)
+Path(out_hooks).write_text(
+    "\\n".join(clean_hooks) + ("\\n" if clean_hooks else ""),
+    encoding="utf-8",
+)
+"""
+
+
+def _inline_l1_accuracy_script() -> str:
+    """Return a self-contained pure-stdlib L1 logits/greedy checker (zero agent_flow import)."""
+    return """import argparse, json, math, os, sys, urllib.error, urllib.request, uuid
+from pathlib import Path
+
+SHORT_PROMPTS = (
+    "The capital of France is",
+    "The chemical symbol for gold is",
+    "def fibonacci(n):",
+    "Q: What is 17 times 23?\\nA:",
+    "Water boils at a temperature of",
+    "The largest planet in our solar system is",
+    "In 1969, the first humans to walk on the Moon were",
+    "The derivative of x squared is",
+)
+MEDIUM_PROMPTS = (
+    "Natalia sold 48 clips in April and half as many in May. "
+    "How many clips did she sell in April and May altogether? Let's solve step by step:\\n",
+    "You are an expert systems engineer debugging a GPU inference engine. "
+    "Given an observed inter-token latency increase after enabling a new fused kernel, "
+    "the first diagnostic metric to compare between baseline and candidate is",
+    "import numpy as np\\n\\ndef softmax(logits: np.ndarray) -> np.ndarray:\\n"
+    "    shifted = logits - np.max(logits, axis=-1, keepdims=True)\\n"
+    "    exps = np.exp(shifted)\\n    return ",
+    "Summarize the key trade-off between throughput per GPU and interactivity per user "
+    "when sweeping batch concurrency on a serving cluster:\\n",
+)
+LONG_PARA = (
+    "In large-scale transformer inference, prefill compute saturates tensor cores while "
+    "autoregressive decode is typically memory-bandwidth bound at low batch sizes and "
+    "transitions toward compute or communication limits at high concurrency. Prefix KV caching "
+    "eliminates redundant attention computation across shared system prompts, whereas "
+    "disaggregated serving separates context and generation phases onto independent GPU pools. "
+)
+LONG_PROMPTS = (
+    LONG_PARA * 8 + "Based on the passage above, prefix KV caching eliminates redundant computation across",
+    LONG_PARA * 8 + "Based on the passage above, disaggregated serving separates context and generation phases onto",
+)
+SUITES = {
+    "short": SHORT_PROMPTS,
+    "medium": MEDIUM_PROMPTS,
+    "long": LONG_PROMPTS,
+    "all": (*SHORT_PROMPTS, *MEDIUM_PROMPTS, *LONG_PROMPTS),
+}
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\\n")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+def load_prompts(suite: str, prompts_file: str) -> list[tuple[str, str]]:
+    if prompts_file:
+        raw = json.loads(Path(prompts_file).read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return [(str(k), str(v)) for k, v in raw.items()]
+        if isinstance(raw, list):
+            return [(f"p{i}", str(x)) for i, x in enumerate(raw)]
+        raise ValueError("prompts file must be JSON array or object")
+    if suite not in SUITES:
+        raise ValueError(f"unknown suite {suite!r}")
+    return [(f"p{i}", p) for i, p in enumerate(SUITES[suite])]
+
+def post_json(url: str, body: dict, timeout_s: float) -> dict:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def parse_openai_choice(prompt_id: str, payload: dict) -> tuple[list[str], list[dict[str, float]], str]:
+    choices = payload.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return [], [], ""
+    first = choices[0]
+    text = str(first.get("text") or "")
+    lp = first.get("logprobs")
+    if isinstance(lp, dict) and "top_logprobs" in lp:
+        steps = []
+        for st in (lp.get("top_logprobs") or []):
+            if isinstance(st, dict):
+                steps.append({str(k): float(v) for k, v in st.items() if v is not None})
+            else:
+                steps.append({})
+        toks = [str(t) for t in (lp.get("tokens") or [])]
+        if not toks and steps:
+            toks = [max(s, key=lambda t: (s[t], t)) if s else "" for s in steps]
+        return toks, steps, text
+    if isinstance(lp, dict) and isinstance(lp.get("content"), list):
+        toks, steps = [], []
+        for item in lp["content"]:
+            if not isinstance(item, dict):
+                continue
+            toks.append(str(item.get("token", "")))
+            step_map = {}
+            for cand in (item.get("top_logprobs") or []):
+                if isinstance(cand, dict) and "token" in cand and cand.get("logprob") is not None:
+                    step_map[str(cand["token"])] = float(cand["logprob"])
+            steps.append(step_map)
+        return toks, steps, text
+    if not text and isinstance(first.get("message"), dict):
+        text = str(first["message"].get("content") or "")
+    return ([text] if text else []), [], text
+
+def collect_samples(
+    base_url: str,
+    model: str,
+    prompts: list[tuple[str, str]],
+    top_logprobs: int,
+    max_tokens: int,
+    timeout_s: float,
+    endpoint: str,
+    allow_fallback: bool,
+) -> tuple[list[dict], bool]:
+    url = base_url.rstrip("/") + "/" + endpoint.lstrip("/")
+    is_chat = endpoint.rstrip("/").endswith("/chat/completions")
+    use_greedy_only = False
+    samples: list[dict] = []
+
+    for pid, text in prompts:
+        if not use_greedy_only:
+            body = (
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": text}],
+                    "max_tokens": int(max_tokens),
+                    "temperature": 0.0,
+                    "logprobs": True,
+                    "top_logprobs": int(top_logprobs),
+                }
+                if is_chat
+                else {
+                    "model": model,
+                    "prompt": text,
+                    "max_tokens": int(max_tokens),
+                    "temperature": 0.0,
+                    "logprobs": int(top_logprobs),
+                    "echo": False,
+                }
+            )
+            try:
+                payload = post_json(url, body, timeout_s)
+                toks, steps, gen_text = parse_openai_choice(pid, payload)
+                if steps and any(bool(s) for s in steps):
+                    samples.append(
+                        {"prompt_id": pid, "tokens": toks, "top_logprobs": steps, "text": gen_text}
+                    )
+                    continue
+                if not allow_fallback:
+                    raise RuntimeError(f"server returned empty logprobs for {pid!r} and fallback disabled")
+                use_greedy_only = True
+                samples.append({"prompt_id": pid, "tokens": toks or [gen_text], "top_logprobs": [], "text": gen_text})
+                continue
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")[:500]
+                if not allow_fallback:
+                    raise RuntimeError(f"HTTP {exc.code} requesting logprobs for {pid!r}: {err_body}") from exc
+                use_greedy_only = True
+
+        greedy_body = (
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": text}],
+                "max_tokens": int(max_tokens),
+                "temperature": 0.0,
+            }
+            if is_chat
+            else {
+                "model": model,
+                "prompt": text,
+                "max_tokens": int(max_tokens),
+                "temperature": 0.0,
+                "echo": False,
+            }
+        )
+        payload = post_json(url, greedy_body, timeout_s)
+        toks, _steps, gen_text = parse_openai_choice(pid, payload)
+        samples.append({"prompt_id": pid, "tokens": toks or [gen_text], "top_logprobs": [], "text": gen_text})
+
+    return samples, use_greedy_only
+
+def normalize_logprobs(lps: dict[str, float]) -> dict[str, float]:
+    mx = max(lps.values())
+    exps = {k: math.exp(v - mx) for k, v in lps.items()}
+    total = sum(exps.values())
+    return {k: v / total for k, v in exps.items()}
+
+def step_kl(p_raw: dict[str, float], q_raw: dict[str, float], floor_lp: float) -> tuple[float, float, bool]:
+    if not p_raw or not q_raw:
+        return math.inf, math.inf, False
+    if any(not math.isfinite(v) for v in (*p_raw.values(), *q_raw.values())):
+        return math.inf, math.inf, False
+    union = set(p_raw) | set(q_raw)
+    p_ext = {t: p_raw.get(t, floor_lp) for t in union}
+    q_ext = {t: q_raw.get(t, floor_lp) for t in union}
+    p_probs = normalize_logprobs(p_ext)
+    q_probs = normalize_logprobs(q_ext)
+    kl = 0.0
+    max_abs = 0.0
+    for t in union:
+        pp = max(p_probs[t], 1e-30)
+        qp = max(q_probs[t], 1e-30)
+        kl += pp * math.log(pp / qp)
+        diff = abs(p_ext[t] - q_ext[t])
+        if diff > max_abs:
+            max_abs = diff
+    p_top = max(p_raw, key=lambda t: (p_raw[t], t))
+    q_top = max(q_raw, key=lambda t: (q_raw[t], t))
+    return max(0.0, kl), max_abs, (p_top == q_top)
+
+def percentile(vals: list[float], pct: float) -> float:
+    if not vals:
+        return math.inf
+    sv = sorted(vals)
+    if len(sv) == 1:
+        return sv[0]
+    rank = (pct / 100.0) * (len(sv) - 1)
+    lo = int(math.floor(rank))
+    hi = int(math.ceil(rank))
+    if lo == hi:
+        return sv[lo]
+    return sv[lo] + (rank - lo) * (sv[hi] - sv[lo])
+
+def json_float(val: float):
+    return None if not math.isfinite(val) else round(float(val), 6)
+
+def evaluate(
+    ctrl: list[dict],
+    cand: list[dict],
+    *,
+    max_mean_kl: float,
+    max_p99_kl: float,
+    min_top1: float,
+    floor_lp: float,
+    greedy_fallback: bool,
+) -> dict:
+    ctrl_map = {str(s["prompt_id"]): s for s in ctrl}
+    cand_map = {str(s["prompt_id"]): s for s in cand}
+    has_lp = (
+        not greedy_fallback
+        and all(bool(s.get("top_logprobs")) for s in ctrl)
+        and all(bool(s.get("top_logprobs")) for s in cand)
+    )
+    thresholds = {
+        "max_mean_kl": max_mean_kl,
+        "max_p99_kl": max_p99_kl,
+        "min_top1_match_rate": min_top1,
+    }
+    if not has_lp:
+        total, matches = 0, 0
+        per_prompt = []
+        for pid, cs in ctrl_map.items():
+            ns = cand_map.get(pid)
+            c_toks = list(cs.get("tokens") or [])
+            n_toks = list(ns.get("tokens") or []) if ns else []
+            n_steps = max(len(c_toks), len(n_toks), 1)
+            p_matches = 0
+            for idx in range(n_steps):
+                ct = c_toks[idx] if idx < len(c_toks) else ""
+                nt = n_toks[idx] if idx < len(n_toks) else ""
+                if ct == nt and ct != "":
+                    p_matches += 1
+            total += n_steps
+            matches += p_matches
+            per_prompt.append({"prompt_id": pid, "steps": n_steps, "top1_matches": p_matches})
+        rate = (matches / total) if total > 0 else 0.0
+        passed = total > 0 and rate >= min_top1
+        return {
+            "passed": passed,
+            "mode": "greedy_token_only",
+            "logprobs_fallback": True,
+            "mean_kl": 0.0,
+            "p99_kl": 0.0,
+            "max_kl": 0.0,
+            "max_abs_diff": 0.0,
+            "top1_match_rate": round(rate, 6),
+            "num_prompts": len(ctrl_map),
+            "num_steps": total,
+            "per_prompt": per_prompt,
+            "thresholds": thresholds,
+            "reason": (
+                f"PASS (greedy fallback): top1_match_rate={rate:.2%} (>= {min_top1:.2%})"
+                if passed
+                else f"FAIL (greedy fallback): top1_match_rate={rate:.4f} < {min_top1:g}"
+            ),
+        }
+
+    all_kls, all_abs = [], []
+    total_steps, total_matches = 0, 0
+    invalid = []
+    per_prompt = []
+    for pid, cs in ctrl_map.items():
+        ns = cand_map.get(pid)
+        if ns is None:
+            invalid.append(pid)
+            continue
+        c_steps = cs.get("top_logprobs") or []
+        n_steps = ns.get("top_logprobs") or []
+        if not c_steps or len(c_steps) != len(n_steps):
+            invalid.append(pid)
+            continue
+        p_kls = []
+        p_matches = 0
+        for cp, np_ in zip(c_steps, n_steps):
+            kl, ad, m = step_kl(cp, np_, floor_lp)
+            all_kls.append(kl)
+            all_abs.append(ad)
+            p_kls.append(kl)
+            total_steps += 1
+            if m:
+                total_matches += 1
+                p_matches += 1
+        per_prompt.append(
+            {
+                "prompt_id": pid,
+                "steps": len(p_kls),
+                "mean_kl": json_float(sum(p_kls) / len(p_kls)),
+                "top1_matches": p_matches,
+            }
+        )
+
+    if total_steps == 0:
+        return {
+            "passed": False,
+            "mode": "logprobs_kl",
+            "logprobs_fallback": False,
+            "mean_kl": None,
+            "p99_kl": None,
+            "max_kl": None,
+            "max_abs_diff": None,
+            "top1_match_rate": 0.0,
+            "num_prompts": len(ctrl_map),
+            "num_steps": 0,
+            "per_prompt": per_prompt,
+            "thresholds": thresholds,
+            "reason": "FAIL: no valid logprobs steps",
+        }
+    all_fin = all(math.isfinite(x) for x in all_kls)
+    mean_kl = (sum(all_kls) / total_steps) if all_fin else math.inf
+    p99_kl = percentile(all_kls, 99.0)
+    max_kl = max(all_kls)
+    max_abs = max(all_abs) if all_abs else math.inf
+    rate = total_matches / total_steps
+    failures = []
+    if invalid:
+        failures.append(f"invalid/missing logprobs in: {', '.join(invalid)}")
+    if not math.isfinite(mean_kl) or mean_kl > max_mean_kl:
+        failures.append(f"mean_kl={mean_kl:.6g} > max_mean_kl={max_mean_kl:g}")
+    if not math.isfinite(p99_kl) or p99_kl > max_p99_kl:
+        failures.append(f"p99_kl={p99_kl:.6g} > max_p99_kl={max_p99_kl:g}")
+    if rate < min_top1:
+        failures.append(f"top1_match_rate={rate:.4f} < min_top1_match_rate={min_top1:g}")
+    passed = not failures
+    return {
+        "passed": passed,
+        "mode": "logprobs_kl",
+        "logprobs_fallback": False,
+        "mean_kl": json_float(mean_kl),
+        "p99_kl": json_float(p99_kl),
+        "max_kl": json_float(max_kl),
+        "max_abs_diff": json_float(max_abs),
+        "top1_match_rate": round(rate, 6),
+        "num_prompts": len(ctrl_map),
+        "num_steps": total_steps,
+        "per_prompt": per_prompt,
+        "thresholds": thresholds,
+        "reason": (
+            f"PASS: mean_kl={mean_kl:.6f} (<= {max_mean_kl:g}), p99_kl={p99_kl:.6f}, top1={rate:.2%}"
+            if passed
+            else "FAIL: " + "; ".join(failures)
+        ),
+    }
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--base-url", required=True)
+parser.add_argument("--model", required=True)
+parser.add_argument("--out-dir", required=True)
+parser.add_argument("--control", default="")
+parser.add_argument("--record-control", default="")
+parser.add_argument("--suite", default="all")
+parser.add_argument("--prompts-file", default="")
+parser.add_argument("--top-logprobs", type=int, default=5)
+parser.add_argument("--max-tokens", type=int, default=1)
+parser.add_argument("--max-mean-kl", type=float, default=0.05)
+parser.add_argument("--max-p99-kl", type=float, default=0.20)
+parser.add_argument("--min-top1-match", type=float, default=0.95)
+parser.add_argument("--floor-logprob", type=float, default=-30.0)
+parser.add_argument("--timeout", type=float, default=60.0)
+parser.add_argument("--endpoint", default="/v1/completions")
+parser.add_argument("--no-logprobs-fallback", action="store_true")
+args = parser.parse_args()
+
+prompts = load_prompts(args.suite, args.prompts_file)
+samples, fell_back = collect_samples(
+    args.base_url,
+    args.model,
+    prompts,
+    args.top_logprobs,
+    args.max_tokens,
+    args.timeout,
+    args.endpoint,
+    allow_fallback=not args.no_logprobs_fallback,
+)
+out_dir = Path(args.out_dir)
+out_dir.mkdir(parents=True, exist_ok=True)
+if args.record_control:
+    ctrl_path = Path(args.record_control)
+    write_json_atomic(
+        ctrl_path,
+        {"version": 1, "logprobs_fallback": fell_back, "samples": samples},
+    )
+    summary = {
+        "mode": "record_control",
+        "num_prompts": len(samples),
+        "logprobs_fallback": fell_back,
+        "path": str(ctrl_path),
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    sys.exit(0)
+
+cand_path = out_dir / "l1_candidate_logprobs.json"
+write_json_atomic(cand_path, {"version": 1, "logprobs_fallback": fell_back, "samples": samples})
+if args.control:
+    loaded = json.loads(Path(args.control).read_text(encoding="utf-8"))
+    ctrl_samples = loaded["samples"] if isinstance(loaded, dict) and "samples" in loaded else loaded
+    ctrl_fb = bool(loaded.get("logprobs_fallback", False)) if isinstance(loaded, dict) else False
+else:
+    ctrl_samples = samples
+    ctrl_fb = fell_back
+
+report = evaluate(
+    ctrl_samples,
+    samples,
+    max_mean_kl=args.max_mean_kl,
+    max_p99_kl=args.max_p99_kl,
+    min_top1=args.min_top1_match,
+    floor_lp=args.floor_logprob,
+    greedy_fallback=(fell_back or ctrl_fb),
+)
+report["candidate_samples_path"] = str(cand_path)
+write_json_atomic(out_dir / "l1_logits_check.json", report)
+print(json.dumps(report, indent=2, sort_keys=True))
+sys.exit(0 if report["passed"] else 1)
+"""
+
+
 @dataclass(frozen=True)
 class RunnerTemplateContext:
     """Resolved task + site defaults baked into ``<workspace>/runner/*.sh``."""
@@ -70,6 +826,7 @@ class RunnerTemplateContext:
     checkpoint_path: str
     arch: str
     trtllm_repo_path: str
+    container_repo_path: str = DEFAULT_CONTAINER_REPO_PATH
     python: str = "python3"
     harness: str = "trtllm_bench"
     harness_config: dict[str, Any] = field(default_factory=dict)
@@ -118,6 +875,7 @@ def build_runner_context(
     checkpoint_path = str(identity.get("checkpoint_path") or "")
     arch = str(identity.get("arch") or dev_cfg.get("arch") or "")
     repo = str(identity.get("trtllm_repo_path") or site.get("trtllm_repo_path") or "")
+    container_repo = str(env_cfg.get("container_repo_path") or DEFAULT_CONTAINER_REPO_PATH).strip()
     python_bin = str(env_cfg.get("python") or "python3")
 
     harness = str(scenario.get("harness") or "trtllm_bench")
@@ -147,6 +905,7 @@ def build_runner_context(
         checkpoint_path=checkpoint_path,
         arch=arch,
         trtllm_repo_path=repo,
+        container_repo_path=container_repo or DEFAULT_CONTAINER_REPO_PATH,
         python=python_bin,
         harness=harness,
         harness_config=harness_config,
@@ -165,44 +924,48 @@ def build_runner_context(
 
 
 def render_launch_server_sh(ctx: RunnerTemplateContext) -> str:
-    """Render ``launch_server.sh`` with overlay validation, PGID cleanup trap, and health wait."""
+    """Render ``launch_server.sh`` with standalone overlay validation, PGID cleanup, and per-rank cache."""
     invariants_json = json.dumps(ctx.locked_invariants, sort_keys=True)
-    # Single-line Python overlay merger invoked via `$PYTHON_BIN -c` to validate invariants.
-    overlay_oneliner = (
-        "import json, os, shlex, sys, yaml; "
-        "from pathlib import Path; "
-        "from agent_flow.workflows.perf_optimize_v2.execution.overlay import "
-        "CandidateOverlay, load_and_validate_overlay, merge_server_runtime; "
-        "base_path, overlay_path, inv_json, out_cfg, out_env, out_hooks = sys.argv[1:7]; "
-        "invariants = json.loads(inv_json) if inv_json else {}; "
-        "base_cfg = yaml.safe_load(Path(base_path).read_text(encoding='utf-8')) "
-        "if (base_path and Path(base_path).is_file()) else {}; "
-        "base_cfg = dict(base_cfg) if isinstance(base_cfg, dict) else {}; "
-        "overlay = load_and_validate_overlay(overlay_path, locked_invariants=invariants) "
-        "if (overlay_path and Path(overlay_path).is_file()) else CandidateOverlay(); "
-        "merged = merge_server_runtime(base_cfg, {}, overlay, locked_invariants=invariants); "
-        "Path(out_cfg).write_text("
-        "yaml.safe_dump(merged.serving_config, sort_keys=True), encoding='utf-8'); "
-        "Path(out_env).write_text("
-        "'\\n'.join(f'export {k}={shlex.quote(v)}' for k, v in sorted(merged.env.items())) + '\\n', "
-        "encoding='utf-8'); "
-        "Path(out_hooks).write_text("
-        "'\\n'.join(merged.pre_launch_hooks) + ('\\n' if merged.pre_launch_hooks else ''), "
-        "encoding='utf-8')"
-    )
+    inline_overlay_py = _inline_overlay_merger_script()
 
     cache_exports: list[str] = []
     if ctx.autotuner_cache_dir:
-        at_file = (
-            ctx.autotuner_cache_dir
-            if ctx.autotuner_cache_dir.endswith(".json")
-            else f"{ctx.autotuner_cache_dir.rstrip('/')}/cache.json"
+        at_raw = ctx.autotuner_cache_dir.strip()
+        at_dir = str(Path(at_raw).parent) if at_raw.endswith(".json") else at_raw.rstrip("/")
+        at_file = normalize_autotuner_cache_path(at_raw)
+        cache_exports.extend(
+            [
+                f'export TLLM_AUTOTUNER_CACHE_DIR="${{TLLM_AUTOTUNER_CACHE_DIR:-{at_dir}}}"',
+                '_PERFOPT_RANK="${OMPI_COMM_WORLD_RANK:-${SLURM_PROCID:-}}"',
+                'if [[ -z "${TLLM_AUTOTUNER_CACHE_PATH:-}" ]]; then',
+                '  if [[ -n "$_PERFOPT_RANK" ]]; then',
+                '    export TLLM_AUTOTUNER_CACHE_PATH="${TLLM_AUTOTUNER_CACHE_DIR%/}/rank-${_PERFOPT_RANK}.json"',
+                "  else",
+                f'    export TLLM_AUTOTUNER_CACHE_PATH="{at_file}"',
+                "  fi",
+                'elif [[ -d "$TLLM_AUTOTUNER_CACHE_PATH" || "$TLLM_AUTOTUNER_CACHE_PATH" != *.json ]]; then',
+                '  if [[ -n "$_PERFOPT_RANK" ]]; then',
+                '    export TLLM_AUTOTUNER_CACHE_PATH="${TLLM_AUTOTUNER_CACHE_PATH%/}/rank-${_PERFOPT_RANK}.json"',
+                "  else",
+                '    export TLLM_AUTOTUNER_CACHE_PATH="${TLLM_AUTOTUNER_CACHE_PATH%/}/cache.json"',
+                "  fi",
+                "fi",
+                'mkdir -p "$(dirname "$TLLM_AUTOTUNER_CACHE_PATH")" 2>/dev/null || true',
+            ]
         )
-        cache_exports.append(
-            f'export TLLM_AUTOTUNER_CACHE_PATH="${{TLLM_AUTOTUNER_CACHE_PATH:-{at_file}}}"'
-        )
-        cache_exports.append(
-            f'export TLLM_AUTOTUNER_CACHE_DIR="${{TLLM_AUTOTUNER_CACHE_DIR:-{ctx.autotuner_cache_dir}}}"'
+    else:
+        cache_exports.extend(
+            [
+                'if [[ -n "${TLLM_AUTOTUNER_CACHE_PATH:-}" ]] \\',
+                '  && [[ -d "$TLLM_AUTOTUNER_CACHE_PATH" || "$TLLM_AUTOTUNER_CACHE_PATH" != *.json ]]; then',
+                '  _PERFOPT_RANK="${OMPI_COMM_WORLD_RANK:-${SLURM_PROCID:-}}"',
+                '  if [[ -n "$_PERFOPT_RANK" ]]; then',
+                '    export TLLM_AUTOTUNER_CACHE_PATH="${TLLM_AUTOTUNER_CACHE_PATH%/}/rank-${_PERFOPT_RANK}.json"',
+                "  else",
+                '    export TLLM_AUTOTUNER_CACHE_PATH="${TLLM_AUTOTUNER_CACHE_PATH%/}/cache.json"',
+                "  fi",
+                "fi",
+            ]
         )
     if ctx.triton_cache_dir:
         cache_exports.append(
@@ -212,8 +975,28 @@ def render_launch_server_sh(ctx: RunnerTemplateContext) -> str:
         cache_exports.append(
             f'export FLASHINFER_WORKSPACE_DIR="${{FLASHINFER_WORKSPACE_DIR:-{ctx.flashinfer_cache_dir}}}"'
         )
+        cache_exports.append(
+            f'export FLASHINFER_WORKSPACE_BASE="${{FLASHINFER_WORKSPACE_BASE:-{ctx.flashinfer_cache_dir}}}"'
+        )
     cache_block = "\n".join(cache_exports) if cache_exports else "# No static cache defaults baked"
     health_py = "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=3)"
+    rank_cache_shim = (
+        'r="${OMPI_COMM_WORLD_RANK:-${SLURM_PROCID:-0}}"; '
+        'if [[ -n "${TLLM_AUTOTUNER_CACHE_DIR:-}" ]]; then '
+        '  _at_dir="${TLLM_AUTOTUNER_CACHE_DIR%/}"; '
+        '  mkdir -p "$_at_dir"; '
+        '  _rank_file="${_at_dir}/rank-${r}.json"; '
+        '  if [[ ! -f "$_rank_file" && -f "${_at_dir}/cache.json" ]]; then '
+        '    cp -n "${_at_dir}/cache.json" "$_rank_file" 2>/dev/null || true; '
+        "  fi; "
+        '  export TLLM_AUTOTUNER_CACHE_PATH="$_rank_file"; '
+        'elif [[ -n "${TLLM_AUTOTUNER_CACHE_PATH:-}" ]]; then '
+        '  _at_dir="$(dirname "$TLLM_AUTOTUNER_CACHE_PATH")"; '
+        '  mkdir -p "$_at_dir"; '
+        '  export TLLM_AUTOTUNER_CACHE_PATH="${_at_dir}/rank-${r}.json"; '
+        "fi; "
+        'exec "$@"'
+    )
 
     return f"""#!/usr/bin/env bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -225,9 +1008,9 @@ PYTHON_BIN="${{PYTHON_BIN:-{ctx.python}}}"
 MODEL_PATH={shlex.quote(ctx.checkpoint_path)}
 HOST={shlex.quote(ctx.default_host)}
 PORT={int(ctx.default_port)}
-TP_SIZE=1
-EP_SIZE=1
-PP_SIZE=1
+TP_SIZE="${{TP_SIZE:-{int(ctx.gpus_per_node)}}}"
+EP_SIZE="${{EP_SIZE:-1}}"
+PP_SIZE="${{PP_SIZE:-1}}"
 WORLD_SIZE=""
 BASE_CONFIG=""
 OVERLAY_YAML=""
@@ -271,10 +1054,11 @@ OVERLAY_HOOKS_SH="$OUT_DIR/pre_launch_hooks.sh"
 SERVER_LOG="$OUT_DIR/server.log"
 SERVER_PID_FILE="$OUT_DIR/server.pid"
 
-# Validate candidate_overlay.yaml via execution.overlay and enforce frozen invariants.
-"$PYTHON_BIN" -c {shlex.quote(overlay_oneliner)} \\
-  "$BASE_CONFIG" "$OVERLAY_YAML" "$LOCKED_INVARIANTS_JSON" \\
-  "$MERGED_CFG" "$OVERLAY_ENV_SH" "$OVERLAY_HOOKS_SH"
+# Validate candidate_overlay.yaml inline using Python stdlib + PyYAML (no container-side package import).
+"$PYTHON_BIN" - "$BASE_CONFIG" "$OVERLAY_YAML" "$LOCKED_INVARIANTS_JSON" \\
+  "$MERGED_CFG" "$OVERLAY_ENV_SH" "$OVERLAY_HOOKS_SH" <<'PERFOPT_OVERLAY_PY'
+{inline_overlay_py}
+PERFOPT_OVERLAY_PY
 
 # shellcheck disable=SC1090
 source "$OVERLAY_ENV_SH"
@@ -328,6 +1112,7 @@ else
   LAUNCH_CMD=(
     env -u SLURM_PROCID -u SLURM_LOCALID -u SLURM_NTASKS -u SLURM_STEP_ID -u SLURM_STEP_NUM_TASKS
     mpirun --allow-run-as-root --oversubscribe -n "$WORLD_SIZE"
+    bash -c {shlex.quote(rank_cache_shim)} _
     trtllm-llmapi-launch "${{SERVE_CMD[@]}}"
   )
 fi
@@ -382,7 +1167,7 @@ fi
 
 
 def render_run_bench_sh(ctx: RunnerTemplateContext) -> str:
-    """Render ``run_bench.sh`` supporting ``IDLE_SETTLE_S``, ``trtllm_bench``, and ``aiperf_agentx``."""
+    """Render ``run_bench.sh`` using ``container_repo_path`` and deduplicated ``--backend``."""
     hcfg = ctx.harness_config
     default_isl = hcfg.get("isl") or 1024
     default_osl = hcfg.get("osl") or 1024
@@ -420,7 +1205,7 @@ DURATION_S={shlex.quote(str(default_duration))}
 CONFIG_FILE={shlex.quote(default_config_file)}
 CUSTOM_CMD={shlex.quote(default_custom_cmd)}
 IDLE_SETTLE_S="${{IDLE_SETTLE_S:-{ctx.idle_settle_s:g}}}"
-TRTLLM_REPO_PATH={shlex.quote(ctx.trtllm_repo_path)}
+TRTLLM_CONTAINER_REPO="${{TRTLLM_CONTAINER_REPO:-{ctx.container_repo_path}}}"
 EXTRA_ARGS=({default_extra})
 
 while [[ $# -gt 0 ]]; do
@@ -452,13 +1237,27 @@ fi
 
 case "$HARNESS" in
   trtllm_bench)
-    BENCH_SCRIPT="${{TRTLLM_BENCH_SERVING_SCRIPT:-$TRTLLM_REPO_PATH/benchmarks/cpp/benchmark_serving.py}}"
-    if [[ ! -f "$BENCH_SCRIPT" ]]; then
-      BENCH_SCRIPT="${{TRTLLM_BENCH_SERVING_SCRIPT:-$TRTLLM_REPO_PATH/tensorrt_llm/serve/scripts/benchmark_serving.py}}"
+    if [[ -n "${{TRTLLM_BENCH_SERVING_SCRIPT:-}}" ]]; then
+      BENCH_SCRIPT="$TRTLLM_BENCH_SERVING_SCRIPT"
+    elif [[ -f "$TRTLLM_CONTAINER_REPO/tensorrt_llm/serve/scripts/benchmark_serving.py" ]]; then
+      BENCH_SCRIPT="$TRTLLM_CONTAINER_REPO/tensorrt_llm/serve/scripts/benchmark_serving.py"
+    else
+      BENCH_SCRIPT="$TRTLLM_CONTAINER_REPO/benchmarks/cpp/benchmark_serving.py"
     fi
-    CMD=(
-      "$PYTHON_BIN" "$BENCH_SCRIPT"
-      --backend openai
+
+    HAS_BACKEND=0
+    for _arg in "${{EXTRA_ARGS[@]+"${{EXTRA_ARGS[@]}}"}}"; do
+      if [[ "$_arg" == "--backend" || "$_arg" == --backend=* ]]; then
+        HAS_BACKEND=1
+        break
+      fi
+    done
+
+    CMD=("$PYTHON_BIN" "$BENCH_SCRIPT")
+    if [[ "$HAS_BACKEND" -eq 0 ]]; then
+      CMD+=(--backend openai)
+    fi
+    CMD+=(
       --base-url "$BASE_URL"
       --model "$MODEL_PATH"
       --dataset-name random
@@ -537,7 +1336,7 @@ set -euo pipefail
 TOOL="nsys"
 OUT_DIR="./profile_out"
 START_STOP="${{TLLM_PROFILE_START_STOP:-{ctx.profile_start_stop}}}"
-NSYS_TRACE="cuda,nvtx,osrt"
+NSYS_TRACE="${{NSYS_TRACE:-cuda,nvtx,osrt}}"
 NCU_SET="full"
 NCU_KERNEL=""
 EXTRA_TOOL_ARGS=()
@@ -616,8 +1415,17 @@ esac
 
 
 def render_run_accuracy_sh(ctx: RunnerTemplateContext) -> str:
-    """Render ``run_accuracy.sh`` supporting ``--mode l1`` (logits_check) and ``--mode l2``."""
+    """Render ``run_accuracy.sh`` with standalone stdlib L1 check and guarded L2 evaluation."""
     extra_suites = ",".join(ctx.l2_extra)
+    inline_l1_py = _inline_l1_accuracy_script()
+    skipped_meta_py = (
+        "import json, sys; from pathlib import Path; "
+        "Path(sys.argv[1]).write_text("
+        "json.dumps({'skipped_extra_suites': [s for s in sys.argv[2].split(',') if s], "
+        "'reason': 'custom extra suites require L2_EXTRA_CMD hook; not passed to lm_eval --tasks'}, "
+        "indent=2, sort_keys=True) + '\\n', encoding='utf-8')"
+    )
+
     return f"""#!/usr/bin/env bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
@@ -638,6 +1446,7 @@ MAX_TOKENS=1
 MAX_MEAN_KL={ctx.l1_logits_kl_max:g}
 MAX_P99_KL=0.20
 MIN_TOP1_MATCH={ctx.l1_top1_match_min:g}
+NO_LOGPROBS_FALLBACK="${{NO_LOGPROBS_FALLBACK:-0}}"
 L2_BENCHMARK={shlex.quote(ctx.l2_benchmark)}
 L2_DATASET_PATH={shlex.quote(ctx.l2_dataset_path)}
 L2_EXTRA_SUITES={shlex.quote(extra_suites)}
@@ -658,6 +1467,7 @@ while [[ $# -gt 0 ]]; do
     --max-mean-kl) MAX_MEAN_KL="$2"; shift 2 ;;
     --max-p99-kl) MAX_P99_KL="$2"; shift 2 ;;
     --min-top1-match) MIN_TOP1_MATCH="$2"; shift 2 ;;
+    --no-logprobs-fallback) NO_LOGPROBS_FALLBACK=1; shift ;;
     --benchmark) L2_BENCHMARK="$2"; shift 2 ;;
     --dataset-path) L2_DATASET_PATH="$2"; shift 2 ;;
     --) shift; EXTRA_ARGS+=("$@"); break ;;
@@ -669,8 +1479,7 @@ mkdir -p "$OUT_DIR"
 
 case "$MODE" in
   l1)
-    CMD=(
-      "$PYTHON_BIN" -m agent_flow.workflows.perf_optimize_v2.gates.logits_check
+    L1_ARGS=(
       --base-url "$BASE_URL"
       --model "$MODEL_PATH"
       --out-dir "$OUT_DIR"
@@ -682,22 +1491,34 @@ case "$MODE" in
       --min-top1-match "$MIN_TOP1_MATCH"
     )
     if [[ -n "$CONTROL_JSON" ]]; then
-      CMD+=(--control "$CONTROL_JSON")
+      L1_ARGS+=(--control "$CONTROL_JSON")
     fi
     if [[ -n "$RECORD_CONTROL" ]]; then
-      CMD+=(--record-control "$RECORD_CONTROL")
+      L1_ARGS+=(--record-control "$RECORD_CONTROL")
     fi
     if [[ -n "$PROMPTS_FILE" ]]; then
-      CMD+=(--prompts-file "$PROMPTS_FILE")
+      L1_ARGS+=(--prompts-file "$PROMPTS_FILE")
+    fi
+    if [[ "$NO_LOGPROBS_FALLBACK" == "1" ]]; then
+      L1_ARGS+=(--no-logprobs-fallback)
     fi
     if [[ ${{#EXTRA_ARGS[@]}} -gt 0 ]]; then
-      CMD+=("${{EXTRA_ARGS[@]}}")
+      L1_ARGS+=("${{EXTRA_ARGS[@]}}")
     fi
-    "${{CMD[@]}}"
+    "$PYTHON_BIN" - "${{L1_ARGS[@]}}" <<'PERFOPT_L1_PY'
+{inline_l1_py}
+PERFOPT_L1_PY
     ;;
 
   l2)
-    unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true
+    if [[ -n "${{TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS:-}}" ]]; then
+      echo "run_accuracy.sh: ERROR: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS is set;" \\
+        "restart server with unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS before L2" >&2
+      if [[ "${{ALLOW_FORCED_AL_CLIENT_UNSET:-0}}" != "1" ]]; then
+        exit 2
+      fi
+      unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS
+    fi
     export ACCURACY_OUT_DIR="$OUT_DIR"
     export ACCURACY_BASE_URL="$BASE_URL"
     export ACCURACY_MODEL_PATH="$MODEL_PATH"
@@ -707,21 +1528,27 @@ case "$MODE" in
     if [[ -n "${{L2_ACCURACY_CMD:-}}" ]]; then
       bash -c "$L2_ACCURACY_CMD"
     else
-      TASKS="$L2_BENCHMARK"
-      if [[ -n "$L2_EXTRA_SUITES" ]]; then
-        TASKS="${{TASKS}},${{L2_EXTRA_SUITES}}"
-      fi
       CMD=(
         "$PYTHON_BIN" -m lm_eval
         --model local-completions
         --model_args "model=${{MODEL_PATH}},base_url=${{BASE_URL}}/v1/completions,tokenized_requests=False"
-        --tasks "$TASKS"
+        --tasks "$L2_BENCHMARK"
         --output_path "$OUT_DIR/l2_accuracy_results.json"
       )
       if [[ ${{#EXTRA_ARGS[@]}} -gt 0 ]]; then
         CMD+=("${{EXTRA_ARGS[@]}}")
       fi
       "${{CMD[@]}}"
+      if [[ -n "$L2_EXTRA_SUITES" ]]; then
+        if [[ -n "${{L2_EXTRA_CMD:-}}" ]]; then
+          bash -c "$L2_EXTRA_CMD"
+        else
+          echo "run_accuracy.sh: INFO: skipping custom extra suites ($L2_EXTRA_SUITES);" \\
+            "set L2_EXTRA_CMD to run them" >&2
+          "$PYTHON_BIN" -c {shlex.quote(skipped_meta_py)} \\
+            "$OUT_DIR/l2_extra_suites_skipped.json" "$L2_EXTRA_SUITES"
+        fi
+      fi
     fi
     ;;
 

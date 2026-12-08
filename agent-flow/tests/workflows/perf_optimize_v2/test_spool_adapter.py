@@ -24,6 +24,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import (
     poll_spool_job,
     project_to_modeling_v2_task,
     render_session_scripts,
+    session_cli_main,
     submit_spool_job,
     to_modeling_v2_session_specs,
     unmap_spool_role,
@@ -198,10 +199,16 @@ def test_nvme_cache_setup_directory_and_file_modes(tmp_path: Path) -> None:
         {"autotuner_cache_dir": "/a", "triton_cache_dir": "/t", "flashinfer_cache_dir": "/f"}
     )
     assert env == {
-        "TLLM_AUTOTUNER_CACHE_PATH": "/a",
+        "TLLM_AUTOTUNER_CACHE_PATH": "/a/cache.json",
+        "TLLM_AUTOTUNER_CACHE_DIR": "/a",
         "TRITON_CACHE_DIR": "/t",
         "FLASHINFER_WORKSPACE_DIR": "/f",
+        "FLASHINFER_WORKSPACE_BASE": "/f",
     }
+
+    env_json = build_cache_env({"autotuner_cache_dir": "/a/custom.json"})
+    assert env_json["TLLM_AUTOTUNER_CACHE_PATH"] == "/a/custom.json"
+    assert env_json["TLLM_AUTOTUNER_CACHE_DIR"] == "/a"
 
 
 def test_describe_compute_environment_from_site_spec(tmp_path: Path) -> None:
@@ -211,11 +218,15 @@ def test_describe_compute_environment_from_site_spec(tmp_path: Path) -> None:
             "environment": {
                 "kind": "session_spool",
                 "python": "/opt/venv/bin/python",
+                "container_image": "docker://nvcr.io/nvidia/tensorrt-llm/release:latest",
+                "container_repo_path": "/workspace/TensorRT-LLM",
                 "autotuner_cache_dir": "/shared/autotuner",
                 "triton_cache_dir": "/shared/triton",
+                "flashinfer_cache_dir": "/shared/flashinfer",
+                "storage_mode": "shared_fs",
                 "sessions": [
                     {
-                        "name": "bench-0",
+                        "name": "acct_proj.bench-0",
                         "spool": str(tmp_path / "spool-bench"),
                         "pool": "bench",
                         "exclusive": True,
@@ -236,18 +247,134 @@ def test_describe_compute_environment_from_site_spec(tmp_path: Path) -> None:
     )
     assert not errors
     assert site_spec is not None
+    assert site_spec.environment is not None
+    eff_env = site_spec.environment.effective_env()
+    assert eff_env["TLLM_AUTOTUNER_CACHE_PATH"] == "/shared/autotuner/cache.json"
+    assert eff_env["TLLM_AUTOTUNER_CACHE_DIR"] == "/shared/autotuner"
+    assert eff_env["FLASHINFER_WORKSPACE_DIR"] == "/shared/flashinfer"
+    assert eff_env["FLASHINFER_WORKSPACE_BASE"] == "/shared/flashinfer"
 
     prompt_block = describe_compute_environment(site_spec)
-    assert "bench-0" in prompt_block
+    assert "acct_proj.bench-0" in prompt_block
     assert "pool=bench" in prompt_block
     assert "dev-0" in prompt_block
     assert "pool=dev" in prompt_block
-    assert "spoolctl.py submit" in prompt_block
     assert "spoolctl.py launch" in prompt_block
-    assert "TLLM_AUTOTUNER_CACHE_PATH=/shared/autotuner" in prompt_block
+    assert "spoolctl submit --async" not in prompt_block
+    assert "TLLM_AUTOTUNER_CACHE_PATH=/shared/autotuner/cache.json" in prompt_block
     assert "TRITON_CACHE_DIR=/shared/triton" in prompt_block
+    assert "FLASHINFER_WORKSPACE_DIR=/shared/flashinfer" in prompt_block
+    assert "FLASHINFER_WORKSPACE_BASE=/shared/flashinfer" in prompt_block
     assert "sbatch" in prompt_block
     assert "CUDA_VISIBLE_DEVICES" in prompt_block
+
+
+def test_session_cli_main_renders_task_and_site_without_modeling_v2_mismatch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify session_cli_main resolves perf_optimize_v2 --task + --site and renders scripts."""
+    import yaml
+
+    site_file = tmp_path / "site.yaml"
+    site_file.write_text(
+        yaml.safe_dump(
+            {
+                "trtllm_repo_path": str(tmp_path / "trtllm"),
+                "device": {"arch": "sm_107", "gpus_per_node": 4},
+                "environment": {
+                    "kind": "slurm_lease_spool",
+                    "python": "/usr/bin/python3",
+                    "autotuner_cache_dir": "/shared/cache/autotuner",
+                    "triton_cache_dir": "/shared/cache/triton",
+                    "flashinfer_cache_dir": "/shared/cache/flashinfer",
+                    "gpus_per_node": 4,
+                    "sessions": [
+                        {
+                            "name": "bench-1n",
+                            "spool": str(tmp_path / "spools" / "bench"),
+                            "pool": "bench",
+                            "exclusive": True,
+                            "nodes": 1,
+                            "gpus_per_node": 4,
+                        }
+                    ],
+                    "lease": {
+                        "provider": "cluster-a",
+                        "partition": "gpu-part",
+                        "account": "perf-acct",
+                        "use_gres": False,
+                        "job_name": "perf-acct-sub.bench-1n",
+                        "storage_mode": "shared_fs",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(
+        yaml.safe_dump(
+            {
+                "identity": {
+                    "checkpoint_path": "/mnt/checkpoint",
+                    "arch": "sm_107",
+                    "base_ref": "HEAD",
+                },
+                "scenario": {
+                    "harness": "trtllm_bench",
+                    "harness_config": {"isl": 1024, "osl": 256, "num_requests": 8},
+                    "metric_policy": {
+                        "x_axis": "interactivity_tok_s_user",
+                        "y_axis": "throughput_tok_s_gpu",
+                        "count_cached_tokens": False,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "rendered_out"
+    rc = session_cli_main(
+        [
+            "render",
+            "--task",
+            str(task_file),
+            "--site",
+            str(site_file),
+            "--name",
+            "bench-1n",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    out_lines = capsys.readouterr().out.strip().splitlines()
+    assert str(out_dir / "session_entry.sh") in out_lines
+    assert str(out_dir / "session_env.sh") in out_lines
+
+    env_txt = (out_dir / "session_env.sh").read_text(encoding="utf-8")
+    assert "TLLM_AUTOTUNER_CACHE_PATH=/shared/cache/autotuner/cache.json" in env_txt
+    assert "FLASHINFER_WORKSPACE_BASE=/shared/cache/flashinfer" in env_txt
+    for fname in ("session_entry.sh", "session_env.sh"):
+        syntax = subprocess.run(
+            ["bash", "-n", str(out_dir / fname)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert syntax.returncode == 0, syntax.stderr
+
+    # --stdout mode works with --site alone too.
+    rc_stdout = session_cli_main(
+        ["render", "--site", str(site_file), "--name", "bench-1n", "--stdout"]
+    )
+    assert rc_stdout == 0
+    assert "MV2FLOW_SPOOL" in capsys.readouterr().out
+
+    # Unknown session fails cleanly with rc=2.
+    rc_bad = session_cli_main(["render", "--site", str(site_file), "--name", "missing-pool"])
+    assert rc_bad == 2
 
 
 def test_submit_and_poll_spool_job_async_lifecycle(tmp_path: Path) -> None:

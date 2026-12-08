@@ -13,6 +13,7 @@ from agent_flow.workflows.perf_optimize_v2.gates.hygiene import (
     find_sibling_kernel_patterns,
     run_static_hygiene_gate,
 )
+from agent_flow.workflows.perf_optimize_v2.spec.task_schema import CodePolicySpec
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -67,11 +68,12 @@ def test_clean_candidate_passes_all_hygiene_checks(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (repo / "tests" / "test_fast_norm.py").write_text(
+        "from tensorrt_llm.ops.fast_norm import FastNorm\n\n"
         "def test_fast_norm_behavior(tmp_path) -> None:\n"
         "    out = tmp_path / 'out.json'\n"
         "    out.write_text('{\"ok\": true}')\n"
         "    assert 'ok' in out.read_text()\n"
-        "    assert 2 + 2 == 4\n",
+        "    assert FastNorm().forward(2.0) in (2.0, 4.0)\n",
         encoding="utf-8",
     )
     _git(repo, "add", "tensorrt_llm/ops/fast_norm.py", "tests/test_fast_norm.py")
@@ -215,6 +217,7 @@ def test_ast_dead_code_detection_and_allowlists(tmp_path: Path) -> None:
     _git(repo, "checkout", "-b", "cand/deadcode")
 
     (repo / "tensorrt_llm" / "ops" / "dead_mod.py").write_text(
+        "__all__ = ['exported_public_entry']\n\n"
         "def register(fn):\n"
         "    return fn\n\n"
         "def _unused_helper(x):\n"
@@ -224,10 +227,16 @@ def test_ast_dead_code_detection_and_allowlists(tmp_path: Path) -> None:
         "@register\n"
         "def _registered_hook():\n"
         "    return 42\n\n"
-        "def public_entry(x):\n"
+        "def exported_public_entry(x):\n"
         "    def local_unused():\n"
         "        return 99\n"
-        "    return x * 2\n",
+        "    return x * 2\n\n"
+        "def dead_public_kernel(x):\n"
+        "    return x * 3\n\n"
+        "class DeadPublicHelper:\n"
+        "    pass\n\n"
+        "def main():\n"
+        "    return 0\n",
         encoding="utf-8",
     )
     _git(repo, "add", "tensorrt_llm/ops/dead_mod.py")
@@ -235,12 +244,21 @@ def test_ast_dead_code_detection_and_allowlists(tmp_path: Path) -> None:
 
     report = run_static_hygiene_gate(repo, base_ref="main")
     assert report.passed is False
-    dead_details = [v.detail for v in report.violations if v.rule == "dead_code"]
-    assert any("'_unused_helper'" in d for d in dead_details)
-    assert any("'_self_recursive_only'" in d for d in dead_details)
-    assert any("'public_entry.local_unused'" in d for d in dead_details)
-    assert not any("'_registered_hook'" in d for d in dead_details)
-    assert not any("'public_entry'" in d for d in dead_details)
+    dead_viols = [v for v in report.violations if v.rule == "dead_code"]
+    dead_errors = [v.detail for v in dead_viols if v.severity == "error"]
+    dead_warnings = [v.detail for v in dead_viols if v.severity == "warning"]
+
+    assert any("'_unused_helper'" in d for d in dead_errors)
+    assert any("'_self_recursive_only'" in d for d in dead_errors)
+    assert any("'exported_public_entry.local_unused'" in d for d in dead_errors)
+    assert any("'dead_public_kernel'" in d for d in dead_warnings)
+    assert any("'DeadPublicHelper'" in d for d in dead_warnings)
+
+    all_dead = [v.detail for v in dead_viols]
+    assert not any("'_registered_hook'" in d for d in all_dead)
+    assert not any("'exported_public_entry'" in d for d in all_dead)
+    assert not any("'main'" in d for d in all_dead)
+    assert not any("'register'" in d for d in all_dead)
 
 
 def test_dead_code_cross_file_and_dunder_all_and_standalone_dir(tmp_path: Path) -> None:
@@ -256,6 +274,7 @@ def test_dead_code_cross_file_and_dunder_all_and_standalone_dir(tmp_path: Path) 
         encoding="utf-8",
     )
     (pkg / "caller.py").write_text(
+        "__all__ = ['run']\n\n"
         "from .helpers import _cross_file_helper\n\n"
         "def run(x):\n"
         "    return _cross_file_helper(x)\n",
@@ -370,3 +389,232 @@ def test_find_sibling_kernel_patterns(tmp_path: Path) -> None:
     assert len(matches) == 2
     assert all(m.path == "cpp/kernels/moe_fp4.cu" for m in matches)
     assert {m.pattern for m in matches} == {r"__syncthreads", r"atomicAdd"}
+
+
+def test_boundary_precedence_matches_code_policy_spec(tmp_path: Path) -> None:
+    policy = CodePolicySpec(
+        denied_paths=("tensorrt_llm/_torch/secret/",),
+        approval_required_paths=("tensorrt_llm/_torch/",),
+        auto_allowed_paths=(
+            "tensorrt_llm/_torch/modeling/my_model/",
+            "tensorrt_llm/_torch/secret/allowed_sub/",
+            "tensorrt_llm/ops/",
+        ),
+    )
+
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "cand/precedence")
+
+    # 1. Path matching BOTH approval_required_paths and a longer auto_allowed_paths:
+    #    denied > approval_required > auto_allowed must classify as approval_required.
+    approval_rel = "tensorrt_llm/_torch/modeling/my_model/layer.py"
+    assert policy.classify_path(approval_rel) == "approval_required"
+    (repo / approval_rel).parent.mkdir(parents=True)
+    (repo / approval_rel).write_text("VALUE = 1\n", encoding="utf-8")
+    _git(repo, "add", approval_rel)
+    _git(repo, "commit", "-s", "-m", "touch overlapping approval and auto path")
+
+    report_approval = run_static_hygiene_gate(
+        repo,
+        base_ref="main",
+        auto_allowed_paths=policy.auto_allowed_paths,
+        approval_required_paths=policy.approval_required_paths,
+        denied_paths=policy.denied_paths,
+    )
+    assert report_approval.passed is True
+    assert report_approval.requires_human_approval is True
+    assert report_approval.auto_land_allowed is False
+    assert report_approval.approval_required_paths == (approval_rel,)
+    assert any(
+        v.rule == "boundary_approval_required" and v.path == approval_rel
+        for v in report_approval.violations
+    )
+
+    # 2. Path matching BOTH denied_paths and a longer auto_allowed_paths -> denied wins!
+    denied_rel = "tensorrt_llm/_torch/secret/allowed_sub/key.py"
+    assert policy.classify_path(denied_rel) == "denied"
+    (repo / denied_rel).parent.mkdir(parents=True)
+    (repo / denied_rel).write_text("SECRET = 1\n", encoding="utf-8")
+    _git(repo, "add", denied_rel)
+    _git(repo, "commit", "-s", "-m", "touch overlapping denied and auto path")
+
+    report_denied = run_static_hygiene_gate(
+        repo,
+        base_ref="main",
+        auto_allowed_paths=policy.auto_allowed_paths,
+        approval_required_paths=policy.approval_required_paths,
+        denied_paths=policy.denied_paths,
+    )
+    assert report_denied.passed is False
+    assert any(
+        v.rule == "boundary_denied" and v.path == denied_rel for v in report_denied.violations
+    )
+
+
+def test_anti_d27_hardened_read_bytes_tokenize_linecache_and_fixture_safety(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "cand/d27-hardened")
+
+    (repo / "tensorrt_llm" / "ops" / "kernel_op.py").write_text(
+        "__all__ = ['kernel_op']\n\ndef kernel_op(x):\n    return x * 2\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_kernel_op_d27.py").write_text(
+        "import inspect\n"
+        "from inspect import getsource as gs\n"
+        "import linecache\n"
+        "import re\n"
+        "import tokenize\n"
+        "from tokenize import open as tok_open\n"
+        "from pathlib import Path\n\n"
+        "def test_d27_read_bytes_decode():\n"
+        "    text = Path('tensorrt_llm/ops/kernel_op.py').read_bytes().decode('utf-8')\n"
+        "    assert 'def kernel_op' in text\n\n"
+        "def test_d27_read_bytes_raw():\n"
+        "    raw = Path('tensorrt_llm/ops/kernel_op.py').read_bytes()\n"
+        "    assert b'def kernel_op' in raw\n\n"
+        "def test_d27_tokenize_open_with():\n"
+        "    with tokenize.open('tensorrt_llm/ops/kernel_op.py') as fh:\n"
+        "        body = fh.read()\n"
+        "    assert 'return x * 2' in body\n\n"
+        "def test_d27_tokenize_open_alias_regex():\n"
+        "    assert re.search(r'kernel_op', tok_open('tensorrt_llm/ops/kernel_op.py').read())\n\n"
+        "def test_d27_linecache_any():\n"
+        "    lines = linecache.getlines('tensorrt_llm/ops/kernel_op.py')\n"
+        "    assert any('def kernel_op' in line for line in lines)\n\n"
+        "def test_d27_inspect_alias_regex():\n"
+        "    assert re.search(r'x \\* 2', gs(test_d27_read_bytes_raw))\n\n"
+        "def test_d27_inspect_getsourcelines():\n"
+        "    lines, _ = inspect.getsourcelines(test_d27_read_bytes_raw)\n"
+        "    assert any('read_bytes' in line for line in lines)\n\n"
+        "def test_d27_fixture_with_source_suffix(repo_root):\n"
+        "    ops_dir = repo_root / 'tensorrt_llm' / 'ops'\n"
+        "    assert 'kernel_op' in (ops_dir / 'kernel_op.py').read_text()\n\n"
+        "def test_legit_custom_fixture_data(custom_workspace):\n"
+        "    sub = custom_workspace / 'reports'\n"
+        "    assert 'ok' in (sub / 'summary').read_text()\n\n"
+        "def test_legit_written_file(artifact_file):\n"
+        "    artifact_file.write_text('hello')\n"
+        "    assert 'hello' in artifact_file.read_text()\n\n"
+        "def test_legit_tmp_generated_py(tmp_path):\n"
+        "    gen = tmp_path / 'generated.py'\n"
+        "    gen.write_text('X = 1\\n')\n"
+        "    assert 'X = 1' in gen.read_text()\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tensorrt_llm/ops/kernel_op.py", "tests/test_kernel_op_d27.py")
+    _git(repo, "commit", "-s", "-m", "test hardened d27 patterns")
+
+    report = run_static_hygiene_gate(repo, base_ref="main", max_test_per_op=20.0)
+    assert report.passed is False
+    d27_viols = [v for v in report.violations if v.rule == "anti_d27_source_assertion"]
+    flagged_tests = {v.detail.split("'")[1] for v in d27_viols}
+    assert flagged_tests == {
+        "test_d27_read_bytes_decode",
+        "test_d27_read_bytes_raw",
+        "test_d27_tokenize_open_with",
+        "test_d27_tokenize_open_alias_regex",
+        "test_d27_linecache_any",
+        "test_d27_inspect_alias_regex",
+        "test_d27_inspect_getsourcelines",
+        "test_d27_fixture_with_source_suffix",
+    }
+
+
+def test_site_env_vars_and_standard_distributed_env_whitelist(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "cand/site-env")
+
+    (repo / "tensorrt_llm" / "ops" / "site_aware.py").write_text(
+        "__all__ = ['SiteAwareOp']\n\n"
+        "import os\n\n"
+        "class SiteAwareOp:\n"
+        "    def __init__(self) -> None:\n"
+        "        self.cache = os.getenv('SITE_AUTOTUNER_DIR', '')\n"
+        "        self.rank = os.environ.get('RANK', '0')\n"
+        "        self.world = os.environ.get('WORLD_SIZE', '1')\n"
+        "        self.local_rank = os.getenv('LOCAL_RANK', '0')\n"
+        "        self.devs = os.getenv('CUDA_VISIBLE_DEVICES', '')\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tensorrt_llm/ops/site_aware.py")
+    _git(repo, "commit", "-s", "-m", "read site and distributed env vars at init")
+
+    # Without site_env_vars, SITE_AUTOTUNER_DIR fails, but standard distributed vars are allowed.
+    report_missing = run_static_hygiene_gate(repo, base_ref="main")
+    assert report_missing.passed is False
+    unreg = [v for v in report_missing.violations if v.rule == "unregistered_env_var"]
+    assert len(unreg) == 1
+    assert "SITE_AUTOTUNER_DIR" in unreg[0].detail
+
+    # With site_env_vars supplied (works for both sequence and mapping), all checks pass cleanly.
+    report_ok = run_static_hygiene_gate(
+        repo,
+        base_ref="main",
+        site_env_vars={"SITE_AUTOTUNER_DIR": "/opt/cache"},
+    )
+    assert report_ok.passed is True
+    assert report_ok.violations == ()
+
+    # Reading a site_env_vars variable inside hot-path forward() must STILL trigger env_in_hot_path.
+    (repo / "tensorrt_llm" / "ops" / "site_aware.py").write_text(
+        "__all__ = ['SiteAwareOp']\n\n"
+        "import os\n\n"
+        "class SiteAwareOp:\n"
+        "    def forward(self, x):\n"
+        "        return os.getenv('SITE_AUTOTUNER_DIR', '') or x\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tensorrt_llm/ops/site_aware.py")
+    _git(repo, "commit", "-s", "-m", "read site env in hot path")
+    report_hot = run_static_hygiene_gate(
+        repo,
+        base_ref="main",
+        site_env_vars=("SITE_AUTOTUNER_DIR",),
+    )
+    assert report_hot.passed is False
+    assert any(v.rule == "env_in_hot_path" for v in report_hot.violations)
+
+
+def test_public_dead_code_strict_mode_and_exemptions(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "cand/public-dead")
+
+    (repo / "tensorrt_llm" / "ops" / "public_dead.py").write_text(
+        "__all__ = ['exported_api']\n\n"
+        "import pytest\n\n"
+        "def exported_api():\n"
+        "    return used_helper()\n\n"
+        "def used_helper():\n"
+        "    return 1\n\n"
+        "def main():\n"
+        "    return 0\n\n"
+        "def test_inline_helper():\n"
+        "    return True\n\n"
+        "@pytest.mark.parametrize('x', [1])\n"
+        "def decorated_entry(x):\n"
+        "    return x\n\n"
+        "def orphan_public_fn(x):\n"
+        "    return x + 1\n\n"
+        "class OrphanPublicClass:\n"
+        "    def compute(self, x):\n"
+        "        return x\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "tensorrt_llm/ops/public_dead.py")
+    _git(repo, "commit", "-s", "-m", "add public helpers and orphans")
+
+    # Default mode reports public dead code as warnings without hiding them.
+    report_warn = run_static_hygiene_gate(repo, base_ref="main")
+    assert report_warn.passed is True
+    pub_viols = [v for v in report_warn.violations if v.rule == "dead_code"]
+    assert len(pub_viols) == 2
+    assert all(v.severity == "warning" for v in pub_viols)
+    assert {v.detail.split("'")[1] for v in pub_viols} == {"orphan_public_fn", "OrphanPublicClass"}
+
+    # Strict mode fails the gate on unreferenced public code.
+    report_strict = run_static_hygiene_gate(repo, base_ref="main", fail_on_public_dead_code=True)
+    assert report_strict.passed is False
+    assert all(v.severity == "error" for v in report_strict.violations if v.rule == "dead_code")

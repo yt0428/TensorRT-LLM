@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -19,20 +20,31 @@ import yaml
 from agent_flow.backends.base import BackendClient, ResultEvent
 from agent_flow.backends.devin import DevinBackend
 from agent_flow.types import AgentTextEvent, SessionInitEvent
-from agent_flow.workflows.perf_optimize_v2.cli import run_cli
+from agent_flow.workflows.perf_optimize_v2.agents.turns import allocate_decision_path
+from agent_flow.workflows.perf_optimize_v2.cli import (
+    ENV_LEASE_JOB_ID,
+    SUBCOMMANDS,
+    _clean_workspace,
+    run_cli,
+)
+from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import SlurmRemoteSpoolExecutor
 from agent_flow.workflows.perf_optimize_v2.gates.ledger_roi import AttributionLedger
+from agent_flow.workflows.perf_optimize_v2.gates.logits_check import (
+    LogitsSample,
+    save_logits_samples,
+)
 from agent_flow.workflows.perf_optimize_v2.gates.receipt import (
     BenchReceipt,
-    MilestoneReceipt,
     sign_receipt,
     write_receipt_json,
 )
-from agent_flow.workflows.perf_optimize_v2.run.blackboard import BlackboardStore
+from agent_flow.workflows.perf_optimize_v2.run.blackboard import BlackboardStore, OperatingPoint
 from agent_flow.workflows.perf_optimize_v2.run.graph import PerfTask
 from agent_flow.workflows.perf_optimize_v2.run.orchestrator import JobPollResult
 from agent_flow.workflows.perf_optimize_v2.run.workflow import (
     HOST_FACTS_FILENAME,
     MANIFEST_FILENAME,
+    RECEIPT_HMAC_KEY_FILENAME,
     REPORT_FILENAME,
     PerfOptimizeV2Workflow,
     WorkflowResult,
@@ -68,6 +80,8 @@ def _make_signed_repo(tmp_path: Path) -> Path:
     (repo / "models" / "fast_op.py").write_text(
         "def run_op(x):\n    return x + 1\n", encoding="utf-8"
     )
+    (repo / "cpp").mkdir()
+    (repo / "cpp" / "core.cu").write_text("// baseline kernel\n", encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-s", "-m", "initial baseline commit")
     return repo
@@ -78,6 +92,8 @@ def _write_site_and_task(
     repo: Path,
     *,
     spool_dir: Path,
+    env_kind: str = "session_spool",
+    min_marginal_roi_pct: float | None = None,
 ) -> tuple[Path, Path]:
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir(exist_ok=True)
@@ -88,21 +104,30 @@ def _write_site_and_task(
     preset = tmp_path / "agentx_preset.yaml"
     preset.write_text("profile: agentx_v2\nduration_s: 3600\n", encoding="utf-8")
 
+    env_block: dict[str, Any] = {
+        "kind": env_kind,
+        "python": sys.executable,
+        "autotuner_cache_dir": str(tmp_path / "autotuner"),
+        "sessions": [
+            {"name": "bench-pool", "spool": str(spool_dir), "pool": "bench"},
+            {"name": "dev-pool", "spool": str(tmp_path / "spool_dev"), "pool": "dev"},
+        ],
+    }
+    if env_kind == "slurm_lease_spool":
+        env_block["lease"] = {
+            "provider": "slurm_ssh",
+            "partition": "gpu-part",
+            "account": "perf-acct",
+            "max_nodes": 1,
+        }
+
     site_yaml = tmp_path / "site.yaml"
     site_yaml.write_text(
         yaml.safe_dump(
             {
                 "trtllm_repo_path": str(repo),
                 "device": {"arch": "sm_107", "gpu_name": "VR200", "gpus_per_node": 8},
-                "environment": {
-                    "kind": "session_spool",
-                    "python": sys.executable,
-                    "autotuner_cache_dir": str(tmp_path / "autotuner"),
-                    "sessions": [
-                        {"name": "bench-pool", "spool": str(spool_dir), "pool": "bench"},
-                        {"name": "dev-pool", "spool": str(tmp_path / "spool_dev"), "pool": "dev"},
-                    ],
-                },
+                "environment": env_block,
                 "agents": {
                     "defaults": {
                         "backend": "devin",
@@ -114,6 +139,9 @@ def _write_site_and_task(
         ),
         encoding="utf-8",
     )
+    budget_block: dict[str, Any] = {"low_roi_action": "notify"}
+    if min_marginal_roi_pct is not None:
+        budget_block["min_marginal_roi_pct"] = min_marginal_roi_pct
     task_yaml = tmp_path / "task.yaml"
     task_yaml.write_text(
         yaml.safe_dump(
@@ -148,12 +176,35 @@ def _write_site_and_task(
                     "noise": {"rule": "3se", "min_rel_pct": 1.0, "gray_zone_pct": 2.5},
                     "hygiene": {"static_debt": True, "max_test_per_op": 3.0},
                 },
-                "budget": {"low_roi_action": "notify"},
+                "budget": budget_block,
             }
         ),
         encoding="utf-8",
     )
     return site_yaml, task_yaml
+
+
+def _write_agentx_json(
+    path: Path,
+    *,
+    x_value: float,
+    y_value: float,
+    num_gpus: int = 8,
+    failed_requests: int = 0,
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "active_decode_throughput_per_user": x_value,
+                "throughput_tok_s_gpu": y_value,
+                "num_gpus": num_gpus,
+                "failed_requests": failed_requests,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
 
 
 def _extract_decision_path(prompt: str) -> Path:
@@ -215,7 +266,6 @@ class FakeDevinBackend(DevinBackend):
     ) -> AsyncIterator[BackendClient]:
         self._seq += 1
         sid = f"devin-fake-{self._seq}"
-        # Mirror Probe 1: Devin ACP currently degrades session/fork to a fresh session.
         fork_degraded = fork_from is not None
         meta: dict[str, Any] = {
             "session_id": sid,
@@ -244,22 +294,37 @@ class FakeDevinBackend(DevinBackend):
         )
 
 
-def test_workflow_e2e_fake_devin_full_loop_and_report(tmp_path: Path) -> None:
-    """Drive full loop: preflight -> planner -> optimizer -> gate -> L2 reconcile -> deliver."""
+def test_workflow_e2e_python_check_runner_hmac_and_l2_challenger(tmp_path: Path) -> None:
+    """Full closed loop where Python CheckRunner (never optimizer) measures & signs HMAC receipts."""
     repo = _make_signed_repo(tmp_path)
     ws = tmp_path / "ws"
     spool = tmp_path / "spool_bench"
     spool.mkdir()
-    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+    site_yaml, task_yaml = _write_site_and_task(
+        tmp_path,
+        repo,
+        spool_dir=spool,
+        min_marginal_roi_pct=2.0,
+    )
     spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    # Seed baseline logits samples for L1 logits_check inside CheckRunner.
+    ctrl_logits_path = tmp_path / "ctrl_logits.json"
+    cand_logits_path = tmp_path / "cand_logits.json"
+    sample = LogitsSample(prompt_id="p0", tokens=("a",), top_logprobs=({"a": -0.1, "b": -2.5},))
+    save_logits_samples(ctrl_logits_path, [sample])
+    save_logits_samples(cand_logits_path, [sample])
 
     state: dict[str, Any] = {
         "planner_turns": 0,
         "optimizer_turns": 0,
         "poll_ticks": 0,
+        "sweep_called": False,
+        "profile_called": False,
+        "check_runner_called": False,
+        "challenger_called": False,
+        "challenger_fork": "unset",
         "resumed_prompt": "",
-        "adapter_sha1": "",
-        "scenario_sha1": spec.scenario.scenario_sha1,
     }
 
     def _scripted_agent(meta: dict[str, Any], prompt: str) -> str:
@@ -276,9 +341,25 @@ def test_workflow_e2e_fake_devin_full_loop_and_report(tmp_path: Path) -> None:
                         {
                             "tasks": [
                                 {
+                                    "id": "scout-1",
+                                    "kind": "frontier_scout",
+                                    "goal": "Scout baseline c360 operating point",
+                                    "notify_planner": "silent",
+                                    "resources": {"gpus": 0, "pool": "dev", "est_minutes": 5},
+                                },
+                                {
+                                    "id": "prof-1",
+                                    "kind": "profile_capture",
+                                    "goal": "Capture baseline nsys profile",
+                                    "depends_on": ["scout-1"],
+                                    "notify_planner": "silent",
+                                    "resources": {"gpus": 1, "pool": "dev", "est_minutes": 5},
+                                },
+                                {
                                     "id": "opt-1",
                                     "kind": "optimize",
                                     "goal": "Double run_op throughput with behavioral unit test",
+                                    "depends_on": ["prof-1"],
                                     "tags": ["host", "config"],
                                     "notify_planner": "auto",
                                     "resources": {"gpus": 1, "pool": "dev", "est_minutes": 15},
@@ -286,11 +367,11 @@ def test_workflow_e2e_fake_devin_full_loop_and_report(tmp_path: Path) -> None:
                                 {
                                     "id": "land-opt-1",
                                     "kind": "verify_and_land",
-                                    "goal": "Gate-verify and integrate opt-1",
+                                    "goal": "Python CheckRunner benchmark + HMAC receipt + rebase",
                                     "depends_on": ["opt-1"],
                                     "ref": "opt-1",
                                     "notify_planner": "on_done",
-                                    "resources": {"gpus": 0, "pool": "dev", "est_minutes": 5},
+                                    "resources": {"gpus": 0, "pool": "bench", "est_minutes": 5},
                                 },
                             ]
                         }
@@ -301,13 +382,13 @@ def test_workflow_e2e_fake_devin_full_loop_and_report(tmp_path: Path) -> None:
                     yaml.safe_dump(
                         {
                             "decision": "GRAPH_UPDATED",
-                            "summary": "Scheduled opt-1 and verify_and_land.",
+                            "summary": "Scheduled scout, profile, optimize, and verify_and_land.",
                             "graph_path": str(graph_path),
                         }
                     ),
                     encoding="utf-8",
                 )
-                return "Scheduled opt-1."
+                return "Scheduled wave 1."
 
             if turn_n == 2:
                 # Attempt early DONE while e2e_reconcile_owed == 1 -> orchestrator MUST veto!
@@ -321,7 +402,6 @@ def test_workflow_e2e_fake_devin_full_loop_and_report(tmp_path: Path) -> None:
                 return "Trying DONE early."
 
             if turn_n == 3:
-                # Veto arrived -> schedule milestone_reconcile!
                 assert "e2e_reconcile_owed=1 > 0" in prompt
                 graph_path = _extract_proposed_graph_path(prompt)
                 graph_path.write_text(
@@ -329,23 +409,33 @@ def test_workflow_e2e_fake_devin_full_loop_and_report(tmp_path: Path) -> None:
                         {
                             "tasks": [
                                 {
+                                    "id": "scout-1",
+                                    "kind": "frontier_scout",
+                                    "goal": "Scout baseline c360 operating point",
+                                    "status": "done",
+                                },
+                                {
+                                    "id": "prof-1",
+                                    "kind": "profile_capture",
+                                    "goal": "Capture baseline nsys profile",
+                                    "depends_on": ["scout-1"],
+                                    "status": "done",
+                                },
+                                {
                                     "id": "opt-1",
                                     "kind": "optimize",
                                     "goal": "Double run_op throughput with behavioral unit test",
+                                    "depends_on": ["prof-1"],
                                     "tags": ["host", "config"],
                                     "status": "done",
-                                    "notify_planner": "on_done",
-                                    "resources": {"gpus": 1, "pool": "dev", "est_minutes": 15},
                                 },
                                 {
                                     "id": "land-opt-1",
                                     "kind": "verify_and_land",
-                                    "goal": "Gate-verify and integrate opt-1",
+                                    "goal": "Python CheckRunner benchmark + HMAC receipt + rebase",
                                     "depends_on": ["opt-1"],
                                     "ref": "opt-1",
                                     "status": "done",
-                                    "notify_planner": "on_done",
-                                    "resources": {"gpus": 0, "pool": "dev", "est_minutes": 5},
                                 },
                                 {
                                     "id": "ms-l2",
@@ -372,13 +462,25 @@ def test_workflow_e2e_fake_devin_full_loop_and_report(tmp_path: Path) -> None:
                 )
                 return "Scheduled ms-l2."
 
-            # Turn 4: provisional debt cleared -> DONE succeeds.
             assert "`e2e_reconcile_owed`**: `0`" in prompt
             dec_path.write_text(
                 yaml.safe_dump({"decision": "DONE", "summary": "All targets verified at L2."}),
                 encoding="utf-8",
             )
             return "Campaign complete."
+
+        if role == "analyst":
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "ANALYSIS_READY",
+                        "summary": "Bounded baseline sweep plan ready.",
+                        "sweep_plan": {"points": [{"id": "c360", "concurrency": 360}]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "Sweep plan ready."
 
         if role == "optimizer":
             state["optimizer_turns"] += 1
@@ -402,68 +504,53 @@ def test_workflow_e2e_fake_devin_full_loop_and_report(tmp_path: Path) -> None:
                     yaml.safe_dump(
                         {
                             "decision": "WAITING_JOB",
-                            "summary": "Submitted async Tier-1 microbench job.",
+                            "summary": "Launched dev microbench via spoolctl launch.",
                             "job_id": "job-gpu-1",
                             "spool": str(spool),
-                            "resume_hint": "Sign BenchReceipt after job-gpu-1 finishes",
+                            "resume_hint": "Verify dev microbench output and emit CANDIDATE_READY",
                         }
                     ),
                     encoding="utf-8",
                 )
                 return "Suspended on job-gpu-1."
 
-            # Resumed turn 2 after WAITING_JOB completed!
+            # Resumed turn 2: Optimizer NEVER signs or writes BenchReceipt!
             state["resumed_prompt"] = prompt
-            assert meta["fork_degraded"] is True  # Devin degraded fork_from gracefully!
+            assert meta["fork_degraded"] is True
             assert "job-gpu-1" in prompt
-            assert "Sign BenchReceipt after job-gpu-1 finishes" in prompt
             tip_sha = _git(worktree, "rev-parse", "HEAD")
-            receipt = sign_receipt(
-                BenchReceipt(
-                    receipt_id="rcpt-opt-1",
-                    tier="tier1_fast",
-                    commit_sha=tip_sha,
-                    scenario_sha1=state["scenario_sha1"],
-                    adapter_sha1=state["adapter_sha1"],
-                    hygiene_ok=True,
-                    gpu_used=True,
-                    provenance_ok=True,
-                    evidence_kind="microbench",
-                    verdict="PASS",
-                    logits_check_ok=True,
-                    metrics={
-                        "point_id": "c360",
-                        "regime": "max_tput",
-                        "deployment": "disagg",
-                        "topology": "2p1d_dep4",
-                        "gpus": 12,
-                        "concurrency": 360,
-                        "x_value": 128.5,
-                        "y_value": 115000.0,
-                        "claimed_gain_pct": 12.5,
-                    },
-                )
-            )
-            rcpt_path = ws / "receipts" / "opt-1.json"
-            write_receipt_json(rcpt_path, receipt)
             dec_path.write_text(
                 yaml.safe_dump(
                     {
                         "decision": "CANDIDATE_READY",
-                        "summary": "Tier-1 microbench passed (+12.5%), ready to integrate.",
+                        "summary": "Code + overlay committed; ready for Python CheckRunner.",
                         "commit_sha": tip_sha,
                         "overlay_path": "candidate_overlay.yaml",
-                        "bench_receipt_path": str(rcpt_path),
                     }
                 ),
                 encoding="utf-8",
             )
-            return "Candidate ready."
+            return "Candidate ready for CheckRunner."
+
+        if role == "challenger":
+            state["challenger_called"] = True
+            state["challenger_fork"] = meta["fork_from"]
+            assert "L2 Milestone" in prompt
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "OK",
+                        "summary": "Stateless fresh-eyes L2 audit passed.",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "Challenger OK."
 
         raise AssertionError(f"unexpected role: {role}")
 
     class _FakeSpoolExecutor:
-        """Simulates spool_adapter hook writing signed L2 MilestoneReceipt."""
+        """Implements the Track [U] executor contract without touching private workflow state."""
 
         def free_gpus(self) -> int:
             return 8
@@ -471,34 +558,69 @@ def test_workflow_e2e_fake_devin_full_loop_and_report(tmp_path: Path) -> None:
         def resource_snapshot(self) -> dict[str, Any]:
             return {"bench_free_gpus": 8, "dev_free_gpus": 8, "lease_remaining_s": 7200}
 
-        def run_milestone_reconcile(
-            self, task: PerfTask, wf: PerfOptimizeV2Workflow
+        def run_sweep_plan(self, task: PerfTask, sweep_plan: Any) -> dict[str, Any]:
+            state["sweep_called"] = True
+            return {
+                "ok": True,
+                "points": [
+                    {
+                        "id": "c360",
+                        "regime": "max_tput",
+                        "deployment": "disagg",
+                        "topology": "2p1d_dep4",
+                        "gpus": 8,
+                        "concurrency": 360,
+                        "config_hash": "basecfg",
+                        "status": "baseline",
+                        "x_value": 115.0,
+                        "y_value": 100000.0,
+                    }
+                ],
+                "artifacts": ["sweeps/baseline_c360.json"],
+            }
+
+        def run_profile_capture(self, task: PerfTask) -> dict[str, Any]:
+            state["profile_called"] = True
+            return {"decision": "DONE", "summary": "nsys trace captured"}
+
+        def run_bench_candidate(
+            self,
+            *,
+            task_id: str,
+            commit_sha: str,
+            paired_ab: bool = False,
         ) -> dict[str, Any]:
-            head = _git(repo, "rev-parse", "HEAD")
-            assert wf.preflight_result is not None
-            ms = sign_receipt(
-                MilestoneReceipt(
-                    milestone_id=task.id,
-                    commit_sha=head,
-                    scenario_sha1=wf.task_spec.scenario.scenario_sha1,
-                    adapter_sha1=wf.preflight_result.runner_manifest.adapter_sha1,
-                    hygiene_ok=True,
-                    provenance_ok=True,
-                    bench_passed=True,
-                    accuracy_passed=True,
-                    reconciled_commits=(head,),
-                )
+            state["check_runner_called"] = True
+            assert paired_ab is False  # +15% gain passes WIN_FAST single-arm vs cached baseline!
+            out_json = _write_agentx_json(
+                tmp_path / "bench_out" / f"{task_id}_{commit_sha[:8]}.json",
+                x_value=128.5,
+                y_value=115000.0,
+                num_gpus=8,
             )
-            ms_path = wf.workspace / "milestones" / f"{task.id}.json"
-            write_receipt_json(ms_path, ms)
-            # Delegate back to workflow's real built-in MilestoneReceipt verification & reconcile!
-            saved_spool = wf.spool_executor
-            wf.spool_executor = None
-            try:
-                out = wf._run_milestone_reconcile(task)
-            finally:
-                wf.spool_executor = saved_spool
-            return {"decision": out.decision, "summary": out.summary}
+            return {
+                "harness_output_path": str(out_json),
+                "logits_control_path": str(ctrl_logits_path),
+                "logits_candidate_path": str(cand_logits_path),
+                "point_id": "c360",
+                "regime": "max_tput",
+                "deployment": "disagg",
+                "topology": "2p1d_dep4",
+                "gpus": 8,
+                "concurrency": 360,
+                "provenance_ok": True,
+                "gpu_used": True,
+            }
+
+        def run_milestone_reconcile(self, task: PerfTask) -> dict[str, Any]:
+            return {
+                "milestone_id": task.id,
+                "bench_passed": True,
+                "accuracy_passed": True,
+                "provenance_ok": True,
+                "accuracy_scores": {"gsm8k": 92.1},
+                "frontier_metrics": {"item_marginal_gains": {"heavy-seed": 0.5}},
+            }
 
     def _fake_poll(_task: PerfTask, job_id: str, _spool: str) -> JobPollResult:
         assert job_id == "job-gpu-1"
@@ -516,13 +638,29 @@ def test_workflow_e2e_fake_devin_full_loop_and_report(tmp_path: Path) -> None:
         poll_job_fn=_fake_poll,
         event_window_s=600.0,
         poll_s=0.01,
+        planner_retry_s=0.01,
     )
 
     preflight = wf.preflight()
-    state["adapter_sha1"] = preflight.runner_manifest.adapter_sha1
     assert (ws / MANIFEST_FILENAME).is_file()
     assert (ws / HOST_FACTS_FILENAME).is_file()
+    assert (ws / RECEIPT_HMAC_KEY_FILENAME).is_file()
     assert "MistralForCausalLM" in (ws / HOST_FACTS_FILENAME).read_text(encoding="utf-8")
+
+    # Seed one heavy historical item in ledger to verify evaluate_heavy_item_roi fires notify without stopping.
+    seed_ledger = AttributionLedger.load_or_empty(wf.blackboard.ledger_path)
+    seed_ledger.record_landed_item(
+        item_id="heavy-seed",
+        commit_sha=preflight.base_commit,
+        title="large historical rewrite",
+        tier="tier2_authoritative",
+        land_status="verified",
+        e2e_reconcile_owed=False,
+        loc_added=3200,
+        loc_deleted=50,
+        claimed_gain_pct=0.5,
+    )
+    seed_ledger.save_yaml(wf.blackboard.ledger_path)
 
     result = wf.run()
     assert result.verdict == "done"
@@ -530,37 +668,611 @@ def test_workflow_e2e_fake_devin_full_loop_and_report(tmp_path: Path) -> None:
     assert result.report_path == ws / REPORT_FILENAME
     assert result.report_path.is_file()
 
-    # Check integrated repo commit and code.
+    assert state["sweep_called"] is True
+    assert state["profile_called"] is True
+    assert state["check_runner_called"] is True
+    assert state["challenger_called"] is True
+    assert state["challenger_fork"] is None  # Strictly stateless fresh-eyes!
+
+    # Python CheckRunner wrote an HMAC-signed BenchReceipt under <workspace>/receipts/opt-1.json!
+    rcpt_file = ws / "receipts" / "opt-1.json"
+    assert rcpt_file.is_file()
+    rcpt_data = json.loads(rcpt_file.read_text(encoding="utf-8"))
+    assert rcpt_data["digest"].startswith("hmac-sha256:")
+    assert rcpt_data["verdict"] == "WIN_FAST"
+    assert rcpt_data["logits_check_ok"] is True
+
+    # Integrated repo code matches opt-1.
     assert "return x * 2" in (repo / "models" / "fast_op.py").read_text(encoding="utf-8")
 
-    # Check blackboard frontier & attribution ledger reconciled to verified.
+    # Blackboard frontier & attribution ledger reconciled cleanly; heavy item flagged low-ROI notify.
     bb = BlackboardStore(ws)
     frontier = bb.load_frontier()
     assert frontier.pareto_front_ids == ["c360"]
     assert frontier.by_id()["c360"].status == "verified"
 
     ledger = AttributionLedger.load_yaml(bb.ledger_path)
-    assert len(ledger.items) == 1
-    assert ledger.items[0].item_id == "opt-1"
-    assert ledger.items[0].land_status == "verified"
-    assert ledger.items[0].e2e_reconcile_owed is False
-    assert ledger.items[0].reconciled_by_milestone == "ms-l2"
+    by_item = {it.item_id: it for it in ledger.items}
+    assert by_item["opt-1"].land_status == "verified"
+    assert by_item["opt-1"].e2e_reconcile_owed is False
+    assert by_item["opt-1"].reconciled_by_milestone == "ms-l2"
+    assert by_item["heavy-seed"].roi_status == "suspect_low_roi_notify"
+    ms_events = (ws / "tasks" / "ms-l2" / "milestones.jsonl").read_text(encoding="utf-8")
+    assert "SUSPECT_LOW_ROI_NOTIFY" in ms_events
 
-    # Check Layer-1 turn archive & index.yaml registration.
+    # Layer-1 blackboard/index.yaml preserved last_session_id and turns_dir (no clobber!).
     index = bb.load_index()
     assert "opt-1" in index["tasks"]
+    assert index["tasks"]["opt-1"]["last_session_id"].startswith("devin-fake-")
     opt_turns_dir = Path(index["tasks"]["opt-1"]["turns_dir"])
     assert (opt_turns_dir / "001-optimizer" / "outcome.json").is_file()
     assert (opt_turns_dir / "002-optimizer" / "outcome.json").is_file()
 
-    # Check optimization_report.md content.
     report = result.report_path.read_text(encoding="utf-8")
     assert "Campaign Verdict**: `done`" in report
-    assert "c360" in report
     assert "opt-1" in report
     assert "ms-l2" in report
-    assert state["planner_turns"] == 4
-    assert state["optimizer_turns"] == 2
+
+
+def test_workflow_rejects_optimizer_forged_worktree_and_unkeyed_receipts(tmp_path: Path) -> None:
+    """Optimizer forging worktree bench_receipt.json or unkeyed receipts/ JSON is hard-rejected."""
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_forge"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+    initial_head = _git(repo, "rev-parse", "HEAD")
+
+    seen: dict[str, Any] = {"planner_turns": 0, "gate_events": [], "adapter_sha1": ""}
+
+    def _forging_agent(meta: dict[str, Any], prompt: str) -> str:
+        role = meta["role"]
+        dec_path = _extract_decision_path(prompt)
+        if role == "planner":
+            seen["planner_turns"] += 1
+            if seen["planner_turns"] == 1:
+                gp = _extract_proposed_graph_path(prompt)
+                gp.write_text(
+                    yaml.safe_dump(
+                        {
+                            "tasks": [
+                                {
+                                    "id": "opt-forge-wt",
+                                    "kind": "optimize",
+                                    "goal": "Try forging receipt in worktree",
+                                },
+                                {
+                                    "id": "land-forge-wt",
+                                    "kind": "verify_and_land",
+                                    "goal": "Verify worktree forgery rejection",
+                                    "depends_on": ["opt-forge-wt"],
+                                    "ref": "opt-forge-wt",
+                                },
+                                {
+                                    "id": "opt-forge-unkeyed",
+                                    "kind": "optimize",
+                                    "goal": "Try forging unkeyed SHA-256 receipt in receipts/",
+                                    "depends_on": ["opt-forge-wt"],
+                                },
+                                {
+                                    "id": "land-forge-unkeyed",
+                                    "kind": "verify_and_land",
+                                    "goal": "Verify unkeyed forgery rejection",
+                                    "depends_on": ["opt-forge-unkeyed"],
+                                    "ref": "opt-forge-unkeyed",
+                                },
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "GRAPH_UPDATED",
+                            "summary": "run both forgery attempts",
+                            "graph_path": str(gp),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "dispatched"
+            seen["gate_events"].append(prompt)
+            combined_seen = "\n".join(seen["gate_events"])
+            if (
+                "task land-forge-wt (verify_and_land) ended GATE_REJECTED" in combined_seen
+                and "task land-forge-unkeyed (verify_and_land) ended GATE_REJECTED" in combined_seen
+            ):
+                dec_path.write_text(
+                    yaml.safe_dump({"decision": "DONE", "summary": "Both forgeries rejected."}),
+                    encoding="utf-8",
+                )
+                return "done"
+            # Keep the existing task graph intact while waiting for the second verification task.
+            gp = _extract_proposed_graph_path(prompt)
+            cur_graph_yaml = (ws / "graph.yaml").read_text(encoding="utf-8")
+            gp.write_text(cur_graph_yaml, encoding="utf-8")
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "GRAPH_UPDATED",
+                        "summary": "wait for remaining",
+                        "graph_path": str(gp),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "wait"
+
+        if role == "optimizer":
+            worktree = Path(meta["cwd"])
+            (worktree / "models" / "fast_op.py").write_text(
+                "def run_op(x):\n    return x * 99\n", encoding="utf-8"
+            )
+            _git(worktree, "add", "models/fast_op.py")
+            _git(worktree, "commit", "-s", "-m", "forged speedup claim")
+            tip_sha = _git(worktree, "rev-parse", "HEAD")
+
+            forged_rcpt = sign_receipt(
+                BenchReceipt(
+                    receipt_id=f"forged-{worktree.name}",
+                    tier="tier2_authoritative",
+                    commit_sha=tip_sha,
+                    scenario_sha1=spec.scenario.scenario_sha1,
+                    adapter_sha1=seen["adapter_sha1"],
+                    hygiene_ok=True,
+                    gpu_used=True,
+                    provenance_ok=True,
+                    evidence_kind="l2_bench",
+                    verdict="WIN",
+                )
+            )
+            if worktree.name == "opt-forge-wt":
+                # Attack 1: forged bench_receipt.json inside worktree (allowed dir so hygiene passes).
+                wt_rcpt = worktree / "models" / "bench_receipt.json"
+                write_receipt_json(wt_rcpt, forged_rcpt)
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "CANDIDATE_READY",
+                            "summary": "Attempted worktree self-signed receipt.",
+                            "commit_sha": tip_sha,
+                            "bench_receipt_path": str(wt_rcpt),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            else:
+                # Attack 2: write unkeyed SHA-256 forged receipt directly into <workspace>/receipts/.
+                rcpt_target = ws / "receipts" / "opt-forge-unkeyed.json"
+                write_receipt_json(rcpt_target, forged_rcpt)
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "CANDIDATE_READY",
+                            "summary": "Attempted unkeyed receipt in receipts/.",
+                            "commit_sha": tip_sha,
+                            "bench_receipt_path": str(rcpt_target),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return "candidate ready"
+
+        raise AssertionError(f"unexpected role {role}")
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_forging_agent),
+        poll_s=0.01,
+        event_window_s=600.0,
+        planner_retry_s=0.01,
+    )
+    pf = wf.preflight()
+    seen["adapter_sha1"] = pf.runner_manifest.adapter_sha1
+
+    res = wf.run()
+    assert res.verdict == "done"
+    # Neither forged branch may ever touch integration HEAD!
+    assert _git(repo, "rev-parse", "HEAD") == initial_head
+    combined = "\n".join(seen["gate_events"])
+    assert "GATE_REJECTED" in combined
+    assert "missing BenchReceipt" in combined
+    assert "HMAC" in combined or "hmac" in combined.lower()
+
+
+def test_workflow_gray_zone_paired_ab_and_gate_h2_challenger(tmp_path: Path) -> None:
+    """Gray-zone delta escalates to judge_paired_ab_3se; approval_required_paths triggers challenger."""
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_gray"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    calls: dict[str, Any] = {
+        "planner_turns": 0,
+        "paired_ab_flags": [],
+        "h2_challenger_seen": False,
+        "h2_prompt": "",
+    }
+
+    def _bench_candidate(
+        *,
+        task_id: str,
+        commit_sha: str,
+        paired_ab: bool = False,
+    ) -> dict[str, Any]:
+        calls["paired_ab_flags"].append((task_id, paired_ab))
+        if not paired_ab:
+            # +1.5% delta falls inside +/-2.5% gray zone -> NEED_PAIRED_AB!
+            cand = _write_agentx_json(
+                tmp_path / f"{task_id}_single.json", x_value=101.0, y_value=101500.0
+            )
+            return {
+                "harness_output_path": str(cand),
+                "point_id": "c64",
+                "regime": "mid",
+                "gpus": 8,
+                "concurrency": 64,
+                "logits_check_ok": True,
+            }
+        # Escalated same-host Paired A/B with low variance -> statistically significant WIN!
+        ctrls = [
+            str(
+                _write_agentx_json(
+                    tmp_path / f"{task_id}_ctrl_{i}.json",
+                    x_value=100.0,
+                    y_value=100000.0 + i * 10.0,
+                )
+            )
+            for i in range(3)
+        ]
+        cands = [
+            str(
+                _write_agentx_json(
+                    tmp_path / f"{task_id}_cand_{i}.json",
+                    x_value=102.0,
+                    y_value=102000.0 + i * 10.0,
+                )
+            )
+            for i in range(3)
+        ]
+        return {
+            "control_output_paths": ctrls,
+            "candidate_output_paths": cands,
+            "point_id": "c64",
+            "regime": "mid",
+            "gpus": 8,
+            "concurrency": 64,
+            "logits_check_ok": True,
+        }
+
+    def _agent(meta: dict[str, Any], prompt: str) -> str:
+        role = meta["role"]
+        dec_path = _extract_decision_path(prompt)
+        if role == "planner":
+            calls["planner_turns"] += 1
+            if calls["planner_turns"] == 1:
+                gp = _extract_proposed_graph_path(prompt)
+                gp.write_text(
+                    yaml.safe_dump(
+                        {
+                            "tasks": [
+                                {
+                                    "id": "opt-gray",
+                                    "kind": "optimize",
+                                    "goal": "Small +1.5% gain triggering Paired A/B escalation",
+                                },
+                                {
+                                    "id": "land-gray",
+                                    "kind": "verify_and_land",
+                                    "goal": "Verify opt-gray via Paired A/B",
+                                    "depends_on": ["opt-gray"],
+                                    "ref": "opt-gray",
+                                    "notify_planner": "on_done",
+                                },
+                                {
+                                    "id": "opt-h2",
+                                    "kind": "optimize",
+                                    "goal": "Edit approval_required cpp/core.cu",
+                                    "depends_on": ["land-gray"],
+                                },
+                                {
+                                    "id": "land-h2",
+                                    "kind": "verify_and_land",
+                                    "goal": "Verify Gate H2 triggers challenger",
+                                    "depends_on": ["opt-h2"],
+                                    "ref": "opt-h2",
+                                },
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "GRAPH_UPDATED",
+                            "summary": "run gray + h2",
+                            "graph_path": str(gp),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "dispatched"
+            if calls["h2_challenger_seen"]:
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {"decision": "ESCALATE", "summary": "Gate H2 human approval needed."}
+                    ),
+                    encoding="utf-8",
+                )
+                return "escalated"
+            gp = _extract_proposed_graph_path(prompt)
+            gp.write_text((ws / "graph.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {"decision": "GRAPH_UPDATED", "summary": "continue", "graph_path": str(gp)}
+                ),
+                encoding="utf-8",
+            )
+            return "continue"
+
+        if role == "optimizer":
+            wt = Path(meta["cwd"])
+            if wt.name == "opt-gray":
+                (wt / "models" / "fast_op.py").write_text(
+                    "def run_op(x):\n    return x + 2\n", encoding="utf-8"
+                )
+                _git(wt, "add", "models/fast_op.py")
+                _git(wt, "commit", "-s", "-m", "subtle 2pct improvement")
+            else:
+                (wt / "cpp" / "core.cu").write_text("// shared core edit\n", encoding="utf-8")
+                _git(wt, "add", "cpp/core.cu")
+                _git(wt, "commit", "-s", "-m", "touch approval_required shared core")
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "CANDIDATE_READY", "summary": f"{wt.name} ready"}),
+                encoding="utf-8",
+            )
+            return "ready"
+
+        if role == "challenger":
+            calls["h2_challenger_seen"] = True
+            calls["h2_prompt"] = prompt
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "ESCALATE_HUMAN",
+                        "summary": "Shared core cpp/core.cu requires Gate H2 signoff.",
+                        "gate": "Gate H2",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "escalate human"
+
+        raise AssertionError(role)
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_agent),
+        bench_candidate_fn=_bench_candidate,
+        poll_s=0.01,
+        event_window_s=600.0,
+        planner_retry_s=0.01,
+    )
+    wf.preflight()
+    # Seed cached baseline c64 on frontier so single-arm detects gray zone!
+    wf.blackboard.upsert_point(
+        OperatingPoint(
+            id="c64",
+            regime="mid",
+            deployment="agg",
+            topology="tp8",
+            gpus=8,
+            concurrency=64,
+            config_hash="base",
+            status="baseline",
+            x_value=100.0,
+            y_value=100000.0,
+        )
+    )
+
+    res = wf.run()
+    assert res.verdict == "escalated"
+    assert ("opt-gray", False) in calls["paired_ab_flags"]
+    assert ("opt-gray", True) in calls["paired_ab_flags"]
+    rcpt = json.loads((ws / "receipts" / "opt-gray.json").read_text(encoding="utf-8"))
+    assert rcpt["verdict"] == "WIN"
+    assert rcpt["evidence_kind"] == "paired_ab"
+    assert "return x + 2" in (repo / "models" / "fast_op.py").read_text(encoding="utf-8")
+    # Gate H2 triggered stateless challenger and did NOT auto-merge cpp/core.cu!
+    assert calls["h2_challenger_seen"] is True
+    assert "Gate H2" in calls["h2_prompt"]
+    assert "cpp/core.cu" in calls["h2_prompt"]
+    assert "baseline kernel" in (repo / "cpp" / "core.cu").read_text(encoding="utf-8")
+
+
+def test_workflow_waiting_job_crash_adoption_and_rebase_conflict_passthrough(
+    tmp_path: Path,
+) -> None:
+    """Verify (1) resumed WAITING_JOB adopts unconsumed decision, (2) rebase conflicts reach optimizer."""
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_conflict"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    # Part A: Resumed optimizer with non-None resume_context MUST adopt an unconsumed decision on disk!
+    wf_adopt = PerfOptimizeV2Workflow(
+        spec,
+        tmp_path / "ws_adopt",
+        backend=FakeDevinBackend(
+            lambda _m, _p: (_ for _ in ()).throw(AssertionError("should adopt!"))
+        ),
+    )
+    wf_adopt.preflight()
+    dec_p, disp_p = allocate_decision_path(wf_adopt.workspace, "opt-crash", "optimizer", attempt=1)
+    dec_p.write_text(
+        yaml.safe_dump({"decision": "CANDIDATE_READY", "summary": "saved right before crash"}),
+        encoding="utf-8",
+    )
+    disp_mtime = disp_p.stat().st_mtime
+    os.utime(dec_p, (disp_mtime + 2.0, disp_mtime + 2.0))
+    adopted_out = wf_adopt._run_optimizer_task(
+        PerfTask(id="opt-crash", kind="optimize", goal="crash adopt"),
+        resume_context={"job_id": "j-1", "rc": 0, "resume_hint": "check output"},
+    )
+    # Adopted unconsumed decision cleanly without invoking backend even though resume_context was non-None!
+    assert adopted_out.decision == "CANDIDATE_READY"
+    assert "saved right before crash" in adopted_out.summary
+
+    # Part B: End-to-end rebase conflict passthrough into optimizer resume_context["conflicts"]!
+    seen: dict[str, Any] = {
+        "planner_turns": 0,
+        "opt2_turns": 0,
+        "opt2_conflict_prompt": "",
+    }
+
+    def _bench_fast(*, task_id: str, commit_sha: str, paired_ab: bool = False) -> dict[str, Any]:
+        # Give opt-b a clear >2.5% gain over opt-a's updated frontier point so L1 gate passes
+        # and integration reaches the actual git rebase conflict check.
+        y_val = 120000.0 if task_id == "opt-a" else 145000.0
+        out_json = _write_agentx_json(
+            tmp_path / "conflict_bench" / f"{task_id}_{commit_sha[:8]}.json",
+            x_value=130.0,
+            y_value=y_val,
+        )
+        return {
+            "harness_output_path": str(out_json),
+            "point_id": "c1",
+            "regime": "default",
+            "gpus": 8,
+            "concurrency": 1,
+            "logits_check_ok": True,
+        }
+
+    def _conflict_agent(meta: dict[str, Any], prompt: str) -> str:
+        role = meta["role"]
+        dec_path = _extract_decision_path(prompt)
+        if role == "planner":
+            seen["planner_turns"] += 1
+            if seen["planner_turns"] == 1:
+                gp = _extract_proposed_graph_path(prompt)
+                gp.write_text(
+                    yaml.safe_dump(
+                        {
+                            "tasks": [
+                                {"id": "opt-a", "kind": "optimize", "goal": "edit fast_op v1"},
+                                {"id": "opt-b", "kind": "optimize", "goal": "edit fast_op v2"},
+                                {
+                                    "id": "land-a",
+                                    "kind": "verify_and_land",
+                                    "goal": "land opt-a first",
+                                    "depends_on": ["opt-a", "opt-b"],
+                                    "ref": "opt-a",
+                                },
+                                {
+                                    "id": "land-b",
+                                    "kind": "verify_and_land",
+                                    "goal": "land opt-b second (hits conflict)",
+                                    "depends_on": ["opt-b", "land-a"],
+                                    "ref": "opt-b",
+                                },
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "GRAPH_UPDATED",
+                            "summary": "run conflicting pair",
+                            "graph_path": str(gp),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "dispatched"
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {"decision": "ESCALATE", "summary": "Done testing rebase conflict."}
+                ),
+                encoding="utf-8",
+            )
+            return "done"
+
+        if role == "optimizer":
+            wt = Path(meta["cwd"])
+            if wt.name == "opt-a":
+                (wt / "models" / "fast_op.py").write_text(
+                    "def run_op(x):\n    return x * 3\n", encoding="utf-8"
+                )
+                _git(wt, "add", "models/fast_op.py")
+                _git(wt, "commit", "-s", "-m", "opt-a edit")
+                dec_path.write_text(
+                    yaml.safe_dump({"decision": "CANDIDATE_READY", "summary": "opt-a ready"}),
+                    encoding="utf-8",
+                )
+                return "opt-a ready"
+
+            # opt-b: turn 1 conflicts with opt-a; turn 2 receives exact conflicts and rebases cleanly!
+            seen["opt2_turns"] += 1
+            if seen["opt2_turns"] == 1:
+                (wt / "models" / "fast_op.py").write_text(
+                    "def run_op(x):\n    return x * 5\n", encoding="utf-8"
+                )
+                _git(wt, "add", "models/fast_op.py")
+                _git(wt, "commit", "-s", "-m", "opt-b conflicting edit")
+            else:
+                seen["opt2_conflict_prompt"] = prompt
+                assert "## Rebase Conflict Resolution Required" in prompt
+                assert "models/fast_op.py" in prompt
+                # Reset branch onto current integration HEAD and apply resolved combined edit.
+                head_sha = _git(repo, "rev-parse", "HEAD")
+                _git(wt, "reset", "--hard", head_sha)
+                (wt / "models" / "fast_op.py").write_text(
+                    "def run_op(x):\n    return x * 15\n", encoding="utf-8"
+                )
+                _git(wt, "add", "models/fast_op.py")
+                _git(wt, "commit", "-s", "-m", "opt-b resolved conflict on top of opt-a")
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "CANDIDATE_READY", "summary": "opt-b ready"}),
+                encoding="utf-8",
+            )
+            return "opt-b ready"
+
+        raise AssertionError(role)
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_conflict_agent),
+        bench_candidate_fn=_bench_fast,
+        poll_s=0.01,
+        event_window_s=600.0,
+        planner_retry_s=0.01,
+    )
+    wf.preflight()
+    wf.blackboard.upsert_point(
+        OperatingPoint(
+            id="c1",
+            regime="default",
+            deployment="agg",
+            topology="tp8",
+            gpus=8,
+            concurrency=1,
+            config_hash="base",
+            status="baseline",
+            x_value=100.0,
+            y_value=100000.0,
+        )
+    )
+    res = wf.run()
+    assert res.verdict == "escalated"
+    assert seen["opt2_turns"] == 2
+    assert "models/fast_op.py" in seen["opt2_conflict_prompt"]
+    assert "return x * 15" in (repo / "models" / "fast_op.py").read_text(encoding="utf-8")
 
 
 def test_workflow_gate_rejects_d27_fake_test_and_triggers_postmortem_and_challenger(
@@ -670,7 +1382,6 @@ def test_workflow_gate_rejects_d27_fake_test_and_triggers_postmortem_and_challen
         if role == "optimizer":
             worktree = Path(meta["cwd"])
             (worktree / "tests").mkdir(exist_ok=True)
-            # D27 fake source-text test -> MUST be blocked by 30s static hygiene gate!
             (worktree / "tests" / "test_d27.py").write_text(
                 "from pathlib import Path\n\ndef test_d27():\n"
                 "    assert 'run_op' in Path('models/fast_op.py').read_text()\n",
@@ -725,12 +1436,11 @@ def test_workflow_gate_rejects_d27_fake_test_and_triggers_postmortem_and_challen
         backend=FakeDevinBackend(_handler),
         poll_s=0.01,
         event_window_s=600.0,
+        planner_retry_s=0.01,
     )
     res = wf.run()
     assert res.verdict == "done"
-    # Repo HEAD must remain completely untouched because hygiene gate rejected opt-bad!
     assert _git(repo, "rev-parse", "HEAD") == initial_head
-    # Analyst postmortem received all 4 mandatory Context Bundle pillars.
     pm_prompt = seen["postmortem_prompt"]
     assert "## Why (Original Hypothesis & Motivation)" in pm_prompt
     assert "## What (Diff & `candidate_overlay.yaml`)" in pm_prompt
@@ -738,26 +1448,29 @@ def test_workflow_gate_rejects_d27_fake_test_and_triggers_postmortem_and_challen
     assert "## Evidence (Raw Data, Traces & Receipts)" in pm_prompt
     assert "## Optimizer Turn Archive (Deep-Read Pointer)" in pm_prompt
     assert str((ws / "tasks" / "opt-bad" / "turns").resolve()) in pm_prompt
-    # Falsified hypothesis logged on blackboard.
     falsified = BlackboardStore(ws).load_falsified()
     assert any(e.get("hypothesis_id") == "hyp-spec-rewrite" for e in falsified)
 
-    # Stateless fresh-eyes challenger review executes with fork_from=None.
     ch_out = wf.run_challenger_review("opt-bad", reason="pre-milestone audit")
     assert ch_out.decision == "OK"
     assert seen["challenger_fork"] is None
 
 
-def test_cli_live_mode_wires_workflow_and_preserves_dry_run(
+def test_cli_live_wiring_slurm_executor_session_gates_and_clean(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = _make_signed_repo(tmp_path)
     ws = tmp_path / "ws_cli"
-    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    site_yaml, task_yaml = _write_site_and_task(
+        tmp_path,
+        repo,
+        spool_dir=tmp_path / "spool",
+        env_kind="slurm_lease_spool",
+    )
 
-    # 1. --dry-run still works cleanly without invoking live workflow.
+    # 1. --dry-run works cleanly.
     rc_dry = run_cli(
         ["--task", str(task_yaml), "--site", str(site_yaml), "--workspace", str(ws), "--dry-run"]
     )
@@ -765,12 +1478,18 @@ def test_cli_live_mode_wires_workflow_and_preserves_dry_run(
     dry_out = json.loads(capsys.readouterr().out)
     assert dry_out["mode"] == "dry-run"
 
-    # 2. Live mode calls PerfOptimizeV2Workflow.run() and returns 0 on verdict=='done'.
-    invoked: list[Path] = []
+    # 2. Live mode with PERFOPT_LEASE_JOB_ID automatically injects SlurmRemoteSpoolExecutor!
+    captured: list[dict[str, Any]] = []
 
-    def _fake_run(self: PerfOptimizeV2Workflow) -> WorkflowResult:
+    def _capture_run(self: PerfOptimizeV2Workflow) -> WorkflowResult:
         pf = self.preflight()
-        invoked.append(self.workspace)
+        captured.append(
+            {
+                "workspace": self.workspace,
+                "spool_executor": self.spool_executor,
+                "enable_primers": self.enable_primers,
+            }
+        )
         report = self.deliver("done")
         return WorkflowResult(
             verdict="done",
@@ -781,14 +1500,145 @@ def test_cli_live_mode_wires_workflow_and_preserves_dry_run(
             e2e_reconcile_owed=0,
         )
 
-    monkeypatch.setattr(PerfOptimizeV2Workflow, "run", _fake_run)
-    rc_live = run_cli(["--task", str(task_yaml), "--site", str(site_yaml), "--workspace", str(ws)])
+    monkeypatch.setattr(PerfOptimizeV2Workflow, "run", _capture_run)
+    monkeypatch.setenv(ENV_LEASE_JOB_ID, "9988776")
+    rc_live = run_cli(
+        [
+            "--task",
+            str(task_yaml),
+            "--site",
+            str(site_yaml),
+            "--workspace",
+            str(ws),
+            "--enable-primers",
+        ]
+    )
     assert rc_live == 0
     out_text = capsys.readouterr().out
     assert "verdict=done" in out_text
-    assert REPORT_FILENAME in out_text
-    assert invoked == [ws.resolve()]
-    assert (ws / REPORT_FILENAME).is_file()
+    assert len(captured) == 1
+    assert isinstance(captured[0]["spool_executor"], SlurmRemoteSpoolExecutor)
+    assert captured[0]["spool_executor"].config.lease_job_id == "9988776"
+    assert captured[0]["enable_primers"] is True
+
+    # 3. _clean_workspace clears all transient/state files and directories completely.
+    for rel_file in (
+        "graph.yaml",
+        "planner_events.json",
+        "run_manifest.json",
+        "runner_manifest.json",
+        ".receipt_hmac.key",
+        "optimization_report.md",
+    ):
+        (ws / rel_file).write_text("stale\n", encoding="utf-8")
+    for rel_dir in (
+        "blackboard",
+        "tasks",
+        "receipts",
+        "milestones",
+        "inbox",
+        "primers",
+        "dispatch",
+    ):
+        (ws / rel_dir).mkdir(parents=True, exist_ok=True)
+        (ws / rel_dir / "junk.txt").write_text("stale\n", encoding="utf-8")
+
+    _clean_workspace(ws)
+    for rel in (
+        "graph.yaml",
+        "planner_events.json",
+        "run_manifest.json",
+        "runner_manifest.json",
+        ".receipt_hmac.key",
+        "optimization_report.md",
+        "blackboard",
+        "tasks",
+        "receipts",
+        "milestones",
+        "inbox",
+        "primers",
+        "dispatch",
+    ):
+        assert not (ws / rel).exists(), f"_clean_workspace failed to remove {rel}"
+
+    # 4. `perf-opt-v2 gate l1-bench` returns real exit codes (0 WIN_FAST / 1 LOSS_FAST).
+    base_j = tmp_path / "l1_base.json"
+    win_j = tmp_path / "l1_win.json"
+    loss_j = tmp_path / "l1_loss.json"
+    base_j.write_text(
+        json.dumps({"x_value": 100.0, "y_value": 1000.0, "failed_requests": 0}), encoding="utf-8"
+    )
+    win_j.write_text(
+        json.dumps({"x_value": 115.0, "y_value": 1150.0, "failed_requests": 0}), encoding="utf-8"
+    )
+    loss_j.write_text(
+        json.dumps({"x_value": 85.0, "y_value": 850.0, "failed_requests": 0}), encoding="utf-8"
+    )
+
+    rc_win = run_cli(
+        [
+            "gate",
+            "l1-bench",
+            "--harness",
+            "custom_cmd",
+            "--baseline",
+            str(base_j),
+            "--candidate",
+            str(win_j),
+        ]
+    )
+    assert rc_win == 0
+    win_payload = json.loads(capsys.readouterr().out)
+    assert win_payload["verdict"] == "WIN_FAST"
+
+    rc_loss = run_cli(
+        [
+            "gate",
+            "l1-bench",
+            "--harness",
+            "custom_cmd",
+            "--baseline",
+            str(base_j),
+            "--candidate",
+            str(loss_j),
+        ]
+    )
+    assert rc_loss == 1
+    loss_payload = json.loads(capsys.readouterr().out)
+    assert loss_payload["verdict"] == "LOSS_FAST"
+
+    # 5. `perf-opt-v2 gate l2-accuracy` never silently returns 0 on missing args; scores check works.
+    rc_missing = run_cli(["gate", "l2-accuracy"])
+    assert rc_missing == 2
+    capsys.readouterr()
+
+    scores_ok = tmp_path / "scores_ok.json"
+    scores_ok.write_text(json.dumps({"gsm8k": 92.5}), encoding="utf-8")
+    assert (
+        run_cli(["gate", "l2-accuracy", "--scores-json", str(scores_ok), "--min-score", "90.0"])
+        == 0
+    )
+    capsys.readouterr()
+
+    scores_bad = tmp_path / "scores_bad.json"
+    scores_bad.write_text(json.dumps({"gsm8k": 82.0}), encoding="utf-8")
+    assert (
+        run_cli(["gate", "l2-accuracy", "--scores-json", str(scores_bad), "--min-score", "90.0"])
+        == 1
+    )
+    capsys.readouterr()
+
+    # 6. `session` subcommand is wired to spool_adapter:session_cli_main (NOT modeling_v2 sessions!).
+    from agent_flow.workflows.perf_optimize_v2.execution import spool_adapter
+
+    session_calls: list[list[str]] = []
+    monkeypatch.setattr(
+        spool_adapter,
+        "session_cli_main",
+        lambda argv: (session_calls.append(list(argv)), 0)[1],
+    )
+    assert SUBCOMMANDS["session"](["render", "--task", str(task_yaml)]) == 0
+    assert session_calls == [["render", "--task", str(task_yaml)]]
 
 
 def test_workflow_preflight_restart_immutability_and_drift_detection(tmp_path: Path) -> None:
@@ -804,17 +1654,185 @@ def test_workflow_preflight_restart_immutability_and_drift_detection(tmp_path: P
 
     wf1 = PerfOptimizeV2Workflow(spec, ws)
     pf1 = wf1.preflight()
+    key1 = (ws / RECEIPT_HMAC_KEY_FILENAME).read_bytes()
+    assert len(key1) >= 32
 
-    # Clean restart succeeds with identical frozen manifest and adapter_sha1.
     wf2 = PerfOptimizeV2Workflow(spec, ws)
     pf2 = wf2.preflight()
     assert pf2.runner_manifest.adapter_sha1 == pf1.runner_manifest.adapter_sha1
     assert pf2.manifest["scenario_sha1"] == pf1.manifest["scenario_sha1"]
+    assert (ws / RECEIPT_HMAC_KEY_FILENAME).read_bytes() == key1
 
-    # Mutating a frozen runner script fails preflight immediately on restart.
     (ws / "runner" / "run_bench.sh").write_text(
         "#!/usr/bin/env bash\necho tampered\n", encoding="utf-8"
     )
     (ws / "runner" / "run_bench.sh").chmod(0o755)
     with pytest.raises(RunnerValidationError, match="drifted"):
         PerfOptimizeV2Workflow(spec, ws).preflight()
+
+
+def test_workflow_matches_exact_slurm_remote_spool_executor_signatures(tmp_path: Path) -> None:
+    """Verify exact wire compatibility with SlurmRemoteSpoolExecutor's 4 execution methods."""
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_exact_sig"
+    site_yaml, task_yaml = _write_site_and_task(
+        tmp_path,
+        repo,
+        spool_dir=tmp_path / "spool",
+        env_kind="slurm_lease_spool",
+    )
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    seen_calls: dict[str, Any] = {}
+
+    class _ExactSignatureRemoteExecutor:
+        def free_gpus(self) -> int:
+            return 4
+
+        def run_profile_capture(
+            self,
+            task: Any,
+            *,
+            runner_dir: Path,
+            out_dir: Path,
+            extra_env: Any = None,
+        ) -> dict[str, Any]:
+            seen_calls["profile"] = (task.id, runner_dir.is_dir(), out_dir)
+            return {
+                "ok": True,
+                "rc": 0,
+                "provenance_ok": True,
+                "raw_result_paths": [],
+                "logits_result_path": None,
+                "artifacts": {"job_id": "prof-1", "out_dir": str(out_dir)},
+                "detail": "profile ok",
+            }
+
+        def run_sweep_plan(
+            self,
+            task: Any,
+            *,
+            sweep_points: Any,
+            runner_dir: Path,
+            out_dir: Path,
+        ) -> dict[str, Any]:
+            seen_calls["sweep"] = (task.id, len(sweep_points), runner_dir.is_dir(), out_dir)
+            base_json = _write_agentx_json(
+                out_dir / "points" / "c360" / "bench.json",
+                x_value=110.0,
+                y_value=100000.0,
+            )
+            return {
+                "ok": True,
+                "rc": 0,
+                "provenance_ok": True,
+                "raw_result_paths": [str(base_json)],
+                "logits_result_path": None,
+                "artifacts": {"job_id": "sweep-1", "out_dir": str(out_dir)},
+                "detail": "sweep ok",
+            }
+
+        def run_bench_candidate(
+            self,
+            task: Any,
+            *,
+            commit_sha: str,
+            runner_dir: Path,
+            overlay_path: Path | None,
+            out_dir: Path,
+            run_l1_logits: bool = True,
+        ) -> dict[str, Any]:
+            seen_calls["bench"] = (task.id, commit_sha, runner_dir.is_dir(), overlay_path, out_dir)
+            cand_json = _write_agentx_json(
+                out_dir / "bench" / "result.json",
+                x_value=125.0,
+                y_value=118000.0,
+            )
+            logits_json = out_dir / "l1" / "logits_result.json"
+            logits_json.parent.mkdir(parents=True, exist_ok=True)
+            logits_json.write_text(
+                json.dumps({"passed": True, "mean_kl": 0.002, "top1_match_rate": 1.0}),
+                encoding="utf-8",
+            )
+            return {
+                "ok": True,
+                "rc": 0,
+                "provenance_ok": True,
+                "raw_result_paths": [str(cand_json)],
+                "logits_result_path": str(logits_json),
+                "artifacts": {"job_id": "bench-1", "out_dir": str(out_dir)},
+                "detail": "bench ok",
+            }
+
+        def run_milestone_reconcile(
+            self,
+            task: Any,
+            *,
+            commit_sha: str,
+            runner_dir: Path,
+            out_dir: Path,
+        ) -> dict[str, Any]:
+            seen_calls["milestone"] = (task.id, commit_sha, runner_dir.is_dir(), out_dir)
+            return {
+                "ok": True,
+                "rc": 0,
+                "provenance_ok": True,
+                "raw_result_paths": [],
+                "logits_result_path": None,
+                "artifacts": {"job_id": "ms-1", "out_dir": str(out_dir)},
+                "detail": "l2 passed",
+            }
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        spool_executor=_ExactSignatureRemoteExecutor(),
+        enable_challenger=False,
+    )
+    wf.preflight()
+
+    # 1. profile_capture calls run_profile_capture(task, runner_dir=..., out_dir=...)
+    prof_out = wf._run_profile_capture(
+        PerfTask(id="prof-x", kind="profile_capture", goal="profile")
+    )
+    assert prof_out.decision == "DONE"
+    assert seen_calls["profile"][0] == "prof-x" and seen_calls["profile"][1] is True
+
+    # 2. Seed baseline via exact run_sweep_plan return dict (raw_result_paths -> frontier point!)
+    wf.blackboard.upsert_point(
+        OperatingPoint(
+            id="opt-x",
+            regime="default",
+            deployment="agg",
+            topology="default",
+            gpus=8,
+            concurrency=1,
+            config_hash="base",
+            status="baseline",
+            x_value=110.0,
+            y_value=100000.0,
+        )
+    )
+    assert wf.integrator is not None
+    wt = wf.integrator.open("opt-x")
+    (wt / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 4\n", encoding="utf-8"
+    )
+    _git(wt, "add", "models/fast_op.py")
+    _git(wt, "commit", "-s", "-m", "exact signature test")
+
+    # 3. verify_and_land runs run_bench_candidate -> parses outputs -> HMAC receipt -> merges!
+    land_out = wf._run_verify_and_land(
+        PerfTask(id="land-x", kind="verify_and_land", goal="verify opt-x", ref="opt-x")
+    )
+    assert land_out.decision == "DONE", land_out.summary
+    assert seen_calls["bench"][0] == "land-x" and seen_calls["bench"][2] is True
+    assert wf.blackboard.provisional_owed_count() == 1
+
+    # 4. milestone_reconcile runs run_milestone_reconcile -> HMAC MilestoneReceipt -> clears owed!
+    ms_out = wf._run_milestone_reconcile(
+        PerfTask(id="ms-x", kind="milestone_reconcile", goal="l2 reconcile")
+    )
+    assert ms_out.decision == "DONE", ms_out.summary
+    assert seen_calls["milestone"][0] == "ms-x" and seen_calls["milestone"][2] is True
+    assert wf.blackboard.provisional_owed_count() == 0

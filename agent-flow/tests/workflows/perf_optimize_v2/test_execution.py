@@ -131,6 +131,116 @@ def test_overlay_rejects_unknown_keys_client_params_hooks_and_invariants() -> No
         )
 
 
+def test_overlay_closes_all_b4_invariant_and_injection_bypasses() -> None:
+    """Regression suite for all 4 [B-4] overlay bypasses."""
+    locked = {
+        "max_seq_len": 1048576,
+        "kv_cache_dtype": "fp8_ds_mla",
+        "speculative_decoding_type": "DSpark",
+        "max_draft_len": 3,
+        "trtllm_custom_locked_flag": 0,
+    }
+    base_cfg = {
+        "max_seq_len": 1048576,
+        "kv_cache_config": {"dtype": "fp8_ds_mla", "free_gpu_memory_fraction": 0.85},
+        "speculative_config": {"decoding_type": "DSpark", "max_draft_len": 3},
+        "nested_block": {"custom_leaf": 7},
+    }
+
+    # Bypass 1: nested leaf key and canonical alias mutation must fail.
+    with pytest.raises(OverlayValidationError, match="locked invariant"):
+        validate_overlay_mapping(
+            {"serving_config_patch": {"speculative_config": {"max_draft_len": 1}}},
+            locked_invariants=locked,
+        )
+    with pytest.raises(OverlayValidationError, match="locked invariant"):
+        validate_overlay_mapping(
+            {"serving_config_patch": {"kv_cache_config": {"dtype": "auto"}}},
+            locked_invariants=locked,
+        )
+    with pytest.raises(OverlayValidationError, match="locked invariant"):
+        validate_overlay_mapping(
+            {"serving_config_patch": {"speculative_config": {"max_draft_len": 2}}},
+            locked_invariants={"speculative_config.max_draft_len": 3},
+        )
+
+    # Bypass 2: None or empty mapping clearing locked parent subtree must fail.
+    for clearing_patch in (
+        {"kv_cache_config": None},
+        {"kv_cache_config": {}},
+        {"speculative_config": None},
+        {"speculative_config": {}},
+    ):
+        with pytest.raises(OverlayValidationError, match="clear or nullify"):
+            validate_overlay_mapping(
+                {"serving_config_patch": clearing_patch},
+                locked_invariants=locked,
+            )
+    # Even when lock is only a short leaf key discovered in base_serving_config, clearing fails!
+    with pytest.raises(OverlayValidationError, match="clear or nullify"):
+        merge_server_runtime(
+            base_cfg,
+            {},
+            CandidateOverlay(serving_config_patch={"nested_block": None}),
+            locked_invariants={"custom_leaf": 7},
+        )
+    with pytest.raises(OverlayValidationError, match="clear or nullify"):
+        merge_server_runtime(
+            base_cfg,
+            {},
+            CandidateOverlay(serving_config_patch={"nested_block": {}}),
+            locked_invariants={"custom_leaf": 7},
+        )
+
+    # Bypass 3: dangerous env overrides and locked invariant env overrides must fail.
+    for bad_env in (
+        {"LD_PRELOAD": "/tmp/evil.so"},
+        {"LD_LIBRARY_PATH": "/tmp/evil"},
+        {"TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "99.0"},
+        {"TRTLLM_MODELING_V2": "disable"},
+        {"PYTHONSTARTUP": "/tmp/evil.py"},
+        {"OMPI_ALLOW_RUN_AS_ROOT": "0"},
+        {"PMIX_RANK": "0"},
+        {"SLURM_JOB_ID": "99999"},
+        {"TRTLLM_CUSTOM_LOCKED_FLAG": "1"},
+    ):
+        with pytest.raises(OverlayValidationError):
+            validate_overlay_mapping({"env": bad_env}, locked_invariants=locked)
+
+    # Bypass 4: pre_launch_hooks bash injection must fail; strict whitelist succeeds.
+    for evil_hook in (
+        "unset CUDA_VISIBLE_DEVICES; export LD_PRELOAD=/tmp/evil.so",
+        "unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS",
+        "bash -c 'id'",
+        "python3 -c 'import os'",
+        "echo $(cat /etc/passwd)",
+        "echo hi > /tmp/pwn",
+        "echo hi | cat",
+        "echo hi\nrm -rf /tmp/x",
+        "numactl --cpunodebind=0 /bin/sh",
+        "taskset -c 0 /bin/sh",
+    ):
+        with pytest.raises(OverlayValidationError):
+            validate_overlay_mapping({"pre_launch_hooks": [evil_hook]})
+
+    safe = validate_overlay_mapping(
+        {
+            "serving_config_patch": {"kv_cache_config": {"free_gpu_memory_fraction": 0.9}},
+            "pre_launch_hooks": [
+                "ulimit -s 65536",
+                "numactl --cpunodebind=0 --membind=0",
+                "taskset -c 0-3",
+                "echo warming up",
+            ],
+        },
+        locked_invariants=locked,
+    )
+    merged = merge_server_runtime(base_cfg, {}, safe, locked_invariants=locked)
+    assert merged.serving_config["kv_cache_config"]["dtype"] == "fp8_ds_mla"
+    assert merged.serving_config["kv_cache_config"]["free_gpu_memory_fraction"] == 0.9
+    assert len(merged.pre_launch_hooks) == 4
+
+
 # ---------------------------------------------------------------------------
 # runner_bootstrap.py tests
 # ---------------------------------------------------------------------------
@@ -384,3 +494,60 @@ def test_parse_ibc_trtllm_and_custom_cmd_and_dispatcher(tmp_path: Path) -> None:
     unknown: object = "unknown_harness"
     with pytest.raises(HarnessParseError):
         parse_harness_result(unknown, custom_path)  # pyright: ignore[reportArgumentType]
+
+
+def test_parse_benchmark_serving_missing_num_gpus_and_errors_list(tmp_path: Path) -> None:
+    """Real benchmark_serving.py omits num_gpus/num_prompts and reports per-request errors list."""
+    p = tmp_path / "benchmark_serving_real.json"
+    p.write_text(
+        json.dumps(
+            {
+                "duration": 10.0,
+                "completed": 30,
+                "total_input_tokens": 245760,
+                "total_output_tokens": 30720,
+                "output_throughput": 12000.0,
+                "total_token_throughput": 27648.0,
+                "user_throughput": 210.5,
+                "mean_tpot_ms": 4.0,
+                "p99_ttft_ms": 310.0,
+                "errors": ["", "", "TimeoutError", "ConnectionReset"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Explicit default_num_gpus fallback divides output_throughput accurately when JSON lacks num_gpus.
+    res = parse_trtllm_bench_json(p, default_num_gpus=4)
+    assert res.num_gpus == 4
+    assert res.y_value == pytest.approx(3000.0)
+    assert res.x_value == pytest.approx(250.0)
+    assert res.failed_requests == 2
+    assert res.ttft_p99_ms == pytest.approx(310.0)
+
+    # Explicit num_gpus override via parse_harness_result also works.
+    res_disp = parse_harness_result("trtllm_bench", p, num_gpus=8)
+    assert res_disp.num_gpus == 8
+    assert res_disp.y_value == pytest.approx(1500.0)
+    assert res_disp.failed_requests == 2
+
+    # When JSON has explicit num_gpus, default_num_gpus does NOT override JSON value.
+    p_with_gpus = tmp_path / "with_gpus.json"
+    p_with_gpus.write_text(
+        json.dumps(
+            {
+                "num_gpus": 2,
+                "duration": 20.0,
+                "total_output_tokens": 4000,
+                "user_throughput": 95.0,
+                "completed": 10,
+                "errors": ["", "HTTP 500"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_keep = parse_trtllm_bench_json(p_with_gpus, default_num_gpus=8)
+    assert res_keep.num_gpus == 2
+    assert res_keep.x_value == pytest.approx(95.0)
+    assert res_keep.y_value == pytest.approx(4000.0 / 20.0 / 2.0)
+    assert res_keep.failed_requests == 1

@@ -647,7 +647,28 @@ def build_optimizer_prompt(
     if task.tags:
         sections.append("## Tag-Specific Engineering Rules\n\n" + render_tag_guidance(task.tags))
 
-    # Resume context after WAITING_JOB completion or explicit resume_hint.
+    # Resume context after rebase conflict, WAITING_JOB completion, or explicit resume_hint.
+    conflict_files = (
+        [str(p) for p in resume_context.get("conflicts") or () if str(p).strip()]
+        if isinstance(resume_context, Mapping)
+        else []
+    )
+    if conflict_files:
+        conflict_lines = [
+            f"- Integration target base commit: `{resume_context.get('base') or 'HEAD'}`",
+            "- Conflicting files:",
+            *(f"  - `{path}`" for path in conflict_files),
+        ]
+        if resume_context.get("detail"):
+            conflict_lines.append(f"- Integrator detail: {resume_context['detail']}")
+        sections.append(
+            "## Rebase Conflict Resolution Required\n\n"
+            "Your branch conflicted during serial rebase integration. Rebase onto the latest "
+            "integration `HEAD`, resolve every conflicting file listed below cleanly, re-verify "
+            "your tests, and commit with `git commit -s` before emitting `CANDIDATE_READY`:\n\n"
+            + "\n".join(conflict_lines)
+        )
+
     resume_lines: list[str] = []
     if resume_context:
         if resume_context.get("job_id"):
@@ -655,7 +676,7 @@ def build_optimizer_prompt(
                 f"- Completed async GPU job: `{resume_context['job_id']}` "
                 f"(rc=`{resume_context.get('rc')}`, spool=`{resume_context.get('spool', '')}`)"
             )
-        if resume_context.get("detail"):
+        if resume_context.get("detail") and not conflict_files:
             resume_lines.append(f"- Job completion detail: {resume_context['detail']}")
         if resume_context.get("resume_hint"):
             resume_lines.append(f"- Saved `resume_hint`: {resume_context['resume_hint']}")
@@ -687,17 +708,20 @@ def build_optimizer_prompt(
 
     sections.append(
         "## Async GPU Job Suspension (`WAITING_JOB` Protocol)\n\n"
-        "If you launch a long GPU benchmark/profiling job via `spoolctl submit --async`, "
+        "If you launch a long GPU benchmark/profiling job via `spoolctl launch`, "
         "do **NOT** sleep or poll inside this turn. Immediately write your decision YAML with:\n\n"
         "```yaml\n"
         "decision: WAITING_JOB\n"
-        'summary: "Submitted <description> via spoolctl"\n'
+        'summary: "Launched <description> via spoolctl launch"\n'
         'job_id: "<returned_job_id>"\n'
         'spool: "<spool_dir>"\n'
         'resume_hint: "<exact artifact path and next verification step when woken>"\n'
         "```\n\n"
         "Python will release your agent slot at 0 tokens and wake you automatically when "
-        "`<spool>/done/<job_id>.rc` appears."
+        "`<spool>/done/<job_id>.rc` appears.\n\n"
+        "Do **NOT** self-sign or write `bench_receipt.json` or anything under `<workspace>/receipts/`: "
+        "submit committed code + `candidate_overlay.yaml` + optional `artifacts` paths, and let "
+        "Python's independent `CheckRunner` measure and sign HMAC receipts."
     )
 
     if extra_notes:

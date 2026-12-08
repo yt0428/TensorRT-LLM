@@ -54,9 +54,14 @@ DECISIONS: dict[str, tuple[Decision, ...]] = {
             name="CANDIDATE_READY",
             when=(
                 "the candidate change is committed with `git commit -s` in the task worktree "
-                "and ready for static hygiene, receipt verification, and serial rebase integration"
+                "along with `candidate_overlay.yaml` and optional experimental artifact paths "
+                "(do NOT self-sign or write `BenchReceipt` files; Python's `CheckRunner` "
+                "independently benchmarks, gates, and signs HMAC receipts under `receipts/`)"
             ),
-            then="the task completes and triggers `verify_and_land` or records completion",
+            then=(
+                "the task completes and triggers Python `CheckRunner` verification, HMAC receipt "
+                "signing, static hygiene, and serial rebase integration"
+            ),
             finishes=True,
             urgent=False,
             optional_keys=("commit_sha", "overlay_path", "bench_receipt_path", "note", "artifacts"),
@@ -64,7 +69,7 @@ DECISIONS: dict[str, tuple[Decision, ...]] = {
         Decision(
             name="WAITING_JOB",
             when=(
-                "you submitted an async GPU job via `spoolctl submit --async` and have no further "
+                "you submitted an async GPU job via `spoolctl launch` and have no further "
                 "local work until it completes; name `job_id` (and optional `spool`, `fork_from`, "
                 "`resume_hint`)"
             ),
@@ -126,9 +131,12 @@ DECISIONS: dict[str, tuple[Decision, ...]] = {
                 "the requested analysis, SOL consensus, sweep plan, or bottleneck frontier is "
                 "written to disk with evidence paths"
             ),
-            then="the task ends `done` and its artifacts are indexed on the blackboard",
+            then=(
+                "the task ends `done`, its artifacts are indexed on the blackboard, and the "
+                "planner is woken immediately (`urgent=True`)"
+            ),
             finishes=True,
-            urgent=False,
+            urgent=True,
             optional_keys=(
                 "artifacts",
                 "sweep_plan",
