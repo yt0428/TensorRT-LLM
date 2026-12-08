@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import IO, Any, Callable
 
 from .agents.roles import AgentConfigError, resolve_role_agents
-from .run.blackboard import BlackboardStore, read_json, write_json_atomic
+from .run.blackboard import BlackboardStore, read_json
 from .run.graph import GRAPH_FILENAME, MAX_ATTEMPTS, PerfGraph
 from .run.orchestrator import (
     DEFAULT_EVENT_WINDOW_S,
@@ -630,13 +630,35 @@ def run_cli(argv: list[str] | None = None) -> int:
         os.environ[ENV_GIT_NAME], os.environ[ENV_GIT_EMAIL] = identity.name, identity.email
         os.environ.update(identity.env())
 
-    manifest_path = Path(args.workspace) / "run_manifest.json"
-    write_json_atomic(manifest_path, manifest)
+    from .run.workflow import PerfOptimizeV2Workflow
+
+    try:
+        workflow = PerfOptimizeV2Workflow(
+            task_spec,
+            args.workspace,
+            role_agents=role_agents,
+            max_parallel=args.max_parallel_tasks,
+            revision_cap=args.revision_cap,
+            max_attempts=args.max_attempts,
+            event_window_s=args.event_window_s,
+            log=lambda msg: print(msg, flush=True),
+        )
+        result = workflow.run()
+    finally:
+        try:
+            fcntl.flock(lock_handle, fcntl.LOCK_UN)
+            lock_handle.close()
+        finally:
+            if lock_handle in _HELD_LOCKS:
+                _HELD_LOCKS.remove(lock_handle)
+
     print(
-        f"perf-opt-v2 pre-flight ready (scenario_sha1={task_spec.scenario.scenario_sha1[:12]}, "
-        f"manifest={manifest_path}). Live backend runner connects in Phase 2."
+        f"perf-opt-v2 finished (verdict={result.verdict}, "
+        f"frontier_v={result.frontier_version}, "
+        f"e2e_reconcile_owed={result.e2e_reconcile_owed}, "
+        f"report={result.report_path})"
     )
-    return 0
+    return 0 if result.verdict in ("done", "escalated") else 1
 
 
 def main(argv: list[str] | None = None) -> None:

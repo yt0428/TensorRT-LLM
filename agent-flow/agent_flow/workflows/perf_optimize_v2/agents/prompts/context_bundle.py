@@ -1,0 +1,774 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Three-layer context assembly for ``perf_optimize_v2`` roles (RFC Section 3.1).
+
+Provides structured prompt builders backed by disk state:
+- :func:`build_planner_prompt`: pins operator inbox messages on top, attaches
+  latest ``frontier.yaml``, ``ledger.yaml`` + ``e2e_reconcile_owed``, current
+  ``graph.yaml``, round events, and live resource watermarks.
+- :func:`build_analyst_context_bundle` / :class:`AnalysisContextBundle`:
+  guarantees every analyst / postmortem turn receives **Why** (original
+  hypothesis), **What** (diff + ``candidate_overlay.yaml``), **Evidence** (raw
+  data/trace paths), and the **optimizer ``turns/`` deep-read pointer**.
+- :func:`build_optimizer_prompt`: combines ``Task.goal``, dependency receipts,
+  ``falsified.jsonl`` blacklist, ``blackboard/index.yaml`` pull guidance,
+  ``WAITING_JOB`` async suspension rules, and ``resume_hint``.
+- :func:`build_challenger_prompt`: stateless fresh-eyes adversarial review packet.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import yaml
+
+from ...gates.ledger_roi import AttributionLedger
+from ...run.blackboard import BlackboardStore, FrontierState
+from ...run.graph import MAX_ATTEMPTS, PerfGraph, PerfTask
+from ...run.orchestrator import PlannerTurn
+from ..turns import TASKS_DIRNAME, TURNS_DIRNAME, decision_file_instruction
+from ._render import render_template
+
+#: All supported prompt tag fragments under ``templates/tags/``.
+ALL_TAGS: tuple[str, ...] = ("config", "host", "kernel", "disagg", "cleanup", "postmortem")
+
+_RECEIPT_SUFFIX = ".receipt.yaml"
+_MAX_DIFF_CHARS = 8000
+_MAX_OVERLAY_CHARS = 4000
+_MAX_FALSIFIED_ENTRIES = 20
+
+
+def render_tag_section(tag: str) -> str:
+    """Render one tag fragment from ``templates/tags/<tag>.md.j2``."""
+    clean = tag.strip().lower()
+    if clean not in ALL_TAGS:
+        raise ValueError(f"unknown prompt tag {tag!r}; expected one of {list(ALL_TAGS)}")
+    return render_template(f"tags/{clean}.md.j2").strip()
+
+
+def render_tag_guidance(tags: Sequence[str]) -> str:
+    """Render a deduplicated sequence of tag fragments in order."""
+    seen: set[str] = set()
+    sections: list[str] = []
+    for raw in tags:
+        key = raw.strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        sections.append(render_tag_section(key))
+    return "\n\n".join(sections)
+
+
+def format_frontier_summary(frontier: FrontierState) -> str:
+    """Render a compact Markdown summary of ``blackboard/frontier.yaml``."""
+    lines = [
+        f"- Version: `v{frontier.version}` | Commit: `{frontier.commit_sha or 'unanchored'}`",
+        f"- Pareto front IDs: `{frontier.pareto_front_ids}`",
+        f"- Active targets: `{frontier.active_targets}`",
+    ]
+    if not frontier.points:
+        lines.append("- Operating points: *(none recorded yet)*")
+        return "\n".join(lines)
+
+    lines.append("")
+    lines.append("| Point ID | Regime | Deploy | Topology | GPUs | Concurrency | X | Y | Status |")
+    lines.append("|---|---|---|---|---:|---|---:|---:|---|")
+    for pt in frontier.points:
+        x_str = f"{pt.x_value:.2f}" if pt.x_value is not None else "-"
+        y_str = f"{pt.y_value:.2f}" if pt.y_value is not None else "-"
+        star = " *" if pt.id in frontier.pareto_front_ids else ""
+        lines.append(
+            f"| `{pt.id}`{star} | {pt.regime} | {pt.deployment} | {pt.topology} | "
+            f"{pt.gpus} | {pt.concurrency} | {x_str} | {y_str} | `{pt.status}` |"
+        )
+    return "\n".join(lines)
+
+
+def _ledger_to_dict(ledger: Mapping[str, Any] | AttributionLedger | None) -> dict[str, Any]:
+    if ledger is None:
+        return {"items": [], "milestones": []}
+    if isinstance(ledger, AttributionLedger):
+        return ledger.to_dict()
+    return dict(ledger)
+
+
+def format_ledger_summary(
+    ledger: Mapping[str, Any] | AttributionLedger | None,
+    *,
+    e2e_reconcile_owed: int | None = None,
+) -> str:
+    """Render a compact Markdown summary of ``blackboard/ledger.yaml`` and provisional debt."""
+    data = _ledger_to_dict(ledger)
+    items = [item for item in data.get("items") or () if isinstance(item, Mapping)]
+    milestones = [m for m in data.get("milestones") or () if isinstance(m, Mapping)]
+
+    status_counts: dict[str, int] = {}
+    owed_items: list[Mapping[str, Any]] = []
+    suspect_roi: list[Mapping[str, Any]] = []
+    net_loc = 0
+    for item in items:
+        st = str(item.get("land_status") or item.get("status") or "unknown")
+        status_counts[st] = status_counts.get(st, 0) + 1
+        if bool(item.get("e2e_reconcile_owed")) or st == "provisional":
+            owed_items.append(item)
+        if str(item.get("roi_status", "")).lower().startswith("suspect"):
+            suspect_roi.append(item)
+        net_loc += int(item.get("loc_added", 0) or 0) - int(item.get("loc_deleted", 0) or 0)
+
+    owed_count = (
+        len(owed_items)
+        if e2e_reconcile_owed is None
+        else max(int(e2e_reconcile_owed), len(owed_items))
+    )
+    lines = [
+        f"- **`e2e_reconcile_owed`**: `{owed_count}`"
+        + (" (blocks `DONE` until L2 `milestone_reconcile`)" if owed_count > 0 else " (clear)"),
+        f"- Landed items: `{len(items)}` (breakdown: `{status_counts}`, net LOC delta: `{net_loc:+d}`)",
+        f"- Completed milestones: `{len(milestones)}`",
+    ]
+    if owed_items:
+        owed_desc = ", ".join(
+            f"`{it.get('item_id', '?')}`@{str(it.get('commit_sha', ''))[:10]}"
+            for it in owed_items[:12]
+        )
+        lines.append(f"- Provisional items owing L2 reconcile: {owed_desc}")
+    if suspect_roi:
+        roi_desc = ", ".join(str(it.get("item_id", "?")) for it in suspect_roi)
+        lines.append(f"- Suspect low-ROI heavy items (Gate H3 candidates): `{roi_desc}`")
+    return "\n".join(lines)
+
+
+def format_graph_summary(graph: PerfGraph) -> str:
+    """Render current ``graph.yaml`` status counts and task table."""
+    if not graph.tasks:
+        return "*(Task graph is currently empty — emit the initial campaign graph.)*"
+    counts: dict[str, int] = {}
+    for task in graph.tasks:
+        counts[task.status] = counts.get(task.status, 0) + 1
+    lines = [
+        f"- Revisions adopted: `{len(graph.revisions)}` | Tasks: `{len(graph.tasks)}` "
+        f"| Statuses: `{counts}`",
+        "",
+        "| Task ID | Kind | Status | Priority | Pool/GPUs | Depends On | Tags |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for task in graph.tasks:
+        deps = ", ".join(task.depends_on) if task.depends_on else "-"
+        if task.depends_on_soft:
+            soft = ", ".join(f"~{d}" for d in task.depends_on_soft)
+            deps = f"{deps}; {soft}" if deps != "-" else soft
+        tags = ", ".join(task.tags) if task.tags else "-"
+        extra = f" (job={task.waiting_job_id})" if task.waiting_job_id else ""
+        lines.append(
+            f"| `{task.id}` | `{task.kind}` | `{task.status}`{extra} | `{task.priority}` | "
+            f"`{task.pool}`/{task.gpus} | {deps} | {tags} |"
+        )
+    return "\n".join(lines)
+
+
+def format_falsified_blacklist(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    limit: int = _MAX_FALSIFIED_ENTRIES,
+) -> str:
+    """Render relevant ``blackboard/falsified.jsonl`` entries as a concise blacklist."""
+    if not entries:
+        return "*(No falsified hypotheses recorded yet.)*"
+    shown = list(entries)[-limit:]
+    lines: list[str] = []
+    for entry in shown:
+        hyp = entry.get("hypothesis_id") or entry.get("task_id") or "unknown"
+        summary = str(entry.get("summary", "")).strip()
+        evidence = entry.get("evidence")
+        ev_str = (
+            f" | evidence: `{json.dumps(evidence, sort_keys=True, ensure_ascii=False)[:240]}`"
+            if evidence
+            else ""
+        )
+        lines.append(f"- **`{hyp}`** (task `{entry.get('task_id', '')}`): {summary}{ev_str}")
+    if len(entries) > limit:
+        lines.append(
+            f"- *(Showing latest {limit} of {len(entries)} entries in `falsified.jsonl`.)*"
+        )
+    return "\n".join(lines)
+
+
+def _load_dependency_receipts(workspace: Path, task: PerfTask) -> list[dict[str, Any]]:
+    tasks_dir = workspace / TASKS_DIRNAME
+    receipts: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for dep_id in (*task.depends_on, *task.depends_on_soft):
+        if dep_id in seen:
+            continue
+        seen.add(dep_id)
+        path = tasks_dir / f"{dep_id}{_RECEIPT_SUFFIX}"
+        if not path.is_file():
+            continue
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if isinstance(raw, dict):
+            receipts.append(raw)
+    return receipts
+
+
+def _format_dependency_receipts(receipts: Sequence[Mapping[str, Any]]) -> str:
+    if not receipts:
+        return "*(No dependency receipts available.)*"
+    blocks: list[str] = []
+    for rec in receipts:
+        tid = rec.get("task") or rec.get("task_id") or "unknown"
+        kind = rec.get("kind") or ""
+        decision = rec.get("decision") or ""
+        summary = str(rec.get("summary") or "").strip()
+        lines = [f"### `{tid}` ({kind}): `{decision}`"]
+        if summary:
+            lines.append(summary)
+        for key in ("commit_sha", "overlay_path", "bench_receipt_path", "decision_file"):
+            val = rec.get(key)
+            if val:
+                lines.append(f"- {key}: `{val}`")
+        artifacts = rec.get("artifacts")
+        if isinstance(artifacts, list) and artifacts:
+            lines.append("- artifacts: " + ", ".join(f"`{a}`" for a in artifacts))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _git_diff_preview(worktree: Path, base_ref: str = "HEAD~1") -> tuple[str, tuple[str, ...]]:
+    """Collect a bounded git diff and changed-file list from a candidate worktree."""
+    if not worktree.is_dir():
+        return "", ()
+    names_proc = subprocess.run(
+        ["git", "-C", str(worktree), "diff", "--name-only", base_ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    changed = (
+        tuple(line.strip() for line in names_proc.stdout.splitlines() if line.strip())
+        if names_proc.returncode == 0
+        else ()
+    )
+    diff_proc = subprocess.run(
+        ["git", "-C", str(worktree), "diff", "--stat", "-p", base_ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if diff_proc.returncode != 0:
+        return "", changed
+    diff_text = diff_proc.stdout.strip()
+    if len(diff_text) > _MAX_DIFF_CHARS:
+        diff_text = diff_text[:_MAX_DIFF_CHARS].rstrip() + "\n... [diff truncated]"
+    return diff_text, changed
+
+
+def _discover_optimizer_turns(
+    workspace: Path | None,
+    source_task_id: str,
+) -> tuple[str, tuple[str, ...]]:
+    if workspace is None or not source_task_id:
+        return "", ()
+    turns_dir = (workspace / TASKS_DIRNAME / source_task_id / TURNS_DIRNAME).resolve()
+    files: list[str] = []
+    if turns_dir.is_dir():
+        for turn_sub in sorted(p for p in turns_dir.iterdir() if p.is_dir()):
+            for fname in ("request.json", "result.md", "outcome.json", "activity.log"):
+                cand = turn_sub / fname
+                if cand.is_file():
+                    files.append(str(cand))
+    return str(turns_dir), tuple(files)
+
+
+# -------------------------------------------------------------- planner prompt
+
+
+def build_planner_prompt(
+    turn: PlannerTurn,
+    *,
+    workspace: str | Path,
+    decision_path: str | Path,
+    proposed_graph_path: str | Path,
+    ledger: Mapping[str, Any] | AttributionLedger | None = None,
+    inbox_messages: Sequence[str] = (),
+    falsified: Sequence[Mapping[str, Any]] | None = None,
+    host_facts_path: str | Path | None = None,
+    blackboard_index_path: str | Path | None = None,
+    max_attempts: int = MAX_ATTEMPTS,
+) -> str:
+    """Assemble a complete Planner turn prompt with pinned operator messages and live state."""
+    ws = Path(workspace).resolve()
+    bb = BlackboardStore(ws)
+    if ledger is None:
+        ledger = bb.load_ledger()
+    if falsified is None:
+        falsified = bb.load_falsified()
+    index_path = Path(blackboard_index_path) if blackboard_index_path is not None else bb.index_path
+    facts_path = Path(host_facts_path) if host_facts_path is not None else ws / "host_facts.md"
+
+    operator_items: list[str] = [msg.strip() for msg in inbox_messages if str(msg).strip()]
+    regular_events: list[str] = []
+    for ev in turn.events:
+        if ev.kind == "operator":
+            if ev.text.strip() not in operator_items:
+                operator_items.append(ev.text.strip())
+        else:
+            tag = "[URGENT] " if ev.urgent else ""
+            regular_events.append(f"- {tag}({ev.kind}) {ev.text}")
+
+    sections: list[str] = []
+
+    # 1. Operator messages ALWAYS pinned at the very top.
+    if operator_items:
+        op_body = "\n".join(f"- {msg}" for msg in operator_items)
+        sections.append(f"## Operator Messages (Pinned — Act on Every Message First)\n\n{op_body}")
+
+    # 2. Previous graph refusals, if any.
+    if turn.refusals:
+        ref_body = "\n".join(f"- {ref}" for ref in turn.refusals)
+        sections.append(
+            "## Previous Graph Revision Refused\n\n"
+            "Fix every refusal reason below before submitting the revised graph:\n\n"
+            f"{ref_body}"
+        )
+
+    # 3. Accumulated events since last planner turn.
+    events_body = "\n".join(regular_events) if regular_events else "- *(Initial planning turn.)*"
+    sections.append(f"## Events Since Last Planner Turn\n\n{events_body}")
+
+    # 4. Live resource watermark.
+    if turn.resources:
+        res_yaml = yaml.safe_dump(dict(turn.resources), sort_keys=True, allow_unicode=True).strip()
+        sections.append(f"## Live Resource Watermark\n\n```yaml\n{res_yaml}\n```")
+    else:
+        sections.append("## Live Resource Watermark\n\n*(No live pool telemetry reported.)*")
+
+    # 5. Latest frontier.yaml summary.
+    sections.append(
+        f"## Latest Frontier (`blackboard/frontier.yaml`)\n\n{format_frontier_summary(turn.frontier)}"
+    )
+
+    # 6. Attribution ledger.yaml summary & provisional debt count.
+    ledger_md = format_ledger_summary(ledger, e2e_reconcile_owed=turn.e2e_reconcile_owed)
+    sections.append(
+        f"## Attribution Ledger & Provisional Debt (`blackboard/ledger.yaml`)\n\n{ledger_md}"
+    )
+
+    # 7. Current graph.yaml snapshot.
+    graph_yaml = yaml.safe_dump(
+        {"tasks": [t.as_dict() for t in turn.graph.tasks]},
+        sort_keys=False,
+        allow_unicode=True,
+    ).strip()
+    sections.append(
+        f"## Current Task Graph (`graph.yaml`, max_attempts={max_attempts})\n\n"
+        f"{format_graph_summary(turn.graph)}\n\n"
+        f"```yaml\n{graph_yaml}\n```"
+    )
+
+    # 8. Falsified hypotheses + Layer-1 blackboard pull pointers.
+    sections.append(
+        "## Falsified Hypotheses & Blackboard Pointers\n\n"
+        f"{format_falsified_blacklist(falsified)}\n\n"
+        f"- Layer-1 task archive index: `{index_path}`\n"
+        f"- Host facts snapshot: `{facts_path}`\n"
+        f"- Campaign pitfalls: `{bb.pitfalls_path}`"
+    )
+
+    # 9. Exact output paths.
+    sections.append(
+        "## Output Paths\n\n"
+        f"- Write your proposed task graph YAML (when choosing `GRAPH_UPDATED`) to: "
+        f"`{proposed_graph_path}`\n\n"
+        f"{decision_file_instruction(decision_path)}"
+    )
+    return "\n\n".join(sections).strip() + "\n"
+
+
+# ------------------------------------------------------- analyst context bundle
+
+
+@dataclass(frozen=True)
+class AnalysisContextBundle:
+    """Mandatory 4-part context packet for ``analyst`` / ``postmortem`` turns (RFC §3.1).
+
+    Guarantees that analysis and failure postmortems never lose context:
+    1. ``why_hypothesis``: original optimization hypothesis / task goal;
+    2. ``what_diff`` + ``candidate_overlay_path`` / ``candidate_overlay_content``;
+    3. ``evidence_paths``: raw benchmark JSON, traces, receipts, and logs;
+    4. ``optimizer_turns_dir``: deep-read pointer into ``tasks/<opt_id>/turns/``.
+    """
+
+    task_id: str
+    task_kind: str
+    why_hypothesis: str
+    what_diff: str
+    candidate_overlay_path: str
+    candidate_overlay_content: str
+    evidence_paths: tuple[str, ...]
+    optimizer_turns_dir: str
+    changed_files: tuple[str, ...] = ()
+    optimizer_turn_files: tuple[str, ...] = ()
+    evidence_summary: str = ""
+    frontier_summary: str = ""
+    falsified_summary: str = ""
+    blackboard_index_path: str = ""
+    tags: tuple[str, ...] = ()
+    decision_path: str = ""
+    extra_notes: tuple[str, ...] = ()
+
+    def render(self) -> str:
+        """Render the complete structured Markdown prompt for an analyst turn."""
+        sections: list[str] = [
+            f"# Analysis Context Bundle: `{self.task_id}` (`{self.task_kind}`)",
+            f"## Why (Original Hypothesis & Motivation)\n\n{self.why_hypothesis}",
+        ]
+
+        # What: Diff + candidate_overlay.yaml
+        what_lines: list[str] = []
+        if self.changed_files:
+            what_lines.append(
+                "**Changed files**: " + ", ".join(f"`{p}`" for p in self.changed_files)
+            )
+        if self.what_diff.strip():
+            what_lines.append(f"```diff\n{self.what_diff.strip()}\n```")
+        else:
+            what_lines.append("*(No code diff attached; config/analysis-only scope.)*")
+
+        if self.candidate_overlay_path:
+            what_lines.append(f"**`candidate_overlay.yaml` path**: `{self.candidate_overlay_path}`")
+        else:
+            what_lines.append("**`candidate_overlay.yaml` path**: *(none supplied)*")
+        if self.candidate_overlay_content.strip():
+            what_lines.append(f"```yaml\n{self.candidate_overlay_content.strip()}\n```")
+        sections.append("## What (Diff & `candidate_overlay.yaml`)\n\n" + "\n\n".join(what_lines))
+
+        # Evidence: raw data / traces / receipts
+        ev_lines: list[str] = []
+        if self.evidence_summary.strip():
+            ev_lines.append(self.evidence_summary.strip())
+        if self.evidence_paths:
+            ev_lines.append("\n".join(f"- `{p}`" for p in self.evidence_paths))
+        else:
+            ev_lines.append("- *(No raw evidence artifacts attached yet.)*")
+        sections.append("## Evidence (Raw Data, Traces & Receipts)\n\n" + "\n\n".join(ev_lines))
+
+        # Optimizer turns/ deep-read pointer
+        turn_lines = [
+            f"- Optimizer `turns/` directory: `{self.optimizer_turns_dir or '(not available)'}`"
+        ]
+        if self.optimizer_turn_files:
+            turn_lines.append("- Key turn archive files:")
+            turn_lines.extend(f"  - `{p}`" for p in self.optimizer_turn_files[:16])
+        if self.blackboard_index_path:
+            turn_lines.append(f"- Blackboard Layer-1 index: `{self.blackboard_index_path}`")
+        sections.append("## Optimizer Turn Archive (Deep-Read Pointer)\n\n" + "\n".join(turn_lines))
+
+        if self.frontier_summary.strip():
+            sections.append(f"## Current Frontier Snapshot\n\n{self.frontier_summary.strip()}")
+
+        if self.falsified_summary.strip():
+            sections.append(f"## Known Falsified Hypotheses\n\n{self.falsified_summary.strip()}")
+
+        effective_tags = list(self.tags)
+        if self.task_kind == "postmortem" and "postmortem" not in effective_tags:
+            effective_tags.append("postmortem")
+        if effective_tags:
+            sections.append("## Task Tag Guidance\n\n" + render_tag_guidance(effective_tags))
+
+        if self.extra_notes:
+            sections.append(
+                "## Additional Context\n\n" + "\n".join(f"- {n}" for n in self.extra_notes)
+            )
+
+        if self.decision_path:
+            sections.append(decision_file_instruction(self.decision_path))
+
+        return "\n\n".join(sections).strip() + "\n"
+
+
+def build_analyst_context_bundle(
+    *,
+    task: PerfTask | None = None,
+    task_id: str = "",
+    task_kind: str = "profile_analyze",
+    why_hypothesis: str = "",
+    what_diff: str = "",
+    changed_files: Sequence[str] = (),
+    candidate_overlay_path: str | Path | None = None,
+    candidate_overlay_content: str | None = None,
+    evidence_paths: Sequence[str | Path] = (),
+    evidence_summary: str = "",
+    optimizer_turns_dir: str | Path | None = None,
+    source_task_id: str = "",
+    worktree_path: str | Path | None = None,
+    diff_base_ref: str = "HEAD~1",
+    workspace: str | Path | None = None,
+    frontier: FrontierState | None = None,
+    falsified: Sequence[Mapping[str, Any]] | None = None,
+    tags: Sequence[str] | None = None,
+    decision_path: str | Path | None = None,
+    extra_notes: Sequence[str] = (),
+) -> AnalysisContextBundle:
+    """Construct an :class:`AnalysisContextBundle` enforcing all 4 context pillars."""
+    resolved_task_id = task_id or (task.id if task is not None else "")
+    resolved_kind = task.kind if task is not None else task_kind
+    resolved_why = (why_hypothesis or (task.goal if task is not None else "")).strip()
+    if not resolved_why:
+        raise ValueError("AnalysisContextBundle requires non-empty 'why_hypothesis' (or task.goal)")
+
+    ws = Path(workspace).resolve() if workspace is not None else None
+    bb = BlackboardStore(ws) if ws is not None else None
+
+    resolved_diff = what_diff
+    resolved_changed = tuple(str(p) for p in changed_files)
+    if worktree_path is not None and not resolved_diff:
+        git_diff, git_files = _git_diff_preview(Path(worktree_path), base_ref=diff_base_ref)
+        resolved_diff = git_diff
+        if not resolved_changed:
+            resolved_changed = git_files
+
+    overlay_path_str = str(candidate_overlay_path) if candidate_overlay_path is not None else ""
+    if not overlay_path_str and worktree_path is not None:
+        default_overlay = Path(worktree_path) / "candidate_overlay.yaml"
+        if default_overlay.is_file():
+            overlay_path_str = str(default_overlay.resolve())
+
+    overlay_text = candidate_overlay_content or ""
+    if not overlay_text and overlay_path_str and Path(overlay_path_str).is_file():
+        try:
+            raw_ov = Path(overlay_path_str).read_text(encoding="utf-8")
+            overlay_text = raw_ov[:_MAX_OVERLAY_CHARS]
+        except OSError:
+            overlay_text = ""
+
+    resolved_source = source_task_id or (
+        task.ref
+        if task is not None and task.ref
+        else (task.depends_on[0] if task is not None and task.depends_on else "")
+    )
+    resolved_turns_dir = str(optimizer_turns_dir) if optimizer_turns_dir is not None else ""
+    discovered_turn_files: tuple[str, ...] = ()
+    if not resolved_turns_dir and ws is not None and resolved_source:
+        resolved_turns_dir, discovered_turn_files = _discover_optimizer_turns(ws, resolved_source)
+    elif resolved_turns_dir and Path(resolved_turns_dir).is_dir():
+        turn_root = Path(resolved_turns_dir)
+        files: list[str] = []
+        for sub in sorted(p for p in turn_root.iterdir() if p.is_dir()):
+            for fname in ("request.json", "result.md", "outcome.json", "activity.log"):
+                cand = sub / fname
+                if cand.is_file():
+                    files.append(str(cand))
+        discovered_turn_files = tuple(files)
+
+    resolved_frontier = frontier if frontier is not None else (bb.load_frontier() if bb else None)
+    resolved_falsified = (
+        list(falsified) if falsified is not None else (bb.load_falsified() if bb else [])
+    )
+    resolved_tags = tuple(tags if tags is not None else (task.tags if task is not None else ()))
+
+    return AnalysisContextBundle(
+        task_id=resolved_task_id or "analysis",
+        task_kind=resolved_kind,
+        why_hypothesis=resolved_why,
+        what_diff=resolved_diff,
+        changed_files=resolved_changed,
+        candidate_overlay_path=overlay_path_str,
+        candidate_overlay_content=overlay_text,
+        evidence_paths=tuple(str(p) for p in evidence_paths),
+        optimizer_turns_dir=resolved_turns_dir,
+        optimizer_turn_files=discovered_turn_files,
+        evidence_summary=evidence_summary,
+        frontier_summary=(
+            format_frontier_summary(resolved_frontier) if resolved_frontier is not None else ""
+        ),
+        falsified_summary=(
+            format_falsified_blacklist(resolved_falsified) if resolved_falsified else ""
+        ),
+        blackboard_index_path=str(bb.index_path) if bb is not None else "",
+        tags=resolved_tags,
+        decision_path=str(decision_path) if decision_path is not None else "",
+        extra_notes=tuple(str(n) for n in extra_notes if str(n).strip()),
+    )
+
+
+def build_analyst_prompt(**kwargs: Any) -> str:
+    """Build and immediately render an :class:`AnalysisContextBundle` to Markdown."""
+    return build_analyst_context_bundle(**kwargs).render()
+
+
+# ------------------------------------------------------------- optimizer prompt
+
+
+def build_optimizer_prompt(
+    task: PerfTask,
+    *,
+    workspace: str | Path,
+    decision_path: str | Path,
+    worktree_path: str | Path | None = None,
+    branch_name: str = "",
+    dependency_receipts: Sequence[Mapping[str, Any]] | None = None,
+    falsified: Sequence[Mapping[str, Any]] | None = None,
+    blackboard_index_path: str | Path | None = None,
+    resume_context: Mapping[str, Any] | None = None,
+    extra_notes: Sequence[str] = (),
+) -> str:
+    """Assemble an Optimizer turn prompt with receipts, blacklist, index pointer, and resume hint."""
+    ws = Path(workspace).resolve()
+    bb = BlackboardStore(ws)
+    receipts = (
+        list(dependency_receipts)
+        if dependency_receipts is not None
+        else _load_dependency_receipts(ws, task)
+    )
+    falsified_entries = list(falsified) if falsified is not None else bb.load_falsified()
+    index_path = Path(blackboard_index_path) if blackboard_index_path is not None else bb.index_path
+
+    sections: list[str] = [
+        f"# Optimization Task: `{task.id}` (attempt {task.attempts})\n\n"
+        f"- Kind: `{task.kind}` | Priority: `{task.priority}` | Pool/GPUs: `{task.pool}` / `{task.gpus}`\n"
+        f"- Tags: `{list(task.tags)}`\n"
+        + (f"- Worktree: `{worktree_path}` (branch `{branch_name}`)\n" if worktree_path else "")
+        + (
+            f"- Expected touched paths (advisory, not locked): `{list(task.touches)}`\n"
+            if task.touches
+            else ""
+        )
+        + f"\n## Goal\n\n{task.goal.strip()}"
+    ]
+
+    if task.tags:
+        sections.append("## Tag-Specific Engineering Rules\n\n" + render_tag_guidance(task.tags))
+
+    # Resume context after WAITING_JOB completion or explicit resume_hint.
+    resume_lines: list[str] = []
+    if resume_context:
+        if resume_context.get("job_id"):
+            resume_lines.append(
+                f"- Completed async GPU job: `{resume_context['job_id']}` "
+                f"(rc=`{resume_context.get('rc')}`, spool=`{resume_context.get('spool', '')}`)"
+            )
+        if resume_context.get("detail"):
+            resume_lines.append(f"- Job completion detail: {resume_context['detail']}")
+        if resume_context.get("resume_hint"):
+            resume_lines.append(f"- Saved `resume_hint`: {resume_context['resume_hint']}")
+    elif task.resume_hint:
+        resume_lines.append(f"- Saved `resume_hint`: {task.resume_hint}")
+    if resume_lines:
+        sections.append(
+            "## Resumed Turn Context (`WAITING_JOB` Completed)\n\n"
+            "Your earlier async job finished; inspect its outputs and continue from where you "
+            "left off without repeating already completed work:\n\n" + "\n".join(resume_lines)
+        )
+
+    sections.append("## Dependency Task Receipts\n\n" + _format_dependency_receipts(receipts))
+
+    sections.append(
+        "## Falsified Hypotheses Blacklist (`blackboard/falsified.jsonl`)\n\n"
+        "Do NOT repeat any disproved hypothesis below without genuinely new contradicting "
+        "evidence:\n\n" + format_falsified_blacklist(falsified_entries)
+    )
+
+    sections.append(
+        "## Layer-1 Blackboard Pull Guidance\n\n"
+        f"- Task & artifact index: `{index_path}` — look up any prior task's `turns_dir`, "
+        "`paths`, and `summary` before reading full logs.\n"
+        f"- Current Pareto frontier: `{bb.frontier_path}`\n"
+        f"- Campaign pitfalls: `{bb.pitfalls_path}`\n"
+        f"- Peer full turn archives live read-only under `{ws / TASKS_DIRNAME}/<task_id>/turns/`."
+    )
+
+    sections.append(
+        "## Async GPU Job Suspension (`WAITING_JOB` Protocol)\n\n"
+        "If you launch a long GPU benchmark/profiling job via `spoolctl submit --async`, "
+        "do **NOT** sleep or poll inside this turn. Immediately write your decision YAML with:\n\n"
+        "```yaml\n"
+        "decision: WAITING_JOB\n"
+        'summary: "Submitted <description> via spoolctl"\n'
+        'job_id: "<returned_job_id>"\n'
+        'spool: "<spool_dir>"\n'
+        'resume_hint: "<exact artifact path and next verification step when woken>"\n'
+        "```\n\n"
+        "Python will release your agent slot at 0 tokens and wake you automatically when "
+        "`<spool>/done/<job_id>.rc` appears."
+    )
+
+    if extra_notes:
+        sections.append("## Additional Context\n\n" + "\n".join(f"- {n}" for n in extra_notes))
+
+    sections.append(decision_file_instruction(decision_path))
+    return "\n\n".join(sections).strip() + "\n"
+
+
+# ------------------------------------------------------------ challenger prompt
+
+
+def build_challenger_prompt(
+    *,
+    target_id: str,
+    reason: str,
+    workspace: str | Path,
+    decision_path: str | Path,
+    diff_text: str = "",
+    changed_files: Sequence[str] = (),
+    candidate_overlay_path: str | Path | None = None,
+    receipt_summary: str = "",
+    sibling_kernels: Sequence[str] = (),
+    gate_trigger: str = "",
+) -> str:
+    """Assemble a stateless fresh-eyes adversarial review prompt for ``challenger``."""
+    ws = Path(workspace).resolve()
+    bb = BlackboardStore(ws)
+    sections: list[str] = [
+        f"# Adversarial Fresh-Eyes Review: `{target_id}`\n\n"
+        f"- Review trigger: {reason}\n"
+        + (f"- Human gate context: `{gate_trigger}`\n" if gate_trigger else "")
+        + (
+            "- Changed files: " + ", ".join(f"`{p}`" for p in changed_files) + "\n"
+            if changed_files
+            else ""
+        )
+        + (
+            f"- `candidate_overlay.yaml`: `{candidate_overlay_path}`\n"
+            if candidate_overlay_path
+            else ""
+        )
+        + f"- Blackboard index: `{bb.index_path}`"
+    ]
+    if diff_text.strip():
+        sections.append(f"## Candidate Diff\n\n```diff\n{diff_text.strip()[:_MAX_DIFF_CHARS]}\n```")
+    if receipt_summary.strip():
+        sections.append(f"## Machine-Readable Receipt & Gate Summary\n\n{receipt_summary.strip()}")
+    if sibling_kernels:
+        sib_lines = "\n".join(f"- `{k}`" for k in sibling_kernels)
+        sections.append(
+            "## Sibling-Kernel Same-Class Bug Sweep List\n\n"
+            "Inspect each sibling kernel below for the same bug class:\n\n"
+            f"{sib_lines}"
+        )
+    sections.append(decision_file_instruction(decision_path))
+    return "\n\n".join(sections).strip() + "\n"
+
+
+__all__ = [
+    "ALL_TAGS",
+    "AnalysisContextBundle",
+    "build_analyst_context_bundle",
+    "build_analyst_prompt",
+    "build_challenger_prompt",
+    "build_optimizer_prompt",
+    "build_planner_prompt",
+    "format_falsified_blacklist",
+    "format_frontier_summary",
+    "format_graph_summary",
+    "format_ledger_summary",
+    "render_tag_guidance",
+    "render_tag_section",
+]

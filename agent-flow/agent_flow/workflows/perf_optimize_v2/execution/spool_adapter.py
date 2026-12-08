@@ -1,0 +1,1026 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Lazy thin adapter bridging ``perf_optimize_v2`` onto ``trtllm_modeling_v2`` ``session_spool``.
+
+This module keeps top-level imports strictly free of ``trtllm_modeling_v2`` and external agent
+SDKs so pure-CPU preflight and unit tests avoid the 39-module package import fan-out. Compute
+helpers (``sessions``, ``scheduler``, ``spoolctl``, ``provenance``, ``steps``) are imported
+lazily inside functions while preserving the ``MV2FLOW_*`` wire protocol verbatim.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib
+import json
+import os
+import shlex
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping
+
+from ..run.orchestrator import JobPollResult
+
+#: Pool-role mapping from perf_optimize_v2 (``bench``/``dev``/``any``) to modeling_v2 ``sessions``.
+POOL_TO_SPOOL_ROLE: dict[str, str] = {
+    "bench": "gates",
+    "dev": "work",
+    "any": "any",
+    "gates": "gates",
+    "work": "work",
+}
+
+#: Reverse role mapping from modeling_v2 ``sessions`` back to perf_optimize_v2 pool semantics.
+SPOOL_TO_POOL_ROLE: dict[str, str] = {
+    "gates": "bench",
+    "work": "dev",
+    "any": "any",
+}
+
+#: Persistent cross-job cache keys mapped to TensorRT-LLM / kernel runtime env vars.
+CACHE_ENV_MAPPING: dict[str, str] = {
+    "autotuner_cache_dir": "TLLM_AUTOTUNER_CACHE_PATH",
+    "triton_cache_dir": "TRITON_CACHE_DIR",
+    "flashinfer_cache_dir": "FLASHINFER_WORKSPACE_DIR",
+}
+
+#: Default watcher heartbeat staleness threshold (matches ``scheduler.WATCHER_STALE_S``).
+DEFAULT_WATCHER_STALE_S: float = 180.0
+
+#: Verdict reasons indicating session loss rather than job failure.
+SESSION_LOSS_REASONS: frozenset[str] = frozenset({"orphaned", "node_lost"})
+
+_SPOOL_SESSION_KEYS: tuple[str, ...] = (
+    "name",
+    "spool",
+    "role",
+    "nodes",
+    "gpus_per_node",
+    "time_limit",
+    "handover_lead",
+    "env",
+    "setup",
+    "scheduler",
+)
+
+
+def _load_compute_module(subname: str | None = None) -> Any:
+    """Lazily import ``trtllm_modeling_v2.infra.compute`` or one of its submodules."""
+    base = "agent_flow.workflows.trtllm_modeling_v2.infra.compute"
+    target = f"{base}.{subname}" if subname else base
+    return importlib.import_module(target)
+
+
+def default_spoolctl_path() -> Path:
+    """Resolve ``spoolctl.py`` on disk without importing ``trtllm_modeling_v2``."""
+    return (
+        Path(__file__).resolve().parents[2]
+        / "trtllm_modeling_v2"
+        / "infra"
+        / "compute"
+        / "spoolctl.py"
+    )
+
+
+def _write_executable_atomic(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o755)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(staging, 0o755)
+        os.replace(staging, path)
+    finally:
+        staging.unlink(missing_ok=True)
+    return path
+
+
+def _read_json_safe(path: Path) -> dict[str, Any] | None:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def map_pool_role(role: str) -> str:
+    """Map ``bench`` -> ``gates``, ``dev`` -> ``work``, ``any`` -> ``any``."""
+    key = str(role).strip().lower()
+    if key not in POOL_TO_SPOOL_ROLE:
+        raise ValueError(
+            f"unknown session pool/role {role!r}; expected one of {sorted(POOL_TO_SPOOL_ROLE)}"
+        )
+    return POOL_TO_SPOOL_ROLE[key]
+
+
+def unmap_spool_role(role: str) -> str:
+    """Map ``gates`` -> ``bench``, ``work`` -> ``dev``, ``any`` -> ``any``."""
+    key = str(role).strip().lower()
+    if key in SPOOL_TO_POOL_ROLE:
+        return SPOOL_TO_POOL_ROLE[key]
+    if key in ("bench", "dev", "any"):
+        return key
+    raise ValueError(f"unknown spool role {role!r}; expected one of {sorted(SPOOL_TO_POOL_ROLE)}")
+
+
+def _as_plain_dict(obj: Any) -> dict[str, Any]:
+    if isinstance(obj, Mapping):
+        return copy.deepcopy(dict(obj))
+    to_dict = getattr(obj, "to_dict", None)
+    if callable(to_dict):
+        result = to_dict()
+        if isinstance(result, Mapping):
+            return copy.deepcopy(dict(result))
+    raise TypeError(f"expected mapping or spec with to_dict(), got {type(obj).__name__}")
+
+
+def _extract_env_and_repo(site_or_task: Any) -> tuple[dict[str, Any], str | None]:
+    raw = _as_plain_dict(site_or_task)
+    repo: str | None = None
+    if isinstance(raw.get("trtllm_repo_path"), str) and raw["trtllm_repo_path"].strip():
+        repo = raw["trtllm_repo_path"].strip()
+    elif isinstance(raw.get("identity"), Mapping):
+        id_repo = raw["identity"].get("trtllm_repo_path")
+        if isinstance(id_repo, str) and id_repo.strip():
+            repo = id_repo.strip()
+
+    if isinstance(raw.get("environment"), Mapping):
+        env_block = copy.deepcopy(dict(raw["environment"]))
+    elif any(k in raw for k in ("kind", "sessions", "spool", "autotuner_cache_dir")):
+        env_block = raw
+    else:
+        env_block = {}
+    return env_block, repo
+
+
+def build_cache_env(
+    env_cfg: Mapping[str, Any],
+    *,
+    session_cfg: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """Build cross-job cache env vars (AutoTuner, Triton, FlashInfer) for ``SessionSpec.env``."""
+    merged: dict[str, str] = {}
+    for cfg_key, env_var in CACHE_ENV_MAPPING.items():
+        val = env_cfg.get(cfg_key)
+        if isinstance(val, str) and val.strip():
+            merged[env_var] = val.strip()
+    raw_env = env_cfg.get("env")
+    if isinstance(raw_env, Mapping):
+        for k, v in raw_env.items():
+            merged[str(k)] = str(v)
+
+    if session_cfg:
+        for cfg_key, env_var in CACHE_ENV_MAPPING.items():
+            val = session_cfg.get(cfg_key)
+            if isinstance(val, str) and val.strip():
+                merged[env_var] = val.strip()
+        sess_env = session_cfg.get("env")
+        if isinstance(sess_env, Mapping):
+            for k, v in sess_env.items():
+                merged[str(k)] = str(v)
+    return merged
+
+
+def build_nvme_cache_setup(
+    persistent_path: str,
+    nvme_dir: str,
+    *,
+    env_var: str = "TLLM_AUTOTUNER_CACHE_PATH",
+    write_back: bool = True,
+) -> tuple[str, ...]:
+    """Generate shell setup lines to warm a persistent cache onto local NVMe and sync it back."""
+    persist = persistent_path.strip()
+    local_root = nvme_dir.strip().rstrip("/")
+    if not persist or not local_root:
+        return ()
+
+    is_file_target = persist.endswith(".json")
+    if is_file_target:
+        persist_dir = str(Path(persist).parent)
+        filename = Path(persist).name
+        local_target = f"{local_root}/{filename}"
+        lines = [
+            f"mkdir -p {shlex.quote(persist_dir)} {shlex.quote(local_root)}",
+            (
+                f"if [ -f {shlex.quote(persist)} ] && [ ! -f {shlex.quote(local_target)} ]; then "
+                f"cp -n {shlex.quote(persist)} {shlex.quote(local_target)} 2>/dev/null || true; fi"
+            ),
+            f"export {env_var}={shlex.quote(local_target)}",
+        ]
+        if write_back:
+            lines.append(
+                f"_perfopt_sync_nvme_cache() {{ [ -f {shlex.quote(local_target)} ] && "
+                f"cp -f {shlex.quote(local_target)} {shlex.quote(persist)}.tmp.$$ 2>/dev/null && "
+                f"mv -f {shlex.quote(persist)}.tmp.$$ {shlex.quote(persist)} 2>/dev/null || true; }}"
+            )
+            lines.append("trap _perfopt_sync_nvme_cache EXIT")
+        return tuple(lines)
+
+    lines = [
+        f"mkdir -p {shlex.quote(persist)} {shlex.quote(local_root)}",
+        (
+            f"if [ -d {shlex.quote(persist)} ]; then "
+            f"cp -rn {shlex.quote(persist)}/. {shlex.quote(local_root)}/ 2>/dev/null || true; fi"
+        ),
+        f"export {env_var}={shlex.quote(local_root)}",
+    ]
+    if write_back:
+        lines.append(
+            f"_perfopt_sync_nvme_cache() {{ [ -d {shlex.quote(local_root)} ] && "
+            f"cp -rn {shlex.quote(local_root)}/. {shlex.quote(persist)}/ 2>/dev/null || true; }}"
+        )
+        lines.append("trap _perfopt_sync_nvme_cache EXIT")
+    return tuple(lines)
+
+
+def project_to_modeling_v2_task(
+    site_or_task: Any,
+    *,
+    nvme_cache_dir: str | None = None,
+    sync_nvme_back: bool = False,
+) -> dict[str, Any]:
+    """Project a ``perf_optimize_v2`` site/task spec into a ``sessions.py``-compatible mapping.
+
+    - Translates ``bench`` -> ``gates``, ``dev`` -> ``work``, ``any`` -> ``any``.
+    - Translates ``kind: slurm_lease_spool`` -> ``session_spool``.
+    - Injects ``TLLM_AUTOTUNER_CACHE_PATH``, ``TRITON_CACHE_DIR``, and
+      ``FLASHINFER_WORKSPACE_DIR`` into both environment and per-session ``env``.
+    - Strips keys unknown to ``trtllm_modeling_v2.infra.compute.sessions``.
+    """
+    env_block, repo = _extract_env_and_repo(site_or_task)
+    base_cache_env = build_cache_env(env_block)
+    base_setup = [str(line) for line in env_block.get("setup") or ()]
+
+    raw_nvme = nvme_cache_dir or env_block.get("nvme_cache_dir")
+    nvme_setup: list[str] = []
+    if isinstance(raw_nvme, str) and raw_nvme.strip():
+        autotuner = base_cache_env.get("TLLM_AUTOTUNER_CACHE_PATH")
+        if autotuner:
+            nvme_setup.extend(
+                build_nvme_cache_setup(
+                    autotuner,
+                    raw_nvme.strip(),
+                    env_var="TLLM_AUTOTUNER_CACHE_PATH",
+                    write_back=sync_nvme_back,
+                )
+            )
+
+    projected_kind = str(env_block.get("kind") or "session_spool")
+    if projected_kind == "slurm_lease_spool":
+        projected_kind = "session_spool"
+
+    projected_sessions: list[dict[str, Any]] = []
+    for raw_sess in env_block.get("sessions") or ():
+        if not isinstance(raw_sess, Mapping):
+            continue
+        raw_role = raw_sess.get("role")
+        raw_pool = raw_sess.get("pool")
+        pool_token = str(raw_role if raw_role is not None else (raw_pool or "any"))
+        mapped_role = map_pool_role(pool_token)
+        sess_env = build_cache_env(env_block, session_cfg=raw_sess)
+
+        sess_setup: list[str] = []
+        sess_nvme = raw_sess.get("nvme_cache_dir")
+        if isinstance(sess_nvme, str) and sess_nvme.strip():
+            autotuner = sess_env.get("TLLM_AUTOTUNER_CACHE_PATH")
+            if autotuner:
+                sess_setup.extend(
+                    build_nvme_cache_setup(
+                        autotuner,
+                        sess_nvme.strip(),
+                        env_var="TLLM_AUTOTUNER_CACHE_PATH",
+                        write_back=sync_nvme_back,
+                    )
+                )
+        else:
+            sess_setup.extend(nvme_setup)
+        sess_setup.extend(base_setup)
+        sess_setup.extend(str(line) for line in raw_sess.get("setup") or ())
+
+        entry: dict[str, Any] = {
+            "name": str(raw_sess["name"]),
+            "spool": str(raw_sess["spool"]),
+            "role": mapped_role,
+            "nodes": int(raw_sess.get("nodes") or 1),
+            "env": sess_env,
+        }
+        if raw_sess.get("gpus_per_node") is not None:
+            entry["gpus_per_node"] = int(raw_sess["gpus_per_node"])
+        if raw_sess.get("time_limit") is not None:
+            entry["time_limit"] = str(raw_sess["time_limit"])
+        if raw_sess.get("handover_lead") is not None:
+            entry["handover_lead"] = str(raw_sess["handover_lead"])
+        if sess_setup:
+            entry["setup"] = sess_setup
+        if raw_sess.get("scheduler"):
+            entry["scheduler"] = dict(raw_sess["scheduler"])
+        projected_sessions.append({k: v for k, v in entry.items() if k in _SPOOL_SESSION_KEYS})
+
+    projected_env: dict[str, Any] = {
+        "kind": projected_kind,
+        "python": str(env_block.get("python") or "python3"),
+        "env": base_cache_env,
+    }
+    if env_block.get("spool"):
+        projected_env["spool"] = str(env_block["spool"])
+    if env_block.get("gpus_per_node") is not None:
+        projected_env["gpus_per_node"] = int(env_block["gpus_per_node"])
+    if env_block.get("session_wait") is not None:
+        projected_env["session_wait"] = str(env_block["session_wait"])
+    if env_block.get("step_args"):
+        projected_env["step_args"] = [str(a) for a in env_block["step_args"]]
+    if projected_sessions:
+        projected_env["sessions"] = projected_sessions
+
+    out: dict[str, Any] = {"environment": projected_env}
+    if repo:
+        out["trtllm_repo_path"] = repo
+    return out
+
+
+def to_modeling_v2_session_specs(
+    site_or_task: Any,
+    *,
+    nvme_cache_dir: str | None = None,
+    sync_nvme_back: bool = False,
+) -> tuple[Any, ...]:
+    """Return ``trtllm_modeling_v2`` ``SessionSpec`` objects with mapped roles and cache env."""
+    sessions_mod = _load_compute_module("sessions")
+    projected = project_to_modeling_v2_task(
+        site_or_task,
+        nvme_cache_dir=nvme_cache_dir,
+        sync_nvme_back=sync_nvme_back,
+    )
+    return tuple(sessions_mod.sessions_from_task(projected))
+
+
+@dataclass(frozen=True)
+class RenderedSessionScripts:
+    """Rendered ``session_entry.sh``, ``session_env.sh``, and optional ``session_lead.sh``."""
+
+    session_name: str
+    pool_role: str
+    spool_role: str
+    spool: str
+    nodes: int
+    entry_script: str
+    env_script: str
+    lead_script: str | None
+    env: dict[str, str] = field(default_factory=dict)
+
+
+def render_session_scripts(
+    site_or_task: Any,
+    session_name: str,
+    *,
+    source: str = "task.yaml",
+    nvme_cache_dir: str | None = None,
+    sync_nvme_back: bool = False,
+    include_lead: bool | None = None,
+) -> RenderedSessionScripts:
+    """Project ``site_or_task`` and render ``session_entry.sh`` / ``session_env.sh`` / lead."""
+    sessions_mod = _load_compute_module("sessions")
+    projected = project_to_modeling_v2_task(
+        site_or_task,
+        nvme_cache_dir=nvme_cache_dir,
+        sync_nvme_back=sync_nvme_back,
+    )
+    session = sessions_mod.session_by_name(projected, session_name)
+    entry_script = sessions_mod.render_session_entry(projected, session_name, source=source)
+    env_script = sessions_mod.render_session_env(projected, session_name)
+    need_lead = session.nodes > 1 if include_lead is None else bool(include_lead)
+    lead_script = (
+        sessions_mod.render_lead_entry(projected, session_name, source=source)
+        if need_lead
+        else None
+    )
+    return RenderedSessionScripts(
+        session_name=session.name,
+        pool_role=unmap_spool_role(session.role),
+        spool_role=session.role,
+        spool=session.spool,
+        nodes=session.nodes,
+        entry_script=entry_script,
+        env_script=env_script,
+        lead_script=lead_script,
+        env=dict(session.env),
+    )
+
+
+def install_session_scripts(
+    site_or_task: Any,
+    session_name: str,
+    *,
+    out_dir: str | Path | None = None,
+    source: str = "task.yaml",
+    nvme_cache_dir: str | None = None,
+    sync_nvme_back: bool = False,
+    include_lead: bool | None = None,
+) -> dict[str, Path]:
+    """Render and atomically write executable session scripts (including ``session_env.sh``)."""
+    rendered = render_session_scripts(
+        site_or_task,
+        session_name,
+        source=source,
+        nvme_cache_dir=nvme_cache_dir,
+        sync_nvme_back=sync_nvme_back,
+        include_lead=include_lead,
+    )
+    target_dir = Path(out_dir) if out_dir is not None else Path(rendered.spool)
+    written: dict[str, Path] = {
+        "entry": _write_executable_atomic(target_dir / "session_entry.sh", rendered.entry_script),
+        "env": _write_executable_atomic(target_dir / "session_env.sh", rendered.env_script),
+    }
+    if rendered.lead_script is not None:
+        written["lead"] = _write_executable_atomic(
+            target_dir / "session_lead.sh", rendered.lead_script
+        )
+    return written
+
+
+def describe_compute_environment(
+    env_cfg: Any,
+    *,
+    spoolctl_path: str | Path | None = None,
+) -> str:
+    """Format the System Prompt environment section for ``perf_optimize_v2`` agents.
+
+    Explicitly separates exclusive ``bench`` pools from concurrent ``dev`` pools, states the only
+    legal ``spoolctl`` submission workflow, lists persistent AutoTuner/Triton/FlashInfer cache
+    paths, and forbids manual ``sbatch`` or ``CUDA_VISIBLE_DEVICES`` overrides.
+    """
+    env_block, _ = _extract_env_and_repo(env_cfg)
+    kind = str(env_block.get("kind") or "local")
+    python = str(env_block.get("python") or "python3")
+    container = env_block.get("container_image")
+    cache_env = build_cache_env(env_block)
+    spoolctl = str(spoolctl_path or default_spoolctl_path())
+    sessions = [s for s in env_block.get("sessions") or () if isinstance(s, Mapping)]
+
+    lines = [
+        "## Compute Environment & GPU Submission Protocol",
+        "",
+        f"- Environment kind: `{kind}` (Python: `{python}`).",
+    ]
+    if container:
+        lines.append(f"- Container image: `{container}`.")
+
+    if cache_env:
+        lines.append("- Persistent cross-job caches (inherited via `session_env.sh`):")
+        for var in ("TLLM_AUTOTUNER_CACHE_PATH", "TRITON_CACHE_DIR", "FLASHINFER_WORKSPACE_DIR"):
+            if var in cache_env:
+                lines.append(f"  - `{var}={cache_env[var]}`")
+
+    if kind == "local" and not sessions and not env_block.get("spool"):
+        lines.extend(
+            [
+                "",
+                "Running in `local` mode on pre-claimed host GPUs.",
+                "- **Never** call `sbatch`, `salloc`, or override `CUDA_VISIBLE_DEVICES` manually.",
+            ]
+        )
+        return "\n".join(lines) + "\n"
+
+    lines.extend(["", "### Compute Session Pools (`bench` vs `dev`)", ""])
+    if sessions:
+        for sess in sessions:
+            raw_role = sess.get("role")
+            raw_pool = sess.get("pool")
+            pool = unmap_spool_role(
+                map_pool_role(str(raw_role if raw_role is not None else (raw_pool or "any")))
+            )
+            spool_role = map_pool_role(pool)
+            exclusive = bool(sess.get("exclusive", pool == "bench"))
+            mode_desc = (
+                "exclusive whole-node benchmarking & L2 milestone verification"
+                if pool == "bench" or exclusive
+                else (
+                    "concurrent development, microbenchmarks, profiling, and unit tests"
+                    if pool == "dev"
+                    else "general workloads"
+                )
+            )
+            nodes = int(sess.get("nodes") or 1)
+            gpn = sess.get("gpus_per_node", env_block.get("gpus_per_node"))
+            gpu_desc = f", gpus_per_node={gpn}" if gpn is not None else ""
+            lines.append(
+                f"- `{sess['name']}` (`pool={pool}` / `spool_role={spool_role}`, "
+                f"{'exclusive' if exclusive else 'concurrent'}, nodes={nodes}{gpu_desc}): "
+                f"{mode_desc}. `SPOOL={sess['spool']}`"
+            )
+    elif env_block.get("spool"):
+        lines.append(f"- `default` (`pool=any`): `SPOOL={env_block['spool']}`")
+
+    example_spool = (
+        str(sessions[0]["spool"]) if sessions else str(env_block.get("spool") or "<spool>")
+    )
+    lines.extend(
+        [
+            "",
+            "### Legal `spoolctl` Usage",
+            "",
+            "All GPU work MUST go through `spoolctl` against the appropriate pool spool:",
+            "",
+            "```bash",
+            "# Synchronous run (short tests/microbenchmarks):",
+            f"SPOOL={example_spool} python3 {spoolctl} submit --gpus <N|all> --wall 30m "
+            "--tree <worktree> <job_name> '<command>'",
+            "",
+            "# 0-token asynchronous launch (long bench/profile/eval; then return WAITING_JOB):",
+            f"SPOOL={example_spool} python3 {spoolctl} launch --gpus <N|all> --wall 2h "
+            "--tree <worktree> <job_name> '<command>'",
+            f"SPOOL={example_spool} python3 {spoolctl} status",
+            f"SPOOL={example_spool} python3 {spoolctl} cancel <job_name>",
+            "```",
+            "",
+            "### Hard Rules",
+            "",
+            "- Use `bench` exclusively for clean performance benchmarks and L2 milestones "
+            "(`--gpus all`); never run noisy dev experiments on the `bench` pool.",
+            "- Use `dev` for concurrent kernel microbenchmarks, `nsys`/`ncu` profiling, and tests.",
+            "- **Forbidden**: never invoke `sbatch`, `salloc`, or raw `srun` directly; never set "
+            "or override `CUDA_VISIBLE_DEVICES` yourself (the spool scheduler assigns GPUs).",
+            "- Never `kill`/`pkill` GPU jobs directly — always stop jobs via `spoolctl cancel`.",
+            "- Preserve `MV2FLOW_*` environment variables so `resolvehook` provenance stays valid.",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True)
+class SpoolSubmission:
+    """Metadata returned by 0-token asynchronous :func:`submit_spool_job`."""
+
+    job_id: str
+    spool: str
+    token: str
+    script_path: str
+    log_path: str
+    rc_path: str
+    record_path: str
+    resolve_log_path: str
+
+
+def submit_spool_job(
+    spool: str | Path,
+    name: str,
+    command: str,
+    *,
+    gpus: int | str | None = "all",
+    nodes: int = 1,
+    lead: bool = False,
+    wall_s: float | str | None = None,
+    priority: int = 0,
+    tree: str | Path | None = None,
+    owner: str | None = None,
+    cwd: str | None = None,
+    extra_env: Mapping[str, str] | None = None,
+    require_watcher: bool = False,
+) -> SpoolSubmission:
+    """Queue a job asynchronously into ``<spool>/pending/<name>.sh`` (0-token launch)."""
+    sched = _load_compute_module("scheduler")
+    spoolctl = _load_compute_module("spoolctl")
+
+    spool_root = Path(spool)
+    spool_root.mkdir(parents=True, exist_ok=True)
+    paths = sched.SpoolPaths(spool_root)
+    paths.ensure()
+
+    token = uuid.uuid4().hex
+    header: dict[str, object] = {"token": token}
+    if gpus is not None:
+        header["gpus"] = str(gpus)
+    if nodes > 1:
+        header["nodes"] = int(nodes)
+    if lead and nodes > 1:
+        header["lead"] = 1
+    if wall_s is not None:
+        header["wall"] = int(sched.parse_duration(str(wall_s)))
+    if priority:
+        header["priority"] = int(priority)
+    if owner:
+        header["owner"] = str(owner)
+    if tree is not None:
+        header["tree"] = os.path.abspath(str(tree))
+
+    job_cwd = cwd or (os.path.abspath(str(tree)) if tree is not None else None)
+    script = spoolctl.render_job(command, header=header, cwd=job_cwd, env=extra_env)
+    spoolctl.queue_job(spool_root, name, script, owner=owner, require_watcher=require_watcher)
+    return SpoolSubmission(
+        job_id=name,
+        spool=str(spool_root),
+        token=token,
+        script_path=str(paths.pending / f"{name}.sh"),
+        log_path=str(paths.log(name)),
+        rc_path=str(paths.receipt(name)),
+        record_path=str(paths.record(name)),
+        resolve_log_path=str(paths.resolve_log(name)),
+    )
+
+
+@dataclass(frozen=True)
+class SpoolJobPollResult(JobPollResult):
+    """Non-blocking spool job poll result compatible with :class:`JobPollResult`."""
+
+    job_id: str = ""
+    spool: str = ""
+    reason: str = ""
+    timed_out: bool = False
+    session_lost: bool = False
+    log_path: str = ""
+    record: dict[str, Any] = field(default_factory=dict)
+
+
+def poll_spool_job(
+    spool: str | Path,
+    job_id: str,
+    *,
+    token: str | None = None,
+) -> SpoolJobPollResult:
+    """Non-blocking check of ``<spool>/done/<job_id>.{rc,json}`` for ``WAITING_JOB`` wakeups."""
+    root = Path(spool)
+    rc_path = root / "done" / f"{job_id}.rc"
+    record_path = root / "done" / f"{job_id}.json"
+    log_path = root / "logs" / f"{job_id}.log"
+
+    if not rc_path.is_file():
+        if (root / "running" / f"{job_id}.sh").is_file():
+            state = "running"
+        elif (root / "pending" / f"{job_id}.sh").is_file():
+            state = "pending"
+        else:
+            state = "unknown"
+        return SpoolJobPollResult(
+            done=False,
+            rc=None,
+            detail=f"job {job_id!r} not finished ({state})",
+            job_id=job_id,
+            spool=str(root),
+            reason=state,
+            log_path=str(log_path),
+        )
+
+    record = _read_json_safe(record_path) or {}
+    if token and record.get("token") and str(record["token"]) != token:
+        return SpoolJobPollResult(
+            done=False,
+            rc=None,
+            detail=f"job {job_id!r} receipt belongs to earlier token {record.get('token')!r}",
+            job_id=job_id,
+            spool=str(root),
+            reason="stale_token",
+            log_path=str(log_path),
+            record=record,
+        )
+
+    rc: int | None = None
+    try:
+        raw_rc = rc_path.read_text(encoding="utf-8").strip()
+        if raw_rc:
+            rc = int(raw_rc.splitlines()[0].strip())
+    except (OSError, ValueError):
+        rc = None
+    if rc is None and "rc" in record:
+        try:
+            rc = int(record["rc"])
+        except (TypeError, ValueError):
+            rc = 1
+    if rc is None:
+        return SpoolJobPollResult(
+            done=False,
+            rc=None,
+            detail=f"job {job_id!r} rc file exists but is not yet readable",
+            job_id=job_id,
+            spool=str(root),
+            reason="unreadable_rc",
+            log_path=str(log_path),
+        )
+
+    reason = str(record.get("reason") or "exit")
+    rec_detail = str(record.get("detail") or "").strip()
+    detail = f"rc={rc} reason={reason}" + (f" ({rec_detail})" if rec_detail else "")
+    return SpoolJobPollResult(
+        done=True,
+        rc=rc,
+        detail=detail,
+        job_id=job_id,
+        spool=str(root),
+        reason=reason,
+        timed_out=bool(record.get("timed_out", False)) or reason in ("wall_limit", "stalled"),
+        session_lost=reason in SESSION_LOSS_REASONS,
+        log_path=str(log_path),
+        record=record,
+    )
+
+
+@dataclass(frozen=True)
+class SpoolProvenanceResult:
+    """Result of verifying ``resolvehook`` import provenance across all ranks of a spool job."""
+
+    ok: bool
+    job_id: str
+    expected_tree: str
+    record_count: int
+    resolve_log_path: str
+    message: str = ""
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+def verify_spool_provenance(
+    spool: str | Path,
+    job_id: str,
+    expected_tree: str | Path | None = None,
+    *,
+    require_records: bool = True,
+) -> SpoolProvenanceResult:
+    """Verify ``<spool>/logs/<job_id>.resolve.jsonl*`` by ``(st_dev, st_ino)`` via ``provenance``."""
+    provenance_mod = _load_compute_module("provenance")
+    sched_mod = _load_compute_module("scheduler")
+
+    resolve_path = sched_mod.SpoolPaths(spool).resolve_log(job_id)
+    records = provenance_mod.read_records(resolve_path)
+    tree_str = os.path.abspath(str(expected_tree)) if expected_tree else None
+
+    if require_records and not records:
+        return SpoolProvenanceResult(
+            ok=False,
+            job_id=job_id,
+            expected_tree=tree_str or "",
+            record_count=0,
+            resolve_log_path=str(resolve_path),
+            message=f"no resolvehook provenance records found at {resolve_path}",
+        )
+
+    verdict = provenance_mod.check(records, tree=tree_str)
+    return SpoolProvenanceResult(
+        ok=bool(verdict.ok),
+        job_id=job_id,
+        expected_tree=tree_str or "",
+        record_count=len(records),
+        resolve_log_path=str(resolve_path),
+        message=verdict.message or "all processes imported watched modules from expected checkout",
+    )
+
+
+@dataclass(frozen=True)
+class SessionHealthStatus:
+    """Snapshot of a spool's watcher liveness, handover state, and ``SESSION_ENDING`` alert."""
+
+    spool: str
+    state: str
+    alert: str | None
+    in_handover: bool
+    needs_successor: bool
+    session_name: str = ""
+    watcher_id: str = ""
+    slurm_job: str | None = None
+    successor: str | None = None
+    acked_successor_job: str | None = None
+    heartbeat_age_s: float | None = None
+    remaining_s: float | None = None
+    free_gpus: int = 0
+    total_gpus: int = 0
+    quarantined_devices: tuple[str, ...] = ()
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this health status to a plain mapping."""
+        return {
+            "spool": self.spool,
+            "state": self.state,
+            "alert": self.alert,
+            "in_handover": self.in_handover,
+            "needs_successor": self.needs_successor,
+            "session_name": self.session_name,
+            "watcher_id": self.watcher_id,
+            "slurm_job": self.slurm_job,
+            "successor": self.successor,
+            "acked_successor_job": self.acked_successor_job,
+            "heartbeat_age_s": self.heartbeat_age_s,
+            "remaining_s": self.remaining_s,
+            "free_gpus": self.free_gpus,
+            "total_gpus": self.total_gpus,
+            "quarantined_devices": list(self.quarantined_devices),
+            "detail": self.detail,
+        }
+
+
+def _read_watcher_records_direct(spool: Path) -> list[dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    watchers_dir = spool / "watchers"
+    candidates: list[Path] = []
+    if watchers_dir.is_dir():
+        candidates.extend(sorted(watchers_dir.glob("*.json")))
+    snapshot = spool / "status.json"
+    if snapshot.is_file():
+        candidates.append(snapshot)
+    for path in candidates:
+        record = _read_json_safe(path)
+        if not record or "alive_epoch" not in record:
+            continue
+        key = str(record.get("watcher") or path.stem)
+        held = found.get(key)
+        if held is None or float(record["alive_epoch"]) > float(held["alive_epoch"]):
+            found[key] = record
+    return list(found.values())
+
+
+def _read_handover_ack(spool: Path, allocation: str | None) -> str | None:
+    if not allocation:
+        return None
+    ack = _read_json_safe(spool / "handover" / "acks" / f"{allocation}.json")
+    if not ack:
+        return None
+    for key in ("successor_job_id", "successor_job", "job_id", "successor"):
+        val = ack.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def check_session_ending(
+    spool: str | Path,
+    *,
+    now: float | None = None,
+    stale_s: float = DEFAULT_WATCHER_STALE_S,
+    ending_threshold_s: float | None = None,
+) -> SessionHealthStatus:
+    """Inspect ``<spool>/watchers/*.json`` for ``in_handover`` / ``SESSION_ENDING`` / stale state."""
+    root = Path(spool)
+    now_ts = time.time() if now is None else float(now)
+    records = _read_watcher_records_direct(root)
+    if not records:
+        return SessionHealthStatus(
+            spool=str(root),
+            state="NO_WATCHER",
+            alert=None,
+            in_handover=False,
+            needs_successor=False,
+            detail=f"no watcher heartbeat found in {root}",
+        )
+
+    gpu_records = [r for r in records if not r.get("lead")]
+    pool = gpu_records or records
+    newest = max(pool, key=lambda r: float(r["alive_epoch"]))
+    age = max(0.0, now_ts - float(newest["alive_epoch"]))
+    session_name = str(newest.get("session") or "")
+    watcher_id = str(newest.get("watcher") or "")
+    slurm_job = str(newest["slurm_job"]) if newest.get("slurm_job") not in (None, "") else None
+    devices = newest.get("devices") or []
+    free = newest.get("free") or []
+    quarantined = tuple(str(d) for d in (newest.get("quarantined") or ()))
+
+    remaining_s: float | None = None
+    if newest.get("ends_at_epoch") is not None:
+        try:
+            remaining_s = round(float(newest["ends_at_epoch"]) - now_ts, 1)
+        except (TypeError, ValueError):
+            remaining_s = None
+    elif newest.get("remaining_s") is not None:
+        try:
+            remaining_s = round(float(newest["remaining_s"]), 1)
+        except (TypeError, ValueError):
+            remaining_s = None
+
+    if age > stale_s:
+        return SessionHealthStatus(
+            spool=str(root),
+            state="SESSION_STALE",
+            alert="SESSION_STALE",
+            in_handover=False,
+            needs_successor=True,
+            session_name=session_name,
+            watcher_id=watcher_id,
+            slurm_job=slurm_job,
+            heartbeat_age_s=round(age, 1),
+            remaining_s=remaining_s,
+            free_gpus=len(free),
+            total_gpus=len(devices),
+            quarantined_devices=quarantined,
+            detail=f"watcher {watcher_id} heartbeat is {age:.0f}s stale (> {stale_s:g}s)",
+        )
+
+    handover = newest.get("handover") if isinstance(newest.get("handover"), Mapping) else {}
+    in_handover = bool(handover)
+    successor = str(handover["successor"]) if handover.get("successor") else None
+    acked_job = _read_handover_ack(root, slurm_job)
+
+    near_end = (
+        ending_threshold_s is not None
+        and remaining_s is not None
+        and remaining_s <= float(ending_threshold_s)
+    )
+
+    if (in_handover or near_end) and not successor:
+        left_desc = f"{remaining_s / 60:.1f} min" if remaining_s is not None else "unknown time"
+        return SessionHealthStatus(
+            spool=str(root),
+            state="SESSION_ENDING",
+            alert="SESSION_ENDING",
+            in_handover=in_handover or near_end,
+            needs_successor=True,
+            session_name=session_name,
+            watcher_id=watcher_id,
+            slurm_job=slurm_job,
+            successor=None,
+            acked_successor_job=acked_job,
+            heartbeat_age_s=round(age, 1),
+            remaining_s=remaining_s,
+            free_gpus=len(free),
+            total_gpus=len(devices),
+            quarantined_devices=quarantined,
+            detail=(
+                f"SESSION_ENDING: session {session_name or watcher_id} (job {slurm_job or '?'}) "
+                f"is in handover with {left_desc} remaining and no live successor yet"
+            ),
+        )
+
+    if in_handover and successor:
+        return SessionHealthStatus(
+            spool=str(root),
+            state="HANDOVER_IN_PROGRESS",
+            alert=None,
+            in_handover=True,
+            needs_successor=False,
+            session_name=session_name,
+            watcher_id=watcher_id,
+            slurm_job=slurm_job,
+            successor=successor,
+            acked_successor_job=acked_job,
+            heartbeat_age_s=round(age, 1),
+            remaining_s=remaining_s,
+            free_gpus=len(free),
+            total_gpus=len(devices),
+            quarantined_devices=quarantined,
+            detail=f"session {session_name or watcher_id} handing over to live successor {successor}",
+        )
+
+    if quarantined:
+        return SessionHealthStatus(
+            spool=str(root),
+            state="SESSION_QUARANTINED",
+            alert="SESSION_QUARANTINED",
+            in_handover=False,
+            needs_successor=False,
+            session_name=session_name,
+            watcher_id=watcher_id,
+            slurm_job=slurm_job,
+            acked_successor_job=acked_job,
+            heartbeat_age_s=round(age, 1),
+            remaining_s=remaining_s,
+            free_gpus=len(free),
+            total_gpus=len(devices),
+            quarantined_devices=quarantined,
+            detail=f"session {session_name or watcher_id} has quarantined devices: {','.join(quarantined)}",
+        )
+
+    return SessionHealthStatus(
+        spool=str(root),
+        state="HEALTHY",
+        alert=None,
+        in_handover=False,
+        needs_successor=False,
+        session_name=session_name,
+        watcher_id=watcher_id,
+        slurm_job=slurm_job,
+        acked_successor_job=acked_job,
+        heartbeat_age_s=round(age, 1),
+        remaining_s=remaining_s,
+        free_gpus=len(free),
+        total_gpus=len(devices),
+        quarantined_devices=(),
+        detail=f"session {session_name or watcher_id} healthy (free {len(free)}/{len(devices)} GPUs)",
+    )
+
+
+__all__ = [
+    "CACHE_ENV_MAPPING",
+    "DEFAULT_WATCHER_STALE_S",
+    "POOL_TO_SPOOL_ROLE",
+    "SESSION_LOSS_REASONS",
+    "SPOOL_TO_POOL_ROLE",
+    "RenderedSessionScripts",
+    "SessionHealthStatus",
+    "SpoolJobPollResult",
+    "SpoolProvenanceResult",
+    "SpoolSubmission",
+    "build_cache_env",
+    "build_nvme_cache_setup",
+    "check_session_ending",
+    "default_spoolctl_path",
+    "describe_compute_environment",
+    "install_session_scripts",
+    "map_pool_role",
+    "poll_spool_job",
+    "project_to_modeling_v2_task",
+    "render_session_scripts",
+    "submit_spool_job",
+    "to_modeling_v2_session_specs",
+    "unmap_spool_role",
+    "verify_spool_provenance",
+]

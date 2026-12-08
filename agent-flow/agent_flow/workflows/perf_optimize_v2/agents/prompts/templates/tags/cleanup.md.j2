@@ -1,0 +1,7 @@
+{# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 -#}
+### Tag Guidance: `cleanup`
+
+- Remove dead code, shadowed tactics, superseded prototypes, and temporary A/B environment toggles (`TMP`/`TEMP`/`EXP`/`DEBUG_AB`) prior to L2 milestone reconciliation.
+- Eliminate debug markers, hardcoded scratch/workspace paths, and sandbox placeholder files while keeping behavior and verified performance intact.
+- Confirm net LOC reduction or minimal churn and re-run the 30s static hygiene gate plus targeted tests after cleanup.
