@@ -7324,18 +7324,20 @@ class KVCacheManagerV2(BaseResourceManager):
             bypassed.clear()
 
     def has_disk_prefix_to_onboard(self, req: LlmRequest) -> bool:
-        """Read-only check whether ``req``'s matched prefix currently needs disk reads."""
+        """Read-only check whether ``req``'s matched prefix currently needs cold (disk/remote) onboarding."""
+        has_remote = self.has_remote_cache_level()
         if (
-            not self._disk_tier_enabled
+            (not self._disk_tier_enabled and not has_remote)
             or not self.enable_block_reuse
             or req.py_request_id in self._context_onboards
         ):
             return False
         tokens = self._context_reuse_tokens(req)
         salt_int = self._derive_reuse_salt(req.cache_salt)
-        return self.impl.has_disk_resident_prefix(
-            ReuseScope(lora_id=req.lora_task_id, salt=salt_int), tokens
-        )
+        scope = ReuseScope(lora_id=req.lora_task_id, salt=salt_int)
+        if has_remote and hasattr(self.impl, "has_cold_resident_prefix"):
+            return self.impl.has_cold_resident_prefix(scope, tokens)
+        return self.impl.has_disk_resident_prefix(scope, tokens)
 
     def try_start_context_onboard(self, req: LlmRequest) -> ContextOnboardStatus:
         """Attempt to start async disk-to-host onboarding for ``req``'s matched prefix.
@@ -7391,6 +7393,13 @@ class KVCacheManagerV2(BaseResourceManager):
             ReuseScope(lora_id=req.lora_task_id, salt=salt_int), tokens
         )
         try:
+            cached_levels = getattr(kv_cache, "cached_tokens_by_level", None)
+            had_remote = (
+                self.has_remote_cache_level()
+                and isinstance(cached_levels, (list, tuple))
+                and len(cached_levels) > 2
+                and cached_levels[2] > 0
+            )
             try:
                 prefetched = kv_cache.prefetch(CACHE_LEVEL1)
             except RemoteMemError as error:
@@ -7402,7 +7411,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 return ContextOnboardStatus.NO_DISK_WORK
             if not prefetched:
                 return ContextOnboardStatus.OUT_OF_PAGES
-            if kv_cache.poll_disk_reads() == DiskIoStatus.PENDING:
+            poll_status = kv_cache.poll_disk_reads()
+            if poll_status == DiskIoStatus.PENDING:
                 self._context_onboards[req_id] = _ContextOnboard(
                     request=req,
                     kv_cache=kv_cache,
@@ -7411,6 +7421,17 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
                 kv_cache = None
                 return ContextOnboardStatus.STARTED
+            if had_remote and poll_status == DiskIoStatus.OK:
+                self._store_ready_context_onboard(
+                    req_id,
+                    _ContextOnboard(
+                        request=req,
+                        kv_cache=kv_cache,
+                        start_time=time.monotonic(),
+                        estimated_bytes=self._estimate_onboard_bytes(req, kv_cache),
+                    ),
+                )
+                kv_cache = None
             return ContextOnboardStatus.NO_DISK_WORK
         finally:
             if kv_cache is not None:
@@ -7543,7 +7564,7 @@ class KVCacheManagerV2(BaseResourceManager):
         resume.
         """
         if (
-            not getattr(self, "_disk_tier_enabled", False)
+            (not getattr(self, "_disk_tier_enabled", False) and not self.has_remote_cache_level())
             or not self.enable_block_reuse
             or getattr(self, "disk_prefetch_num_reqs", 0) <= 0
             or not self.can_gate_context_onboards

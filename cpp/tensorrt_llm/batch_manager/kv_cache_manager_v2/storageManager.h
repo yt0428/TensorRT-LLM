@@ -47,6 +47,7 @@ class Page;
 class KvCache;
 class CopyEngine;
 class DiskIoChannel;
+class HostCopyChannel;
 class StagingBuffer;
 class StagingBufferManager;
 
@@ -341,6 +342,12 @@ public:
     [[nodiscard]] bool hasRemoteLevel() const noexcept
     {
         return mHasRemoteLevel;
+    }
+
+    //! Whether `level` is a remote level whose client has failed.
+    [[nodiscard]] bool isRemoteLevelFailed(CacheLevel level) const noexcept
+    {
+        return remoteLevelFailed(level);
     }
 
     //! Release the staging leases of remote transfers that have quiesced since their deadline; returns how many
@@ -665,6 +672,8 @@ private:
     bool mUnfencedDiskWrites = false;
     double mHostReserveFraction = 0.0;
     size_t mMaxPendingWriteBytes = 0;
+    TypedVec<PoolGroupIndex, uint8_t> mHostToRemoteRefilling;
+    std::unique_ptr<HostCopyChannel> mHostCopyChannel;
     uint64_t mReserveEvictedPages = 0;
     uint64_t mReserveDeferredPages = 0;
     uint64_t mLastLevelDroppedPages = 0;
@@ -736,6 +745,8 @@ private:
     static constexpr size_t kRemoteDiskStagingBytes = 512u << 20u;
     static constexpr size_t kRemoteDiskChunkBytes = 32u << 20u;
     static constexpr size_t kMaxHostToRemoteReserveBytes = size_t{2} << 30u;
+    static constexpr double kHostToRemoteLowRatio = 0.5;
+    static constexpr double kHostToRemoteHighRatio = 0.9;
     static constexpr size_t kPageStagingDepth = 3;
     static constexpr size_t kMaxIndexBatchBytes = 64u << 10u;
     static constexpr size_t kIndexStagingBytes = 256u << 10u;

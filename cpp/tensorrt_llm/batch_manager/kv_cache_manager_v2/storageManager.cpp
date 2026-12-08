@@ -27,6 +27,7 @@
 #include "kv_cache_manager_v2/stagingBuffer.h"
 #include "kv_cache_manager_v2/storage/remoteMem.h"
 #include "kv_cache_manager_v2/utils/funcGuard.h"
+#include "kv_cache_manager_v2/utils/hostCopyChannel.h"
 #include "kv_cache_manager_v2/utils/hostMem.h"
 #include "kv_cache_manager_v2/utils/math.h"
 #include "tensorrt_llm/batch_manager/kvCacheManagerV2Utils.h"
@@ -578,6 +579,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         size_t const remoteColdStagingBytes = std::max(kRemoteColdStagingBytes, kPageStagingDepth * maxColdPageBytes);
         mRemoteColdStagingManager
             = std::make_unique<StagingBufferManager>(remoteColdStagingBytes, StagingBufferMemory::kPinnedHost);
+        mHostCopyChannel = std::make_unique<HostCopyChannel>();
     }
 
     if (auto const* diskConfig = findDiskTierConfig(config))
@@ -790,6 +792,13 @@ void StorageManager::destroy()
     for (auto const& client : mRemoteClients)
     {
         client->drain();
+    }
+    if (mHostCopyChannel)
+    {
+        mHostCopyChannel->destroy();
+    }
+    for (auto const& client : mRemoteClients)
+    {
         client->deregisterLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
         if (mRemoteColdStagingManager != nullptr)
         {
@@ -804,6 +813,7 @@ void StorageManager::destroy()
     // Gone before releasing retained/deferred slots and destroying levels: no I/O remains in flight,
     // and CopyEngine borrows the channel.
     mCopyEngine.reset();
+    mHostCopyChannel.reset();
     mDiskIo.reset();
     releaseAllRetainedCopies(/*level=*/std::nullopt);
     for (auto& release : mDeferredReleases)
@@ -1395,19 +1405,47 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
             }
             else
             {
-                tasks.clear();
-                for (size_t index = 0; index < batchSize; ++index)
+                bool const useHostCopy
+                    = mHostCopyChannel != nullptr && (!streamOrdered || mHostCopyChannel->usesStreamMemOps());
+                if (useHostCopy)
                 {
-                    tasks.push_back({base + index * pageBytes,
-                        std::get<MemAddress>(
-                            srcGroup.slotAddress(toSlotId(pageIndices[offset + index].src)).at(poolIdx))});
+                    std::vector<HostCopyChannel::CopyPair> hostPairs;
+                    hostPairs.reserve(batchSize);
+                    for (size_t index = 0; index < batchSize; ++index)
+                    {
+                        auto const srcAddr = std::get<MemAddress>(
+                            srcGroup.slotAddress(toSlotId(pageIndices[offset + index].src)).at(poolIdx));
+                        hostPairs.push_back(HostCopyChannel::CopyPair{
+                            reinterpret_cast<void*>(static_cast<uintptr_t>(base + index * pageBytes)),
+                            reinterpret_cast<void const*>(static_cast<uintptr_t>(srcAddr))});
+                    }
+                    if (!streamOrdered)
+                    {
+                        cuCheck(cuStreamSynchronize(chunkStream));
+                    }
+                    else
+                    {
+                        staging->setStream(chunkStream);
+                    }
+                    mHostCopyChannel->enqueue(chunkStream, std::move(hostPairs), pageBytes, streamOrdered);
                 }
-                // The stream already waits for the source pages' writers; the copy kernel reads host memory over C2C.
-                staging->setStream(chunkStream);
-                cuCheck(copyHostToDevice(tasks, static_cast<ssize_t>(pageBytes), chunkStream));
-                if (!streamOrdered)
+                else
                 {
-                    cuCheck(cuStreamSynchronize(chunkStream));
+                    tasks.clear();
+                    for (size_t index = 0; index < batchSize; ++index)
+                    {
+                        tasks.push_back({base + index * pageBytes,
+                            std::get<MemAddress>(
+                                srcGroup.slotAddress(toSlotId(pageIndices[offset + index].src)).at(poolIdx))});
+                    }
+                    // The stream already waits for the source pages' writers; the copy kernel reads host memory over
+                    // C2C.
+                    staging->setStream(chunkStream);
+                    cuCheck(copyHostToDevice(tasks, static_cast<ssize_t>(pageBytes), chunkStream));
+                    if (!streamOrdered)
+                    {
+                        cuCheck(cuStreamSynchronize(chunkStream));
+                    }
                 }
             }
 
@@ -1443,17 +1481,42 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
             }
             else
             {
-                tasks.clear();
-                for (size_t index = 0; index < batchSize; ++index)
+                bool const useHostCopy
+                    = mHostCopyChannel != nullptr && (!streamOrdered || mHostCopyChannel->usesStreamMemOps());
+                if (useHostCopy)
                 {
-                    tasks.push_back({std::get<MemAddress>(
-                                         dstGroup.slotAddress(toSlotId(pageIndices[offset + index].dst)).at(poolIdx)),
-                        base + index * pageBytes});
+                    std::vector<HostCopyChannel::CopyPair> hostPairs;
+                    hostPairs.reserve(batchSize);
+                    for (size_t index = 0; index < batchSize; ++index)
+                    {
+                        auto const dstAddr = std::get<MemAddress>(
+                            dstGroup.slotAddress(toSlotId(pageIndices[offset + index].dst)).at(poolIdx));
+                        hostPairs.push_back(
+                            HostCopyChannel::CopyPair{reinterpret_cast<void*>(static_cast<uintptr_t>(dstAddr)),
+                                reinterpret_cast<void const*>(static_cast<uintptr_t>(base + index * pageBytes))});
+                    }
+                    if (streamOrdered)
+                    {
+                        staging->setStream(chunkStream);
+                    }
+                    mHostCopyChannel->enqueue(chunkStream, std::move(hostPairs), pageBytes, streamOrdered);
                 }
-                // On the host: the READ above has finished, so handing the lease to the stream needs no
-                // synchronization. Stream-ordered: the lease is the stream's already, and the copy waits for the READ.
-                staging->setStream(chunkStream);
-                cuCheck(copyHostToDevice(tasks, static_cast<ssize_t>(pageBytes), chunkStream));
+                else
+                {
+                    tasks.clear();
+                    for (size_t index = 0; index < batchSize; ++index)
+                    {
+                        tasks.push_back(
+                            {std::get<MemAddress>(
+                                 dstGroup.slotAddress(toSlotId(pageIndices[offset + index].dst)).at(poolIdx)),
+                                base + index * pageBytes});
+                    }
+                    // On the host: the READ above has finished, so handing the lease to the stream needs no
+                    // synchronization. Stream-ordered: the lease is the stream's already, and the copy waits for the
+                    // READ.
+                    staging->setStream(chunkStream);
+                    cuCheck(copyHostToDevice(tasks, static_cast<ssize_t>(pageBytes), chunkStream));
+                }
             }
             staging.reset();
             if (chunkTempStream.has_value() && !unfencedRemoteToDisk)
@@ -3157,20 +3220,49 @@ void StorageManager::maintainHostReserve()
         auto& levelManager = mLevels.at(level);
         TypedVec<PoolGroupIndex, SlotCount> shortfall(numPoolGroups(level), 0);
         bool anyShortfall = false;
+        if (nextIsLiveRemote && mHostToRemoteRefilling.size() != shortfall.size())
+        {
+            mHostToRemoteRefilling.resize(shortfall.size(), 0);
+        }
         for (PoolGroupIndex pgIdx{0}; pgIdx < shortfall.size(); ++pgIdx)
         {
             auto const total = static_cast<double>(levelManager.storage->numSlots(pgIdx));
-            auto const reserve = static_cast<SlotCount>(std::ceil(total * mHostReserveFraction));
             // Slots whose reserve writes are still running count as free: they are on their way back.
             SlotCount const deferred
                 = slotCountValueFromSize(std::count_if(mDeferredReleases.begin(), mDeferredReleases.end(),
                     [level, pgIdx](DeferredRelease const& release)
                     { return release.level == level && release.poolGroup == pgIdx; }));
             SlotCount const free = levelManager.storage->numFreeSlots(pgIdx) + deferred;
-            if (free < reserve)
+            if (nextIsLiveRemote)
             {
-                shortfall[pgIdx] = std::min(reserve - free, levelManager.controller.numEvictablePages(pgIdx));
-                anyShortfall = anyShortfall || shortfall[pgIdx] > 0;
+                // Hysteresis watermark on L1 -> L2: start refilling only when free drops below 5%
+                // (0.5 * mHostReserveFraction) and stop once refilled to 9% (0.9 * mHostReserveFraction).
+                auto const lowReserve = std::max<SlotCount>(
+                    1, static_cast<SlotCount>(std::floor(total * mHostReserveFraction * kHostToRemoteLowRatio)));
+                auto const highReserve = std::max<SlotCount>(lowReserve,
+                    static_cast<SlotCount>(std::ceil(total * mHostReserveFraction * kHostToRemoteHighRatio)));
+                if (free < lowReserve)
+                {
+                    mHostToRemoteRefilling[pgIdx] = 1;
+                }
+                else if (free >= highReserve)
+                {
+                    mHostToRemoteRefilling[pgIdx] = 0;
+                }
+                if (mHostToRemoteRefilling[pgIdx] && free < highReserve)
+                {
+                    shortfall[pgIdx] = std::min(highReserve - free, levelManager.controller.numEvictablePages(pgIdx));
+                    anyShortfall = anyShortfall || shortfall[pgIdx] > 0;
+                }
+            }
+            else
+            {
+                auto const reserve = static_cast<SlotCount>(std::ceil(total * mHostReserveFraction));
+                if (free < reserve)
+                {
+                    shortfall[pgIdx] = std::min(reserve - free, levelManager.controller.numEvictablePages(pgIdx));
+                    anyShortfall = anyShortfall || shortfall[pgIdx] > 0;
+                }
             }
         }
         if (!anyShortfall)

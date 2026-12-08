@@ -4462,19 +4462,6 @@ class PyExecutor:
                 continue
 
             if budget > 0:
-                # In 4-tier (GPU -> Host -> Remote -> Disk), skip try_start_context_onboard for
-                # requests with no disk-resident prefix so prefetch(CACHE_LEVEL1) does not wastefully
-                # migrate Remote -> Host (polluting L1 Host) only to close the transient handle; those
-                # requests read Remote -> GPU directly on resume via double-buffered Fabric staging.
-                has_remote_fn = getattr(kv_cache_manager,
-                                        "has_remote_cache_level", None)
-                has_disk_fn = getattr(kv_cache_manager,
-                                      "has_disk_prefix_to_onboard", None)
-                if (callable(has_remote_fn) and has_remote_fn()
-                        and callable(has_disk_fn) and not has_disk_fn(req)):
-                    req.py_kv_onboard_pending = False
-                    host_verified_at[req_id] = now
-                    continue
                 status = PyExecutor._try_start_context_onboard(
                     kv_cache_manager, req)
                 if status == ContextOnboardStatus.STARTED:

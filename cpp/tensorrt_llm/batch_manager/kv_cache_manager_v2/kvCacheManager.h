@@ -168,6 +168,12 @@ public:
     [[nodiscard]] bool hasDiskResidentPrefix(
         ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
 
+    // Read-only check whether the matched prefix currently has any page on a cold tier below host
+    // (disk or live remote), an in-flight disk read, or a host page whose async remote-to-host
+    // migration event is still pending.
+    [[nodiscard]] bool hasColdResidentPrefix(
+        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
+
     // ---- Memory pool queries -----------------------------------------------
 
     // Base address of the memory pool. When indexMode is PER_LAYER, returns pool group base
