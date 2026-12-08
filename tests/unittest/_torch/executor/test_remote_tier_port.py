@@ -245,7 +245,7 @@ class TestRemoteTierRuntimeHelpers(unittest.TestCase):
         kv_mgr.is_context_onboard_inflight.return_value = False
         kv_mgr.is_context_onboard_ready.return_value = False
         kv_mgr.is_context_onboard_bypassed.return_value = False
-        kv_mgr.has_remote_cache_level.return_value = True
+        kv_mgr.has_remote_cache_level = True
         kv_mgr.has_disk_prefix_to_onboard.return_value = True
 
         def _fake_try_start(req):

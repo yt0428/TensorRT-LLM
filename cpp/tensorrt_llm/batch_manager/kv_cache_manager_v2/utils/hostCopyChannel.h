@@ -47,7 +47,7 @@ public:
     };
 
     //! Needs a current CUDA context.
-    explicit HostCopyChannel(int numThreads = 4, uint32_t ringSize = 1024);
+    explicit HostCopyChannel(int numThreads = 6, uint32_t ringSize = 1024);
     ~HostCopyChannel();
 
     HostCopyChannel(HostCopyChannel const&) = delete;

@@ -4320,7 +4320,7 @@ class KVCacheManagerV2(BaseResourceManager):
     @property
     def has_remote_cache_level(self) -> bool:
         """True when this manager has a remote cache level (remote_cache_config.level)."""
-        return CacheTier.REMOTE in self.impl.cache_tier_list
+        return CacheTier.REMOTE in getattr(self.impl, "cache_tier_list", ())
 
     @property
     def any_remote_level_failed(self) -> bool:
@@ -7325,7 +7325,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def has_disk_prefix_to_onboard(self, req: LlmRequest) -> bool:
         """Read-only check whether ``req``'s matched prefix currently needs cold (disk/remote) onboarding."""
-        has_remote = self.has_remote_cache_level()
+        has_remote = self.has_remote_cache_level
         if (
             (not self._disk_tier_enabled and not has_remote)
             or not self.enable_block_reuse
@@ -7395,7 +7395,7 @@ class KVCacheManagerV2(BaseResourceManager):
         try:
             cached_levels = getattr(kv_cache, "cached_tokens_by_level", None)
             had_remote = (
-                self.has_remote_cache_level()
+                self.has_remote_cache_level
                 and isinstance(cached_levels, (list, tuple))
                 and len(cached_levels) > 2
                 and cached_levels[2] > 0
@@ -7564,7 +7564,7 @@ class KVCacheManagerV2(BaseResourceManager):
         resume.
         """
         if (
-            (not getattr(self, "_disk_tier_enabled", False) and not self.has_remote_cache_level())
+            (not getattr(self, "_disk_tier_enabled", False) and not self.has_remote_cache_level)
             or not self.enable_block_reuse
             or getattr(self, "disk_prefetch_num_reqs", 0) <= 0
             or not self.can_gate_context_onboards
