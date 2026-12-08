@@ -14,15 +14,19 @@ from typing import Any, Sequence
 import pytest
 
 from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
+    BROKER_INDETERMINATE_RC,
     DEFAULT_SLURM_TIMEOUT_S,
+    ENV_BROKER_CLI,
     ENV_SCRATCH_MOUNT,
     ENV_SLURM_HELPER,
     ENV_SLURM_HELPER_ARGS,
     ENV_SLURM_PYTHON,
+    BrokerLeaseBackend,
     CommandOutput,
     LeaseSpec,
     LeaseState,
     LeaseSupervisor,
+    default_broker_cli,
     default_scratch_mount,
     is_enroot_registry_uri,
     make_slurm_runner,
@@ -564,3 +568,262 @@ def test_lease_supervisor_stale_recovery_expired_release_and_timeout_safety(tmp_
     assert fake.jobs["8001"] == "CANCELLED"
     assert d_exp.state.status == "RELEASED"
     assert (spool / "lease.stop.8001").is_file()
+
+
+def test_lease_state_container_name_persistence_and_backward_compat(tmp_path: Path) -> None:
+    """Verify LeaseState.container_name persists and old JSON without it still loads."""
+    spec = _sample_lease_spec(tmp_path, role="bench")
+    state = LeaseState.from_spec(
+        spec,
+        job_id="44001",
+        status="RUNNING",
+        attempt_id="att-44",
+        container_name="perfopt-bench-ctr-44",
+    )
+    path = tmp_path / "lease_state.json"
+    state.save(path)
+    loaded = LeaseState.load(path)
+    assert loaded.container_name == "perfopt-bench-ctr-44"
+    assert loaded.to_dict()["container_name"] == "perfopt-bench-ctr-44"
+
+    # Legacy JSON lacking container_name remains 100% compatible.
+    legacy = state.to_dict()
+    legacy.pop("container_name")
+    legacy_path = tmp_path / "legacy_state.json"
+    legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
+    loaded_legacy = LeaseState.load(legacy_path)
+    assert loaded_legacy.container_name == ""
+    assert loaded_legacy.job_id == "44001"
+
+
+def test_broker_lease_backend_submit_flags_docker_uri_and_rc7_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify B1: broker submit flags, raw docker:// preservation, rc=7 recovery, and UNKNOWN safety."""
+    monkeypatch.setenv(ENV_BROKER_CLI, "/opt/bin/slurm-broker")
+    assert default_broker_cli() == "/opt/bin/slurm-broker"
+
+    task_dict = {
+        "environment": {
+            "kind": "slurm_lease_spool",
+            "container_image": "docker://nvcr.io/nvidia/pytorch:26.07-py3",
+            "mounts": ["/shared/data:/mnt/data:ro"],
+            "gpus_per_node": 4,
+            "sessions": [
+                {
+                    "name": "broker-bench-1n",
+                    "spool": "/shared/perf-opt-v2/spools/bench",
+                    "pool": "bench",
+                    "exclusive": True,
+                    "nodes": 1,
+                    "gpus_per_node": 4,
+                    "time_limit": "02:00:00",
+                }
+            ],
+            "lease": {
+                "provider": "slurm_broker",
+                "partition": "gpu-part",
+                "account": "perf-acct",
+                "max_nodes": 1,
+                "time_limit": "02:00:00",
+                "use_gres": False,
+                "storage_mode": "shared_fs",
+                "job_name_prefix": "perfopt-gpu",
+                "helper_extra_args": ["--agent", "runner", "--cluster", "cluster-a"],
+                "extra_args": [
+                    "--qos=short",
+                    "--cpus-per-task=64",
+                    "--mem=0",
+                    "--gres=gpu:4",
+                    "--segment=4",
+                ],
+            },
+        }
+    }
+    spec = LeaseSpec.from_task_spec(task_dict, session_name="broker-bench-1n")
+    # Broker specs MUST NOT rewrite docker://host/repo to docker://host#repo!
+    assert spec.container_image == "docker://nvcr.io/nvidia/pytorch:26.07-py3"
+    assert spec.cluster == "slurm_broker"
+
+    recorded: list[tuple[str, ...]] = []
+
+    def _ok_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        recorded.append(cmd)
+        if "submit" in cmd:
+            return CommandOutput(returncode=0, stdout='{"job_id": "1700101"}\n')
+        if "list" in cmd:
+            return CommandOutput(
+                returncode=0,
+                stdout=json.dumps([{"job_id": "1700101", "job_name": "n", "state": "RUNNING"}]),
+            )
+        if "status" in cmd:
+            return CommandOutput(returncode=0, stdout="JobId=1700101 JobState=RUNNING\n")
+        if "cancel" in cmd:
+            return CommandOutput(returncode=0, stdout="cancelled\n")
+        return CommandOutput(returncode=1, stderr="unexpected")
+
+    backend = BrokerLeaseBackend(spec=spec, command_runner=_ok_runner)
+    sub = backend.submit(
+        spec,
+        "/shared/perf-opt-v2/spools/bench/session_entry.sh",
+        attempt_id="att-001",
+    )
+    assert sub.job_id == "1700101"
+    assert sub.recovered is False
+    assert sub.job_name.endswith("att-001")
+    assert sub.container_name == sub.job_name
+
+    submit_cmd = recorded[0]
+    assert submit_cmd[:6] == (
+        "/opt/bin/slurm-broker",
+        "--agent",
+        "runner",
+        "job",
+        "submit",
+        "cluster-a",
+    )
+    assert "--gpus-per-node" in submit_cmd
+    assert submit_cmd[submit_cmd.index("--gpus-per-node") + 1] == "4"
+    assert "--image" in submit_cmd
+    assert (
+        submit_cmd[submit_cmd.index("--image") + 1] == "docker://nvcr.io/nvidia/pytorch:26.07-py3"
+    )
+    assert "--qos" in submit_cmd and submit_cmd[submit_cmd.index("--qos") + 1] == "short"
+    assert "--segment" in submit_cmd and submit_cmd[submit_cmd.index("--segment") + 1] == "4"
+    # Forbidden flags MUST NOT be passed to broker submit.
+    for forbidden in ("--gres", "--cpus-per-task", "--mem", "--gpus"):
+        assert all(not tok.startswith(forbidden) for tok in submit_cmd if tok != "--gpus-per-node")
+    assert submit_cmd[-3:] == ("--", "bash", "/shared/perf-opt-v2/spools/bench/session_entry.sh")
+
+    # status(), list_jobs(), cancel() happy paths.
+    assert backend.status("1700101") == "RUNNING"
+    assert len(backend.list_jobs()) == 1
+    assert backend.cancel("1700101").returncode == 0
+
+    # Strict rc == 7 (INDETERMINATE) recovery: must query list_jobs() and NEVER blindly resubmit!
+    rc7_calls: list[tuple[str, ...]] = []
+    submitted_name_box: dict[str, str] = {}
+
+    def _rc7_recover_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        rc7_calls.append(cmd)
+        if "submit" in cmd:
+            jname = cmd[cmd.index("--job-name") + 1]
+            submitted_name_box["job_name"] = jname
+            return CommandOutput(returncode=BROKER_INDETERMINATE_RC, stderr="slurm_timeout")
+        if "list" in cmd:
+            return CommandOutput(
+                returncode=0,
+                stdout=json.dumps(
+                    [
+                        {"job_id": "1700099", "job_name": "unrelated-job", "state": "RUNNING"},
+                        {
+                            "job_id": "1700202",
+                            "job_name": submitted_name_box["job_name"],
+                            "state": "PENDING",
+                        },
+                    ]
+                ),
+            )
+        return CommandOutput(returncode=1, stderr="unexpected")
+
+    recover_backend = BrokerLeaseBackend(spec=spec, command_runner=_rc7_recover_runner)
+    recovered = recover_backend.submit(
+        spec,
+        "/shared/perf-opt-v2/spools/bench/session_entry.sh",
+        attempt_id="att-rc7",
+    )
+    assert recovered.job_id == "1700202"
+    assert recovered.recovered is True
+    assert sum(1 for c in rc7_calls if "submit" in c) == 1
+    assert sum(1 for c in rc7_calls if "list" in c) == 1
+
+    # When rc == 7 and job is NOT in list_jobs(), refuse blind resubmission and raise!
+    rc7_missing_calls: list[tuple[str, ...]] = []
+
+    def _rc7_missing_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        rc7_missing_calls.append(cmd)
+        if "submit" in cmd:
+            return CommandOutput(returncode=BROKER_INDETERMINATE_RC, stderr="transport drop")
+        if "list" in cmd:
+            return CommandOutput(returncode=0, stdout="[]\n")
+        return CommandOutput(returncode=1, stderr="unexpected")
+
+    missing_backend = BrokerLeaseBackend(
+        spec=spec,
+        command_runner=_rc7_missing_runner,
+        indeterminate_poll_attempts=2,
+        indeterminate_poll_delay_s=0.0,
+    )
+    with pytest.raises(RuntimeError, match="INDETERMINATE"):
+        missing_backend.submit(
+            spec,
+            "/shared/perf-opt-v2/spools/bench/session_entry.sh",
+            attempt_id="att-rc7-miss",
+        )
+    assert sum(1 for c in rc7_missing_calls if "submit" in c) == 1
+    assert sum(1 for c in rc7_missing_calls if "list" in c) == 2
+
+    # Transport / auth / rate-limit / indeterminate errors MUST return UNKNOWN (never kill healthy leases!).
+    for err_out in (
+        CommandOutput(returncode=3, stderr="session setup refused"),
+        CommandOutput(returncode=4, stderr="mint/transport/auth failure"),
+        CommandOutput(returncode=5, stderr="disconnected"),
+        CommandOutput(returncode=6, stderr="rate_limited backpressure"),
+        CommandOutput(returncode=7, stderr="slurm_timeout indeterminate"),
+        CommandOutput(returncode=124, stderr="broker command timed out"),
+        CommandOutput(returncode=255, stderr="Connection reset by peer"),
+        CommandOutput(returncode=0, stdout=""),
+    ):
+        err_backend = BrokerLeaseBackend(spec=spec, command_runner=lambda _argv, o=err_out: o)
+        assert err_backend.status("1700101") == "UNKNOWN", f"expected UNKNOWN for {err_out}"
+
+    # Explicit broker determinate "not found" returns NOT_FOUND.
+    nf_backend = BrokerLeaseBackend(
+        spec=spec,
+        command_runner=lambda _argv: CommandOutput(returncode=6, stderr="Invalid job id specified"),
+    )
+    assert nf_backend.status("999999") == "NOT_FOUND"
+
+    # LeaseSupervisor auto-wires BrokerLeaseBackend and persists container_name on local_spool.
+    local_spool = tmp_path / "mounted-spool"
+    local_spool.mkdir()
+    broker_jobs: dict[str, str] = {}
+    next_bid = [55001]
+
+    def _sup_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "submit" in cmd:
+            jid = str(next_bid[0])
+            next_bid[0] += 1
+            broker_jobs[jid] = "PENDING"
+            return CommandOutput(returncode=0, stdout=f"{jid}\n")
+        if "status" in cmd:
+            jid = cmd[-1]
+            st = broker_jobs.get(jid)
+            if st:
+                return CommandOutput(returncode=0, stdout=json.dumps({"job_id": jid, "state": st}))
+            return CommandOutput(returncode=6, stderr="Invalid job id specified")
+        if "cancel" in cmd:
+            broker_jobs[cmd[-1]] = "CANCELLED"
+            return CommandOutput(returncode=0, stdout="ok\n")
+        return CommandOutput(returncode=1, stderr=f"unexpected: {cmd}")
+
+    sup = LeaseSupervisor(
+        spec,
+        "/shared/perf-opt-v2/spools/bench/session_entry.sh",
+        local_spool=local_spool,
+        runner=_sup_runner,
+    )
+    assert sup.backend is not None
+    d1 = sup.reconcile(now=time.time())
+    assert d1.action == "RECOVER_STALE"
+    assert d1.state.job_id == "55001"
+    assert d1.state.container_name != ""
+    assert LeaseState.load(sup.state_path).container_name == d1.state.container_name
+    released = sup.release_lease(reason="done")
+    assert released.status == "RELEASED"
+    assert broker_jobs["55001"] == "CANCELLED"
+    assert (local_spool / "lease.stop.55001").is_file()

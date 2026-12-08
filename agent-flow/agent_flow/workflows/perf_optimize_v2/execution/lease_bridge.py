@@ -23,8 +23,10 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shlex
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -59,6 +61,11 @@ ENV_SLURM_HELPER = "PERFOPT_SLURM_HELPER"
 ENV_SLURM_HELPER_ARGS = "PERFOPT_SLURM_HELPER_ARGS"
 ENV_SLURM_PYTHON = "PERFOPT_SLURM_PYTHON"
 ENV_SCRATCH_MOUNT = "PERFOPT_SCRATCH_MOUNT"
+ENV_BROKER_CLI = "PERFOPT_BROKER_CLI"
+ENV_BROKER_ARGS = "PERFOPT_BROKER_ARGS"
+ENV_BROKER_CLUSTER = "PERFOPT_BROKER_CLUSTER"
+DEFAULT_BROKER_CLI = "slurm-broker"
+BROKER_INDETERMINATE_RC = 7
 DEFAULT_SCRATCH_MOUNT = ""
 DEFAULT_SLURM_TIMEOUT_S = 60
 LEASE_STATE_FILENAME = "lease_state.json"
@@ -76,6 +83,31 @@ _TRANSPORT_ERROR_PATTERNS: tuple[str, ...] = (
     "ssh:",
     "unable to contact slurm controller",
 )
+
+_BROKER_TRANSIENT_PATTERNS: tuple[str, ...] = (
+    *_TRANSPORT_ERROR_PATTERNS,
+    "disconnected",
+    "tunnel",
+    "rate_limit",
+    "rate limit",
+    "busy",
+    "indeterminate",
+    "slurm_timeout",
+    "session unavailable",
+)
+
+_BROKER_ALLOWED_EXTRA_FLAGS: frozenset[str] = frozenset(
+    {
+        "--segment",
+        "--nice",
+        "--idle-exempt-mins",
+        "--idle-exempt-reason",
+    }
+)
+_BROKER_JOB_ID_RE = re.compile(
+    r"(?:job[_\s-]?id|submitted\s+batch\s+job)\s*[:=#]?\s*(\d+)", re.IGNORECASE
+)
+_BROKER_STATE_KV_RE = re.compile(r"\b(?:JobState|job_state|State|state)\s*[:=]\s*([A-Za-z_]+)")
 
 
 def default_slurm_helper() -> str:
@@ -99,6 +131,19 @@ def default_slurm_python() -> str:
 def default_scratch_mount() -> str:
     """Return the default shared scratch mount from ``PERFOPT_SCRATCH_MOUNT`` (default empty)."""
     return os.environ.get(ENV_SCRATCH_MOUNT, "").strip()
+
+
+def default_broker_cli() -> str:
+    """Return the configured Slurm broker CLI command from ``PERFOPT_BROKER_CLI``."""
+    return os.environ.get(ENV_BROKER_CLI, "").strip()
+
+
+def default_broker_args() -> tuple[str, ...]:
+    """Return extra prefix arguments for the Slurm broker CLI from ``PERFOPT_BROKER_ARGS``."""
+    raw = os.environ.get(ENV_BROKER_ARGS, "").strip()
+    if not raw:
+        return ()
+    return tuple(shlex.split(raw))
 
 
 def is_enroot_registry_uri(image: str) -> bool:
@@ -424,8 +469,13 @@ class LeaseSpec:
             **{str(k): str(v) for k, v in (env_cfg.get("env") or {}).items()},
             **{str(k): str(v) for k, v in (chosen.get("env") or {}).items()},
         }
+        provider = str(lease_cfg.get("provider") or "slurm")
+        raw_image = str(env_cfg.get("container_image") or "").strip()
+        resolved_image = (
+            raw_image if provider == "slurm_broker" else normalize_enroot_image(raw_image)
+        )
         return cls(
-            cluster=str(lease_cfg.get("provider") or "slurm"),
+            cluster=provider,
             role=role,
             spool=str(chosen.get("spool") or env_cfg.get("spool") or ""),
             nodes=int(chosen.get("nodes") or lease_cfg.get("max_nodes") or 1),
@@ -435,7 +485,7 @@ class LeaseSpec:
             qos=qos,
             constraint=constraint,
             wall_time=str(chosen.get("time_limit") or lease_cfg.get("time_limit") or "04:00:00"),
-            container_image=normalize_enroot_image(str(env_cfg.get("container_image") or "")),
+            container_image=resolved_image,
             mounts=mounts,
             autotuner_cache_dir=str(env_cfg.get("autotuner_cache_dir") or ""),
             triton_cache_dir=str(env_cfg.get("triton_cache_dir") or ""),
@@ -472,6 +522,7 @@ class LeaseState:
     constraint: str = ""
     wall_time: str = "04:00:00"
     container_image: str = ""
+    container_name: str = ""
     mounts: tuple[str, ...] = ()
     status: str = "IDLE"
     attempt_id: str = ""
@@ -491,6 +542,7 @@ class LeaseState:
         job_id: str = "",
         status: str = "IDLE",
         attempt_id: str = "",
+        container_name: str = "",
     ) -> LeaseState:
         """Initialize a :class:`LeaseState` from a :class:`LeaseSpec`."""
         return cls(
@@ -506,6 +558,7 @@ class LeaseState:
             constraint=spec.constraint,
             wall_time=spec.wall_time,
             container_image=spec.container_image,
+            container_name=container_name or spec.container_name,
             mounts=spec.resolved_mounts(),
             status=status,
             attempt_id=attempt_id,
@@ -526,6 +579,7 @@ class LeaseState:
             "constraint": self.constraint,
             "wall_time": self.wall_time,
             "container_image": self.container_image,
+            "container_name": self.container_name,
             "mounts": list(self.mounts),
             "status": self.status,
             "attempt_id": self.attempt_id,
@@ -557,6 +611,7 @@ class LeaseState:
             constraint=str(data.get("constraint", "")),
             wall_time=str(data.get("wall_time", "04:00:00")),
             container_image=str(data.get("container_image", "")),
+            container_name=str(data.get("container_name", "")),
             mounts=tuple(str(m) for m in (data.get("mounts") or ())),
             status=str(data.get("status", "IDLE")),
             attempt_id=str(data.get("attempt_id", "")),
@@ -948,6 +1003,467 @@ def _normalize_slurm_state(raw: str) -> str:
     return first or "NOT_FOUND"
 
 
+def _parse_broker_helper_args(raw_args: Sequence[str]) -> tuple[str, tuple[str, ...]]:
+    cluster = ""
+    prefix: list[str] = []
+    items = [str(a).strip() for a in raw_args if str(a).strip()]
+    idx = 0
+    while idx < len(items):
+        tok = items[idx]
+        if tok == "--cluster" and idx + 1 < len(items):
+            cluster = items[idx + 1]
+            idx += 2
+        elif tok.startswith("--cluster="):
+            cluster = tok.split("=", 1)[1].strip()
+            idx += 1
+        else:
+            prefix.append(tok)
+            idx += 1
+    return cluster, tuple(prefix)
+
+
+def _sanitize_broker_name(name: str, *, max_len: int = 63) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).strip("-.")
+    if not cleaned:
+        cleaned = f"perfopt-{uuid.uuid4().hex[:8]}"
+    return cleaned[:max_len].rstrip("-.")
+
+
+def _extract_broker_job_id(entry: Mapping[str, Any]) -> str:
+    for key in ("job_id", "jobId", "JobId", "JobID", "id"):
+        val = entry.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _extract_broker_job_name(entry: Mapping[str, Any]) -> str:
+    for key in ("job_name", "jobName", "JobName", "name"):
+        val = entry.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _parse_broker_job_id(stdout: str) -> str:
+    text = stdout.strip()
+    if not text:
+        return ""
+    if text.startswith("{"):
+        try:
+            loaded = json.loads(text)
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, Mapping):
+            jid = _extract_broker_job_id(loaded)
+            if jid:
+                return jid
+    match = _BROKER_JOB_ID_RE.search(text)
+    if match:
+        return match.group(1)
+    return _parse_sbatch_job_id(text)
+
+
+def _parse_broker_job_list(stdout: str) -> list[dict[str, Any]]:
+    text = stdout.strip()
+    if not text:
+        return []
+    try:
+        loaded = json.loads(text)
+    except ValueError:
+        loaded = None
+    if isinstance(loaded, list):
+        return [dict(item) for item in loaded if isinstance(item, Mapping)]
+    if isinstance(loaded, Mapping):
+        for list_key in ("jobs", "items", "results"):
+            nested = loaded.get(list_key)
+            if isinstance(nested, list):
+                return [dict(item) for item in nested if isinstance(item, Mapping)]
+        return [dict(loaded)]
+
+    entries: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or "=" not in stripped:
+            continue
+        parsed: dict[str, Any] = {}
+        for token in stripped.split():
+            key, sep, val = token.partition("=")
+            if sep and key:
+                parsed[key] = val
+        if parsed:
+            entries.append(parsed)
+    return entries
+
+
+def _parse_broker_status(output: CommandOutput) -> str:
+    """Normalize a broker ``job status`` response; transport/broker errors yield ``UNKNOWN``."""
+    combined = f"{output.stderr}\n{output.stdout}".lower()
+    if output.returncode != 0:
+        if (
+            output.returncode in (1, 6)
+            and any(pat in combined for pat in ("invalid job id", "job not found", "no such job"))
+            and not any(pat in combined for pat in _BROKER_TRANSIENT_PATTERNS)
+        ):
+            return "NOT_FOUND"
+        return "UNKNOWN"
+
+    text = output.stdout.strip()
+    if not text:
+        return "UNKNOWN"
+
+    if text.startswith("{"):
+        try:
+            loaded = json.loads(text)
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, Mapping):
+            candidates: list[Mapping[str, Any]] = [loaded]
+            nested_job = loaded.get("job")
+            if isinstance(nested_job, Mapping):
+                candidates.append(nested_job)
+            for mapping in candidates:
+                for key in ("state", "job_state", "JobState", "status"):
+                    val = mapping.get(key)
+                    if isinstance(val, str) and val.strip():
+                        norm = _normalize_slurm_state(val)
+                        return (
+                            norm
+                            if norm != "NOT_FOUND" or val.strip().upper() == "NOT_FOUND"
+                            else "UNKNOWN"
+                        )
+            return "UNKNOWN"
+
+    match = _BROKER_STATE_KV_RE.search(text)
+    if match:
+        return _normalize_slurm_state(match.group(1))
+
+    norm_first = _normalize_slurm_state(text)
+    if (
+        norm_first in ACTIVE_SLURM_STATES
+        or norm_first in TERMINAL_SLURM_STATES
+        or norm_first == "UNKNOWN"
+    ):
+        return norm_first
+    return "UNKNOWN"
+
+
+def _make_direct_broker_runner(
+    *, timeout_seconds: int = DEFAULT_SLURM_TIMEOUT_S
+) -> LeaseCommandRunner:
+    def _run(argv: Sequence[str]) -> CommandOutput:
+        cmd = [str(a) for a in argv]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=max(5, int(timeout_seconds) + 5),
+                check=False,
+            )
+            return CommandOutput(
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+        except subprocess.TimeoutExpired:
+            return CommandOutput(returncode=124, stdout="", stderr="broker command timed out")
+        except OSError as exc:
+            return CommandOutput(returncode=2, stdout="", stderr=str(exc))
+
+    return _run
+
+
+@dataclass(frozen=True)
+class BrokerSubmitResult:
+    """Structured result returned by :meth:`BrokerLeaseBackend.submit`."""
+
+    job_id: str
+    job_name: str
+    container_name: str
+    recovered: bool = False
+    argv: tuple[str, ...] = ()
+    raw_stdout: str = ""
+
+
+class BrokerLeaseBackend:
+    """Generic Slurm broker CLI backend supporting idempotent ``rc == 7`` submit recovery.
+
+    Configured via ``PERFOPT_BROKER_CLI`` / ``PERFOPT_BROKER_ARGS`` / ``PERFOPT_BROKER_CLUSTER``
+    or :class:`LeaseSpec` (``helper_extra_args``), with an injectable ``command_runner`` for
+    deterministic pure-CPU unit testing.
+    """
+
+    def __init__(
+        self,
+        *,
+        spec: LeaseSpec | None = None,
+        broker_cli: str | Sequence[str] | None = None,
+        cluster: str = "",
+        broker_args: Sequence[str] | None = None,
+        command_runner: LeaseCommandRunner | None = None,
+        timeout_seconds: int = DEFAULT_SLURM_TIMEOUT_S,
+        indeterminate_poll_attempts: int = 2,
+        indeterminate_poll_delay_s: float = 0.0,
+    ) -> None:
+        self.default_spec = spec
+        if broker_cli is None:
+            cli_str = default_broker_cli() or DEFAULT_BROKER_CLI
+            self._cli_tokens: tuple[str, ...] = tuple(shlex.split(cli_str))
+        elif isinstance(broker_cli, str):
+            tokens = tuple(shlex.split(broker_cli.strip()))
+            if not tokens:
+                raise ValueError("broker_cli must be non-empty")
+            self._cli_tokens = tokens
+        else:
+            tokens = tuple(str(t).strip() for t in broker_cli if str(t).strip())
+            if not tokens:
+                raise ValueError("broker_cli must be non-empty")
+            self._cli_tokens = tokens
+
+        self._cluster_override = cluster.strip()
+        self._broker_args_override: tuple[str, ...] | None = (
+            tuple(str(a).strip() for a in broker_args if str(a).strip())
+            if broker_args is not None
+            else None
+        )
+        self.command_runner: LeaseCommandRunner = command_runner or _make_direct_broker_runner(
+            timeout_seconds=timeout_seconds
+        )
+        self.indeterminate_poll_attempts = max(1, int(indeterminate_poll_attempts))
+        self.indeterminate_poll_delay_s = max(0.0, float(indeterminate_poll_delay_s))
+
+    def _resolve_prefix_and_cluster(
+        self,
+        spec: LeaseSpec | None = None,
+        *,
+        cluster: str = "",
+    ) -> tuple[list[str], str]:
+        eff_spec = spec if spec is not None else self.default_spec
+        spec_cluster, spec_prefix = (
+            _parse_broker_helper_args(eff_spec.helper_extra_args)
+            if eff_spec is not None
+            else ("", ())
+        )
+        prefix_args = (
+            self._broker_args_override
+            if self._broker_args_override is not None
+            else (spec_prefix if spec_prefix else default_broker_args())
+        )
+        resolved_cluster = (
+            cluster.strip()
+            or self._cluster_override
+            or spec_cluster
+            or os.environ.get(ENV_BROKER_CLUSTER, "").strip()
+            or (
+                eff_spec.cluster.strip()
+                if eff_spec is not None and eff_spec.cluster.strip() != "slurm_broker"
+                else ""
+            )
+        )
+        if not resolved_cluster:
+            raise ValueError(
+                "BrokerLeaseBackend requires a cluster target (pass cluster=..., "
+                "--cluster in LeaseSpec.helper_extra_args, or PERFOPT_BROKER_CLUSTER)"
+            )
+        return [*self._cli_tokens, *prefix_args], resolved_cluster
+
+    def build_submit_argv(
+        self,
+        spec: LeaseSpec,
+        session_entry_script: str | Path,
+        *,
+        job_name: str,
+        container_name: str,
+        cluster: str = "",
+    ) -> list[str]:
+        """Build the broker ``job submit`` argv without ``--gres``, ``--cpus-per-task``, or ``--mem``."""
+        prefix, resolved_cluster = self._resolve_prefix_and_cluster(spec, cluster=cluster)
+        cmd = [*prefix, "job", "submit", resolved_cluster]
+        if spec.account.strip():
+            cmd.extend(["--account", spec.account.strip()])
+        if spec.partition.strip():
+            cmd.extend(["--partition", spec.partition.strip()])
+        if spec.qos.strip():
+            cmd.extend(["--qos", spec.qos.strip()])
+        cmd.extend(["--nodes", str(int(spec.nodes)), "--ntasks-per-node", "1"])
+        if spec.gpus_per_node > 0:
+            cmd.extend(["--gpus-per-node", str(int(spec.gpus_per_node))])
+        cmd.extend(["--time-limit", spec.wall_time.strip()])
+
+        raw_image = spec.container_image.strip()
+        if raw_image:
+            cmd.extend(["--image", raw_image])
+        for mount in spec.resolved_mounts():
+            cmd.extend(["--mounts", mount])
+        if spec.container_workdir.strip():
+            cmd.extend(["--workdir", spec.container_workdir.strip()])
+
+        cmd.extend(["--job-name", job_name, "--container-name", container_name])
+
+        extra_list = [str(a).strip() for a in spec.extra_sbatch_args if str(a).strip()]
+        idx = 0
+        while idx < len(extra_list):
+            tok = extra_list[idx]
+            if "=" in tok:
+                flag, val = tok.split("=", 1)
+                if flag in _BROKER_ALLOWED_EXTRA_FLAGS and val.strip():
+                    cmd.extend([flag, val.strip()])
+                idx += 1
+            elif tok in _BROKER_ALLOWED_EXTRA_FLAGS:
+                if idx + 1 < len(extra_list) and not extra_list[idx + 1].startswith("-"):
+                    cmd.extend([tok, extra_list[idx + 1]])
+                    idx += 2
+                else:
+                    idx += 1
+            else:
+                if (
+                    tok.startswith("-")
+                    and idx + 1 < len(extra_list)
+                    and not extra_list[idx + 1].startswith("-")
+                ):
+                    idx += 2
+                else:
+                    idx += 1
+
+        cmd.extend(["--", "bash", str(session_entry_script)])
+        return cmd
+
+    def submit(
+        self,
+        spec: LeaseSpec,
+        session_entry_script: str | Path,
+        *,
+        attempt_id: str = "",
+        job_name: str = "",
+        container_name: str = "",
+        cluster: str = "",
+    ) -> BrokerSubmitResult:
+        """Submit a detached container lease via broker CLI with ``rc == 7`` recovery.
+
+        When the broker exits with ``rc == 7`` (INDETERMINATE), this method never blindly
+        resubmits: it queries :meth:`list_jobs` for the unique ``job_name`` and reuses the
+        recovered ``job_id`` if the allocation already entered Slurm.
+        """
+        tag = attempt_id.strip() or uuid.uuid4().hex[:8]
+        if job_name.strip():
+            resolved_job_name = _sanitize_broker_name(job_name)
+        else:
+            base = _sanitize_broker_name(spec.resolved_job_name(), max_len=48)
+            resolved_job_name = _sanitize_broker_name(f"{base}-{tag}")
+
+        if container_name.strip():
+            resolved_container_name = _sanitize_broker_name(container_name)
+        elif spec.container_name.strip():
+            cbase = _sanitize_broker_name(spec.container_name, max_len=48)
+            resolved_container_name = _sanitize_broker_name(f"{cbase}-{tag}")
+        else:
+            resolved_container_name = resolved_job_name
+
+        cmd = self.build_submit_argv(
+            spec,
+            session_entry_script,
+            job_name=resolved_job_name,
+            container_name=resolved_container_name,
+            cluster=cluster,
+        )
+        res = self.command_runner(cmd)
+        if res.returncode == 0:
+            job_id = _parse_broker_job_id(res.stdout)
+            if not job_id:
+                raise RuntimeError(
+                    f"broker submit succeeded but returned no parsable job id: {res.stdout!r}"
+                )
+            return BrokerSubmitResult(
+                job_id=job_id,
+                job_name=resolved_job_name,
+                container_name=resolved_container_name,
+                recovered=False,
+                argv=tuple(cmd),
+                raw_stdout=res.stdout,
+            )
+
+        if res.returncode == BROKER_INDETERMINATE_RC:
+            last_list_error = ""
+            for attempt in range(self.indeterminate_poll_attempts):
+                if attempt > 0 and self.indeterminate_poll_delay_s > 0:
+                    time.sleep(self.indeterminate_poll_delay_s)
+                try:
+                    jobs = self.list_jobs(spec=spec, cluster=cluster)
+                except RuntimeError as exc:
+                    last_list_error = str(exc)
+                    continue
+                for entry in jobs:
+                    if _extract_broker_job_name(entry) == resolved_job_name:
+                        matched_id = _extract_broker_job_id(entry)
+                        if matched_id:
+                            return BrokerSubmitResult(
+                                job_id=matched_id,
+                                job_name=resolved_job_name,
+                                container_name=resolved_container_name,
+                                recovered=True,
+                                argv=tuple(cmd),
+                                raw_stdout=res.stdout,
+                            )
+            err_detail = res.stderr.strip() or res.stdout.strip()
+            extra = f" (list_jobs error: {last_list_error})" if last_list_error else ""
+            raise RuntimeError(
+                f"broker submit returned rc={BROKER_INDETERMINATE_RC} (INDETERMINATE) for "
+                f"job_name={resolved_job_name!r} and no matching job was found in list_jobs(); "
+                f"refusing blind resubmission: {err_detail}{extra}"
+            )
+
+        raise RuntimeError(
+            f"broker submit failed (rc={res.returncode}) for job_name={resolved_job_name!r}: "
+            f"{res.stderr.strip() or res.stdout.strip()}"
+        )
+
+    def list_jobs(
+        self,
+        *,
+        spec: LeaseSpec | None = None,
+        cluster: str = "",
+    ) -> list[dict[str, Any]]:
+        """List active broker jobs for the configured cluster."""
+        prefix, resolved_cluster = self._resolve_prefix_and_cluster(spec, cluster=cluster)
+        res = self.command_runner([*prefix, "job", "list", resolved_cluster])
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"broker job list failed (rc={res.returncode}): "
+                f"{res.stderr.strip() or res.stdout.strip()}"
+            )
+        return _parse_broker_job_list(res.stdout)
+
+    def status(
+        self,
+        job_id: str,
+        *,
+        spec: LeaseSpec | None = None,
+        cluster: str = "",
+    ) -> str:
+        """Query Slurm job state via broker ``job status``; non-terminal errors return ``UNKNOWN``."""
+        cleaned = str(job_id).strip()
+        if not cleaned:
+            return "NOT_FOUND"
+        prefix, resolved_cluster = self._resolve_prefix_and_cluster(spec, cluster=cluster)
+        res = self.command_runner([*prefix, "job", "status", resolved_cluster, cleaned])
+        return _parse_broker_status(res)
+
+    def cancel(
+        self,
+        job_id: str,
+        *,
+        spec: LeaseSpec | None = None,
+        cluster: str = "",
+    ) -> CommandOutput:
+        """Cancel a broker-managed lease job."""
+        cleaned = str(job_id).strip()
+        if not cleaned:
+            return CommandOutput(returncode=0, stdout="", stderr="")
+        prefix, resolved_cluster = self._resolve_prefix_and_cluster(spec, cluster=cluster)
+        return self.command_runner([*prefix, "job", "cancel", resolved_cluster, cleaned])
+
+
 class LeaseSupervisor:
     """Supervises one outer Slurm lease paired with an inner ``session_spool`` directory."""
 
@@ -959,7 +1475,9 @@ class LeaseSupervisor:
         lead_script: str | Path | None = None,
         state_path: str | Path | None = None,
         sbatch_dir: str | Path | None = None,
+        local_spool: str | Path | None = None,
         runner: LeaseCommandRunner | None = None,
+        backend: BrokerLeaseBackend | None = None,
         stale_s: float = DEFAULT_WATCHER_STALE_S,
         ending_threshold_s: float | None = None,
         timeout_seconds: int = DEFAULT_SLURM_TIMEOUT_S,
@@ -967,12 +1485,20 @@ class LeaseSupervisor:
         self.spec = spec
         self.session_entry_script = str(session_entry_script)
         self.lead_script = str(lead_script) if lead_script is not None else None
+        self.local_spool = Path(local_spool) if local_spool is not None else Path(spec.spool)
         self.state_path = (
-            Path(state_path) if state_path is not None else Path(spec.spool) / LEASE_STATE_FILENAME
+            Path(state_path) if state_path is not None else self.local_spool / LEASE_STATE_FILENAME
         )
         self.sbatch_dir = (
-            Path(sbatch_dir) if sbatch_dir is not None else Path(spec.spool) / "lease-scripts"
+            Path(sbatch_dir) if sbatch_dir is not None else self.local_spool / "lease-scripts"
         )
+        self.backend: BrokerLeaseBackend | None = backend
+        if self.backend is None and spec.cluster == "slurm_broker":
+            self.backend = BrokerLeaseBackend(
+                spec=spec,
+                command_runner=runner,
+                timeout_seconds=timeout_seconds,
+            )
         self.runner: LeaseCommandRunner = runner or make_slurm_runner(
             timeout_seconds=timeout_seconds,
             helper_extra_args=spec.helper_extra_args or None,
@@ -992,7 +1518,7 @@ class LeaseSupervisor:
         return stamped.save(self.state_path)
 
     def query_slurm_job_states(self, job_ids: Sequence[str]) -> dict[str, str]:
-        """Coalesced single ``sh -c`` query of ``squeue`` + ``sacct`` for one or more job IDs.
+        """Coalesced query of job states via broker backend or ``squeue`` + ``sacct``.
 
         Any non-(0, 1) exit code (e.g. ``rc=2``, ``rc=3`` MFA expiry, ``rc=124`` timeout,
         ``rc=255`` SSH reset) or transport/authentication error returns ``"UNKNOWN"`` so
@@ -1005,6 +1531,9 @@ class LeaseSupervisor:
                 unique_ids.append(cleaned)
         if not unique_ids:
             return {}
+
+        if self.backend is not None:
+            return {jid: self.backend.status(jid, spec=self.spec) for jid in unique_ids}
 
         quoted_ids = " ".join(shlex.quote(jid) for jid in unique_ids)
         query_script = (
@@ -1065,8 +1594,11 @@ class LeaseSupervisor:
         return self.query_slurm_job_states([cleaned]).get(cleaned, "UNKNOWN")
 
     def _write_stop_marker(self, job_id: str) -> Path:
-        spool = Path(self.spec.spool)
+        spool = self.local_spool
         marker = spool / f"lease.stop.{job_id}" if job_id else spool / "lease.stop"
+        if self.backend is not None:
+            spool.mkdir(parents=True, exist_ok=True)
+            return _write_text_atomic(marker, f"stop requested at {_utc_now_iso()}\n")
         if self.spec.storage_mode == "shared_fs" and not spool.exists():
             cmd = (
                 f"mkdir -p {shlex.quote(str(spool))} && "
@@ -1086,7 +1618,7 @@ class LeaseSupervisor:
     ) -> Path | None:
         if not predecessor_job_id:
             return None
-        spool = Path(self.spec.spool)
+        spool = self.local_spool
         ack_path = spool / "handover" / "acks" / f"{predecessor_job_id}.json"
         payload = {
             "predecessor_job_id": predecessor_job_id,
@@ -1095,6 +1627,8 @@ class LeaseSupervisor:
             "cluster": self.spec.cluster,
             "submitted_at": _utc_now_iso(),
         }
+        if self.backend is not None:
+            return _write_json_atomic(ack_path, payload)
         if self.spec.storage_mode == "shared_fs" and not spool.exists():
             encoded = base64.b64encode(
                 (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -1107,6 +1641,17 @@ class LeaseSupervisor:
             self.runner(["sh", "-c", cmd])
             return ack_path
         return _write_json_atomic(ack_path, payload)
+
+    def _submit_for_attempt(self, attempt_id: str) -> tuple[str, str, str]:
+        if self.backend is not None:
+            sub = self.backend.submit(
+                self.spec,
+                self.session_entry_script,
+                attempt_id=attempt_id,
+            )
+            return sub.job_id, "", sub.container_name
+        job_id, sbatch_path = self._submit_sbatch_for_attempt(attempt_id)
+        return job_id, str(sbatch_path), self.spec.container_name
 
     def _submit_sbatch_for_attempt(self, attempt_id: str) -> tuple[str, Path]:
         script_text = render_slurm_lease_sbatch(
@@ -1154,6 +1699,9 @@ class LeaseSupervisor:
         if not job_id:
             return
         self._write_stop_marker(job_id)
+        if self.backend is not None:
+            self.backend.cancel(job_id, spec=self.spec)
+            return
         self.runner(["scancel", str(job_id)])
 
     def inspect_lease_and_spool(
@@ -1174,7 +1722,7 @@ class LeaseSupervisor:
         """
         state = self.load_state()
         health = check_session_ending(
-            self.spec.spool,
+            self.local_spool,
             now=now,
             stale_s=self.stale_s,
             ending_threshold_s=self.ending_threshold_s,
@@ -1341,14 +1889,15 @@ class LeaseSupervisor:
                         last_reason=reason,
                     )
                     self.save_state(pre_state)
-                    new_job_id, sbatch_path = self._submit_sbatch_for_attempt(attempt_id)
+                    new_job_id, sbatch_path, container_name = self._submit_for_attempt(attempt_id)
                     executed = True
                     next_state = replace(
                         pre_state,
                         job_id=new_job_id,
+                        container_name=container_name,
                         successor_job_id="",
                         successor_attempt_id="",
-                        sbatch_path=str(sbatch_path),
+                        sbatch_path=sbatch_path,
                         status="PENDING",
                     )
                 else:
@@ -1380,14 +1929,16 @@ class LeaseSupervisor:
                         last_reason=reason,
                     )
                     self.save_state(pre_state)
-                    submitted_id, sbatch_path = self._submit_sbatch_for_attempt(succ_attempt)
+                    submitted_id, sbatch_path, _succ_container = self._submit_for_attempt(
+                        succ_attempt
+                    )
                     self._write_handover_ack(state.job_id, submitted_id, succ_attempt)
                     executed = True
                     new_succ_id = submitted_id
                     next_state = replace(
                         pre_state,
                         successor_job_id=submitted_id,
-                        sbatch_path=str(sbatch_path),
+                        sbatch_path=sbatch_path,
                         status="HANDOVER",
                     )
                 else:
@@ -1455,8 +2006,13 @@ class LeaseSupervisor:
 
 __all__ = [
     "ACTIVE_SLURM_STATES",
+    "BROKER_INDETERMINATE_RC",
+    "DEFAULT_BROKER_CLI",
     "DEFAULT_SCRATCH_MOUNT",
     "DEFAULT_SLURM_TIMEOUT_S",
+    "ENV_BROKER_ARGS",
+    "ENV_BROKER_CLI",
+    "ENV_BROKER_CLUSTER",
     "ENV_SCRATCH_MOUNT",
     "ENV_SLURM_HELPER",
     "ENV_SLURM_HELPER_ARGS",
@@ -1465,6 +2021,8 @@ __all__ = [
     "QUEUED_SLURM_STATES",
     "TERMINAL_SLURM_STATES",
     "VALID_LEASE_ROLES",
+    "BrokerLeaseBackend",
+    "BrokerSubmitResult",
     "CommandOutput",
     "LeaseAction",
     "LeaseCommandRunner",
@@ -1473,6 +2031,8 @@ __all__ = [
     "LeaseSpec",
     "LeaseState",
     "LeaseSupervisor",
+    "default_broker_args",
+    "default_broker_cli",
     "default_scratch_mount",
     "default_slurm_helper",
     "default_slurm_helper_args",

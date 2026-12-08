@@ -757,3 +757,89 @@ def test_runner_scripts_zero_agent_flow_import_dspark_fallback_and_l2_guards(
     assert "passkey" not in tasks_val
     skipped = json.loads((l2_out / "l2_extra_suites_skipped.json").read_text(encoding="utf-8"))
     assert skipped["skipped_extra_suites"] == ["passkey"]
+
+
+def test_launch_server_mpirun_extra_args_optional_env(tmp_path: Path) -> None:
+    """Verify B5: launch_server.sh honors optional MPIRUN_EXTRA_ARGS without altering defaults."""
+    task, site = _sample_task_and_site(tmp_path)
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+
+    class _HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200 if self.path == "/health" else 404)
+            self.end_headers()
+            if self.path == "/health":
+                self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        args_dump = tmp_path / "mpirun_args.txt"
+        fake_mpirun = fake_bin / "mpirun"
+        fake_mpirun.write_text(
+            f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > {str(args_dump)!r}\nsleep 60\n',
+            encoding="utf-8",
+        )
+        fake_mpirun.chmod(0o755)
+
+        base_env = {k: v for k, v in os.environ.items() if k != "MPIRUN_EXTRA_ARGS"}
+        base_env["PATH"] = f"{fake_bin}:{base_env.get('PATH', '')}"
+        base_env["PYTHON_BIN"] = sys.executable
+
+        def _invoke(extra_env: dict[str, str], label: str) -> list[str]:
+            args_dump.unlink(missing_ok=True)
+            res = subprocess.run(
+                [
+                    str(runner_dir / "launch_server.sh"),
+                    "--port",
+                    str(port),
+                    "--tp",
+                    "4",
+                    "--out-dir",
+                    str(tmp_path / f"out_{label}"),
+                    "--ready-timeout",
+                    "10",
+                    "--wait-cmd",
+                    "echo ok",
+                ],
+                env={**base_env, **extra_env},
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            assert res.returncode == 0, f"{label} failed: {res.stderr}"
+            return args_dump.read_text(encoding="utf-8").splitlines()
+
+        # 1. Default (MPIRUN_EXTRA_ARGS unset): exact existing arguments.
+        default_args = _invoke({}, "default")
+        assert default_args[:4] == ["--allow-run-as-root", "--oversubscribe", "-n", "4"]
+
+        # 2. Custom MPIRUN_EXTRA_ARGS injected before -n "$WORLD_SIZE".
+        extra_args = _invoke({"MPIRUN_EXTRA_ARGS": "--bind-to none --map-by socket"}, "custom")
+        assert extra_args[:8] == [
+            "--allow-run-as-root",
+            "--oversubscribe",
+            "--bind-to",
+            "none",
+            "--map-by",
+            "socket",
+            "-n",
+            "4",
+        ]
+
+        # 3. Whitespace-only MPIRUN_EXTRA_ARGS stays safe under set -euo pipefail.
+        blank_args = _invoke({"MPIRUN_EXTRA_ARGS": "   "}, "blank")
+        assert blank_args[:4] == ["--allow-run-as-root", "--oversubscribe", "-n", "4"]
+    finally:
+        server.shutdown()
+        server.server_close()

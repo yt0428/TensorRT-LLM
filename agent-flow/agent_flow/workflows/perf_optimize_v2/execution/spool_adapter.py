@@ -55,6 +55,17 @@ DEFAULT_WATCHER_STALE_S: float = 180.0
 #: Verdict reasons indicating session loss rather than job failure.
 SESSION_LOSS_REASONS: frozenset[str] = frozenset({"orphaned", "node_lost"})
 
+#: Subdirectory staged inside each spool holding the stdlib-only scheduler runtime.
+COMPUTE_RUNTIME_DIRNAME: str = "_compute"
+
+_COMPUTE_RUNTIME_FILES: tuple[tuple[str, int], ...] = (
+    ("scheduler.py", 0o755),
+    ("spoolctl.py", 0o755),
+    ("provenance.py", 0o644),
+    ("rebuild.py", 0o755),
+    ("steps.py", 0o644),
+)
+
 _SPOOL_SESSION_KEYS: tuple[str, ...] = (
     "name",
     "spool",
@@ -87,18 +98,57 @@ def default_spoolctl_path() -> Path:
     )
 
 
-def _write_executable_atomic(path: Path, text: str) -> Path:
+def _write_bytes_atomic(path: Path, payload: bytes, *, mode: int = 0o644) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o755)
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.chmod(staging, 0o755)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        os.chmod(staging, mode)
         os.replace(staging, path)
     finally:
         staging.unlink(missing_ok=True)
     return path
+
+
+def _write_executable_atomic(path: Path, text: str) -> Path:
+    return _write_bytes_atomic(path, text.encode("utf-8"), mode=0o755)
+
+
+def stage_compute_runtime(spool_local_dir: str | Path) -> Path:
+    """Copy the stdlib-only compute runtime into ``<spool_local_dir>/_compute/``.
+
+    Stages ``scheduler.py``, ``spoolctl.py``, ``provenance.py``, ``rebuild.py``,
+    ``steps.py``, ``files.py``, and ``resolvehook/`` atomically without importing
+    ``trtllm_modeling_v2``, so compute nodes on any shared filesystem can launch
+    ``session_entry.sh`` with zero control-host path dependencies.
+    """
+    infra_dir = Path(__file__).resolve().parents[2] / "trtllm_modeling_v2" / "infra"
+    compute_src = infra_dir / "compute"
+    target_dir = Path(spool_local_dir) / COMPUTE_RUNTIME_DIRNAME
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    files_src = infra_dir / "files.py"
+    if not files_src.is_file():
+        raise FileNotFoundError(f"missing compute runtime helper: {files_src}")
+    _write_bytes_atomic(target_dir / "files.py", files_src.read_bytes(), mode=0o644)
+
+    for rel_name, mode in _COMPUTE_RUNTIME_FILES:
+        src = compute_src / rel_name
+        if not src.is_file():
+            raise FileNotFoundError(f"missing compute runtime module: {src}")
+        _write_bytes_atomic(target_dir / rel_name, src.read_bytes(), mode=mode)
+
+    hook_src_dir = compute_src / "resolvehook"
+    hook_dst_dir = target_dir / "resolvehook"
+    hook_dst_dir.mkdir(parents=True, exist_ok=True)
+    if hook_src_dir.is_dir():
+        for item in sorted(hook_src_dir.iterdir()):
+            if item.is_file() and item.suffix == ".py":
+                _write_bytes_atomic(hook_dst_dir / item.name, item.read_bytes(), mode=0o644)
+
+    return target_dir
 
 
 def _read_json_safe(path: Path) -> dict[str, Any] | None:
@@ -395,6 +445,7 @@ def render_session_scripts(
     nvme_cache_dir: str | None = None,
     sync_nvme_back: bool = False,
     include_lead: bool | None = None,
+    self_contained_spool: bool = True,
 ) -> RenderedSessionScripts:
     """Project ``site_or_task`` and render ``session_entry.sh`` / ``session_env.sh`` / lead."""
     sessions_mod = _load_compute_module("sessions")
@@ -412,6 +463,12 @@ def render_session_scripts(
         if need_lead
         else None
     )
+    if self_contained_spool:
+        quoted_sched = shlex.quote(str(sessions_mod.SCHEDULER_PATH))
+        self_contained_sched = f'"$SPOOL/{COMPUTE_RUNTIME_DIRNAME}/scheduler.py"'
+        entry_script = entry_script.replace(quoted_sched, self_contained_sched)
+        if lead_script is not None:
+            lead_script = lead_script.replace(quoted_sched, self_contained_sched)
     return RenderedSessionScripts(
         session_name=session.name,
         pool_role=unmap_spool_role(session.role),
@@ -434,6 +491,7 @@ def install_session_scripts(
     nvme_cache_dir: str | None = None,
     sync_nvme_back: bool = False,
     include_lead: bool | None = None,
+    self_contained_spool: bool = True,
 ) -> dict[str, Path]:
     """Render and atomically write executable session scripts (including ``session_env.sh``)."""
     rendered = render_session_scripts(
@@ -443,6 +501,7 @@ def install_session_scripts(
         nvme_cache_dir=nvme_cache_dir,
         sync_nvme_back=sync_nvme_back,
         include_lead=include_lead,
+        self_contained_spool=self_contained_spool,
     )
     target_dir = Path(out_dir) if out_dir is not None else Path(rendered.spool)
     written: dict[str, Path] = {
@@ -453,6 +512,8 @@ def install_session_scripts(
         written["lead"] = _write_executable_atomic(
             target_dir / "session_lead.sh", rendered.lead_script
         )
+    if self_contained_spool:
+        stage_compute_runtime(target_dir)
     return written
 
 
@@ -1082,6 +1143,11 @@ def _build_session_cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Sync NVMe cache back to persistent storage on session exit.",
     )
+    render.add_argument(
+        "--no-self-contained-spool",
+        action="store_true",
+        help="Keep the control-host scheduler.py path instead of staging <spool>/_compute/.",
+    )
 
     list_cmd = sub.add_parser("list", help="List declared session pools from task/site YAML.")
     list_cmd.add_argument("--task", type=Path, default=None, help="Path to campaign task.yaml.")
@@ -1112,6 +1178,7 @@ def session_cli_main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.action == "render":
+        self_contained = not bool(args.no_self_contained_spool)
         try:
             rendered = render_session_scripts(
                 spec,
@@ -1119,6 +1186,7 @@ def session_cli_main(argv: list[str] | None = None) -> int:
                 source=source,
                 nvme_cache_dir=args.nvme_cache_dir,
                 sync_nvme_back=bool(args.sync_nvme_back),
+                self_contained_spool=self_contained,
             )
         except (ValueError, KeyError, TypeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -1139,6 +1207,8 @@ def session_cli_main(argv: list[str] | None = None) -> int:
                 written["lead"] = _write_executable_atomic(
                     out_arg.parent / "session_lead.sh", rendered.lead_script
                 )
+            if self_contained:
+                stage_compute_runtime(out_arg.parent)
         else:
             written = install_session_scripts(
                 spec,
@@ -1147,6 +1217,7 @@ def session_cli_main(argv: list[str] | None = None) -> int:
                 source=source,
                 nvme_cache_dir=args.nvme_cache_dir,
                 sync_nvme_back=bool(args.sync_nvme_back),
+                self_contained_spool=self_contained,
             )
 
         for key in ("entry", "env", "lead"):
@@ -1193,6 +1264,7 @@ def session_cli_main(argv: list[str] | None = None) -> int:
 
 __all__ = [
     "CACHE_ENV_MAPPING",
+    "COMPUTE_RUNTIME_DIRNAME",
     "DEFAULT_WATCHER_STALE_S",
     "POOL_TO_SPOOL_ROLE",
     "SESSION_LOSS_REASONS",
@@ -1213,6 +1285,7 @@ __all__ = [
     "project_to_modeling_v2_task",
     "render_session_scripts",
     "session_cli_main",
+    "stage_compute_runtime",
     "submit_spool_job",
     "to_modeling_v2_session_specs",
     "unmap_spool_role",
