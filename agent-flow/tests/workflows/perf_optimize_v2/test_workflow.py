@@ -3238,3 +3238,308 @@ def test_workflow_lease_tick_forwards_max_concurrent_leases_and_max_nodes(
     assert seen_calls[0]["lease_spec"].max_concurrent_leases == 3
     assert seen_calls[0]["spool_local_dir"] == spool
     assert seen_calls[0]["session_entry_script"] == f"{spool}/session_entry.sh"
+
+
+def test_workflow_multi_site_lease_tick_delegation_and_provenance_audit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PerfOptimizeV2Workflow delegates _lease_tick to MultiSiteSpoolExecutor and audits site_id."""
+    import threading
+    import time
+
+    from agent_flow.workflows.perf_optimize_v2.execution import lease_bridge as lb_mod
+    from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
+        LeaseDemandDecision,
+        LeaseSpec,
+    )
+    from agent_flow.workflows.perf_optimize_v2.execution.multi_site import (
+        AdaptiveSiteRouter,
+        MultiSiteSpoolExecutor,
+        SiteEndpoint,
+        SiteQueueSnapshot,
+    )
+    from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
+        MountedSharedSpoolExecutor,
+        MountPathMapper,
+        RemoteSpoolConfig,
+    )
+    from agent_flow.workflows.perf_optimize_v2.gates.receipt import read_receipt_json
+    from agent_flow.workflows.perf_optimize_v2.run.graph import GRAPH_FILENAME, PerfGraph
+
+    repo = _make_signed_repo(tmp_path)
+    mnt_a = tmp_path / "mnt_site_a"
+    mnt_b = tmp_path / "mnt_site_b"
+    for mnt in (mnt_a, mnt_b):
+        for sub in ("pending", "running", "done", "logs", "cancel", "watchers"):
+            (mnt / "spools" / "bench" / sub).mkdir(parents=True, exist_ok=True)
+        (mnt / "runs").mkdir(parents=True, exist_ok=True)
+        (mnt / "stage").mkdir(parents=True, exist_ok=True)
+
+    remote_root_a = "/shared/site-a/perf-opt"
+    remote_root_b = "/shared/site-b/perf-opt"
+    remote_spool_a = f"{remote_root_a}/spools/bench"
+    remote_spool_b = f"{remote_root_b}/spools/bench"
+    local_spool_b = mnt_b / "spools" / "bench"
+
+    exec_a = MountedSharedSpoolExecutor(
+        RemoteSpoolConfig(
+            lease_job_id="1001",
+            remote_root=remote_root_a,
+            spool_dir=remote_spool_a,
+            gpus_per_node=4,
+            storage_mode="shared_fs",
+            mount_map={remote_root_a: str(mnt_a)},
+        ),
+        mount_map=MountPathMapper(((remote_root_a, str(mnt_a)),)),
+        spool_dir=remote_spool_a,
+    )
+    exec_b = MountedSharedSpoolExecutor(
+        RemoteSpoolConfig(
+            lease_job_id="2002",
+            remote_root=remote_root_b,
+            spool_dir=remote_spool_b,
+            gpus_per_node=4,
+            storage_mode="shared_fs",
+            mount_map={remote_root_b: str(mnt_b)},
+        ),
+        mount_map=MountPathMapper(((remote_root_b, str(mnt_b)),)),
+        spool_dir=remote_spool_b,
+    )
+
+    spec_a = LeaseSpec(cluster="site-a", spool=remote_spool_a, nodes=1, gpus_per_node=4)
+    spec_b = LeaseSpec(cluster="site-b", spool=remote_spool_b, nodes=2, gpus_per_node=4)
+
+    multi_lease_calls: list[str] = []
+
+    def _multi_lease_ensure(
+        spec: LeaseSpec,
+        _local_spool: Path,
+        **_kw: Any,
+    ) -> LeaseDemandDecision:
+        multi_lease_calls.append(spec.cluster)
+        if spec.cluster == "site-b" and multi_lease_calls.count("site-b") == 1:
+            return LeaseDemandDecision(
+                action="PROVISIONED",
+                job_id="90421",
+                nodes=2,
+                wall_time="04:00:00",
+                reason="provisioned 2-node lease on site-b",
+                pending_jobs=("sweep-job-1",),
+            )
+        return LeaseDemandDecision(action="NOOP", reason="idle")
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                site_id="site-a",
+                spool_executor=exec_a,
+                lease_spec=spec_a,
+                gpus_per_node=4,
+                max_nodes=4,
+                priority=0,
+                interconnect_class="ib",
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    "site-a", healthy=True, idle_nodes=0, schedulable_pending_jobs=20
+                ),
+            ),
+            SiteEndpoint(
+                site_id="site-b",
+                spool_executor=exec_b,
+                lease_spec=spec_b,
+                gpus_per_node=4,
+                max_nodes=8,
+                priority=1,
+                interconnect_class="roce",
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    "site-b", healthy=True, idle_nodes=12, schedulable_pending_jobs=0
+                ),
+            ),
+        ]
+    )
+    multi_exec = MultiSiteSpoolExecutor(router, lease_ensure_fn=_multi_lease_ensure)
+
+    # Single-site lease_bridge.ensure_capacity_for_pending must NOT be invoked directly!
+    def _forbid_single_site_ensure(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("workflow should delegate to MultiSiteSpoolExecutor, not single-site")
+
+    monkeypatch.setattr(lb_mod, "ensure_capacity_for_pending", _forbid_single_site_ensure)
+
+    site_yaml, task_yaml = _write_site_and_task(
+        tmp_path,
+        repo,
+        spool_dir=mnt_a / "spools" / "bench",
+        env_kind="slurm_lease_spool",
+    )
+    task_spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    ws = tmp_path / "ws_multi_site_wf"
+    ws.mkdir(parents=True)
+
+    # Seed one waiting frontier_scout job on site-b so workflow.run() both ticks auto-lease
+    # and exercises async collect_sweep_plan provenance propagation into OperatingPoint.
+    sweep_json = _write_agentx_json(
+        mnt_b / "runs" / "scout-1" / "points" / "c64" / "bench_result.json",
+        x_value=48.0,
+        y_value=1450.0,
+        num_gpus=4,
+    )
+    sweep_out_dir = ws / "tasks" / "scout-1" / "sweep"
+    PerfGraph(
+        tasks=[
+            PerfTask(
+                id="scout-1",
+                kind="frontier_scout",
+                goal="Scout baseline on multi-site",
+                status="waiting_job",
+                waiting_job_id="sweep-job-1",
+                waiting_spool=remote_spool_b,
+            )
+        ]
+    ).save(ws / GRAPH_FILENAME)
+    (local_spool_b / "pending" / "sweep-job-1.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    async_meta_path = ws / "tasks" / "scout-1" / "async_job.json"
+    async_meta_path.parent.mkdir(parents=True, exist_ok=True)
+    async_meta_path.write_text(
+        json.dumps(
+            {
+                "phase": "frontier_scout",
+                "task_id": "scout-1",
+                "job_id": "sweep-job-1",
+                "spool": remote_spool_b,
+                "meta": {
+                    "job_id": "sweep-job-1",
+                    "spool": remote_spool_b,
+                    "site_id": "site-b",
+                    "interconnect_class": "roce",
+                    "out_dir": str(sweep_out_dir),
+                    "remote_out_dir": f"{remote_root_b}/runs/scout-1",
+                    "log_path": f"{remote_spool_b}/logs/sweep-job-1.log",
+                },
+                "context": {
+                    "decision": "ANALYSIS_READY",
+                    "summary": "Multi-site sweep done",
+                    "payload": {},
+                    "sweep_points": [{"point_id": "c64", "concurrency": 64, "gpus": 4}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _finish_sweep_after_lease() -> None:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and "site-b" not in multi_lease_calls:
+            time.sleep(0.01)
+        (local_spool_b / "pending" / "sweep-job-1.sh").unlink(missing_ok=True)
+        (local_spool_b / "done" / "sweep-job-1.rc").write_text("0\n", encoding="utf-8")
+        (local_spool_b / "done" / "sweep-job-1.json").write_text(
+            json.dumps({"rc": 0}), encoding="utf-8"
+        )
+
+    finisher = threading.Thread(target=_finish_sweep_after_lease, daemon=True)
+    finisher.start()
+
+    def _done_planner(_meta: dict[str, Any], prompt: str) -> str:
+        dec_path = _extract_decision_path(prompt)
+        dec_path.write_text(
+            yaml.safe_dump({"decision": "DONE", "summary": "multi-site campaign complete"}),
+            encoding="utf-8",
+        )
+        return "done"
+
+    wf = PerfOptimizeV2Workflow(
+        task_spec,
+        ws,
+        backend=FakeDevinBackend(_done_planner),
+        spool_executor=multi_exec,
+        enable_challenger=False,
+        enable_auto_lease=True,
+        lease_tick_interval_s=0.02,
+        poll_s=0.01,
+        event_window_s=0.0,
+    )
+    result = wf.run()
+    finisher.join(timeout=5.0)
+    assert result.verdict == "done"
+
+    # 1. milestones.jsonl recorded LEASE_PROVISIONED with site_id="site-b" and interconnect_class="roce".
+    ms_records = [
+        json.loads(line)
+        for line in (ws / "milestones.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any(
+        rec.get("event") == "LEASE_PROVISIONED"
+        and rec.get("site_id") == "site-b"
+        and rec.get("interconnect_class") == "roce"
+        and rec.get("job_id") == "90421"
+        for rec in ms_records
+    ), f"missing multi-site LEASE_PROVISIONED in {ms_records}"
+
+    # 2. Collected sweep OperatingPoint carries site_id + interconnect_class in metrics.
+    frontier = wf.blackboard.load_frontier()
+    c64_pts = [pt for pt in frontier.points if pt.id == "c64"]
+    assert len(c64_pts) == 1
+    assert c64_pts[0].metrics.get("site_id") == "site-b"
+    assert c64_pts[0].metrics.get("interconnect_class") == "roce"
+    assert sweep_json.is_file()
+
+    # 3. collect_bench_candidate -> HMAC BenchReceipt also retains site_id + interconnect_class.
+    bench_out_dir = ws / "tasks" / "opt-ms" / "bench"
+    remote_bench_dir = mnt_b / "runs" / "opt-ms"
+    _write_agentx_json(
+        remote_bench_dir / "bench_result.json",
+        x_value=52.0,
+        y_value=1650.0,
+        num_gpus=4,
+    )
+    (local_spool_b / "done" / "bench-job-1.rc").write_text("0\n", encoding="utf-8")
+    (local_spool_b / "done" / "bench-job-1.json").write_text(
+        json.dumps({"rc": 0}), encoding="utf-8"
+    )
+    assert wf.integrator is not None
+    tree = wf.integrator.open("opt-ms")
+    (tree / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 3\n", encoding="utf-8"
+    )
+    _git(tree, "add", "-A")
+    _git(tree, "commit", "-s", "-m", "candidate on site-b")
+    cand_sha = _git(tree, "rev-parse", "HEAD")
+
+    bench_task = PerfTask(
+        id="land-opt-ms", kind="verify_and_land", goal="verify opt-ms", ref="opt-ms"
+    )
+    outcome, receipt, _ctx = wf._collect_async_bench_candidate(
+        bench_task,
+        {
+            "phase": "verify_and_land",
+            "task_id": "land-opt-ms",
+            "job_id": "bench-job-1",
+            "spool": remote_spool_b,
+            "meta": {
+                "job_id": "bench-job-1",
+                "spool": remote_spool_b,
+                "site_id": "site-b",
+                "interconnect_class": "roce",
+                "out_dir": str(bench_out_dir),
+                "remote_out_dir": f"{remote_root_b}/runs/opt-ms",
+                "log_path": f"{remote_spool_b}/logs/bench-job-1.log",
+            },
+            "context": {
+                "target_task_id": "opt-ms",
+                "branch": wf.integrator.branch("opt-ms"),
+                "commit_sha": cand_sha,
+                "stage": "single_arm",
+            },
+        },
+        job_rc=0,
+    )
+    assert outcome is None
+    assert receipt is not None
+    assert receipt.metrics.get("site_id") == "site-b"
+    assert receipt.metrics.get("interconnect_class") == "roce"
+    persisted = read_receipt_json(ws / "receipts" / "opt-ms.json")
+    assert isinstance(persisted, BenchReceipt)
+    assert persisted.metrics.get("site_id") == "site-b"
+    assert persisted.metrics.get("interconnect_class") == "roce"

@@ -696,6 +696,213 @@ def _format_access_failure_message(
     return "\n  ".join(parts)
 
 
+def _extract_site_provenance(data: Mapping[str, Any] | None) -> dict[str, str]:
+    """Extract non-empty ``site_id`` / ``interconnect_class`` audit tags from a result mapping."""
+    if not isinstance(data, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    artifacts = data.get("artifacts") if isinstance(data.get("artifacts"), Mapping) else None
+    for key in ("site_id", "interconnect_class"):
+        raw_val = data.get(key)
+        if (raw_val is None or not str(raw_val).strip()) and artifacts is not None:
+            raw_val = artifacts.get(key)
+        if isinstance(raw_val, str) and raw_val.strip():
+            out[key] = raw_val.strip()
+    return out
+
+
+def _evaluate_access_preflight(
+    access_spec: Any,
+    *,
+    command_runner: Callable[..., Any] | None = None,
+) -> tuple[bool, str, Any]:
+    """Evaluate one site's ``environment.access`` preflight, returning ``(ok, error_msg, raw)``."""
+    skill = str(_access_attr(access_spec, "skill", "") or "").strip()
+    auth_hint_cmd = _format_cmd_hint(_access_attr(access_spec, "auth_hint_cmd", ""))
+
+    from ..execution import lease_bridge as lease_bridge_mod
+
+    preflight_fn = getattr(lease_bridge_mod, "run_access_preflight", None)
+    if callable(preflight_fn):
+        kwargs: dict[str, Any] = {}
+        if _fn_accepts_param(preflight_fn, "command_runner"):
+            kwargs["command_runner"] = command_runner
+        res = preflight_fn(access_spec, **kwargs)
+        if isinstance(res, Mapping):
+            ok = bool(res.get("ok", True))
+            res_skill = str(res.get("skill") or skill).strip()
+            res_hint = _format_cmd_hint(res.get("auth_hint_cmd")) or auth_hint_cmd
+            detail = str(res.get("detail") or res.get("error") or res.get("message") or "").strip()
+        else:
+            ok = bool(getattr(res, "ok", True))
+            res_skill = str(getattr(res, "skill", "") or skill).strip()
+            res_hint = _format_cmd_hint(getattr(res, "auth_hint_cmd", None)) or auth_hint_cmd
+            detail = str(
+                getattr(res, "detail", "")
+                or getattr(res, "error", "")
+                or getattr(res, "message", "")
+                or ""
+            ).strip()
+        if not ok:
+            return (
+                False,
+                _format_access_failure_message(detail, skill=res_skill, auth_hint_cmd=res_hint),
+                res,
+            )
+        return True, "", res
+
+    check_cmd = _access_attr(access_spec, "check_cmd", None)
+    reconnect_cmd = _access_attr(access_spec, "reconnect_cmd", None)
+    if not check_cmd:
+        return True, "", None
+    rc, stdout, stderr = _run_shell_or_argv(check_cmd, command_runner=command_runner)
+    if rc != 0 and reconnect_cmd:
+        _run_shell_or_argv(reconnect_cmd, command_runner=command_runner)
+        rc, stdout, stderr = _run_shell_or_argv(check_cmd, command_runner=command_runner)
+    if rc != 0:
+        detail = (stderr or stdout or f"check_cmd exited {rc}").strip()
+        return (
+            False,
+            _format_access_failure_message(detail, skill=skill, auth_hint_cmd=auth_hint_cmd),
+            {"ok": False, "returncode": rc},
+        )
+    return True, "", {"ok": True, "returncode": rc}
+
+
+def _mark_router_site_unhealthy(
+    router: Any,
+    site_id: str,
+    detail: str,
+    *,
+    access_spec: Any | None = None,
+    command_runner: Callable[..., Any] | None = None,
+) -> None:
+    """Degrade one site in ``AdaptiveSiteRouter`` to ``healthy=False`` after access preflight failure."""
+    if router is None:
+        return
+    get_ep = getattr(router, "get_endpoint", None)
+    if not callable(get_ep):
+        return
+    try:
+        ep = get_ep(site_id)
+    except KeyError:
+        return
+
+    from ..execution.multi_site import SiteQueueSnapshot
+
+    clock = getattr(router, "_clock", None)
+    now_ts = float(clock()) if callable(clock) else time.time()
+    unhealthy_snap = SiteQueueSnapshot(
+        site_id=ep.site_id,
+        healthy=False,
+        probed_at=now_ts,
+        detail=f"access preflight failed: {detail}",
+    )
+    router_lock = getattr(router, "_lock", None)
+    cache = getattr(router, "_cache", None)
+    threshold = int(getattr(router, "unhealthy_after_failures", 2) or 2)
+    if isinstance(cache, dict):
+        if router_lock is not None:
+            with router_lock:
+                state = cache.get(ep.site_id)
+                if state is not None:
+                    state.queue_snapshot = unhealthy_snap
+                    state.last_merged_snapshot = unhealthy_snap
+                    state.last_probe_at = now_ts
+                    state.consecutive_failures = max(int(state.consecutive_failures), threshold)
+                    state.last_error = detail
+        else:
+            state = cache.get(ep.site_id)
+            if state is not None:
+                state.queue_snapshot = unhealthy_snap
+                state.last_merged_snapshot = unhealthy_snap
+                state.last_probe_at = now_ts
+                state.consecutive_failures = max(int(state.consecutive_failures), threshold)
+                state.last_error = detail
+
+    orig_probe = getattr(ep, "queue_probe_fn", None)
+
+    def _guarded_probe() -> SiteQueueSnapshot:
+        if access_spec is not None:
+            try:
+                ok_now, err_now, _ = _evaluate_access_preflight(
+                    access_spec,
+                    command_runner=command_runner,
+                )
+            except Exception as exc:
+                ok_now, err_now = False, f"{type(exc).__name__}: {exc}"
+            if not ok_now:
+                return SiteQueueSnapshot(
+                    site_id=ep.site_id,
+                    healthy=False,
+                    probed_at=time.time(),
+                    detail=f"access preflight failed: {err_now}",
+                )
+            if callable(orig_probe):
+                return orig_probe()
+            return SiteQueueSnapshot(
+                site_id=ep.site_id,
+                healthy=True,
+                probed_at=time.time(),
+                detail="access preflight recovered",
+            )
+        return SiteQueueSnapshot(
+            site_id=ep.site_id,
+            healthy=False,
+            probed_at=time.time(),
+            detail=f"access preflight failed: {detail}",
+        )
+
+    ep.queue_probe_fn = _guarded_probe
+
+
+def _normalize_lease_decision_payload(
+    decision: Any,
+    *,
+    default_nodes: int | None = None,
+    default_wall_time: str = "",
+) -> dict[str, Any] | None:
+    """Normalize a lease demand decision object or mapping into a dict for ``orchestrator``."""
+    if decision is None:
+        return None
+    if isinstance(decision, Mapping):
+        payload = dict(decision)
+    else:
+        to_dict = getattr(decision, "to_dict", None)
+        if callable(to_dict):
+            converted = to_dict()
+            payload = dict(converted) if isinstance(converted, Mapping) else {}
+        else:
+            payload = {}
+        if not payload:
+            payload = {
+                "action": str(getattr(decision, "action", "NOOP") or "NOOP"),
+                "job_id": str(getattr(decision, "job_id", "") or ""),
+                "nodes": getattr(decision, "nodes", None),
+                "wall_time": str(getattr(decision, "wall_time", "") or ""),
+                "reason": str(getattr(decision, "reason", "") or ""),
+            }
+            site_id = str(getattr(decision, "site_id", "") or "").strip()
+            if site_id:
+                payload["site_id"] = site_id
+            ic = str(getattr(decision, "interconnect_class", "") or "").strip()
+            if ic:
+                payload["interconnect_class"] = ic
+    if (
+        str(payload.get("action") or "").strip().upper() == "PROVISIONED"
+        and not str(payload.get("reason") or "").strip()
+    ):
+        site_suffix = (
+            f" on site {payload['site_id']}" if str(payload.get("site_id") or "").strip() else ""
+        )
+        payload["reason"] = (
+            f"provisioned {payload.get('nodes') or default_nodes or 1}-node lease "
+            f"{payload.get('job_id') or 'unknown'}{site_suffix} "
+            f"(wall={payload.get('wall_time') or default_wall_time})"
+        )
+    return payload
+
+
 class PerfOptimizeV2Workflow:
     """Live event-driven ``perf_optimize_v2`` workflow: ``preflight -> execution -> deliver``."""
 
@@ -723,6 +930,7 @@ class PerfOptimizeV2Workflow:
         autonomy_override: AutonomyMode | None = None,
         skip_access_check: bool = False,
         access_command_runner: Callable[..., Any] | None = None,
+        extra_site_access: Mapping[str, Any] | None = None,
         max_parallel: int = DEFAULT_MAX_PARALLEL_TASKS,
         revision_cap: int = DEFAULT_REVISION_CAP,
         max_attempts: int = MAX_ATTEMPTS,
@@ -757,6 +965,11 @@ class PerfOptimizeV2Workflow:
         )
         self.skip_access_check = bool(skip_access_check)
         self._access_command_runner = access_command_runner
+        self._extra_site_access: dict[str, Any] = {
+            str(site_id).strip(): access_spec
+            for site_id, access_spec in (extra_site_access or {}).items()
+            if str(site_id).strip()
+        }
         self.max_parallel = max(1, int(max_parallel))
         self.revision_cap = max(1, int(revision_cap))
         self.max_attempts = max(1, int(max_attempts))
@@ -870,69 +1083,49 @@ class PerfOptimizeV2Workflow:
             raw_env = self.task_spec.raw.get("environment")
             if isinstance(raw_env, Mapping):
                 access_spec = raw_env.get("access")
-        if access_spec is None:
-            return None
 
-        skill = str(_access_attr(access_spec, "skill", "") or "").strip()
-        auth_hint_cmd = _format_cmd_hint(_access_attr(access_spec, "auth_hint_cmd", ""))
-
-        from ..execution import lease_bridge as lease_bridge_mod
-
-        preflight_fn = getattr(lease_bridge_mod, "run_access_preflight", None)
-        if callable(preflight_fn):
-            kwargs: dict[str, Any] = {}
-            if _fn_accepts_param(preflight_fn, "command_runner"):
-                kwargs["command_runner"] = self._access_command_runner
-            res = preflight_fn(access_spec, **kwargs)
-            if isinstance(res, Mapping):
-                ok = bool(res.get("ok", True))
-                res_skill = str(res.get("skill") or skill).strip()
-                res_hint = _format_cmd_hint(res.get("auth_hint_cmd")) or auth_hint_cmd
-                detail = str(
-                    res.get("detail") or res.get("error") or res.get("message") or ""
-                ).strip()
-            else:
-                ok = bool(getattr(res, "ok", True))
-                res_skill = str(getattr(res, "skill", "") or skill).strip()
-                res_hint = _format_cmd_hint(getattr(res, "auth_hint_cmd", None)) or auth_hint_cmd
-                detail = str(
-                    getattr(res, "detail", "")
-                    or getattr(res, "error", "")
-                    or getattr(res, "message", "")
-                    or ""
-                ).strip()
+        primary_res: Any | None = None
+        if access_spec is not None:
+            ok, err_msg, primary_res = _evaluate_access_preflight(
+                access_spec,
+                command_runner=self._access_command_runner,
+            )
             if not ok:
-                raise RuntimeError(
-                    _format_access_failure_message(
-                        detail,
-                        skill=res_skill,
-                        auth_hint_cmd=res_hint,
-                    )
-                )
-            return res
+                raise RuntimeError(err_msg)
 
-        check_cmd = _access_attr(access_spec, "check_cmd", None)
-        reconnect_cmd = _access_attr(access_spec, "reconnect_cmd", None)
-        if not check_cmd:
-            return None
-        rc, stdout, stderr = _run_shell_or_argv(
-            check_cmd, command_runner=self._access_command_runner
-        )
-        if rc != 0 and reconnect_cmd:
-            _run_shell_or_argv(reconnect_cmd, command_runner=self._access_command_runner)
-            rc, stdout, stderr = _run_shell_or_argv(
-                check_cmd, command_runner=self._access_command_runner
+        if self._extra_site_access:
+            router = (
+                getattr(self.spool_executor, "router", None)
+                if self.spool_executor is not None
+                else None
             )
-        if rc != 0:
-            detail = (stderr or stdout or f"check_cmd exited {rc}").strip()
-            raise RuntimeError(
-                _format_access_failure_message(
-                    detail,
-                    skill=skill,
-                    auth_hint_cmd=auth_hint_cmd,
-                )
-            )
-        return {"ok": True, "returncode": rc}
+            for extra_site_id, extra_access in self._extra_site_access.items():
+                if extra_access is None:
+                    continue
+                try:
+                    extra_ok, extra_err, _ = _evaluate_access_preflight(
+                        extra_access,
+                        command_runner=self._access_command_runner,
+                    )
+                except Exception as exc:
+                    extra_ok = False
+                    extra_err = f"{type(exc).__name__}: {exc}"
+                if not extra_ok:
+                    warn_msg = (
+                        f"extra site {extra_site_id!r} failed access preflight "
+                        f"({extra_err}); marking healthy=False and degrading to remaining sites"
+                    )
+                    self.log(f"[preflight] warning: {warn_msg}")
+                    print(f"warning: {warn_msg}", file=sys.stderr)
+                    _mark_router_site_unhealthy(
+                        router,
+                        extra_site_id,
+                        extra_err,
+                        access_spec=extra_access,
+                        command_runner=self._access_command_runner,
+                    )
+
+        return primary_res
 
     def preflight(self) -> PreflightResult:
         """Validate spec, check ``environment.access``, freeze runner ``adapter_sha1``, and init workspace."""
@@ -1798,8 +1991,12 @@ class PerfOptimizeV2Workflow:
                             "logits_candidate_path",
                             "logits_result_path",
                             "logits_check_ok",
+                            "site_id",
+                            "interconnect_class",
                         ):
-                            if k in ab_res and k not in raw_res:
+                            if k in ab_res and (
+                                k not in raw_res or not str(raw_res.get(k) or "").strip()
+                            ):
                                 raw_res[k] = ab_res[k]
 
         # Optional L1 logits_check verification (supports raw sample pairs or pre-evaluated JSON).
@@ -1900,6 +2097,8 @@ class PerfOptimizeV2Workflow:
         if logits_summary is not None:
             metrics_payload["logits_mean_kl"] = logits_summary.get("mean_kl")
             metrics_payload["logits_top1_match_rate"] = logits_summary.get("top1_match_rate")
+        for prov_key, prov_val in _extract_site_provenance(raw_res).items():
+            metrics_payload.setdefault(prov_key, prov_val)
 
         receipt = _sign_receipt_compat(
             BenchReceipt(
@@ -2013,6 +2212,9 @@ class PerfOptimizeV2Workflow:
             self._clear_async_job(task.id)
             return raw_out, None, ctx
         raw_res = _as_result_mapping(raw_out)
+        for prov_key, prov_val in _extract_site_provenance(async_rec.get("meta")).items():
+            if not str(raw_res.get(prov_key) or "").strip():
+                raw_res[prov_key] = prov_val
         if str(raw_res.get("decision", "")).upper() == "BLOCKED":
             self._clear_async_job(task.id)
             return WorkerOutcome.from_raw(raw_res), None, ctx
@@ -2914,6 +3116,7 @@ class PerfOptimizeV2Workflow:
                 payload={**dict(payload), "sweep_result": sweep_res},
             )
         head_sha = self._current_head()
+        site_prov = _extract_site_provenance(sweep_res)
         recorded_points = 0
         rejected_submission_reasons: list[str] = []
         raw_points = list(sweep_res.get("points") or ())
@@ -2926,6 +3129,11 @@ class PerfOptimizeV2Workflow:
                     rejected_submission_reasons.append(reason)
                     self.log(f"[frontier-scout] {reason}")
                     continue
+                if site_prov:
+                    merged_metrics = dict(raw_pt.metrics)
+                    for prov_key, prov_val in site_prov.items():
+                        merged_metrics.setdefault(prov_key, prov_val)
+                    raw_pt = replace(raw_pt, metrics=merged_metrics)
                 self.blackboard.upsert_point(raw_pt, commit_sha=head_sha, bump_version=True)
                 recorded_points += 1
             elif isinstance(raw_pt, Mapping):
@@ -2950,6 +3158,8 @@ class PerfOptimizeV2Workflow:
                         **dict(raw_pt),
                     }
                 )
+                for prov_key, prov_val in site_prov.items():
+                    pt.metrics.setdefault(prov_key, prov_val)
                 self.blackboard.upsert_point(pt, commit_sha=head_sha, bump_version=True)
                 recorded_points += 1
         if not raw_points:
@@ -2988,6 +3198,9 @@ class PerfOptimizeV2Workflow:
                     rejected_submission_reasons.append(reason)
                     self.log(f"[frontier-scout] {reason}")
                     continue
+                pt_extra_metrics = dict(parsed.extra_metrics)
+                for prov_key, prov_val in site_prov.items():
+                    pt_extra_metrics.setdefault(prov_key, prov_val)
                 self.blackboard.upsert_point(
                     OperatingPoint(
                         id=pid,
@@ -3002,13 +3215,15 @@ class PerfOptimizeV2Workflow:
                         y_value=parsed.y_value,
                         commit_sha=head_sha,
                         receipt_path=str(p),
-                        metrics=dict(parsed.extra_metrics),
+                        metrics=pt_extra_metrics,
                     ),
                     commit_sha=head_sha,
                     bump_version=True,
                 )
                 recorded_points += 1
         updated_payload = dict(payload)
+        for prov_key, prov_val in site_prov.items():
+            updated_payload.setdefault(prov_key, prov_val)
         extra_arts = _extract_artifact_paths(sweep_res.get("artifacts"))
         for rp in sweep_res.get("raw_result_paths") or ():
             s = str(rp).strip()
@@ -3042,7 +3257,7 @@ class PerfOptimizeV2Workflow:
             final_summary = (
                 f"{summary} (rejected invalid point(s): {'; '.join(rejected_submission_reasons)})"
             )
-        if extra_arts or rejected_submission_reasons:
+        if extra_arts or rejected_submission_reasons or site_prov:
             self._write_task_receipt(
                 task,
                 decision=decision,
@@ -3085,6 +3300,14 @@ class PerfOptimizeV2Workflow:
                         ),
                     )
                 sweep_raw = _call_collect_method(collect_fn, async_rec.get("meta") or {}, rc=job_rc)
+                if isinstance(sweep_raw, Mapping):
+                    sweep_tagged = dict(sweep_raw)
+                    for prov_key, prov_val in _extract_site_provenance(
+                        async_rec.get("meta")
+                    ).items():
+                        if not str(sweep_tagged.get(prov_key) or "").strip():
+                            sweep_tagged[prov_key] = prov_val
+                    sweep_raw = sweep_tagged
                 self._clear_async_job(task.id)
                 ctx = dict(async_rec.get("context") or {})
                 dec_path_str = str(ctx.get("decision_path") or "").strip()
@@ -4213,6 +4436,71 @@ class PerfOptimizeV2Workflow:
             return self._lease_tick_fn
         if not self.enable_auto_lease:
             return None
+
+        exec_ensure = (
+            getattr(self.spool_executor, "ensure_capacity_for_pending", None)
+            if self.spool_executor is not None
+            else None
+        )
+        if callable(exec_ensure):
+
+            def _delegated_lease_tick() -> dict[str, Any] | None:
+                decision = exec_ensure()
+                payload = _normalize_lease_decision_payload(decision)
+                if not payload:
+                    return None
+                site_decisions = payload.get("site_decisions")
+                if isinstance(site_decisions, Sequence) and not isinstance(
+                    site_decisions, (str, bytes)
+                ):
+                    winner_key = (
+                        str(payload.get("site_id") or "").strip(),
+                        str(payload.get("job_id") or "").strip(),
+                        str(payload.get("action") or "").strip().upper(),
+                    )
+                    for item in site_decisions:
+                        if not isinstance(item, Mapping):
+                            continue
+                        act = str(item.get("action") or "").strip().upper()
+                        if act not in ("PROVISIONED", "EXCEEDS_MAX_WALL"):
+                            continue
+                        item_key = (
+                            str(item.get("site_id") or "").strip(),
+                            str(item.get("job_id") or "").strip(),
+                            act,
+                        )
+                        if item_key == winner_key:
+                            continue
+                        event_name = (
+                            "LEASE_PROVISIONED"
+                            if act == "PROVISIONED"
+                            else "LEASE_CAPACITY_WARNING"
+                        )
+                        item_reason = str(item.get("reason") or "").strip() or (
+                            f"provisioned lease job {item.get('job_id') or 'unknown'}"
+                            if act == "PROVISIONED"
+                            else "pending job wall time exceeds maximum lease wall time"
+                        )
+                        extra: dict[str, Any] = {"action": act}
+                        for key, val in item.items():
+                            key_str = str(key)
+                            if key_str in ("event", "at", "reason"):
+                                continue
+                            if val is not None and val != "":
+                                extra[key_str] = val
+                        try:
+                            append_campaign_milestone(
+                                self.workspace,
+                                event_name,
+                                reason=item_reason,
+                                extra=extra,
+                            )
+                        except OSError:
+                            pass
+                return payload
+
+            return _delegated_lease_tick
+
         env_spec = self.task_spec.environment
         if env_spec is None or env_spec.kind != "slurm_lease_spool" or env_spec.lease is None:
             return None
@@ -4275,38 +4563,11 @@ class PerfOptimizeV2Workflow:
                 ):
                     call_kwargs["max_concurrent_leases"] = env_spec.lease.max_concurrent_leases
             decision = ensure_fn(lease_spec, spool_local_dir, **call_kwargs)
-            if decision is None:
-                return None
-            if isinstance(decision, Mapping):
-                payload = dict(decision)
-            else:
-                to_dict = getattr(decision, "to_dict", None)
-                if callable(to_dict):
-                    converted = to_dict()
-                    if isinstance(converted, Mapping):
-                        payload = dict(converted)
-                    else:
-                        payload = {}
-                else:
-                    payload = {}
-                if not payload:
-                    payload = {
-                        "action": str(getattr(decision, "action", "NOOP") or "NOOP"),
-                        "job_id": str(getattr(decision, "job_id", "") or ""),
-                        "nodes": getattr(decision, "nodes", None),
-                        "wall_time": str(getattr(decision, "wall_time", "") or ""),
-                        "reason": str(getattr(decision, "reason", "") or ""),
-                    }
-            if (
-                str(payload.get("action") or "").strip().upper() == "PROVISIONED"
-                and not str(payload.get("reason") or "").strip()
-            ):
-                payload["reason"] = (
-                    f"provisioned {payload.get('nodes') or lease_spec.nodes}-node lease "
-                    f"{payload.get('job_id') or 'unknown'} "
-                    f"(wall={payload.get('wall_time') or lease_spec.wall_time})"
-                )
-            return payload
+            return _normalize_lease_decision_payload(
+                decision,
+                default_nodes=lease_spec.nodes,
+                default_wall_time=lease_spec.wall_time,
+            )
 
         return _lease_tick
 
