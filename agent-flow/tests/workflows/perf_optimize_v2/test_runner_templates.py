@@ -927,7 +927,7 @@ def test_launch_server_unsets_slurm_rendezvous_exports_loopback_and_prepends_ven
     assert "-u MASTER_ADDR -u MASTER_PORT -u RANK -u LOCAL_RANK -u WORLD_SIZE" in launch_txt
     assert "127.0.0.1" in launch_txt
     assert "OMPI_MCA_pml" in launch_txt
-    assert "READY_TIMEOUT=900" in launch_txt
+    assert "READY_TIMEOUT=1800" in launch_txt
 
     class _HealthHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
