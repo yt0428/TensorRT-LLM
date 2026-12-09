@@ -815,11 +815,10 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
         "wq": (8192, 6144, 0),
         "wkv_b": (12288, 512, 0),
         "wo": (6144, 8192, 1),
-        "w1": (24576, 6144, 0),
-        "w3": (24576, 6144, 0),
         "w2": (6144, 24576, 1),
     }
-    shards = {key: [] for key in projections}
+    shards = {key: [] for key in (*projections, "w1", "w3", "target_proj", "markov_out")}
+    dense_inter = 24576 // world
     for rank in range(world):
         core = _core(_CONFIG, world=world, rank=rank)
         off = W.MODEL_WEIGHTS.manifest(core)
@@ -828,16 +827,26 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
         )
         manifest = W.MODEL_WEIGHTS.manifest(core)
         added = set(manifest) - set(off)
-        assert len(added) == 38
-        keys = {manifest[name][0][0] for name in added}
+        assert len(added) == 35
+        keys = {src[0] for name in added for src in manifest[name]}
         assert len(keys) == 38 and all(key.startswith("mtp_dspark.") for key in keys)
         assert not keys.intersection(W.MODEL_WEIGHTS.expected_unconsumed(core, dict.fromkeys(keys)))
         with torch.device("meta"):
             declared = W.MODEL_WEIGHTS.declare(W.MODEL_WEIGHTS.dims(core))
-        assert tuple(declared["draft_target_projection"].shape) == (6144, 30720)
+        assert tuple(declared["draft_target_projection"].shape) == (6144, 30720 // world)
+        assert tuple(declared["draft_markov_output"].shape) == (204800 // world, 512)
         assert tuple(declared["draft_joint"].shape) == (1536, 7168)
         assert tuple(declared["draft_joint_bias"].shape) == (1536,)
         assert tuple(declared["draft_mask"].shape) == (2, 6144)
+        for layer_idx in range(3):
+            name = f"l{layer_idx}_draft_w13"
+            assert tuple(declared[name].shape) == (2 * dense_inter, 6144)
+            sources = manifest[name]
+            assert len(sources) == 2
+            assert sources[0][0] == f"mtp_dspark.backbone.layers.{layer_idx}.feed_forward.w1.weight"
+            assert sources[0][1] == (slice(0, dense_inter),)
+            assert sources[1][0] == f"mtp_dspark.backbone.layers.{layer_idx}.feed_forward.w3.weight"
+            assert sources[1][1] == (slice(dense_inter, 2 * dense_inter),)
         assert all(declared[name].dtype == torch.bfloat16 for name in added)
         for role, (rows, cols, axis) in projections.items():
             ids = torch.arange((rows, cols)[axis])
@@ -849,9 +858,31 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
             sliced = source if shard is None else shard(source)
             assert tuple(sliced.shape) == tuple(declared[f"l0_draft_{role}"].shape)
             shards[role].append(sliced[:, 0] if axis == 0 else sliced[0])
+        w13_src = torch.arange(24576)[:, None].expand(24576, 6144)
+        for idx, role in enumerate(("w1", "w3")):
+            _, _, transform, shard = manifest["l0_draft_w13"][idx]
+            assert transform is None and shard is not None
+            sliced = shard(w13_src)
+            assert tuple(sliced.shape) == (dense_inter, 6144)
+            shards[role].append(sliced[:, 0])
+        _, index, transform, shard = manifest["draft_target_projection"][0]
+        assert index is None and transform is None and shard is not None
+        tp_sliced = shard(torch.arange(30720)[None, :].expand(6144, 30720))
+        assert tuple(tp_sliced.shape) == tuple(declared["draft_target_projection"].shape)
+        shards["target_proj"].append(tp_sliced[0])
+        _, index, transform, shard = manifest["draft_markov_output"][0]
+        assert index is None and transform is None and shard is not None
+        mo_sliced = shard(torch.arange(204800)[:, None].expand(204800, 512))
+        assert tuple(mo_sliced.shape) == tuple(declared["draft_markov_output"].shape)
+        shards["markov_out"].append(mo_sliced[:, 0])
         core.model_config.spec_config = None
         assert keys.issubset(W.MODEL_WEIGHTS.expected_unconsumed(core, dict.fromkeys(keys)))
+    expected_lengths = {
+        **{role: (rows, cols)[axis] for role, (rows, cols, axis) in projections.items()},
+        "w1": 24576,
+        "w3": 24576,
+        "target_proj": 30720,
+        "markov_out": 204800,
+    }
     for role, parts in shards.items():
-        rows, cols, axis = projections[role]
-        expected = torch.arange((rows, cols)[axis])
-        torch.testing.assert_close(torch.cat(parts), expected)
+        torch.testing.assert_close(torch.cat(parts), torch.arange(expected_lengths[role]))

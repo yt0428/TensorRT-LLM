@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM107 GPU tests for all 7 Mistral Large 4 DSpark draft ops in `ops/dspark/draft_ops.py`."""
+"""SM103/SM107 GPU tests for all 7 Mistral Large 4 DSpark draft ops in `ops/dspark/draft_ops.py`."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires VR200/SM107",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="requires SM103 or SM107",
 )
 
 attention = draft_ops.triton_draft_attention

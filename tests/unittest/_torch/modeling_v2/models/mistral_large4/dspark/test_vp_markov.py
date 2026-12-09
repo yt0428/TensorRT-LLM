@@ -19,8 +19,11 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark import (
 )
 from tensorrt_llm._torch.speculative import vocab_parallel as vp
 
-_IS_SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
-_requires_sm107 = pytest.mark.skipif(not _IS_SM107, reason="requires VR200/SM107")
+_IS_SUPPORTED_SM = torch.cuda.is_available() and torch.cuda.get_device_capability() in (
+    (10, 3),
+    (10, 7),
+)
+_requires_supported_sm = pytest.mark.skipif(not _IS_SUPPORTED_SM, reason="requires SM103 or SM107")
 
 VOCAB = 204800
 SOFTCAP = 30.0
@@ -90,7 +93,7 @@ def test_softcap_vocab_parallel_head_cpu_behavior(monkeypatch: pytest.MonkeyPatc
     assert seen["col_base"] == 8 and seen["softcap"] == SOFTCAP
 
 
-@_requires_sm107
+@_requires_supported_sm
 @pytest.mark.parametrize("tp_size", [4, 8, 16])
 def test_vp_softcap_argmax_and_rnn_markov_gpu(tp_size: int) -> None:
     """Single-GPU TP-simulated bitwise verification of soft-cap argmax and RNN-Markov chain."""

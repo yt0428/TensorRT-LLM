@@ -72,6 +72,7 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.distributed import allgather as tp_allgather
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
@@ -85,6 +86,10 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner impo
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.vp_markov import (
+    SoftcapVocabParallelHead,
+    rnn_markov_chain_tokens,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.worker import (
     MistralLarge4DSparkWorker,
 )
@@ -151,6 +156,19 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.cute_dsl_all
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.cute_dsl_allreduce_add_rmsnorm import (  # noqa: E501
     build_workspace as build_lamport_workspace,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.symm_logits_gather import (
+    build_workspace as build_logits_gather,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.symm_logits_gather import (
+    symm_logits_gather_softcap,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark.draft_ops import (
+    triton_draft_attention,
+    triton_embed_draft_block,
+    triton_latent_tail,
+    triton_markov_gate,
+    triton_query_rope_tail,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fp8_prequantized_swap_ab_gemm import (
     fp8_prequantized_swap_ab_gemm,
 )
@@ -190,7 +208,8 @@ from ..common import (
     _step_common,
 )
 from ..deployment import check_deployment as _check_deployment
-from ..draft import DraftModel
+from ..draft import DraftModel as _BaseDraftModel
+from ..runtime_hooks import build_tp_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from ..weights_tp import prepare_decode_v_b
 from . import weights as _weights
@@ -211,6 +230,16 @@ _PREFILL_LOGITS_CEILING = 1 << 28
 # DSpark verification (next_n=4) rows and columns served by cluster_radix_topk_decode.
 _TOPK_VERIFY_COLUMNS = (20480, 1048584)
 _TOPK_VERIFY_ROWS = tuple(range(4, 65, 4))
+# Symmetric logits gather capacity for TP4/TP8 fallback (64 rows x 2 slots).
+_LOGITS_GATHER_ROWS = 64
+_TARGET_LOGITS_SLOT = 0
+_DRAFT_LOGITS_SLOT = 1
+
+
+def _cublas_linear(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    return cublas_mm(x, weight.t(), bias, None)
 
 
 def _run_parallel_in_capture(
@@ -594,6 +623,150 @@ class MistralLarge4TpModelingV2(DecoderModel):
             lora_params=lora_params,
             **kwargs,
         )
+
+
+def _dspark_block(
+    core: MistralLarge4TpModelingV2,
+    draft: "DraftModel",
+    noise_embedding: torch.Tensor,
+    query_positions: torch.Tensor,
+    num_ctx_per_req: torch.Tensor,
+    ctx_cache_batch_idx: torch.Tensor,
+    ctx_kv_cache,
+    ctx_page_table: torch.Tensor,
+) -> torch.Tensor:
+    """Three BF16 DSpark draft layers over the paged context window and query block."""
+    draft._build_fused_kv_buffers()
+    draft._ensure_rope()
+    batch, block, hidden = noise_embedding.shape
+    rows = batch * block
+    query = torch.empty(
+        batch,
+        block,
+        core.heads,
+        core.lat_dim,
+        dtype=noise_embedding.dtype,
+        device=noise_embedding.device,
+    )
+    values = torch.empty(
+        rows, core.heads, core.v_dim, dtype=noise_embedding.dtype, device=noise_embedding.device
+    )
+    residual = noise_embedding.reshape(rows, hidden).clone()
+    normalized = torch.empty_like(residual)
+    x = flashinfer_rmsnorm(residual, draft._layers[0].attn_norm, core.eps)
+    if not noise_embedding.is_cuda:
+        page_size = ctx_kv_cache[0].shape[3]
+        for i, layer in enumerate(draft._layers):
+            q = cublas_mm(x, layer.q, None, None).view(batch, block, core.heads, core.qk_dim)
+            bmm_out(
+                q[..., : core.nope].reshape(rows, core.heads, core.nope).transpose(0, 1),
+                layer.k_b,
+                query[..., : core.kv_lora].view(rows, core.heads, core.kv_lora).transpose(0, 1),
+            )
+            query[..., core.kv_lora :].copy_(draft._rotate(q[..., core.nope :], query_positions))
+            kv = cublas_mm(x, layer.kv_a, None, None).view(batch, block, core.lat_dim)
+            block_kv = torch.cat(
+                (
+                    flashinfer_rmsnorm(kv[..., : core.kv_lora], layer.kv_norm, core.eps),
+                    draft._rotate(kv[..., core.kv_lora :], query_positions),
+                ),
+                dim=-1,
+            )
+            pool = ctx_kv_cache[i][:, 0, 0]
+            latent = torch.empty(
+                batch, block, core.heads, core.kv_lora, dtype=query.dtype, device=query.device
+            )
+            for b in range(batch):
+                length = int(num_ctx_per_req[b])
+                start = max(length - draft.window, 0)
+                if length > start:
+                    pos = torch.arange(start, length, device=query.device)
+                    pages = ctx_page_table[ctx_cache_batch_idx[b], pos // page_size]
+                    ctx_kv = pool[pages, pos % page_size]
+                    all_kv = torch.cat((ctx_kv, block_kv[b]), dim=0)
+                else:
+                    all_kv = block_kv[b]
+                scores = torch.einsum("qhd,kd->hqk", query[b], all_kv) * core.softmax_scale
+                weights = torch.softmax(scores, dim=-1, dtype=torch.float32).to(query.dtype)
+                latent[b] = torch.einsum("hqk,kd->qhd", weights, all_kv[:, : core.kv_lora])
+            bmm_out(
+                latent.reshape(rows, core.heads, core.kv_lora).transpose(0, 1),
+                layer.v_b.transpose(1, 2),
+                values.transpose(0, 1),
+            )
+            partial = cublas_mm(values.reshape(rows, -1), layer.out, None, None)
+            o = cute_dsl_allreduce_add_rmsnorm(
+                partial, residual, layer.ffn_norm, normalized, core._lamport
+            )
+            if hasattr(layer, "gate_up"):
+                activated = flashinfer_silu_and_mul(cublas_mm(o, layer.gate_up, None, None))
+            else:
+                gate = cublas_mm(o, layer.gate, None, None)
+                up = cublas_mm(o, layer.up, None, None)
+                activated = flashinfer_silu_and_mul(torch.cat((gate, up), dim=-1))
+            mlp = cublas_mm(activated, layer.down, None, None)
+            x = cute_dsl_allreduce_add_rmsnorm(
+                mlp, residual, layer.next_norm, normalized, core._lamport
+            )
+        return x
+    flat_positions = query_positions.reshape(rows)
+    draft._ensure_kv_stream(noise_embedding.device)
+    for i, layer in enumerate(draft._layers):
+
+        def _q_path():
+            q = cublas_mm(x, layer.q, None, None).view(batch, block, core.heads, core.qk_dim)
+            bmm_out(
+                q[..., : core.nope].reshape(rows, core.heads, core.nope).transpose(0, 1),
+                layer.k_b,
+                query[..., : core.kv_lora].view(rows, core.heads, core.kv_lora).transpose(0, 1),
+            )
+            triton_query_rope_tail(
+                q.view(rows, core.heads * core.qk_dim),
+                flat_positions,
+                draft._rope.indexer,
+                query,
+                nope=core.nope,
+            )
+
+        def _kv_path():
+            kv = cublas_mm(x, layer.kv_a, None, None)
+            return triton_latent_tail(
+                kv,
+                layer.kv_norm.view(1, core.kv_lora),
+                core.eps,
+                flat_positions,
+                draft._rope.indexer,
+                kv.new_empty((batch, block, core.lat_dim)),
+            )
+
+        _, block_kv = _run_parallel_in_capture(
+            _q_path, _kv_path, draft._kv_fork, draft._kv_join, draft._kv_stream
+        )
+        latent = triton_draft_attention(
+            query,
+            ctx_kv_cache[i][:, 0, 0],
+            ctx_page_table,
+            ctx_cache_batch_idx,
+            num_ctx_per_req,
+            block_kv,
+            core.softmax_scale,
+            draft.window,
+        )
+        bmm_out(
+            latent.reshape(rows, core.heads, core.kv_lora).transpose(0, 1),
+            layer.v_b.transpose(1, 2),
+            values.transpose(0, 1),
+        )
+        partial = cublas_mm(values.reshape(rows, -1), layer.out, None, None)
+        o = cute_dsl_allreduce_add_rmsnorm(
+            partial, residual, layer.ffn_norm, normalized, core._lamport
+        )
+        activated = flashinfer_silu_and_mul(cublas_mm(o, layer.gate_up, None, None))
+        mlp = cublas_mm(activated, layer.down, None, None)
+        x = cute_dsl_allreduce_add_rmsnorm(
+            mlp, residual, layer.next_norm, normalized, core._lamport
+        )
+    return x
 
 
 class PrefillTarget:
@@ -1070,97 +1243,17 @@ class PrefillTarget:
         ctx_page_table=None,
         block_placement=None,
     ):
-        # Only the worker's fused paged-latent preparation places the block
-        # (block_placement), and a drafter with embed_draft_block does not take
-        # it; this decode reads its context window through ctx_page_table.
-        del block_placement
-        draft._build_fused_kv_buffers()
-        draft._ensure_rope()
-        core = self.core
-        batch, block, hidden = noise_embedding.shape
-        rows = batch * block
-        # Gather a bounded window, not every page in the configured context.
-        # Invalid padding slots are masked even if their pages are allocated.
-        lengths = num_ctx_per_req[:batch].long()
-        offsets = torch.arange(draft.window, device=noise_embedding.device)
-        positions = (lengths - draft.window).clamp_min(0)[:, None] + offsets[None, :]
-        valid = positions < lengths[:, None]
-        slots = ctx_cache_batch_idx.long()
-        if ctx_page_table is not None:
-            page_size = ctx_kv_cache[0].shape[-2]
-            table = ctx_page_table.index_select(0, slots).long()
-            safe_positions = positions.clamp(max=table.shape[1] * page_size - 1)
-            pages = table.gather(1, safe_positions // page_size).clamp_min(0)
-            page_offsets = safe_positions % page_size
-        else:
-            safe_positions = positions.clamp(max=ctx_k_cache.shape[2] - 1)
-        key_valid = torch.cat(
-            (valid, torch.ones(batch, block, dtype=torch.bool, device=valid.device)), dim=1
+        del ctx_k_cache, ctx_v_cache, block_placement
+        return _dspark_block(
+            self.core,
+            draft,
+            noise_embedding,
+            query_positions,
+            num_ctx_per_req,
+            ctx_cache_batch_idx,
+            ctx_kv_cache,
+            ctx_page_table,
         )
-        query = torch.empty(
-            batch,
-            block,
-            core.heads,
-            core.lat_dim,
-            dtype=noise_embedding.dtype,
-            device=noise_embedding.device,
-        )
-        values = torch.empty(
-            rows, core.heads, core.v_dim, dtype=noise_embedding.dtype, device=noise_embedding.device
-        )
-        residual = noise_embedding.reshape(rows, hidden).clone()
-        normalized = torch.empty_like(residual)
-        x = flashinfer_rmsnorm(residual, draft._layers[0].attn_norm, core.eps)
-        for i, layer in enumerate(draft._layers):
-            q = cublas_mm(x, layer.q, None, None).view(batch, block, core.heads, core.qk_dim)
-            bmm_out(
-                q[..., : core.nope].reshape(rows, core.heads, core.nope).transpose(0, 1),
-                layer.k_b,
-                query[..., : core.kv_lora].view(rows, core.heads, core.kv_lora).transpose(0, 1),
-            )
-            query[..., core.kv_lora :].copy_(draft._rotate(q[..., core.nope :], query_positions))
-            kv = cublas_mm(x, layer.kv_a, None, None)
-            content = flashinfer_rmsnorm(
-                kv[:, : core.kv_lora].contiguous(), layer.kv_norm, core.eps
-            )
-            block_kv = torch.cat(
-                (
-                    content.view(batch, block, core.kv_lora),
-                    draft._rotate(
-                        kv[:, core.kv_lora :].view(batch, block, core.rope_dim), query_positions
-                    ),
-                ),
-                dim=-1,
-            )
-            if ctx_page_table is not None:
-                context = ctx_kv_cache[i][:, 0, 0][pages, page_offsets]
-            else:
-                context = ctx_k_cache[slots[:, None], i, safe_positions, 0]
-            # Zero masked values as well as scores: 0 * an uninitialized
-            # NaN in the latent pool must not contaminate the weighted sum.
-            context = context.masked_fill(~valid.unsqueeze(-1), 0)
-            keys = torch.cat((context, block_kv), dim=1)
-            scores = torch.einsum("bshd,btd->bsht", query, keys).float() * core.softmax_scale
-            scores = scores.masked_fill(~key_valid[:, None, None, :], float("-inf"))
-            probabilities = torch.softmax(scores, dim=-1).to(keys.dtype)
-            latent = torch.einsum("bsht,btc->bshc", probabilities, keys[..., : core.kv_lora])
-            bmm_out(
-                latent.reshape(rows, core.heads, core.kv_lora).transpose(0, 1),
-                layer.v_b.transpose(1, 2),
-                values.transpose(0, 1),
-            )
-            partial = cublas_mm(values.reshape(rows, -1), layer.out, None, None)
-            o = cute_dsl_allreduce_add_rmsnorm(
-                partial, residual, layer.ffn_norm, normalized, core._lamport
-            )
-            gate = cublas_mm(o, layer.gate, None, None)
-            up = cublas_mm(o, layer.up, None, None)
-            activated = flashinfer_silu_and_mul(torch.cat((gate, up), dim=-1))
-            mlp = cublas_mm(activated, layer.down, None, None)
-            x = cute_dsl_allreduce_add_rmsnorm(
-                mlp, residual, layer.next_norm, normalized, core._lamport
-            )
-        return x
 
 
 class DecodeTarget:
@@ -1484,97 +1577,253 @@ class DecodeTarget:
         ctx_page_table=None,
         block_placement=None,
     ):
-        # Only the worker's fused paged-latent preparation places the block
-        # (block_placement), and a drafter with embed_draft_block does not take
-        # it; this decode reads its context window through ctx_page_table.
-        del block_placement
-        draft._build_fused_kv_buffers()
-        draft._ensure_rope()
-        core = self.core
-        batch, block, hidden = noise_embedding.shape
-        rows = batch * block
-        # Gather a bounded window, not every page in the configured context.
-        # Invalid padding slots are masked even if their pages are allocated.
-        lengths = num_ctx_per_req[:batch].long()
-        offsets = torch.arange(draft.window, device=noise_embedding.device)
-        positions = (lengths - draft.window).clamp_min(0)[:, None] + offsets[None, :]
-        valid = positions < lengths[:, None]
-        slots = ctx_cache_batch_idx.long()
-        if ctx_page_table is not None:
-            page_size = ctx_kv_cache[0].shape[-2]
-            table = ctx_page_table.index_select(0, slots).long()
-            safe_positions = positions.clamp(max=table.shape[1] * page_size - 1)
-            pages = table.gather(1, safe_positions // page_size).clamp_min(0)
-            page_offsets = safe_positions % page_size
-        else:
-            safe_positions = positions.clamp(max=ctx_k_cache.shape[2] - 1)
-        key_valid = torch.cat(
-            (valid, torch.ones(batch, block, dtype=torch.bool, device=valid.device)), dim=1
+        del ctx_k_cache, ctx_v_cache, block_placement
+        return _dspark_block(
+            self.core,
+            draft,
+            noise_embedding,
+            query_positions,
+            num_ctx_per_req,
+            ctx_cache_batch_idx,
+            ctx_kv_cache,
+            ctx_page_table,
         )
-        query = torch.empty(
-            batch,
-            block,
-            core.heads,
-            core.lat_dim,
-            dtype=noise_embedding.dtype,
-            device=noise_embedding.device,
+
+
+class DraftModel(_BaseDraftModel):
+    """SM103 TP4/TP8 BF16 DSpark backbone and vocab-parallel RNN-Markov head."""
+
+    def __init__(self, shell, draft_config, *, cublas_op=None):
+        super().__init__(shell, draft_config, cublas_op=cublas_op)
+        self._fused_kv_a = None
+        self._fused_kv_norm = None
+        self._kv_stream = None
+        self._kv_fork = None
+        self._kv_join = None
+
+    @property
+    def markov_vocab_size(self) -> int:
+        return self.core.w["draft_markov_embedding"].shape[0]
+
+    @property
+    def markov_output_is_sharded(self) -> bool:
+        return self.core.w["draft_markov_output"].shape[0] * self.core.tp_size == (
+            self.markov_vocab_size
         )
-        values = torch.empty(
-            rows, core.heads, core.v_dim, dtype=noise_embedding.dtype, device=noise_embedding.device
-        )
-        residual = noise_embedding.reshape(rows, hidden).clone()
-        normalized = torch.empty_like(residual)
-        x = flashinfer_rmsnorm(residual, draft._layers[0].attn_norm, core.eps)
-        for i, layer in enumerate(draft._layers):
-            q = cublas_mm(x, layer.q, None, None).view(batch, block, core.heads, core.qk_dim)
-            bmm_out(
-                q[..., : core.nope].reshape(rows, core.heads, core.nope).transpose(0, 1),
-                layer.k_b,
-                query[..., : core.kv_lora].view(rows, core.heads, core.kv_lora).transpose(0, 1),
-            )
-            query[..., core.kv_lora :].copy_(draft._rotate(q[..., core.nope :], query_positions))
-            kv = cublas_mm(x, layer.kv_a, None, None)
-            content = flashinfer_rmsnorm(
-                kv[:, : core.kv_lora].contiguous(), layer.kv_norm, core.eps
-            )
-            block_kv = torch.cat(
-                (
-                    content.view(batch, block, core.kv_lora),
-                    draft._rotate(
-                        kv[:, core.kv_lora :].view(batch, block, core.rope_dim), query_positions
+
+    def _ensure_kv_stream(self, device: torch.device) -> None:
+        if self._kv_stream is None or self._kv_stream.device != device:
+            self._kv_stream = torch.cuda.Stream(device=device)
+            self._kv_fork = torch.cuda.Event()
+            self._kv_join = torch.cuda.Event()
+
+    def logits_processor(self, hidden, lm_head, attn_metadata, gather):
+        if (
+            gather
+            and lm_head is getattr(self._shell, "lm_head", None)
+            and hasattr(self._shell, "capped_logits")
+        ):
+            return self._shell.capped_logits(hidden, attn_metadata, _DRAFT_LOGITS_SLOT)
+        logits = self._shell.logits_processor(hidden, lm_head, attn_metadata, gather)
+        return tanh_softcap(logits, self._shell.softcap)
+
+    def _build_fused_kv_buffers(self):
+        if self._layers is not None:
+            return
+        w, core = self.core.w, self.core
+        self._layers = []
+        kv_a_rows = []
+        kv_norms = []
+        for i in range(self._num_attn_layers):
+            prefix = f"l{i}_draft_"
+            kv_b = w[prefix + "wkv_b"].view(core.heads, core.nope + core.v_dim, core.kv_lora)
+            kv_a_rows.append(w[prefix + "wkv_a"])
+            kv_norms.append(w[prefix + "kv_a_norm"])
+            self._layers.append(
+                SimpleNamespace(
+                    attn_norm=w[prefix + "attn_norm"],
+                    q=w[prefix + "wq"].t(),
+                    kv_a=w[prefix + "wkv_a"].t(),
+                    kv_norm=w[prefix + "kv_a_norm"],
+                    k_b=kv_b[:, : core.nope].contiguous(),
+                    v_b=kv_b[:, core.nope :].contiguous(),
+                    out=w[prefix + "wo"].t(),
+                    ffn_norm=w[prefix + "ffn_norm"],
+                    gate_up=w[prefix + "w13"].t(),
+                    down=w[prefix + "w2"].t(),
+                    next_norm=(
+                        w[f"l{i + 1}_draft_attn_norm"]
+                        if i + 1 < self._num_attn_layers
+                        else w["draft_final_norm"]
                     ),
-                ),
-                dim=-1,
+                )
             )
-            if ctx_page_table is not None:
-                context = ctx_kv_cache[i][:, 0, 0][pages, page_offsets]
-            else:
-                context = ctx_k_cache[slots[:, None], i, safe_positions, 0]
-            # Zero masked values as well as scores: 0 * an uninitialized
-            # NaN in the latent pool must not contaminate the weighted sum.
-            context = context.masked_fill(~valid.unsqueeze(-1), 0)
-            keys = torch.cat((context, block_kv), dim=1)
-            scores = torch.einsum("bshd,btd->bsht", query, keys).float() * core.softmax_scale
-            scores = scores.masked_fill(~key_valid[:, None, None, :], float("-inf"))
-            probabilities = torch.softmax(scores, dim=-1).to(keys.dtype)
-            latent = torch.einsum("bsht,btc->bshc", probabilities, keys[..., : core.kv_lora])
-            bmm_out(
-                latent.reshape(rows, core.heads, core.kv_lora).transpose(0, 1),
-                layer.v_b.transpose(1, 2),
-                values.transpose(0, 1),
+        if kv_a_rows:
+            self._fused_kv_a = torch.cat(kv_a_rows, dim=0).contiguous().t()
+            self._fused_kv_norm = torch.stack(kv_norms, dim=0).contiguous()
+
+    def embed_draft_block(self, anchors, block_size):
+        weight = self.core.w["embed"]
+        masks = self.core.w["draft_mask"]
+        if anchors.is_cuda:
+            return triton_embed_draft_block(anchors, weight, masks, block_size)
+        return triton_embed_draft_block.reference(anchors, weight, masks, block_size)
+
+    def project_target_hidden(self, hidden):
+        w = self.core.w
+        w_proj = w["draft_target_projection"]
+        if w_proj.shape[1] == hidden.shape[1]:
+            projected = cublas_mm(hidden, w_proj.t(), None, None)
+            return flashinfer_rmsnorm(projected, w["draft_target_norm"], self.core.eps)
+        k_shard = w_proj.shape[1]
+        k_start = self.core.tp_rank * k_shard
+        hidden_shard = hidden[:, k_start : k_start + k_shard].contiguous()
+        partial = cublas_mm(hidden_shard, w_proj.t(), None, None)
+        out = torch.empty_like(partial)
+        return cute_dsl_allreduce_add_rmsnorm(
+            partial, torch.zeros_like(partial), w["draft_target_norm"], out, self.core._lamport
+        )
+
+    def precompute_context_kv(self, projected_hidden, positions):
+        self._build_fused_kv_buffers()
+        self._ensure_rope()
+        core = self.core
+        rows = projected_hidden.shape[0]
+        out = projected_hidden.new_empty((rows, len(self._layers), 1, core.lat_dim))
+        positions = positions.reshape(-1)
+        if self._fused_kv_a is not None and self._fused_kv_norm is not None:
+            kv = cublas_mm(projected_hidden, self._fused_kv_a, None, None)
+            triton_latent_tail(
+                kv,
+                self._fused_kv_norm,
+                core.eps,
+                positions,
+                self._rope.indexer,
+                out,
             )
-            partial = cublas_mm(values.reshape(rows, -1), layer.out, None, None)
-            o = cute_dsl_allreduce_add_rmsnorm(
-                partial, residual, layer.ffn_norm, normalized, core._lamport
+        return out, None
+
+    def vocab_parallel_markov_tokens(
+        self,
+        local_block: torch.Tensor,
+        first_prev_tokens: torch.Tensor,
+        hidden_states: torch.Tensor,
+        vp_head: SoftcapVocabParallelHead,
+    ) -> torch.Tensor:
+        w = self.core.w
+        return vp_head.rnn_markov_tokens(
+            local_block,
+            first_prev_tokens,
+            hidden_states,
+            w["draft_markov_embedding"],
+            w["draft_joint"],
+            w["draft_joint_bias"],
+            w["draft_markov_output"],
+            linear_fn=_cublas_linear,
+            gate_fn=triton_markov_gate,
+        )
+
+    def vocab_parallel_markov_logits(
+        self,
+        local_block: torch.Tensor,
+        first_prev_tokens: torch.Tensor,
+        hidden_states: torch.Tensor,
+        vp_head: SoftcapVocabParallelHead,
+    ) -> torch.Tensor:
+        w = self.core.w
+        w_out = w["draft_markov_output"]
+        w_out_rows = (
+            w_out
+            if w_out.shape[0] == vp_head.shard_width
+            else w_out[vp_head.col_base : vp_head.col_base + vp_head.shard_width]
+        )
+        local_biased = torch.empty(
+            local_block.shape, dtype=torch.float32, device=local_block.device
+        )
+        rnn_markov_chain_tokens(
+            local_block,
+            first_prev_tokens,
+            hidden_states,
+            w["draft_markov_embedding"],
+            w["draft_joint"],
+            w["draft_joint_bias"],
+            w_out_rows,
+            vp_head.col_base,
+            vp_head.exchange,
+            softcap=vp_head.softcap,
+            biased_out=local_biased,
+            need_final_tokens=False,
+            linear_fn=_cublas_linear,
+            gate_fn=triton_markov_gate,
+        )
+        return tp_allgather(local_biased, self.core.model_config.mapping, dim=-1)
+
+    def apply_markov_chain_logits(
+        self,
+        base_logits,
+        first_prev_tokens,
+        *,
+        argmax_fn=None,
+        vocab_slice=None,
+        hidden_states,
+        tp_exchange=None,
+    ):
+        if not base_logits.is_cuda:
+            del argmax_fn, tp_exchange
+            assert vocab_slice is None, vocab_slice
+            return super().apply_markov_chain_logits(
+                base_logits,
+                first_prev_tokens,
+                hidden_states=hidden_states,
             )
-            gate = cublas_mm(o, layer.gate, None, None)
-            up = cublas_mm(o, layer.up, None, None)
-            activated = flashinfer_silu_and_mul(torch.cat((gate, up), dim=-1))
-            mlp = cublas_mm(activated, layer.down, None, None)
-            x = cute_dsl_allreduce_add_rmsnorm(
-                mlp, residual, layer.next_norm, normalized, core._lamport
+        w = self.core.w
+        output = (
+            w["draft_markov_output"]
+            if vocab_slice is None
+            else w["draft_markov_output"][vocab_slice]
+        )
+        if tp_exchange is not None:
+            col_base = tp_exchange.tp_rank * base_logits.shape[-1]
+            refined = torch.empty(base_logits.shape, dtype=torch.float32, device=base_logits.device)
+            rnn_markov_chain_tokens(
+                base_logits,
+                first_prev_tokens,
+                hidden_states,
+                w["draft_markov_embedding"],
+                w["draft_joint"],
+                w["draft_joint_bias"],
+                output,
+                col_base,
+                tp_exchange,
+                softcap=None,
+                biased_out=refined,
+                need_final_tokens=False,
+                linear_fn=_cublas_linear,
+                gate_fn=triton_markov_gate,
             )
-        return x
+            return refined
+        previous = first_prev_tokens.long()
+        state = None
+        refined = []
+        for i in range(base_logits.shape[1]):
+            emb_w = w["draft_markov_embedding"]
+            valid = (previous >= 0) & (previous < emb_w.shape[0])
+            emb = nn.functional.embedding(previous.clamp(0, emb_w.shape[0] - 1), emb_w)
+            emb = emb.masked_fill(~valid.unsqueeze(-1), 0)
+            if state is None:
+                state = torch.zeros_like(emb)
+            joint = cublas_mm(
+                torch.cat((state, emb, hidden_states[:, i]), dim=-1),
+                w["draft_joint"].t(),
+                w["draft_joint_bias"],
+                None,
+            )
+            state, emitted = triton_markov_gate(joint, state)
+            bias = cublas_mm(emitted, output.t(), None, None)
+            logits = base_logits[:, i] + bias
+            refined.append(logits)
+            previous = logits.argmax(dim=-1) if argmax_fn is None else argmax_fn(logits)
+        return torch.stack(refined, dim=1)
 
 
 class ModelingV2MistralLarge4Nvfp4Sm103Tp(
@@ -1599,6 +1848,9 @@ class ModelingV2MistralLarge4Nvfp4Sm103Tp(
             vocab_size=cfg.vocab_size,
         )
         self.softcap = float(cfg.softmax_tanh_gating)
+        self.runtime_hooks = build_tp_runtime_hooks(
+            model_config.mapping, use_cuda_graph=model_config.use_cuda_graph
+        )
         self._vision: Optional[VisionTower] = None
         vis = getattr(cfg, "vision_config", None)
         self._image_token_ids = (
@@ -1609,6 +1861,7 @@ class ModelingV2MistralLarge4Nvfp4Sm103Tp(
         self.draft_model = None
         self.draft_config = None
         self.spec_worker = None
+        self._logits_gather = None
         if self.spec_config is not None:
             # This is allocation geometry for the independently paged BF16
             # draft, not a second registry-resolved model or target cache.
@@ -1641,6 +1894,7 @@ class ModelingV2MistralLarge4Nvfp4Sm103Tp(
                 model_config.mapping,
                 use_separate_draft_kv_cache=True,
             )
+            self.spec_worker.set_target_model(self)
             self.spec_worker.set_draft_model(self.draft_model)
             self.epilogue.append(self.spec_worker)
 
@@ -1695,22 +1949,41 @@ class ModelingV2MistralLarge4Nvfp4Sm103Tp(
             lora_params=lora_params,
             **kwargs,
         )
-        logits = self.logits_processor(
-            nn.functional.embedding(spec_metadata.gather_ids, hidden),
-            self.lm_head,
-            attn_metadata,
-            True,
-        )
+        gathered_hidden = nn.functional.embedding(spec_metadata.gather_ids, hidden)
+        vp_head = getattr(self.spec_worker, "target_vocab_parallel_head", None)
+        if isinstance(vp_head, SoftcapVocabParallelHead):
+            logits = vp_head.shard_logits(gathered_hidden)
+        else:
+            logits = ModelingV2MistralLarge4Nvfp4Sm103Tp.capped_logits(
+                self, gathered_hidden, attn_metadata, _TARGET_LOGITS_SLOT
+            )
         return self.spec_worker(
             input_ids=worker_input_ids,
             position_ids=position_ids,
             hidden_states=hidden,
-            logits=tanh_softcap(logits, self.softcap),
+            logits=logits,
             attn_metadata=attn_metadata,
             spec_metadata=spec_metadata,
             draft_model=self.draft_model,
             resource_manager=kwargs.get("resource_manager"),
         )
+
+    def _gather_capped_local_logits(
+        self, local: torch.Tensor, slot: int = _TARGET_LOGITS_SLOT
+    ) -> torch.Tensor:
+        gather = getattr(self, "_logits_gather", None)
+        if gather is not None and local.shape[0] <= gather.rows:
+            return symm_logits_gather_softcap(local, gather, slot, self.softcap)
+        logits = tp_allgather(local, self.model_config.mapping, dim=-1).float()
+        return tanh_softcap(logits, self.softcap)
+
+    def capped_logits(self, hidden: torch.Tensor, attn_metadata, slot: int) -> torch.Tensor:
+        gather = getattr(self, "_logits_gather", None)
+        if gather is None or hidden.shape[0] > gather.rows:
+            logits = self.logits_processor(hidden, self.lm_head, attn_metadata, True)
+            return tanh_softcap(logits, self.softcap)
+        local = self.lm_head.apply_linear(hidden, self.lm_head.bias)
+        return self._gather_capped_local_logits(local, slot)
 
     def load_weights(self, weights, *args, **kwargs):
         _weights.MODEL_WEIGHTS.load(self, weights)
@@ -1734,3 +2007,28 @@ class ModelingV2MistralLarge4Nvfp4Sm103Tp(
             self._vision = VisionTower(self.model)
         if self.draft_model is not None:
             self.draft_model._build_fused_kv_buffers()
+        if self.spec_worker is not None:
+            mapping = self.model_config.mapping
+            lm_head = self.lm_head
+            if (
+                str(getattr(lm_head.tp_mode, "value", lm_head.tp_mode)).lower() != "column"
+                or not lm_head.gather_output
+                or lm_head.padding_size != 0
+                or lm_head.weight.dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    f"Mistral Large 4 TP lm_head must be unpadded bf16 column-parallel gathered; "
+                    f"got tp_mode={lm_head.tp_mode!r}, gather_output={lm_head.gather_output}, "
+                    f"padding_size={lm_head.padding_size}, dtype={lm_head.weight.dtype}"
+                )
+            if mapping.tp_size <= 8:
+                self._logits_gather = build_logits_gather(
+                    _LOGITS_GATHER_ROWS,
+                    self.lm_head.weight.shape[0],
+                    mapping.tp_rank,
+                    mapping.tp_size,
+                )
+            else:
+                self._logits_gather = None
+            if callable(getattr(self.spec_worker, "post_load_weights", None)):
+                self.spec_worker.post_load_weights()
