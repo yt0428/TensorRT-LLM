@@ -300,3 +300,25 @@ def test_compare_pareto_frontiers_same_point_id_dominance_tie_regression_and_mix
     diff_eps_win = compare_pareto_frontiers([base_c360], [cand_above_eps], eps=1.0)
     assert diff_eps_win.advances_frontier is True
     assert diff_eps_win.strictly_dominating_cand_ids == ("c360",)
+
+
+def test_single_arm_pareto_2d_accepts_clear_x_interactivity_win_without_y_regression() -> None:
+    """In full_pareto mode, a clear +x interactivity win with non-regressing y is WIN_FAST."""
+    pol = NoisePolicy(min_rel_pct=1.0, gray_zone_pct=2.5)
+    base = BenchSample("tp4_c4", "default", x_value=169.05, y_value=6043.34)
+    cand_x_win = BenchSample("tp4_c4", "default", x_value=194.72, y_value=6057.53)
+    # 1D y-only stays NEED_PAIRED_AB (+0.23% y).
+    v_1d = judge_single_arm_vs_cache(cand_x_win, base, policy=pol, pareto_2d=False)
+    assert v_1d.verdict == "NEED_PAIRED_AB"
+    # 2D Pareto recognizes +15.18% x with +0.23% y as WIN_FAST!
+    v_2d = judge_single_arm_vs_cache(cand_x_win, base, policy=pol, pareto_2d=True)
+    assert v_2d.verdict == "WIN_FAST"
+    assert v_2d.rel_delta_pct is not None and v_2d.rel_delta_pct > 15.0
+    # Tradeoff (+10% x, -3% y regression) still escalates to NEED_PAIRED_AB.
+    cand_tradeoff = BenchSample("tp4_c4", "default", x_value=186.0, y_value=5860.0)
+    v_trade = judge_single_arm_vs_cache(cand_tradeoff, base, policy=pol, pareto_2d=True)
+    assert v_trade.verdict == "NEED_PAIRED_AB"
+    # Clear x regression (-10% x, flat y) is LOSS_FAST.
+    cand_x_loss = BenchSample("tp4_c4", "default", x_value=150.0, y_value=6050.0)
+    v_loss = judge_single_arm_vs_cache(cand_x_loss, base, policy=pol, pareto_2d=True)
+    assert v_loss.verdict == "LOSS_FAST"
