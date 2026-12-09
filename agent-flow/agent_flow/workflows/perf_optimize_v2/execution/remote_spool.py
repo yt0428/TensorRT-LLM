@@ -1278,6 +1278,7 @@ class RemoteSpoolConfig:
     golden_sqsh_sha256: str = DEFAULT_GOLDEN_SQSH_SHA256
     cpm_cache_md5: str = DEFAULT_CPM_CACHE_MD5
     gpus_per_node: int = DEFAULT_GPUS_PER_NODE
+    max_nodes: int = 1
     expected_model_shards: int = DEFAULT_EXPECTED_MODEL_SHARDS
     python: str = "/usr/bin/python3"
     step_args: tuple[str, ...] = _DEFAULT_STEP_ARGS
@@ -1712,6 +1713,20 @@ class RemoteSpoolConfig:
         session_time_limit_s = _parse_duration_seconds(raw_time_limit)
         session_handover_lead_s = _parse_nonneg_duration_seconds(raw_handover_lead)
 
+        raw_max_nodes = lease_cfg.get("max_nodes")
+        if not (
+            isinstance(raw_max_nodes, int)
+            and not isinstance(raw_max_nodes, bool)
+            and raw_max_nodes > 0
+        ):
+            raw_max_nodes = chosen_sess.get("nodes") if chosen_sess is not None else 1
+        resolved_max_nodes = (
+            int(raw_max_nodes)
+            if isinstance(raw_max_nodes, int)
+            and not isinstance(raw_max_nodes, bool)
+            and raw_max_nodes > 0
+            else 1
+        )
         return cls(
             lease_job_id=str(lease_job_id),
             remote_root=resolved_root,
@@ -1756,6 +1771,7 @@ class RemoteSpoolConfig:
                 or dev_cfg.get("gpus_per_node")
                 or DEFAULT_GPUS_PER_NODE
             ),
+            max_nodes=resolved_max_nodes,
             expected_model_shards=expected_model_shards,
             python=str(env_cfg.get("python") or "/usr/bin/python3"),
             step_args=raw_step_args or _DEFAULT_STEP_ARGS,
@@ -2156,8 +2172,10 @@ class _BaseRemoteSpoolExecutor:
         return f"{self.remote_root}/spools"
 
     def free_gpus(self) -> int:
-        """Report node GPU capacity for ``PerfOptimizeV2Workflow`` scheduling."""
-        return self.config.gpus_per_node
+        """Report elastic pool GPU capacity for ``PerfOptimizeV2Workflow`` scheduling."""
+        per_node = max(1, int(self.config.gpus_per_node))
+        node_cap = max(1, int(self.config.max_nodes))
+        return per_node * node_cap
 
     def _assert_not_protected(self, target_path: str) -> None:
         overlap = _paths_overlap_protected(target_path, self.config.protected_paths())
