@@ -1342,6 +1342,23 @@ def _normalize_lease_decision(raw: Any, endpoint: SiteEndpoint) -> dict[str, Any
     return data
 
 
+def _copy_bench_point_fields(source: Mapping[str, Any], target: dict[str, Any]) -> None:
+    raw_conc = source.get("concurrency")
+    if "concurrency" not in target and raw_conc is not None and not isinstance(raw_conc, bool):
+        try:
+            conc_val = int(raw_conc)
+        except (TypeError, ValueError):
+            conc_val = 0
+        if conc_val > 0:
+            target["concurrency"] = conc_val
+    for key in ("point_id", "topology", "regime"):
+        if key in target and str(target.get(key) or "").strip():
+            continue
+        raw_val = source.get(key)
+        if raw_val is not None and str(raw_val).strip():
+            target[key] = str(raw_val).strip()
+
+
 def _extract_task_attr_or_key(task: Any, key: str) -> Any:
     if task is None:
         return None
@@ -1713,7 +1730,9 @@ class MultiSiteSpoolExecutor:
         endpoint = self.router.get_endpoint(selection.site_id)
         delegate = getattr(endpoint.spool_executor, method_name)
         raw_meta = _call_filtered(delegate, task, **delegate_kwargs)
-        return self._tag_submit_meta(raw_meta, endpoint, selection)
+        meta = self._tag_submit_meta(raw_meta, endpoint, selection)
+        _copy_bench_point_fields(delegate_kwargs, meta)
+        return meta
 
     def _collect_via_site(
         self,
@@ -1725,7 +1744,9 @@ class MultiSiteSpoolExecutor:
         endpoint = self.resolve_site_for_job(meta=meta)
         delegate = getattr(endpoint.spool_executor, method_name)
         raw_result = _call_filtered(delegate, dict(meta), rc=rc)
-        return self._tag_collect_result(raw_result, endpoint)
+        result = self._tag_collect_result(raw_result, endpoint)
+        _copy_bench_point_fields(meta, result)
+        return result
 
     def _run_via_router(
         self,
@@ -1759,16 +1780,21 @@ class MultiSiteSpoolExecutor:
         run_fn = getattr(endpoint.spool_executor, run_method_name, None)
         if callable(run_fn):
             raw_result = _call_filtered(run_fn, task, **delegate_kwargs)
-            return self._tag_collect_result(raw_result, endpoint, selection=selection)
+            result = self._tag_collect_result(raw_result, endpoint, selection=selection)
+            _copy_bench_point_fields(delegate_kwargs, result)
+            return result
 
         submit_fn = getattr(endpoint.spool_executor, submit_method_name)
         raw_meta = _call_filtered(submit_fn, task, **delegate_kwargs)
         meta = self._tag_submit_meta(raw_meta, endpoint, selection)
+        _copy_bench_point_fields(delegate_kwargs, meta)
         polled = self.wait_for_job(task, meta)
         rc = 124 if polled.rc is None else int(polled.rc)
         collect_fn = getattr(endpoint.spool_executor, collect_method_name)
         raw_result = _call_filtered(collect_fn, dict(meta), rc=rc)
-        return self._tag_collect_result(raw_result, endpoint, selection=selection)
+        result = self._tag_collect_result(raw_result, endpoint, selection=selection)
+        _copy_bench_point_fields(meta, result)
+        return result
 
     # --------------------------------------------------------------- sweep plan
     def submit_sweep_plan(
@@ -1864,6 +1890,11 @@ class MultiSiteSpoolExecutor:
         gpus: int | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
+        repo_path: Path | str | None = None,
+        concurrency: int | None = None,
+        point_id: str | None = None,
+        topology: str | None = None,
+        regime: str | None = None,
     ) -> dict[str, Any]:
         """Select the best site and submit a non-blocking candidate benchmark."""
         return self._submit_via_router(
@@ -1882,6 +1913,11 @@ class MultiSiteSpoolExecutor:
                 "base_config_path": base_config_path,
                 "ready_timeout_s": ready_timeout_s,
                 "wall_s": wall_s,
+                "repo_path": repo_path,
+                "concurrency": concurrency,
+                "point_id": point_id,
+                "topology": topology,
+                "regime": regime,
             },
         )
 
@@ -1909,6 +1945,11 @@ class MultiSiteSpoolExecutor:
         gpus: int | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
+        repo_path: Path | str | None = None,
+        concurrency: int | None = None,
+        point_id: str | None = None,
+        topology: str | None = None,
+        regime: str | None = None,
     ) -> dict[str, Any]:
         """Select the best site and synchronously run a candidate benchmark."""
         return self._run_via_router(
@@ -1929,6 +1970,11 @@ class MultiSiteSpoolExecutor:
                 "base_config_path": base_config_path,
                 "ready_timeout_s": ready_timeout_s,
                 "wall_s": wall_s,
+                "repo_path": repo_path,
+                "concurrency": concurrency,
+                "point_id": point_id,
+                "topology": topology,
+                "regime": regime,
             },
         )
 

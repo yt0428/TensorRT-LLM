@@ -926,6 +926,29 @@ def _render_env_exports(env: Mapping[str, str]) -> list[str]:
     return lines
 
 
+def _render_env_exports_with_pythonpath(
+    env: Mapping[str, str],
+    *,
+    prepend_pythonpath: str = "",
+) -> list[str]:
+    """Render env exports while ensuring ``prepend_pythonpath`` leads ``PYTHONPATH``."""
+    mutable = dict(env)
+    existing_pp = str(mutable.pop("PYTHONPATH", "") or "").strip()
+    lines = _render_env_exports(mutable)
+    lead = prepend_pythonpath.strip()
+    if lead:
+        parts: list[str] = [lead]
+        for entry in existing_pp.split(":"):
+            cleaned = entry.strip()
+            if cleaned and cleaned not in parts:
+                parts.append(cleaned)
+        joined = ":".join(parts)
+        lines.append(f'export PYTHONPATH={shlex.quote(joined)}"${{PYTHONPATH:+:$PYTHONPATH}}"')
+    elif existing_pp:
+        lines.append(f'export PYTHONPATH={shlex.quote(existing_pp)}"${{PYTHONPATH:+:$PYTHONPATH}}"')
+    return lines
+
+
 def _safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> list[Path]:
     """Extract a ``.tar.gz`` archive into ``dest_dir`` rejecting path traversal entries."""
     dest_root = dest_dir.resolve()
@@ -1096,6 +1119,59 @@ def _mounts_cover_writable(entries: Sequence[str], path: str) -> bool:
         if src == dst and _is_under_prefix(norm_target, src):
             return True
     return False
+
+
+def _mounts_cover_writable_any_target(entries: Sequence[str], path: str) -> bool:
+    """Return True if any writable ``src[:dst[:opts]]`` mount covers ``path``."""
+    norm_target = _norm_posix(path)
+    for spec in entries:
+        parts = spec.strip().split(":")
+        if not parts or not parts[0].strip():
+            continue
+        opts = parts[2].strip().split(",") if len(parts) >= 3 else []
+        if "ro" in opts:
+            continue
+        src = _norm_posix(parts[0])
+        if _is_under_prefix(norm_target, src):
+            return True
+    return False
+
+
+def _is_sshfs_path(path: Path) -> bool:
+    """Return True when ``path`` resides on an ``sshfs`` FUSE mount according to ``/proc/mounts``."""
+    try:
+        resolved = str(path.resolve())
+        proc_mounts = Path("/proc/mounts")
+        if not proc_mounts.is_file():
+            return False
+        best_len = -1
+        best_fstype = ""
+        for raw_line in proc_mounts.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = raw_line.split()
+            if len(parts) < 3:
+                continue
+            mnt = parts[1].replace("\\040", " ")
+            fstype = parts[2].lower()
+            if _is_under_prefix(resolved, mnt) and len(mnt) > best_len:
+                best_len = len(mnt)
+                best_fstype = fstype
+        return "sshfs" in best_fstype
+    except OSError:
+        return False
+
+
+_BASELINE_COMPILED_ARTIFACT_DIRS: tuple[str, ...] = (
+    "tensorrt_llm/libs",
+    "tensorrt_llm/bin",
+    "tensorrt_llm/include",
+    "tensorrt_llm/bindings",
+    "tensorrt_llm/flash_mla",
+    "tensorrt_llm/deep_gemm",
+    "tensorrt_llm/deep_ep",
+    "3rdparty/fmha_sm100",
+    "3rdparty/nccl_extensions",
+    "cpp/build",
+)
 
 
 def _root_from_subdir_path(path: str, markers: Sequence[str]) -> str:
@@ -2249,6 +2325,15 @@ class _BaseRemoteSpoolExecutor:
     ) -> None:
         raise NotImplementedError
 
+    def stage_source_commit(
+        self,
+        local_repo: Path | str,
+        commit_sha: str,
+        *,
+        nfs_stage_dir: Path | None = None,
+    ) -> str:
+        raise NotImplementedError
+
     def submit_job(
         self,
         job_id: str,
@@ -2329,7 +2414,7 @@ class _BaseRemoteSpoolExecutor:
             except (OSError, ValueError):
                 provenance_ok = False
 
-        raw_results: list[str] = []
+        prioritized_results: list[tuple[int, str]] = []
         logits_result_path: str | None = None
         artifacts: dict[str, str] = {}
         for path in sorted(out_dir.rglob("*")):
@@ -2342,13 +2427,22 @@ class _BaseRemoteSpoolExecutor:
             name = path.name
             if name == "l1_logits_check.json" and logits_result_path is None:
                 logits_result_path = str(path)
+            elif name == "profile_export_aiperf.json":
+                prioritized_results.append((0, str(path)))
+            elif name.startswith("bench_result") and name.endswith(".json"):
+                prioritized_results.append((1, str(path)))
             elif (
-                name.startswith("bench_result")
-                or name.startswith("profile_export")
-                or name == "l2_accuracy_results.json"
-                or name.endswith((".nsys-rep", ".sqlite", ".ncu-rep"))
+                name.startswith("profile_export")
+                and name.endswith(".json")
+                and "timeslice" not in name.lower()
             ):
-                raw_results.append(str(path))
+                prioritized_results.append((2, str(path)))
+            elif name == "l2_accuracy_results.json":
+                prioritized_results.append((3, str(path)))
+            elif name.endswith((".nsys-rep", ".sqlite", ".ncu-rep")):
+                prioritized_results.append((4, str(path)))
+        prioritized_results.sort(key=lambda item: (item[0], item[1]))
+        raw_results = [p for _, p in prioritized_results]
         return provenance_ok, raw_results, logits_result_path, artifacts
 
     def _resolve_base_config_bytes(
@@ -2404,6 +2498,7 @@ class _BaseRemoteSpoolExecutor:
         extra_files: Mapping[str, bytes] | None = None,
         extra_env: Mapping[str, str] | None = None,
         commit_sha: str = "",
+        src_remote_dir: str | None = None,
         gpus: int | None = None,
         wall_s: int | float | str | None = None,
         num_points: int = 1,
@@ -2433,12 +2528,16 @@ class _BaseRemoteSpoolExecutor:
         )
         self._stage_bundle_to_remote(bundle, remote_run_dir)
 
-        src_remote_dir = (
-            self.active_src_remote_dir
-            or _derive_src_remote_dir(self.config.mounts, self.config.container_repo_path)
-            or (f"{self.remote_root}/src/{commit_sha[:10]}" if commit_sha.strip() else None)
+        effective_src_remote_dir = (
+            src_remote_dir.strip()
+            if src_remote_dir and src_remote_dir.strip()
+            else (
+                self.active_src_remote_dir
+                or _derive_src_remote_dir(self.config.mounts, self.config.container_repo_path)
+                or (f"{self.remote_root}/src/{commit_sha[:10]}" if commit_sha.strip() else None)
+            )
         )
-        repo_workdir = self._resolve_container_repo_workdir(src_remote_dir)
+        repo_workdir = self._resolve_container_repo_workdir(effective_src_remote_dir)
         container_run_dir = self._resolve_container_path(remote_run_dir)
         container_out_dir = self._resolve_container_path(remote_out_dir)
         full_command = "\n".join(
@@ -2514,14 +2613,14 @@ class _BaseRemoteSpoolExecutor:
             gpus=self.config.gpus_per_node if gpus is None else gpus,
             workdir=repo_workdir,
             extra_env=extra_env,
-            src_remote_dir=src_remote_dir,
+            src_remote_dir=effective_src_remote_dir,
             wall_s=resolved_wall_s,
         )
         token = ""
         job_tokens = getattr(self, "_job_tokens", None)
         if isinstance(job_tokens, Mapping):
             token = str(job_tokens.get(handle.job_id, ""))
-        return {
+        meta: dict[str, Any] = {
             "phase": phase,
             "job_id": handle.job_id,
             "spool": handle.spool_dir,
@@ -2543,6 +2642,9 @@ class _BaseRemoteSpoolExecutor:
             "submitted_at": handle.submitted_at,
             "token": token,
         }
+        if effective_src_remote_dir:
+            meta["src_remote_dir"] = effective_src_remote_dir
+        return meta
 
     def wait_for_job(
         self,
@@ -2652,7 +2754,7 @@ class _BaseRemoteSpoolExecutor:
         if fetch_error:
             detail = f"{detail}; artifact fetch failed: {fetch_error}" if detail else fetch_error
 
-        return {
+        result: dict[str, Any] = {
             "ok": ok,
             "rc": eff_rc,
             "provenance_ok": provenance_ok,
@@ -2661,6 +2763,19 @@ class _BaseRemoteSpoolExecutor:
             "artifacts": artifacts,
             "detail": detail,
         }
+        raw_conc = meta.get("concurrency")
+        if raw_conc is not None and not isinstance(raw_conc, bool):
+            try:
+                conc_val = int(raw_conc)
+            except (TypeError, ValueError):
+                conc_val = 0
+            if conc_val > 0:
+                result["concurrency"] = conc_val
+        for meta_key in ("point_id", "topology", "regime"):
+            raw_val = meta.get(meta_key)
+            if raw_val is not None and str(raw_val).strip():
+                result[meta_key] = str(raw_val).strip()
+        return result
 
     def _execute_standard_remote_job(
         self,
@@ -3021,15 +3136,44 @@ class _BaseRemoteSpoolExecutor:
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
+        repo_path: Path | str | None = None,
+        concurrency: int | None = None,
+        point_id: str | None = None,
+        topology: str | None = None,
+        regime: str | None = None,
     ) -> dict[str, Any]:
         """Non-blocking submit for a candidate benchmark (+ optional L1 logits check)."""
+        staged_src_remote_dir: str | None = None
+        if repo_path is not None and str(repo_path).strip() and commit_sha.strip():
+            repo_dir = Path(repo_path)
+            if self.config.storage_mode == "node_local" and not isinstance(
+                self, MountedSharedSpoolExecutor
+            ):
+                staged_src_remote_dir = self.stage_source_commit(
+                    repo_dir,
+                    commit_sha,
+                    nfs_stage_dir=Path(out_dir) / ".stage",
+                )
+            else:
+                staged_src_remote_dir = self.stage_source_commit(repo_dir, commit_sha)
+
+        resolved_concurrency: int | None = None
+        if concurrency is not None and not isinstance(concurrency, bool):
+            conc_int = int(concurrency)
+            if conc_int > 0:
+                resolved_concurrency = conc_int
+
         overlay_flag = (
             ' --overlay "__REMOTE_RUN_DIR__/overlay/candidate_overlay.yaml"'
             if overlay_path is not None
             else ""
         )
+        conc_flag = (
+            f" --concurrency {resolved_concurrency}" if resolved_concurrency is not None else ""
+        )
         wait_steps = [
-            'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" --out-dir "__REMOTE_OUT_DIR__/bench"'
+            f'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
+            f'--out-dir "__REMOTE_OUT_DIR__/bench"{conc_flag}'
         ]
         if run_l1_logits:
             wait_steps.append(
@@ -3045,7 +3189,7 @@ class _BaseRemoteSpoolExecutor:
             '--out-dir "__REMOTE_OUT_DIR__/server" '
             f"--wait-cmd {shlex.quote(wait_cmd)}"
         )
-        return self._submit_standard_remote_job(
+        meta = self._submit_standard_remote_job(
             task,
             phase="bench_candidate",
             job_prefix="bench",
@@ -3055,8 +3199,18 @@ class _BaseRemoteSpoolExecutor:
             overlay_path=overlay_path,
             base_config_path=base_config_path,
             commit_sha=commit_sha,
+            src_remote_dir=staged_src_remote_dir,
             wall_s=wall_s,
         )
+        if resolved_concurrency is not None:
+            meta["concurrency"] = resolved_concurrency
+        if point_id is not None and str(point_id).strip():
+            meta["point_id"] = str(point_id).strip()
+        if topology is not None and str(topology).strip():
+            meta["topology"] = str(topology).strip()
+        if regime is not None and str(regime).strip():
+            meta["regime"] = str(regime).strip()
+        return meta
 
     def collect_bench_candidate(
         self,
@@ -3073,12 +3227,17 @@ class _BaseRemoteSpoolExecutor:
         *,
         commit_sha: str,
         runner_dir: Path,
-        overlay_path: Path | None,
+        overlay_path: Path | None = None,
         out_dir: Path,
         run_l1_logits: bool = True,
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
+        repo_path: Path | str | None = None,
+        concurrency: int | None = None,
+        point_id: str | None = None,
+        topology: str | None = None,
+        regime: str | None = None,
     ) -> dict[str, Any]:
         """Run a candidate benchmark (+ optional L1 logits/greedy check) remotely and collect outputs."""
         meta = self.submit_bench_candidate(
@@ -3091,6 +3250,11 @@ class _BaseRemoteSpoolExecutor:
             base_config_path=base_config_path,
             ready_timeout_s=ready_timeout_s,
             wall_s=wall_s,
+            repo_path=repo_path,
+            concurrency=concurrency,
+            point_id=point_id,
+            topology=topology,
+            regime=regime,
         )
         polled = self.wait_for_job(task, meta)
         rc = 124 if polled.rc is None else int(polled.rc)
@@ -3591,7 +3755,7 @@ class SlurmRemoteSpoolExecutor(_BaseRemoteSpoolExecutor):
     # ------------------------------------------------------------ 2. stage_source_commit
     def stage_source_commit(
         self,
-        local_repo: Path,
+        local_repo: Path | str,
         commit_sha: str,
         *,
         nfs_stage_dir: Path | None = None,
@@ -3997,8 +4161,10 @@ class SlurmRemoteSpoolExecutor(_BaseRemoteSpoolExecutor):
             else self.active_src_remote_dir
         ) or None
         merged_env = self.config.effective_env(extra_env)
-        merged_env.setdefault("PYTHONPATH", workdir)
-        env_lines = _render_env_exports(merged_env)
+        env_lines = _render_env_exports_with_pythonpath(
+            merged_env,
+            prepend_pythonpath=workdir,
+        )
         setup_lines = [line for line in self.config.setup if line.strip()]
         wall_token = str(_normalize_wall_s(wall_s)) if wall_s is not None else ""
 
@@ -4644,9 +4810,102 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
 
     def _resolve_stage_remote_dir(self) -> str:
         candidate = f"{self.remote_root}/stage"
-        if not self.config.mounts or _mounts_cover_writable(self.config.mounts, candidate):
+        if not self.config.mounts or _mounts_cover_writable_any_target(
+            self.config.mounts, candidate
+        ):
             return candidate
         return f"{self.default_spool_dir}/_stage"
+
+    def _has_alive_watcher(self) -> bool:
+        try:
+            local_spool = self._to_local(self.default_spool_dir)
+        except (OSError, ValueError):
+            return False
+        if not local_spool.is_dir():
+            return False
+        try:
+            health = check_session_ending(local_spool)
+        except Exception:
+            return False
+        return health.state not in ("NO_WATCHER", "SESSION_STALE")
+
+    def _link_baseline_compiled_artifacts(
+        self,
+        local_staged_dir: Path,
+        *,
+        remote_staged_dir: str = "",
+    ) -> list[str]:
+        """Symlink missing pre-built C++/CUDA artifacts from baseline into ``local_staged_dir``."""
+        base_remote = self.active_src_remote_dir.strip() or _derive_src_remote_dir(
+            self.config.mounts, self.config.container_repo_path
+        )
+        if not base_remote:
+            return []
+        if remote_staged_dir and _norm_posix(base_remote) == _norm_posix(remote_staged_dir):
+            return []
+        try:
+            base_local = self._to_local(base_remote)
+        except (OSError, ValueError):
+            return []
+        if not base_local.is_dir():
+            return []
+        try:
+            if base_local.resolve() == local_staged_dir.resolve():
+                return []
+        except OSError:
+            pass
+
+        linked: list[str] = []
+        base_prefix = base_remote.rstrip("/")
+
+        def _ensure_symlink(rel_posix: str) -> None:
+            dst_local = local_staged_dir / rel_posix
+            if dst_local.exists() or dst_local.is_symlink():
+                return
+            dst_local.parent.mkdir(parents=True, exist_ok=True)
+            link_target = self._resolve_container_path(f"{base_prefix}/{rel_posix}")
+            os.symlink(link_target, dst_local)
+            linked.append(rel_posix)
+
+        def _merge_or_symlink_dir(rel_dir: str) -> None:
+            src_dir = base_local / rel_dir
+            if not (src_dir.exists() or src_dir.is_symlink()):
+                return
+            dst_dir = local_staged_dir / rel_dir
+            if not (dst_dir.exists() or dst_dir.is_symlink()):
+                _ensure_symlink(rel_dir)
+                return
+            if not src_dir.is_dir() or not dst_dir.is_dir() or dst_dir.is_symlink():
+                return
+            for entry in sorted(src_dir.iterdir(), key=lambda p: p.name):
+                ename = entry.name
+                if ename in ("__pycache__", ".git") or ename.endswith((".pyc", ".pyo")):
+                    continue
+                child_rel = f"{rel_dir}/{ename}"
+                child_dst = local_staged_dir / child_rel
+                if not (child_dst.exists() or child_dst.is_symlink()):
+                    _ensure_symlink(child_rel)
+                elif (
+                    entry.is_dir()
+                    and not entry.is_symlink()
+                    and child_dst.is_dir()
+                    and not child_dst.is_symlink()
+                ):
+                    _merge_or_symlink_dir(child_rel)
+
+        for rel_dir in _BASELINE_COMPILED_ARTIFACT_DIRS:
+            _merge_or_symlink_dir(rel_dir)
+
+        base_pkg = base_local / "tensorrt_llm"
+        if base_pkg.is_dir():
+            for entry in sorted(base_pkg.iterdir(), key=lambda p: p.name):
+                ename = entry.name
+                if entry.is_dir() and not entry.is_symlink():
+                    continue
+                if ename.endswith((".so", ".pyi")) or ".so." in ename:
+                    _ensure_symlink(f"tensorrt_llm/{ename}")
+
+        return linked
 
     def resource_snapshot(self) -> dict[str, Any]:
         """Return a snapshot compatible with ``PerfOptimizeV2Workflow._resource_snapshot``."""
@@ -4794,13 +5053,15 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
 
     def stage_source_commit(
         self,
-        local_repo: Path,
+        local_repo: Path | str,
         commit_sha: str,
         *,
         nfs_stage_dir: Path | None = None,
         unpack_timeout_s: float | None = None,
+        unpack_via_spool: bool | None = None,
+        link_baseline_artifacts: bool = True,
     ) -> str:
-        """Write a single ``git archive`` tarball to the mount and unpack via a compute spool job."""
+        """Archive ``commit_sha`` into ``<stage_remote_dir>/<sha12>`` and link compiled C++ artifacts."""
         del nfs_stage_dir
         repo = Path(local_repo)
         if not repo.is_dir():
@@ -4828,19 +5089,40 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
                 f"failed to resolve commit {commit_sha!r} in {repo}: {rev_proc.stderr.strip()}"
             )
         full_sha = rev_proc.stdout.strip()
-        short_sha = full_sha[:10]
-        remote_src_dir = f"{self.remote_root}/src/{short_sha}"
+        short_sha = full_sha[:12]
         remote_stage_dir = self._resolve_stage_remote_dir()
+        remote_staged_dir = f"{remote_stage_dir}/{short_sha}"
         remote_tar = f"{remote_stage_dir}/src-{short_sha}.tar.gz"
-        self._assert_not_protected(remote_src_dir)
+        self._assert_not_protected(remote_staged_dir)
         self._assert_not_protected(remote_stage_dir)
         self._assert_not_protected(remote_tar)
 
         local_stage_dir = self._to_local(remote_stage_dir)
-        local_tar = self._to_local(remote_tar)
+        local_staged_dir = self._to_local(remote_staged_dir)
         local_stage_dir.mkdir(parents=True, exist_ok=True)
 
+        use_spool_unpack = (
+            bool(unpack_via_spool)
+            if unpack_via_spool is not None
+            else (_is_sshfs_path(local_stage_dir) and self._has_alive_watcher())
+        )
+
+        sha_marker = local_staged_dir / ".staged_commit_sha"
+        if (
+            unpack_via_spool is not True
+            and local_staged_dir.is_dir()
+            and sha_marker.is_file()
+            and sha_marker.read_text(encoding="utf-8", errors="replace").strip() == full_sha
+        ):
+            if link_baseline_artifacts:
+                self._link_baseline_compiled_artifacts(
+                    local_staged_dir,
+                    remote_staged_dir=remote_staged_dir,
+                )
+            return remote_staged_dir
+
         tmp_tar = local_stage_dir / f".src-{short_sha}.{uuid.uuid4().hex[:8]}.tar.gz.tmp"
+        tmp_unpack_dir: Path | None = None
         try:
             arc_proc = subprocess.run(
                 [
@@ -4862,45 +5144,91 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
                 raise RuntimeError(
                     f"git archive failed for {full_sha} in {repo}: {arc_proc.stderr.strip()}"
                 )
-            os.replace(tmp_tar, local_tar)
+
+            if use_spool_unpack:
+                local_tar = self._to_local(remote_tar)
+                os.replace(tmp_tar, local_tar)
+                tar_sha256 = _sha256_file(local_tar)
+                container_tar = self._resolve_container_path(remote_tar)
+                container_staged_dir = self._resolve_container_path(remote_staged_dir)
+                unpack_script = "\n".join(
+                    [
+                        "set -euo pipefail",
+                        f"echo {shlex.quote(f'{tar_sha256}  {container_tar}')} | sha256sum -c",
+                        f"rm -rf {shlex.quote(container_staged_dir)}",
+                        f"mkdir -p {shlex.quote(container_staged_dir)}",
+                        f"tar -xzf {shlex.quote(container_tar)} -C {shlex.quote(container_staged_dir)}",
+                        f"printf '%s\\n' {shlex.quote(full_sha)} > "
+                        f"{shlex.quote(container_staged_dir + '/.staged_commit_sha')}",
+                    ]
+                )
+                unpack_job_id = _validate_job_id(f"free-stage-{short_sha}-{uuid.uuid4().hex[:6]}")
+                eff_timeout = (
+                    min(self.job_timeout_s, 600.0)
+                    if unpack_timeout_s is None
+                    else float(unpack_timeout_s)
+                )
+                handle = self.submit_job(
+                    unpack_job_id,
+                    unpack_script,
+                    gpus=0,
+                    workdir="",
+                    wall_s=max(60, int(round(eff_timeout))),
+                )
+                polled = self._wait_for_handle(None, handle, timeout_s=eff_timeout)
+                if not polled.done or polled.rc != 0:
+                    log_tail = self._read_job_log(handle)[-400:]
+                    raise RuntimeError(
+                        f"failed to unpack {remote_tar} -> {remote_staged_dir} via spool job "
+                        f"{unpack_job_id} (rc={polled.rc}): {polled.detail}; {log_tail}"
+                    )
+                if link_baseline_artifacts:
+                    self._link_baseline_compiled_artifacts(
+                        local_staged_dir,
+                        remote_staged_dir=remote_staged_dir,
+                    )
+            else:
+                tmp_unpack_dir = local_stage_dir / f".{short_sha}.{uuid.uuid4().hex[:8]}.tmp"
+                tmp_unpack_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    tar_proc = subprocess.run(
+                        ["tar", "-xzf", str(tmp_tar), "-C", str(tmp_unpack_dir)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if tar_proc.returncode != 0:
+                        raise RuntimeError(
+                            f"tar extraction failed for {full_sha}: {tar_proc.stderr.strip()}"
+                        )
+                except FileNotFoundError:
+                    _safe_extract_tar_gz(tmp_tar, tmp_unpack_dir)
+                _write_bytes_atomic_local(
+                    tmp_unpack_dir / ".staged_commit_sha",
+                    f"{full_sha}\n".encode("utf-8"),
+                )
+                if link_baseline_artifacts:
+                    self._link_baseline_compiled_artifacts(
+                        tmp_unpack_dir,
+                        remote_staged_dir=remote_staged_dir,
+                    )
+                backup_dir: Path | None = None
+                if local_staged_dir.exists() or local_staged_dir.is_symlink():
+                    backup_dir = local_stage_dir / f".old-{short_sha}.{uuid.uuid4().hex[:8]}"
+                    os.replace(local_staged_dir, backup_dir)
+                os.replace(tmp_unpack_dir, local_staged_dir)
+                tmp_unpack_dir = None
+                if backup_dir is not None:
+                    if backup_dir.is_symlink() or backup_dir.is_file():
+                        backup_dir.unlink(missing_ok=True)
+                    else:
+                        shutil.rmtree(backup_dir, ignore_errors=True)
         finally:
             tmp_tar.unlink(missing_ok=True)
+            if tmp_unpack_dir is not None and tmp_unpack_dir.exists():
+                shutil.rmtree(tmp_unpack_dir, ignore_errors=True)
 
-        tar_sha256 = _sha256_file(local_tar)
-        container_tar = self._resolve_container_path(remote_tar)
-        container_src_dir = self._resolve_container_path(remote_src_dir)
-        unpack_script = "\n".join(
-            [
-                "set -euo pipefail",
-                f"echo {shlex.quote(f'{tar_sha256}  {container_tar}')} | sha256sum -c",
-                f"rm -rf {shlex.quote(container_src_dir)}",
-                f"mkdir -p {shlex.quote(container_src_dir)}",
-                f"tar -xzf {shlex.quote(container_tar)} -C {shlex.quote(container_src_dir)}",
-                f"printf '%s\\n' {shlex.quote(full_sha)} > "
-                f"{shlex.quote(container_src_dir + '/.staged_commit_sha')}",
-            ]
-        )
-        unpack_job_id = _validate_job_id(f"free-stage-{short_sha}-{uuid.uuid4().hex[:6]}")
-        eff_timeout = (
-            min(self.job_timeout_s, 600.0) if unpack_timeout_s is None else float(unpack_timeout_s)
-        )
-        handle = self.submit_job(
-            unpack_job_id,
-            unpack_script,
-            gpus=0,
-            workdir="",
-            wall_s=max(60, int(round(eff_timeout))),
-        )
-        polled = self._wait_for_handle(None, handle, timeout_s=eff_timeout)
-        if not polled.done or polled.rc != 0:
-            log_tail = self._read_job_log(handle)[-400:]
-            raise RuntimeError(
-                f"failed to unpack {remote_tar} -> {remote_src_dir} via spool job "
-                f"{unpack_job_id} (rc={polled.rc}): {polled.detail}; {log_tail}"
-            )
-
-        self.active_src_remote_dir = remote_src_dir
-        return remote_src_dir
+        return remote_staged_dir
 
     def build_release(
         self,
@@ -5088,9 +5416,10 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
             else self.active_src_remote_dir
         ) or None
         merged_env = self.config.effective_env(extra_env)
-        if workdir.strip():
-            merged_env.setdefault("PYTHONPATH", workdir.strip())
-        env_lines = _render_env_exports(merged_env)
+        env_lines = _render_env_exports_with_pythonpath(
+            merged_env,
+            prepend_pythonpath=workdir.strip(),
+        )
         setup_lines = [line for line in self.config.setup if line.strip()]
 
         token = uuid.uuid4().hex

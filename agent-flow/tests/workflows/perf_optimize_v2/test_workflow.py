@@ -2672,7 +2672,10 @@ def test_workflow_async_waiting_job_phases_zero_token_collect_and_hmac(
             rc_file = self.spool_dir / "done" / f"{job_id}.rc"
             if not rc_file.is_file():
                 return JobPollResult(done=False)
-            return JobPollResult(done=True, rc=int(rc_file.read_text(encoding="utf-8").strip()))
+            raw_rc = rc_file.read_text(encoding="utf-8").strip()
+            if not raw_rc:
+                return JobPollResult(done=False)
+            return JobPollResult(done=True, rc=int(raw_rc))
 
         def submit_sweep_plan(
             self, task: PerfTask, *, sweep_points: list[dict[str, Any]], out_dir: Path, **_kw: Any
@@ -3063,7 +3066,10 @@ def test_workflow_startup_reconcile_orphaned_pending_and_auto_lease_wiring(
             rc_file = self.spool_dir / "done" / f"{job_id}.rc"
             if not rc_file.is_file():
                 return JobPollResult(done=False)
-            return JobPollResult(done=True, rc=int(rc_file.read_text(encoding="utf-8").strip()))
+            raw_rc = rc_file.read_text(encoding="utf-8").strip()
+            if not raw_rc:
+                return JobPollResult(done=False)
+            return JobPollResult(done=True, rc=int(raw_rc))
 
         def submit_profile_capture(self, **_kw: Any) -> dict[str, Any]:
             raise AssertionError("should resume existing waiting_job without re-submitting")
@@ -3543,3 +3549,573 @@ def test_workflow_multi_site_lease_tick_delegation_and_provenance_audit(
     assert isinstance(persisted, BenchReceipt)
     assert persisted.metrics.get("site_id") == "site-b"
     assert persisted.metrics.get("interconnect_class") == "roce"
+
+
+def test_workflow_async_guard_resuspends_active_job_and_collects_only_when_done(
+    tmp_path: Path,
+) -> None:
+    """Persisted async_job.json without resume_context rc must poll_job and re-suspend if active."""
+    from agent_flow.workflows.perf_optimize_v2.run.workflow import ASYNC_JOB_FILENAME
+
+    repo = _make_signed_repo(tmp_path)
+    spool = tmp_path / "guard_spool"
+    spool.mkdir()
+    ws = tmp_path / "ws_guard"
+    site_yaml, task_yaml = _write_site_and_task(
+        tmp_path, repo, spool_dir=spool, env_kind="slurm_lease_spool"
+    )
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    scout_json = _write_agentx_json(tmp_path / "guard_scout.json", x_value=100.0, y_value=100000.0)
+    cand_json = _write_agentx_json(tmp_path / "guard_cand.json", x_value=120.0, y_value=120000.0)
+    cand_opt_json = _write_agentx_json(
+        tmp_path / "guard_cand_opt.json", x_value=140.0, y_value=150000.0
+    )
+    trace_file = tmp_path / "guard_trace.nsys-rep"
+    trace_file.write_bytes(b"trace")
+
+    done_jobs: dict[str, int] = {}
+    poll_calls: list[tuple[str, str]] = []
+    collect_calls: list[tuple[str, str, int | None]] = []
+    logs: list[str] = []
+
+    class _GuardExecutor:
+        def poll_job(self, _task: Any, job_id: str, spool_arg: str) -> JobPollResult:
+            poll_calls.append((job_id, spool_arg))
+            if job_id in done_jobs:
+                return JobPollResult(done=True, rc=done_jobs[job_id], detail="finished")
+            return JobPollResult(done=False, rc=None, detail=f"running/{job_id}.sh")
+
+        def submit_sweep_plan(self, **_kw: Any) -> dict[str, Any]:
+            raise AssertionError("must not re-submit active frontier_scout job")
+
+        def collect_sweep_plan(
+            self, meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            collect_calls.append(("frontier_scout", meta["job_id"], rc))
+            return {"ok": rc == 0, "rc": rc, "raw_result_paths": [str(scout_json)]}
+
+        def submit_profile_capture(self, **_kw: Any) -> dict[str, Any]:
+            raise AssertionError("must not re-submit active profile_capture job")
+
+        def collect_profile_capture(
+            self, meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            collect_calls.append(("profile_capture", meta["job_id"], rc))
+            return {
+                "ok": rc == 0,
+                "rc": rc,
+                "summary": "profile ok",
+                "artifacts": {"trace_path": str(trace_file)},
+            }
+
+        def submit_bench_candidate(self, **_kw: Any) -> dict[str, Any]:
+            raise AssertionError("must not re-submit active verify_and_land job")
+
+        def collect_bench_candidate(
+            self, meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            collect_calls.append(("verify_and_land", meta["job_id"], rc))
+            res_json = cand_opt_json if meta["job_id"] == "job-opt-active" else cand_json
+            return {
+                "ok": rc == 0,
+                "rc": rc,
+                "provenance_ok": True,
+                "point_id": "c64",
+                "regime": "mid",
+                "gpus": 8,
+                "concurrency": 64,
+                "raw_result_paths": [str(res_json)],
+                "logits_check_ok": True,
+            }
+
+        def submit_milestone_reconcile(self, **_kw: Any) -> dict[str, Any]:
+            raise AssertionError("must not re-submit active milestone_reconcile job")
+
+        def collect_milestone_reconcile(
+            self, meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            collect_calls.append(("milestone_reconcile", meta["job_id"], rc))
+            return {
+                "ok": rc == 0,
+                "bench_passed": True,
+                "accuracy_passed": True,
+                "commit_sha": meta["commit_sha"],
+            }
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        spool_executor=_GuardExecutor(),
+        enable_challenger=False,
+        log=logs.append,
+    )
+    wf.preflight()
+    assert wf.integrator is not None
+
+    # Seed candidate commits for verify_and_land and optimize phases.
+    wt_land = wf.integrator.open("opt-guard-land")
+    (wt_land / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 2\n", encoding="utf-8"
+    )
+    _git(wt_land, "add", "models/fast_op.py")
+    _git(wt_land, "commit", "-s", "-m", "guard verify_and_land candidate")
+    sha_land = _git(wt_land, "rev-parse", "HEAD")
+
+    wt_opt = wf.integrator.open("opt-guard-inline")
+    (wt_opt / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 3\n", encoding="utf-8"
+    )
+    _git(wt_opt, "add", "models/fast_op.py")
+    _git(wt_opt, "commit", "-s", "-m", "guard optimize inline candidate")
+    sha_opt = _git(wt_opt, "rev-parse", "HEAD")
+
+    phase_cases: list[tuple[str, PerfTask, str, dict[str, Any], dict[str, Any]]] = [
+        (
+            "frontier_scout",
+            PerfTask(id="scout-g", kind="frontier_scout", goal="scout"),
+            "job-scout-active",
+            {"job_id": "job-scout-active", "spool": str(spool)},
+            {
+                "decision": "ANALYSIS_READY",
+                "summary": "scout done",
+                "payload": {},
+                "sweep_points": [
+                    {"point_id": "c64", "regime": "mid", "gpus": 8, "concurrency": 64}
+                ],
+            },
+        ),
+        (
+            "profile_capture",
+            PerfTask(id="prof-g", kind="profile_capture", goal="profile"),
+            "job-prof-active",
+            {"job_id": "job-prof-active", "spool": str(spool)},
+            {},
+        ),
+        (
+            "verify_and_land",
+            PerfTask(id="land-g", kind="verify_and_land", goal="land", ref="opt-guard-land"),
+            "job-land-active",
+            {"job_id": "job-land-active", "spool": str(spool)},
+            {
+                "target_task_id": "opt-guard-land",
+                "branch": wf.integrator.branch("opt-guard-land"),
+                "commit_sha": sha_land,
+                "stage": "single_arm",
+            },
+        ),
+        (
+            "verify_and_land",
+            PerfTask(id="opt-guard-inline", kind="optimize", goal="opt inline"),
+            "job-opt-active",
+            {"job_id": "job-opt-active", "spool": str(spool)},
+            {
+                "target_task_id": "opt-guard-inline",
+                "branch": wf.integrator.branch("opt-guard-inline"),
+                "commit_sha": sha_opt,
+                "stage": "single_arm",
+                "base_payload": {"summary": "inline opt"},
+            },
+        ),
+        (
+            "milestone_reconcile",
+            PerfTask(id="ms-g", kind="milestone_reconcile", goal="milestone"),
+            "job-ms-active",
+            {
+                "job_id": "job-ms-active",
+                "spool": str(spool),
+                "commit_sha": _git(repo, "rev-parse", "HEAD"),
+            },
+            {},
+        ),
+    ]
+
+    for phase, task_obj, job_id, meta, ctx in phase_cases:
+        wf._write_async_job(
+            task_obj.id,
+            phase=phase,
+            job_id=job_id,
+            spool=str(spool),
+            meta=meta,
+            context=ctx,
+        )
+        async_path = ws / "tasks" / task_obj.id / ASYNC_JOB_FILENAME
+        assert async_path.is_file()
+
+        # 1. Both resume_context=None (hot-restart pending) and resume_hint without rc must guard!
+        for bad_ctx in (None, {"resume_hint": f"async_collect:{phase}"}, {"rc": None}):
+            out_wait = wf._run_task(task_obj, bad_ctx)
+            assert out_wait.decision == "WAITING_JOB", (phase, bad_ctx, out_wait)
+            assert out_wait.job_id == job_id
+            assert out_wait.spool == str(spool)
+            assert async_path.is_file(), (
+                f"async_job.json must NOT be deleted while active ({phase})"
+            )
+            assert not any(c[1] == job_id for c in collect_calls)
+
+        assert any(
+            f"[async-guard] job {job_id} for {task_obj.id} is still active" in line for line in logs
+        )
+
+        # 2. Once poll_job reports done=True, rc=0, collection proceeds safely and clears async_job.json!
+        done_jobs[job_id] = 0
+        out_done = wf._run_task(task_obj, None)
+        assert out_done.decision != "WAITING_JOB", (phase, out_done)
+        assert any(c == (phase, job_id, 0) for c in collect_calls), (phase, collect_calls)
+        assert not async_path.exists()
+
+    # 3. Force-stop flag blocks dirty async_job.json writes/clears from stale threads.
+    wf._stopped_event.set()
+    stale_path = wf._write_async_job(
+        "stale-task",
+        phase="verify_and_land",
+        job_id="job-stale",
+        spool=str(spool),
+        meta={"job_id": "job-stale"},
+    )
+    assert not stale_path.exists()
+
+
+def test_workflow_parse_samples_filters_non_summary_and_prioritizes_aiperf(
+    tmp_path: Path,
+) -> None:
+    """_parse_samples_from_result skips .jsonl/timeslices/meta files and prioritizes aiperf summary."""
+    repo = _make_signed_repo(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    ws = tmp_path / "ws_parse"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    wf = PerfOptimizeV2Workflow(spec, ws, enable_challenger=False)
+    wf.preflight()
+
+    out_dir = tmp_path / "bench_out"
+    out_dir.mkdir()
+    jsonl_file = out_dir / "profile_export.jsonl"
+    jsonl_file.write_text('{"req": 1}\n{"req": 2}\n', encoding="utf-8")
+    timeslices_file = out_dir / "profile_export_aiperf_timeslices.json"
+    timeslices_file.write_text('[{"slice": 0}, {"slice": 1}]\n', encoding="utf-8")
+    bench_meta = out_dir / "bench_meta.json"
+    bench_meta.write_text('{"harness": "aiperf_agentx"}\n', encoding="utf-8")
+    l1_file = out_dir / "l1_logits_check.json"
+    l1_file.write_text('{"passed": true}\n', encoding="utf-8")
+    prov_file = out_dir / "provenance.json"
+    prov_file.write_text('{"ok": true}\n', encoding="utf-8")
+    nsys_file = out_dir / "trace.nsys-rep"
+    nsys_file.write_bytes(b"nsys")
+    csv_file = out_dir / "profile_export_aiperf.csv"
+    csv_file.write_text("metric,value\nx,1\n", encoding="utf-8")
+
+    aiperf_summary = _write_agentx_json(
+        out_dir / "profile_export_aiperf.json", x_value=132.5, y_value=148000.0, num_gpus=8
+    )
+    bench_result = _write_agentx_json(
+        out_dir / "bench_result.json", x_value=120.0, y_value=130000.0, num_gpus=8
+    )
+    other_summary = _write_agentx_json(
+        out_dir / "custom_summary.json", x_value=110.0, y_value=115000.0, num_gpus=8
+    )
+
+    # 1. Mixed list with .jsonl + timeslices + meta + profile_export_aiperf.json parses cleanly!
+    samples, artifacts, failed, fatal = wf._parse_samples_from_result(
+        {
+            "raw_result_paths": [
+                str(jsonl_file),
+                str(timeslices_file),
+                str(bench_meta),
+                str(l1_file),
+                str(prov_file),
+                str(nsys_file),
+                str(csv_file),
+                str(aiperf_summary),
+            ]
+        },
+        paths_keys=("raw_result_paths",),
+        single_path_keys=("harness_output_path",),
+        point_id="c4",
+        regime="ull",
+        topology="tp8",
+        concurrency=4,
+        num_gpus=8,
+    )
+    assert len(samples) == 1
+    assert samples[0].x_value == pytest.approx(132.5)
+    assert samples[0].y_value == pytest.approx(148000.0)
+    assert artifacts == [str(aiperf_summary)]
+    assert failed == 0 and fatal == 0
+
+    # 2. Priority order: profile_export_aiperf.json > bench_result*.json > other valid .json.
+    ordered_samples, ordered_arts, _, _ = wf._parse_samples_from_result(
+        {
+            "raw_result_paths": [
+                str(other_summary),
+                str(jsonl_file),
+                str(bench_result),
+                str(timeslices_file),
+                str(aiperf_summary),
+            ]
+        },
+        paths_keys=("raw_result_paths",),
+        single_path_keys=(),
+        point_id="c4",
+        regime="ull",
+        topology="tp8",
+        concurrency=4,
+        num_gpus=8,
+    )
+    assert ordered_arts == [str(aiperf_summary), str(bench_result), str(other_summary)]
+    assert [s.y_value for s in ordered_samples] == [
+        pytest.approx(148000.0),
+        pytest.approx(130000.0),
+        pytest.approx(115000.0),
+    ]
+
+    # 3. Only non-summary artifacts returns empty samples cleanly (never raises HarnessParseError).
+    empty_samples, empty_arts, _, _ = wf._parse_samples_from_result(
+        {"raw_result_paths": [str(jsonl_file), str(timeslices_file), str(bench_meta)]},
+        paths_keys=("raw_result_paths",),
+        single_path_keys=(),
+        point_id="c4",
+        regime="ull",
+        topology="tp8",
+        concurrency=4,
+        num_gpus=8,
+    )
+    assert empty_samples == []
+    assert empty_arts == []
+
+
+def test_workflow_bench_invoke_ctx_repo_path_frontier_anchor_seed_match_and_provenance(
+    tmp_path: Path,
+) -> None:
+    """Verify _bench_invoke_ctx repo_path/frontier/seed resolution and provenance_ok=False errors."""
+    repo = _make_signed_repo(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    ws = tmp_path / "ws_bench_ctx"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+
+    task_data = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+    task_data["search_space"]["seed_configs"] = [
+        {"name": "agg_tp4_mbs20", "tensor_parallel_size": 4, "max_batch_size": 20},
+        {
+            "name": "disagg_ctx_dep4",
+            "role": "context",
+            "tensor_parallel_size": 4,
+            "enable_attention_dp": True,
+        },
+        {
+            "name": "agg_dep4_mbs16",
+            "tensor_parallel_size": 4,
+            "moe_expert_parallel_size": 4,
+            "enable_attention_dp": True,
+            "max_batch_size": 16,
+        },
+        {"name": "agg_tp8_mbs32", "tensor_parallel_size": 8, "max_batch_size": 32},
+    ]
+    task_yaml.write_text(yaml.safe_dump(task_data), encoding="utf-8")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    logs: list[str] = []
+    wf = PerfOptimizeV2Workflow(spec, ws, enable_challenger=False, log=logs.append)
+    wf.preflight()
+    assert wf.integrator is not None
+
+    # Seed frontier with multi-topology baseline anchor points.
+    for pt in (
+        OperatingPoint(
+            id="agg_tp4_mbs20_c16",
+            regime="mid",
+            deployment="agg",
+            topology="agg_tp4_mbs20",
+            gpus=4,
+            concurrency=16,
+            config_hash="base",
+            status="baseline",
+            x_value=110.0,
+            y_value=6000.0,
+        ),
+        OperatingPoint(
+            id="agg_tp4_mbs20_c4",
+            regime="ull",
+            deployment="agg",
+            topology="agg_tp4_mbs20",
+            gpus=4,
+            concurrency=4,
+            config_hash="base",
+            status="baseline",
+            x_value=145.0,
+            y_value=2400.0,
+        ),
+        OperatingPoint(
+            id="agg_dep4_mbs16_c64",
+            regime="high_tput",
+            deployment="agg",
+            topology="agg_dep4_mbs16",
+            gpus=4,
+            concurrency=64,
+            config_hash="base",
+            status="baseline",
+            x_value=75.0,
+            y_value=9500.0,
+        ),
+        OperatingPoint(
+            id="agg_dep4_mbs16_c16",
+            regime="mid",
+            deployment="agg",
+            topology="agg_dep4_mbs16",
+            gpus=4,
+            concurrency=16,
+            config_hash="base",
+            status="baseline",
+            x_value=102.0,
+            y_value=5200.0,
+        ),
+    ):
+        wf.blackboard.upsert_point(pt)
+
+    tree = wf.integrator.open("opt-ctx")
+    (tree / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 7\n", encoding="utf-8"
+    )
+    _git(tree, "add", "models/fast_op.py")
+    _git(tree, "commit", "-s", "-m", "bench invoke ctx test commit")
+    tip_sha = _git(tree, "rev-parse", "HEAD")
+    branch = wf.integrator.branch("opt-ctx")
+
+    # 1. Default TP4 candidate -> repo_path=tree, lowest matching TP4 frontier anchor (c4), fallback seed_configs[0].
+    ctx_tp = wf._bench_invoke_ctx(
+        PerfTask(
+            id="land-rmsnorm", kind="verify_and_land", goal="verify rmsnorm", ref="opt-rmsnorm"
+        ),
+        "opt-rmsnorm",
+        tree,
+        branch,
+        tip_sha,
+    )
+    assert ctx_tp["repo_path"] == tree
+    assert ctx_tp["concurrency"] == 4
+    assert ctx_tp["point_id"] == "agg_tp4_mbs20_c4"
+    assert ctx_tp["topology"] == "agg_tp4_mbs20"
+    assert ctx_tp["regime"] == "ull"
+    assert "base_config_path" not in ctx_tp
+
+    # 2. Candidate targeting explicit frontier point agg_tp4_mbs20_c16 -> picks concurrency=16.
+    ctx_exact = wf._bench_invoke_ctx(
+        PerfTask(
+            id="land-c16",
+            kind="verify_and_land",
+            goal="Verify agg_tp4_mbs20_c16 latency optimization",
+            ref="opt-c16",
+        ),
+        "opt-c16",
+        tree,
+        branch,
+        tip_sha,
+    )
+    assert ctx_exact["repo_path"] == tree
+    assert ctx_exact["concurrency"] == 16
+    assert ctx_exact["point_id"] == "agg_tp4_mbs20_c16"
+    assert ctx_exact["regime"] == "mid"
+
+    # 3. DEP candidate (__dep / dep4) -> selects non-context enable_attention_dp seed_config & DEP4 lowest concurrency!
+    dep_out_dir = ws / "tasks" / "opt__dep4_moe" / "bench"
+    ctx_dep = wf._bench_invoke_ctx(
+        PerfTask(
+            id="land-dep4", kind="verify_and_land", goal="verify dep4 moe", ref="opt__dep4_moe"
+        ),
+        "opt__dep4_moe",
+        tree,
+        branch,
+        tip_sha,
+        out_dir=dep_out_dir,
+    )
+    assert ctx_dep["repo_path"] == tree
+    assert ctx_dep["concurrency"] == 16
+    assert ctx_dep["point_id"] == "agg_dep4_mbs16_c16"
+    assert ctx_dep["topology"] == "agg_dep4_mbs16"
+    assert ctx_dep["regime"] == "mid"
+    dep_cfg_path = Path(ctx_dep["base_config_path"])
+    assert dep_cfg_path == dep_out_dir / "base_serving_config.yaml"
+    assert dep_cfg_path.is_file()
+    dep_cfg = yaml.safe_load(dep_cfg_path.read_text(encoding="utf-8"))
+    assert dep_cfg["enable_attention_dp"] is True
+    assert dep_cfg["max_batch_size"] == 16
+    assert "name" not in dep_cfg and "role" not in dep_cfg
+
+    # 4. TP8 candidate (no TP8 frontier anchor) -> matches tensor_parallel_size=8 seed without borrowing TP4 point_id.
+    tp8_out_dir = ws / "tasks" / "opt-tp8-ar" / "bench"
+    ctx_tp8 = wf._bench_invoke_ctx(
+        PerfTask(id="opt-tp8-ar", kind="optimize", goal="optimize tp8 allreduce"),
+        "opt-tp8-ar",
+        tree,
+        branch,
+        tip_sha,
+        out_dir=tp8_out_dir,
+    )
+    assert ctx_tp8["repo_path"] == tree
+    assert ctx_tp8["topology"] == "agg_tp8_mbs32"
+    assert "point_id" not in ctx_tp8
+    tp8_cfg = yaml.safe_load(Path(ctx_tp8["base_config_path"]).read_text(encoding="utf-8"))
+    assert tp8_cfg["tensor_parallel_size"] == 8
+
+    # 5. Explicit base_payload and task.metadata overrides for concurrency/point_id/seed_config.
+    ctx_payload = wf._bench_invoke_ctx(
+        PerfTask(id="opt-custom", kind="optimize", goal="custom"),
+        "opt-custom",
+        tree,
+        branch,
+        tip_sha,
+        base_payload={
+            "concurrency": 8,
+            "point_id": "custom_c8",
+            "seed_config": "agg_dep4_mbs16",
+        },
+    )
+    assert ctx_payload["concurrency"] == 8
+    assert ctx_payload["point_id"] == "custom_c8"
+    assert Path(ctx_payload["base_config_path"]).is_file()
+
+    meta_task: Any = PerfTask(id="opt-meta", kind="optimize", goal="meta override")
+    meta_task.metadata = {"concurrency": 32, "point_id": "agg_dep4_mbs16_c32"}
+    ctx_meta = wf._bench_invoke_ctx(meta_task, "opt-meta", tree, branch, tip_sha)
+    assert ctx_meta["concurrency"] == 32
+    assert ctx_meta["point_id"] == "agg_dep4_mbs16_c32"
+
+    # 6. provenance_ok=False is explicitly logged and surfaced in GATE_REJECTED (never "missing BenchReceipt").
+    wf._bench_candidate_fn = lambda **_kw: {
+        "ok": False,
+        "provenance_ok": False,
+        "raw_result_paths": [],
+        "detail": "remote HEAD abc123 != expected",
+    }
+    prov_out = wf._run_verify_and_land(
+        PerfTask(id="land-prov", kind="verify_and_land", goal="verify opt-ctx", ref="opt-ctx")
+    )
+    assert prov_out.decision == "GATE_REJECTED"
+    assert "provenance_ok=False" in prov_out.summary
+    assert "staged commit mismatch" in prov_out.summary
+    assert "missing BenchReceipt" not in prov_out.summary
+    assert any(
+        f"[check-runner] provenance_ok=False for opt-ctx@{tip_sha[:8]} (staged commit mismatch)"
+        in line
+        for line in logs
+    )
+
+    # Also verify provenance_ok=False with valid summary JSON still rejects cleanly and is not cached as valid.
+    valid_prov_json = _write_agentx_json(
+        tmp_path / "prov_cand.json", x_value=160.0, y_value=3200.0, num_gpus=4
+    )
+    wf._bench_candidate_fn = lambda **_kw: {
+        "ok": True,
+        "provenance_ok": False,
+        "raw_result_paths": [str(valid_prov_json)],
+        "logits_check_ok": True,
+    }
+    prov_out_with_json = wf._run_verify_and_land(
+        PerfTask(id="land-prov-2", kind="verify_and_land", goal="verify opt-ctx", ref="opt-ctx")
+    )
+    assert prov_out_with_json.decision == "GATE_REJECTED"
+    assert "provenance_ok=False" in prov_out_with_json.summary
+    assert "staged commit mismatch" in prov_out_with_json.summary

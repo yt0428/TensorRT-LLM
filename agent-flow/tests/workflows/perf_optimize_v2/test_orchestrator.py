@@ -1450,3 +1450,86 @@ def test_on_lease_tick_during_waiting_job_milestones_planner_wakeup_and_paused_s
     )
     assert orch_pause.run() == "done"
     t.join(timeout=5.0)
+
+
+def test_force_stop_sets_stop_event_cancels_futures_and_shuts_down_without_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--force stop sets stop_event immediately and shuts down pools with wait=False, cancel_futures=True."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import request_stop
+
+    ws = tmp_path / "ws_force_shutdown"
+    worker_started = threading.Event()
+    worker_release = threading.Event()
+    worker_saw_stop_event = threading.Event()
+    dirty_write_attempted = threading.Event()
+    shutdown_calls: list[tuple[bool, bool]] = []
+
+    orig_shutdown = ThreadPoolExecutor.shutdown
+
+    def _spy_shutdown(
+        self: ThreadPoolExecutor,
+        wait: bool = True,
+        *,
+        cancel_futures: bool = False,
+    ) -> None:
+        shutdown_calls.append((wait, cancel_futures))
+        orig_shutdown(self, wait=wait, cancel_futures=cancel_futures)
+
+    monkeypatch.setattr(ThreadPoolExecutor, "shutdown", _spy_shutdown)
+
+    orch_ref: list[PerfGraphOrchestrator] = []
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "launch blocked worker",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="t-block", kind="optimize", goal="long running"),
+                        PerfTask(id="t-queued", kind="optimize", goal="queued second"),
+                    ]
+                ),
+            )
+        return PlannerAnswer("DONE", "done")
+
+    def run_task(task: PerfTask, _ctx: Mapping[str, Any] | None) -> WorkerOutcome:
+        if task.id == "t-block":
+            worker_started.set()
+            worker_release.wait(timeout=5.0)
+            if orch_ref and orch_ref[0].stop_event.is_set():
+                worker_saw_stop_event.set()
+            else:
+                dirty_write_attempted.set()
+            return WorkerOutcome("CANDIDATE_READY", summary="late return")
+        return WorkerOutcome("CANDIDATE_READY", summary="queued")
+
+    def _trigger_force_stop() -> None:
+        assert worker_started.wait(timeout=5.0)
+        request_stop(ws, force=True, reason="force restart")
+
+    stopper = threading.Thread(target=_trigger_force_stop, daemon=True)
+    stopper.start()
+
+    orch = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan, run_task_fn=run_task),
+        ws,
+        max_parallel=2,
+        poll_s=0.01,
+        event_window_s=0.0,
+    )
+    orch_ref.append(orch)
+    verdict = orch.run()
+    assert verdict == "stopped"
+    assert orch.is_force_stopped is True
+    assert orch.stop_event.is_set() is True
+    assert shutdown_calls == [(False, True), (False, True)]
+
+    worker_release.set()
+    stopper.join(timeout=5.0)
+    assert worker_saw_stop_event.wait(timeout=2.0)
+    assert not dirty_write_attempted.is_set()

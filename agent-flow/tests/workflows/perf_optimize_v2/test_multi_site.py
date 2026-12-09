@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -1565,3 +1567,196 @@ def test_default_free_cross_site_routing_preserves_audit_tags(tmp_path: Path) ->
     )
     assert locked_pin["site_id"] == "site-a"
     assert locked_pin["selection_tier"] == "pinned"
+
+
+def test_multi_site_submit_bench_candidate_forwards_repo_path_and_point_metadata(
+    tmp_path: Path,
+) -> None:
+    """P0-1 & P0-3: MultiSiteSpoolExecutor forwards repo_path/concurrency/point_id to selected site."""
+    # Create a candidate git repo with a candidate Python commit.
+    cand_repo = tmp_path / "cand_repo"
+    cand_repo.mkdir()
+    subprocess.run(["git", "-C", str(cand_repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(cand_repo), "config", "user.name", "Tester"], check=True)
+    subprocess.run(
+        ["git", "-C", str(cand_repo), "config", "user.email", "tester@example.com"], check=True
+    )
+    subprocess.run(["git", "-C", str(cand_repo), "config", "commit.gpgsign", "false"], check=True)
+    (cand_repo / "tensorrt_llm").mkdir()
+    (cand_repo / "tensorrt_llm" / "__init__.py").write_text('TAG = "cand-ms"\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(cand_repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(cand_repo), "commit", "-q", "-m", "cand"], check=True)
+    cand_sha = subprocess.run(
+        ["git", "-C", str(cand_repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    # Build two real MountedSharedSpoolExecutor sites, each with its own compiled baseline tree.
+    def _build_site(site_id: str) -> tuple[MountedSharedSpoolExecutor, Path, Path, str]:
+        local_root = tmp_path / f"mnt-{site_id}"
+        remote_root = f"/shared/{site_id}/perf-opt"
+        remote_spool = f"{remote_root}/spools/bench"
+        remote_base = f"{remote_root}/baseline"
+        local_spool = local_root / "spools" / "bench"
+        for sub in ("pending", "running", "done", "logs", "cancel", "watchers"):
+            (local_spool / sub).mkdir(parents=True, exist_ok=True)
+        (local_root / "runs").mkdir(parents=True, exist_ok=True)
+        (local_root / "stage").mkdir(parents=True, exist_ok=True)
+
+        local_base = local_root / "baseline"
+        (local_base / "tensorrt_llm" / "libs").mkdir(parents=True)
+        (local_base / "tensorrt_llm" / "libs" / "libtensorrt_llm.so").write_bytes(b"ELF")
+        (local_base / "tensorrt_llm" / "bindings.cpython-312-x86_64-linux-gnu.so").write_bytes(
+            b"ELF-BIND"
+        )
+
+        cfg = RemoteSpoolConfig(
+            lease_job_id="20001",
+            remote_root=remote_root,
+            spool_dir=remote_spool,
+            gpus_per_node=4,
+            storage_mode="shared_fs",
+            mounts=(
+                f"{remote_base}:/workspace/TensorRT-LLM",
+                f"{remote_root}/stage:{remote_root}/stage",
+                f"{remote_spool}:{remote_spool}",
+                f"{remote_root}/runs:{remote_root}/runs",
+            ),
+            active_src_remote_dir=remote_base,
+            mount_map={remote_root: str(local_root)},
+        )
+        ex = MountedSharedSpoolExecutor(
+            cfg,
+            mount_map=MountPathMapper(((remote_root, str(local_root)),)),
+            spool_dir=remote_spool,
+        )
+        return ex, local_root, local_spool, remote_root
+
+    exec_a, local_root_a, _spool_a, _remote_root_a = _build_site("site-a")
+    exec_b, local_root_b, spool_b, remote_root_b = _build_site("site-b")
+
+    # Give site-b a live local watcher so Tier 1 routes candidate bench directly to site-b.
+    now = time.time()
+    _write_watcher(
+        spool_b,
+        "w-b1",
+        alive_epoch=now,
+        free=("0", "1", "2", "3"),
+        devices=("0", "1", "2", "3"),
+        remaining_s=7200.0,
+    )
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint("site-a", exec_a, gpus_per_node=4, interconnect_class="ib"),
+            SiteEndpoint("site-b", exec_b, gpus_per_node=4, interconnect_class="roce"),
+        ]
+    )
+    multi = MultiSiteSpoolExecutor(router)
+    runner_dir = _make_runner_dir(tmp_path)
+    out_dir = tmp_path / "out_cand_ms"
+
+    # Non-blocking submit via _invoke_flexible verifies workflow integration signature too.
+    meta = _invoke_flexible(
+        multi.submit_bench_candidate,
+        task={"id": "t-cand-ms"},
+        wf="ignored",
+        commit_sha=cand_sha,
+        runner_dir=runner_dir,
+        overlay_path=None,
+        out_dir=out_dir,
+        repo_path=cand_repo,
+        concurrency=4,
+        point_id="agg_tp4_c4",
+        topology="tp4",
+        regime="steady",
+        paired_ab=False,
+    )
+    assert meta["site_id"] == "site-b"
+    assert meta["interconnect_class"] == "roce"
+    assert meta["concurrency"] == 4
+    assert meta["point_id"] == "agg_tp4_c4"
+    assert meta["topology"] == "tp4"
+    assert meta["regime"] == "steady"
+
+    # Candidate commit staged onto site-b's shared storage (site-a untouched).
+    staged_b = local_root_b / "stage" / cand_sha[:12]
+    assert staged_b.is_dir()
+    assert (staged_b / ".staged_commit_sha").read_text(encoding="utf-8").strip() == cand_sha
+    assert os.readlink(staged_b / "tensorrt_llm" / "libs") == (
+        "/workspace/TensorRT-LLM/tensorrt_llm/libs"
+    )
+    assert not (local_root_a / "stage" / cand_sha[:12]).exists()
+
+    pending_sh = (spool_b / "pending" / f"{meta['job_id']}.sh").read_text(encoding="utf-8")
+    expected_staged_remote = f"{remote_root_b}/stage/{cand_sha[:12]}"
+    assert f"cd {expected_staged_remote} || exit 1" in pending_sh
+    assert f"export PYTHONPATH={expected_staged_remote}" in pending_sh
+    assert "--concurrency 4" in pending_sh
+
+    # Populate site-b outputs including noisy siblings and verify collect returns clean point metadata.
+    remote_out_local = exec_b._to_local(meta["remote_out_dir"])
+    (remote_out_local / "bench").mkdir(parents=True, exist_ok=True)
+    (remote_out_local / "provenance.json").write_text(
+        json.dumps({"ok": True, "staged_commit_sha": cand_sha}),
+        encoding="utf-8",
+    )
+    (remote_out_local / "bench" / "profile_export.jsonl").write_text("{}\n{}\n", encoding="utf-8")
+    (remote_out_local / "bench" / "profile_export_aiperf.csv").write_text("a,b\n", encoding="utf-8")
+    (remote_out_local / "bench" / "profile_export_aiperf_timeslices.json").write_text(
+        "{}\n", encoding="utf-8"
+    )
+    (remote_out_local / "bench" / "profile_export_aiperf.json").write_text(
+        '{"output_token_throughput": {"avg": 1800.0}}\n', encoding="utf-8"
+    )
+
+    collected = multi.collect_bench_candidate(meta, rc=0)
+    assert collected["ok"] is True
+    assert collected["provenance_ok"] is True
+    assert collected["site_id"] == "site-b"
+    assert collected["interconnect_class"] == "roce"
+    assert collected["concurrency"] == 4
+    assert collected["point_id"] == "agg_tp4_c4"
+    assert collected["topology"] == "tp4"
+    assert collected["regime"] == "steady"
+    assert len(collected["raw_result_paths"]) == 1
+    assert collected["raw_result_paths"][0].endswith("profile_export_aiperf.json")
+
+    # Sync run_bench_candidate also forwards repo_path/concurrency/point_id/topology/regime.
+    fake_a = _FakeSpoolExecutor("site-a", "/shared/site-a/spool", gpus_per_node=4)
+    fake_router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                fake_a,
+                gpus_per_node=4,
+                interconnect_class="ib",
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-a", idle_nodes=4),
+            )
+        ]
+    )
+    fake_multi = MultiSiteSpoolExecutor(fake_router)
+    sync_res = fake_multi.run_bench_candidate(
+        {"id": "t-sync"},
+        commit_sha=cand_sha,
+        runner_dir=runner_dir,
+        out_dir=out_dir,
+        repo_path=cand_repo,
+        concurrency=8,
+        point_id="agg_tp4_c8",
+        topology="tp4",
+        regime="throughput",
+    )
+    assert sync_res["concurrency"] == 8
+    assert sync_res["point_id"] == "agg_tp4_c8"
+    assert sync_res["topology"] == "tp4"
+    assert sync_res["regime"] == "throughput"
+    call_name, call_kwargs = fake_a.calls[-1]
+    assert call_name == "run_bench_candidate"
+    assert call_kwargs["repo_path"] == cand_repo
+    assert call_kwargs["concurrency"] == 8
+    assert call_kwargs["point_id"] == "agg_tp4_c8"
+    assert call_kwargs["topology"] == "tp4"
+    assert call_kwargs["regime"] == "throughput"
