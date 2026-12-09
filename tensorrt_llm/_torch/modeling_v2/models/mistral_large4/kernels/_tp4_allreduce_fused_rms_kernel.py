@@ -92,6 +92,7 @@ _SIGNAL_VALUE_INDEX = 1
 _SIGNAL_SLOT_COUNTS_INDEX = 2
 _SIGNAL_RELEASE_EPOCH_INDEX = _SIGNAL_SLOT_COUNTS_INDEX + _PING_PONG_SIZE
 _SIGNAL_STATE_SIZE = _SIGNAL_RELEASE_EPOCH_INDEX + 1
+_ONE_SHOT_CLEAR_FENCE_GRID_THRESHOLD = 384
 
 
 def _validate_multicast_publish(
@@ -877,7 +878,10 @@ def _tp_allreduce_bf16_oneshot_lamport_serving_kernel(
                                 is_volatile=True,
                             )
                 clear_vector_idx = clear_vector_idx + clear_stride
-            _fence_acq_rel_sys()
+            if grid_x > cutlass.Int32(_ONE_SHOT_CLEAR_FENCE_GRID_THRESHOLD):
+                _fence_acq_rel_sys()
+            elif clear_vectors > clear_stride:
+                _fence_acq_rel_sys()
         prims.barrier_cta_sync(0)
 
     base_idx = (bidx * bdim + tidx) * _BF16_VEC_SIZE
@@ -1750,7 +1754,10 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                             evict_policy,
                         )
                     clear_vector_idx = clear_vector_idx + clear_stride
-                _fence_acq_rel_sys()
+                if grid_x > cutlass.Int32(_ONE_SHOT_CLEAR_FENCE_GRID_THRESHOLD):
+                    _fence_acq_rel_sys()
+                elif clear_vectors > clear_stride:
+                    _fence_acq_rel_sys()
         else:
             clear_count_ptr = (
                 signal_state.iterator
@@ -1802,7 +1809,10 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                                     is_volatile=True,
                                 )
                     clear_vector_idx = clear_vector_idx + clear_stride
-                _fence_acq_rel_sys()
+                if grid_x > cutlass.Int32(_ONE_SHOT_CLEAR_FENCE_GRID_THRESHOLD):
+                    _fence_acq_rel_sys()
+                elif clear_vectors > clear_stride:
+                    _fence_acq_rel_sys()
         prims.barrier_cta_sync(0)
 
     if IKET_PHASES:
@@ -2852,7 +2862,10 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                             evict_policy,
                         )
                     clear_vector_idx = clear_vector_idx + clear_stride
-                _fence_acq_rel_sys()
+                if grid_x > cutlass.Int32(_ONE_SHOT_CLEAR_FENCE_GRID_THRESHOLD):
+                    _fence_acq_rel_sys()
+                elif clear_vectors > clear_stride:
+                    _fence_acq_rel_sys()
         else:
             clear_count_ptr = (
                 signal_state.iterator
@@ -2904,7 +2917,10 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                                     is_volatile=True,
                                 )
                     clear_vector_idx = clear_vector_idx + clear_stride
-                _fence_acq_rel_sys()
+                if grid_x > cutlass.Int32(_ONE_SHOT_CLEAR_FENCE_GRID_THRESHOLD):
+                    _fence_acq_rel_sys()
+                elif clear_vectors > clear_stride:
+                    _fence_acq_rel_sys()
         prims.barrier_cta_sync(0)
 
     if IKET_PHASES:
