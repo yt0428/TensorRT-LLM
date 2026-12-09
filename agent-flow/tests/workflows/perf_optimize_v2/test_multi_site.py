@@ -1023,11 +1023,35 @@ def test_multi_site_executor_all_phases_workflow_compat_and_orphans(tmp_path: Pa
     cancelled = multi.reconcile_orphaned_pending(["active-job"])
     assert cancelled == ["orphan-a1", "orphan-b1"]
 
-    # Capacity & resource snapshot helpers.
-    assert multi.free_gpus() == 8
+    # Capacity & resource snapshot helpers: sums capacity across healthy sites (4 + 8 = 12).
+    assert multi.free_gpus() == 12
     snap = multi.resource_snapshot()
     assert snap["executor"] == "multi_site_spool"
     assert set(snap["sites"]) == {"site-a", "site-b"}
+
+    # Unhealthy site capacity is excluded while healthy sites remain aggregated.
+    router_degraded = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                _FakeSpoolExecutor("site-a", str(tmp_path / "spool_deg_a"), gpus_per_node=32),
+                gpus_per_node=4,
+                max_nodes=8,
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-a", healthy=True, idle_nodes=4),
+            ),
+            SiteEndpoint(
+                "site-b",
+                _FakeSpoolExecutor("site-b", str(tmp_path / "spool_deg_b"), gpus_per_node=32),
+                gpus_per_node=4,
+                max_nodes=8,
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-b", healthy=False, detail="down"),
+            ),
+        ]
+    )
+    multi_degraded = MultiSiteSpoolExecutor(router_degraded)
+    assert multi_degraded.free_gpus() == 64  # before probe, both assumed healthy
+    router_degraded.probe_site("site-b", force=True)
+    assert multi_degraded.free_gpus() == 32  # degraded site excluded
 
 
 def test_ensure_capacity_for_pending_prioritizes_provisioned_with_site_id(tmp_path: Path) -> None:

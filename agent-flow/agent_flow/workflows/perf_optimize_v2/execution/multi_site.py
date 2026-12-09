@@ -1420,18 +1420,22 @@ class MultiSiteSpoolExecutor:
         return self.router.endpoints[0].resolve_spool_dir()
 
     def free_gpus(self) -> int:
-        """Report maximum single-site GPU capacity across configured sites."""
-        best = 0
+        """Report aggregate schedulable GPU capacity summed across healthy sites."""
+        healthy_total = 0
+        all_total = 0
         for ep in self.router.endpoints:
+            ep_cap = max(1, int(ep.gpus_per_node)) * max(1, int(ep.max_nodes))
             fn = getattr(ep.spool_executor, "free_gpus", None)
             if callable(fn):
                 try:
-                    best = max(best, int(fn()))
-                    continue
+                    ep_cap = max(1, int(fn()))
                 except Exception:
                     pass
-            best = max(best, ep.gpus_per_node)
-        return max(1, best)
+            all_total += ep_cap
+            snap = self.router.cached_snapshot(ep.site_id)
+            if snap is None or snap.healthy:
+                healthy_total += ep_cap
+        return max(1, healthy_total if healthy_total > 0 else all_total)
 
     def resource_snapshot(self) -> dict[str, Any]:
         """Return a multi-site resource snapshot for ``PerfOptimizeV2Workflow``."""
