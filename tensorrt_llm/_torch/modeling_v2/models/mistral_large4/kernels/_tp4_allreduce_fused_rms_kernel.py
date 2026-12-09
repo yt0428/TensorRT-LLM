@@ -450,7 +450,7 @@ if _dsl_user_op is not None:
 
     @_dsl_user_op
     def _st_evict_first_v4_b32(addr, w0, w1, w2, w3, policy, *, loc=None, ip=None):
-        """16 B streaming global store with L2::evict_first cache hint."""
+        """16 B system-scope relaxed global store with L2::evict_first cache hint."""
         _llvm.inline_asm(
             None,
             [
@@ -461,8 +461,22 @@ if _dsl_user_op is not None:
                 cutlass.Int32(w3).ir_value(loc=loc, ip=ip),
                 cutlass.Int64(policy).ir_value(loc=loc, ip=ip),
             ],
-            "st.global.L2::cache_hint.v4.b32 [$0], {$1, $2, $3, $4}, $5;",
+            "st.relaxed.sys.global.L2::cache_hint.v4.b32 [$0], {$1, $2, $3, $4}, $5;",
             "l,r,r,r,r,l,~{memory}",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+
+    @_dsl_user_op
+    def _fence_acq_rel_sys(*, loc=None, ip=None):
+        """System-scope acquire-release memory fence."""
+        _llvm.inline_asm(
+            None,
+            [],
+            "fence.acq_rel.sys;",
+            "~{memory}",
             has_side_effects=True,
             asm_dialect=0,
             loc=loc,
@@ -568,6 +582,9 @@ else:  # pragma: no cover - older DSL packages
 
     def _st_evict_first_v4_b32(*args, **kwargs):
         raise RuntimeError("evict_first store requires cutlass._mlir.dialects.llvm")
+
+    def _fence_acq_rel_sys(*args, **kwargs):
+        raise RuntimeError("system fence requires cutlass._mlir.dialects.llvm")
 
     def _words4_not_ready_i32(*args, **kwargs):
         raise RuntimeError("packed readiness test requires cutlass._mlir.dialects.llvm")
@@ -823,42 +840,44 @@ def _tp_allreduce_bf16_oneshot_lamport_serving_kernel(
         )
         clear_vector_idx = bidx * bdim + tidx
         clear_stride = grid_x * bdim
-        while clear_vector_idx < clear_vectors:
-            clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
-            if USE_READY_FLAGS:
-                for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-                    if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
-                        clear_ready_offset = (
-                            clear_ready_base
-                            + cutlass.Int64(source_rank) * num_vectors_i64
-                            + clear_vector_idx_i64
-                        )
-                        local_ready_flags.store(
-                            ready_zero,
-                            clear_ready_offset,
-                            1,
-                            alignment=_READY_FLAG_ALIGNMENT_BYTES,
-                            is_volatile=True,
-                        )
-            else:
-                for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-                    if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
-                        clear_offset = (
-                            clear_base
-                            + cutlass.Int64(source_rank) * workspace_numel_i64
-                            + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
-                        )
-                        local_buffer.store(
-                            neg_zero_vec[
-                                0:_BF16_VEC_SIZE,
-                                cutlass.align(_ALIGNMENT_BYTES),
-                            ],
-                            clear_offset,
-                            _BF16_VEC_SIZE,
-                            alignment=_ALIGNMENT_BYTES,
-                            is_volatile=True,
-                        )
-            clear_vector_idx = clear_vector_idx + clear_stride
+        if clear_vector_idx < clear_vectors:
+            while clear_vector_idx < clear_vectors:
+                clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
+                if USE_READY_FLAGS:
+                    for source_rank in cutlass.range_constexpr(WORLD_SIZE):
+                        if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
+                            clear_ready_offset = (
+                                clear_ready_base
+                                + cutlass.Int64(source_rank) * num_vectors_i64
+                                + clear_vector_idx_i64
+                            )
+                            local_ready_flags.store(
+                                ready_zero,
+                                clear_ready_offset,
+                                1,
+                                alignment=_READY_FLAG_ALIGNMENT_BYTES,
+                                is_volatile=True,
+                            )
+                else:
+                    for source_rank in cutlass.range_constexpr(WORLD_SIZE):
+                        if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
+                            clear_offset = (
+                                clear_base
+                                + cutlass.Int64(source_rank) * workspace_numel_i64
+                                + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
+                            )
+                            local_buffer.store(
+                                neg_zero_vec[
+                                    0:_BF16_VEC_SIZE,
+                                    cutlass.align(_ALIGNMENT_BYTES),
+                                ],
+                                clear_offset,
+                                _BF16_VEC_SIZE,
+                                alignment=_ALIGNMENT_BYTES,
+                                is_volatile=True,
+                            )
+                clear_vector_idx = clear_vector_idx + clear_stride
+            _fence_acq_rel_sys()
 
     base_idx = (bidx * bdim + tidx) * _BF16_VEC_SIZE
     if base_idx < active_numel:
@@ -1706,25 +1725,27 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
             neg_zero_u32 = cutlass.Int32(-2147450880)  # 0x80008000 (two bf16 -0.0)
             clear_vector_idx = bidx * THREADS_PER_BLOCK + tidx
             clear_stride = grid_x * THREADS_PER_BLOCK
-            while clear_vector_idx < clear_vectors:
-                clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
-                # Clear all WORLD_SIZE rank slots with L2::evict_first so multicast-written
-                # self slots are also reset to -0.0 sentinels.
-                for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-                    clear_offset = (
-                        clear_base
-                        + cutlass.Int64(source_rank) * numel_i64
-                        + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
-                    )
-                    _st_evict_first_v4_b32(
-                        local_buf_base + clear_offset * cutlass.Int64(2),
-                        neg_zero_u32,
-                        neg_zero_u32,
-                        neg_zero_u32,
-                        neg_zero_u32,
-                        evict_policy,
-                    )
-                clear_vector_idx = clear_vector_idx + clear_stride
+            if clear_vector_idx < clear_vectors:
+                while clear_vector_idx < clear_vectors:
+                    clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
+                    # Clear all WORLD_SIZE rank slots with L2::evict_first so multicast-written
+                    # self slots are also reset to -0.0 sentinels.
+                    for source_rank in cutlass.range_constexpr(WORLD_SIZE):
+                        clear_offset = (
+                            clear_base
+                            + cutlass.Int64(source_rank) * numel_i64
+                            + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
+                        )
+                        _st_evict_first_v4_b32(
+                            local_buf_base + clear_offset * cutlass.Int64(2),
+                            neg_zero_u32,
+                            neg_zero_u32,
+                            neg_zero_u32,
+                            neg_zero_u32,
+                            evict_policy,
+                        )
+                    clear_vector_idx = clear_vector_idx + clear_stride
+                _fence_acq_rel_sys()
         else:
             clear_count_ptr = (
                 signal_state.iterator
@@ -1739,42 +1760,46 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
             )
             clear_vector_idx = bidx * THREADS_PER_BLOCK + tidx
             clear_stride = grid_x * THREADS_PER_BLOCK
-            while clear_vector_idx < clear_vectors:
-                clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
-                if USE_READY_FLAGS:
-                    for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-                        if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
-                            clear_ready_offset = (
-                                clear_ready_base
-                                + cutlass.Int64(source_rank) * num_vectors_i64
-                                + clear_vector_idx_i64
-                            )
-                            local_ready_flags.store(
-                                ready_zero,
-                                clear_ready_offset,
-                                1,
-                                alignment=_READY_FLAG_ALIGNMENT_BYTES,
-                                is_volatile=True,
-                            )
-                else:
-                    for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-                        if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
-                            clear_offset = (
-                                clear_base
-                                + cutlass.Int64(source_rank) * numel_i64
-                                + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
-                            )
-                            local_buffer.store(
-                                neg_zero_vec[
-                                    0:_BF16_VEC_SIZE,
-                                    cutlass.align(_ALIGNMENT_BYTES),
-                                ],
-                                clear_offset,
-                                _BF16_VEC_SIZE,
-                                alignment=_ALIGNMENT_BYTES,
-                                is_volatile=True,
-                            )
-                clear_vector_idx = clear_vector_idx + clear_stride
+            if clear_vector_idx < clear_vectors:
+                while clear_vector_idx < clear_vectors:
+                    clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
+                    if USE_READY_FLAGS:
+                        for source_rank in cutlass.range_constexpr(WORLD_SIZE):
+                            if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
+                                clear_ready_offset = (
+                                    clear_ready_base
+                                    + cutlass.Int64(source_rank) * num_vectors_i64
+                                    + clear_vector_idx_i64
+                                )
+                                local_ready_flags.store(
+                                    ready_zero,
+                                    clear_ready_offset,
+                                    1,
+                                    alignment=_READY_FLAG_ALIGNMENT_BYTES,
+                                    is_volatile=True,
+                                )
+                    else:
+                        for source_rank in cutlass.range_constexpr(WORLD_SIZE):
+                            if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
+                                clear_offset = (
+                                    clear_base
+                                    + cutlass.Int64(source_rank) * numel_i64
+                                    + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
+                                )
+                                local_buffer.store(
+                                    neg_zero_vec[
+                                        0:_BF16_VEC_SIZE,
+                                        cutlass.align(_ALIGNMENT_BYTES),
+                                    ],
+                                    clear_offset,
+                                    _BF16_VEC_SIZE,
+                                    alignment=_ALIGNMENT_BYTES,
+                                    is_volatile=True,
+                                )
+                    clear_vector_idx = clear_vector_idx + clear_stride
+                _fence_acq_rel_sys()
+        if cutlass.const_expr(THREADS_PER_BLOCK * _BF16_VEC_SIZE > cols_per_cta):
+            prims.barrier_cta_sync(0)
 
     if IKET_PHASES:
         cute.experimental.iket.range_pop()
@@ -2801,23 +2826,25 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
             neg_zero_u32 = cutlass.Int32(-2147450880)
             clear_vector_idx = bidx * THREADS_PER_BLOCK + tidx
             clear_stride = grid_x * THREADS_PER_BLOCK
-            while clear_vector_idx < clear_vectors:
-                clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
-                for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-                    clear_offset = (
-                        clear_base
-                        + cutlass.Int64(source_rank) * numel_i64
-                        + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
-                    )
-                    _st_evict_first_v4_b32(
-                        local_buf_base + clear_offset * cutlass.Int64(2),
-                        neg_zero_u32,
-                        neg_zero_u32,
-                        neg_zero_u32,
-                        neg_zero_u32,
-                        evict_policy,
-                    )
-                clear_vector_idx = clear_vector_idx + clear_stride
+            if clear_vector_idx < clear_vectors:
+                while clear_vector_idx < clear_vectors:
+                    clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
+                    for source_rank in cutlass.range_constexpr(WORLD_SIZE):
+                        clear_offset = (
+                            clear_base
+                            + cutlass.Int64(source_rank) * numel_i64
+                            + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
+                        )
+                        _st_evict_first_v4_b32(
+                            local_buf_base + clear_offset * cutlass.Int64(2),
+                            neg_zero_u32,
+                            neg_zero_u32,
+                            neg_zero_u32,
+                            neg_zero_u32,
+                            evict_policy,
+                        )
+                    clear_vector_idx = clear_vector_idx + clear_stride
+                _fence_acq_rel_sys()
         else:
             clear_count_ptr = (
                 signal_state.iterator
@@ -2832,42 +2859,46 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
             )
             clear_vector_idx = bidx * THREADS_PER_BLOCK + tidx
             clear_stride = grid_x * THREADS_PER_BLOCK
-            while clear_vector_idx < clear_vectors:
-                clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
-                if USE_READY_FLAGS:
-                    for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-                        if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
-                            clear_ready_offset = (
-                                clear_ready_base
-                                + cutlass.Int64(source_rank) * num_vectors_i64
-                                + clear_vector_idx_i64
-                            )
-                            local_ready_flags.store(
-                                ready_zero,
-                                clear_ready_offset,
-                                1,
-                                alignment=_READY_FLAG_ALIGNMENT_BYTES,
-                                is_volatile=True,
-                            )
-                else:
-                    for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-                        if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
-                            clear_offset = (
-                                clear_base
-                                + cutlass.Int64(source_rank) * numel_i64
-                                + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
-                            )
-                            local_buffer.store(
-                                neg_zero_vec[
-                                    0:_BF16_VEC_SIZE,
-                                    cutlass.align(_ALIGNMENT_BYTES),
-                                ],
-                                clear_offset,
-                                _BF16_VEC_SIZE,
-                                alignment=_ALIGNMENT_BYTES,
-                                is_volatile=True,
-                            )
-                clear_vector_idx = clear_vector_idx + clear_stride
+            if clear_vector_idx < clear_vectors:
+                while clear_vector_idx < clear_vectors:
+                    clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
+                    if USE_READY_FLAGS:
+                        for source_rank in cutlass.range_constexpr(WORLD_SIZE):
+                            if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
+                                clear_ready_offset = (
+                                    clear_ready_base
+                                    + cutlass.Int64(source_rank) * num_vectors_i64
+                                    + clear_vector_idx_i64
+                                )
+                                local_ready_flags.store(
+                                    ready_zero,
+                                    clear_ready_offset,
+                                    1,
+                                    alignment=_READY_FLAG_ALIGNMENT_BYTES,
+                                    is_volatile=True,
+                                )
+                    else:
+                        for source_rank in cutlass.range_constexpr(WORLD_SIZE):
+                            if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
+                                clear_offset = (
+                                    clear_base
+                                    + cutlass.Int64(source_rank) * numel_i64
+                                    + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
+                                )
+                                local_buffer.store(
+                                    neg_zero_vec[
+                                        0:_BF16_VEC_SIZE,
+                                        cutlass.align(_ALIGNMENT_BYTES),
+                                    ],
+                                    clear_offset,
+                                    _BF16_VEC_SIZE,
+                                    alignment=_ALIGNMENT_BYTES,
+                                    is_volatile=True,
+                                )
+                    clear_vector_idx = clear_vector_idx + clear_stride
+                _fence_acq_rel_sys()
+        if cutlass.const_expr(THREADS_PER_BLOCK * _BF16_VEC_SIZE > cols_per_cta):
+            prims.barrier_cta_sync(0)
 
     if IKET_PHASES:
         cute.experimental.iket.range_pop()
@@ -4221,8 +4252,14 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
             if tidx == 0:
                 cute.arch.griddepcontrol_launch_dependents()
 
-    # Clear the slot the next launch will use back to the sentinel, exactly as
-    # the one-shot kernels do, so a decode one-shot launch can follow.
+    # Clear the slot the next launch will use back to the sentinel, restricted to
+    # producer CTAs and fenced at system scope before staging so peer ranks cannot
+    # advance into the cleared slot while delayed consumer CTAs are still writing it.
+    num_producers = (
+        grid_x
+        if cutlass.const_expr(_TWOSHOT_CONSUMER_CTAS == 0)
+        else grid_x - cutlass.Int32(_TWOSHOT_CONSUMER_CTAS)
+    )
     neg_zero_vec = cutlass.Array(
         cutlass.BFloat16,
         _BF16_VEC_SIZE,
@@ -4232,7 +4269,7 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
     for lane in cutlass.range_constexpr(_BF16_VEC_SIZE):
         neg_zero_vec[lane] = neg_zero_bits.bitcast(cutlass.BFloat16)
     if cutlass.const_expr(_TWOSHOT_DEBUG_PHASE != 3):
-        if USE_DEVICE_SIGNAL_STATE:
+        if USE_DEVICE_SIGNAL_STATE and bidx < num_producers:
             clear_count_ptr = (
                 signal_state.iterator
                 + cutlass.Int64(_SIGNAL_SLOT_COUNTS_INDEX)
@@ -4245,23 +4282,25 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
                 scope="gpu",
             )
             clear_vector_idx = bidx * THREADS_PER_BLOCK + tidx
-            clear_stride = grid_x * THREADS_PER_BLOCK
-            while clear_vector_idx < clear_vectors:
-                clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
-                for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-                    clear_offset = (
-                        clear_base
-                        + cutlass.Int64(source_rank) * numel_i64
-                        + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
-                    )
-                    local_buffer.store(
-                        neg_zero_vec[0:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)],
-                        clear_offset,
-                        _BF16_VEC_SIZE,
-                        alignment=_ALIGNMENT_BYTES,
-                        is_volatile=True,
-                    )
-                clear_vector_idx = clear_vector_idx + clear_stride
+            clear_stride = num_producers * THREADS_PER_BLOCK
+            if clear_vector_idx < clear_vectors:
+                while clear_vector_idx < clear_vectors:
+                    clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
+                    for source_rank in cutlass.range_constexpr(WORLD_SIZE):
+                        clear_offset = (
+                            clear_base
+                            + cutlass.Int64(source_rank) * numel_i64
+                            + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
+                        )
+                        local_buffer.store(
+                            neg_zero_vec[0:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)],
+                            clear_offset,
+                            _BF16_VEC_SIZE,
+                            alignment=_ALIGNMENT_BYTES,
+                            is_volatile=True,
+                        )
+                    clear_vector_idx = clear_vector_idx + clear_stride
+                _fence_acq_rel_sys()
 
     # Persistent CTAs over row-block GROUPS (group g = blocks g*WORLD_SIZE+r,
     # this rank owns block g*WORLD_SIZE+LOCAL_RANK). Each CTA walks groups bidx, bidx+grid, ...
@@ -4617,7 +4656,6 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
             group = next_group
     else:
         # Split-role schedule: CTAs [0, P) are producers, CTAs [P, P + C) consumers (C constexpr).
-        num_producers = grid_x - cutlass.Int32(_TWOSHOT_CONSUMER_CTAS)
         if bidx < num_producers:
             group = bidx
             if group < num_groups:

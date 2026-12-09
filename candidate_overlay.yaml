@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+serving_config_patch:
+  kv_cache_config:
+    free_gpu_memory_fraction: 0.93
+    block_reuse_config:
+      policy: per_conversation
+      drop_extended_turns: true
+
+env:
+  CUDA_LAUNCH_BLOCKING: "0"
+
+build_required: false
