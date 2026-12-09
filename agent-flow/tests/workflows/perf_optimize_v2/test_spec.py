@@ -925,3 +925,329 @@ def test_cli_no_auto_lease_flag_and_live_wiring(
     capsys.readouterr()
 
     assert observed == [True, False]
+
+
+def test_cli_multi_site_dry_run_and_arch_mismatch_rejection(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_flow.workflows.perf_optimize_v2.cli import build_parser
+
+    parser = build_parser()
+    parsed_single = parser.parse_args(["--task", "task.yaml", "--site", "site_a.yaml"])
+    assert parsed_single.site == [Path("site_a.yaml")]
+    parsed_multi = parser.parse_args(
+        ["--task", "task.yaml", "--site", "site_a.yaml", "--site", "site_b.yaml"]
+    )
+    assert parsed_multi.site == [Path("site_a.yaml"), Path("site_b.yaml")]
+
+    def _make_site_payload(arch: str, *, storage_mode: str, spool: str, provider: str) -> dict:
+        raw = _site_dict()
+        raw["device"]["arch"] = arch
+        raw["environment"]["storage_mode"] = storage_mode
+        raw["environment"]["sessions"] = [
+            {"name": "bench-pool", "spool": spool, "pool": "bench", "nodes": 2, "gpus_per_node": 4}
+        ]
+        raw["environment"]["lease"]["provider"] = provider
+        raw["environment"]["lease"]["storage_mode"] = storage_mode
+        return raw
+
+    site_a_file = tmp_path / "site_a.yaml"
+    site_a_file.write_text(
+        yaml.safe_dump(
+            _make_site_payload(
+                "sm_103",
+                storage_mode="shared_fs",
+                spool="/shared/site-a/spools/bench",
+                provider="slurm_broker",
+            )
+        ),
+        encoding="utf-8",
+    )
+    site_b_file = tmp_path / "site_b.yaml"
+    site_b_file.write_text(
+        yaml.safe_dump(
+            _make_site_payload(
+                "sm_103",
+                storage_mode="shared_fs",
+                spool="/shared/site-b/spools/bench",
+                provider="slurm_ssh",
+            )
+        ),
+        encoding="utf-8",
+    )
+    site_mismatch_file = tmp_path / "site_wrong_arch.yaml"
+    site_mismatch_file.write_text(
+        yaml.safe_dump(
+            _make_site_payload(
+                "sm_107",
+                storage_mode="node_local",
+                spool="/shared/site-c/spools/bench",
+                provider="slurm_ssh",
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    task_raw = _base_task_dict()
+    task_raw["identity"]["arch"] = "sm_103"
+    del task_raw["identity"]["trtllm_repo_path"]
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(yaml.safe_dump(task_raw), encoding="utf-8")
+
+    # 1. Single --site dry-run keeps existing schema without extra_sites.
+    rc_single = run_cli(
+        [
+            "--task",
+            str(task_file),
+            "--site",
+            str(site_a_file),
+            "--workspace",
+            str(tmp_path / "ws_single"),
+            "--dry-run",
+            "--skip-commit-check",
+        ]
+    )
+    assert rc_single == 0
+    single_out = json.loads(capsys.readouterr().out)
+    assert "extra_sites" not in single_out
+
+    # 2. Repeatable --site dry-run validates both sites and reports extra_sites metadata.
+    rc_multi = run_cli(
+        [
+            "--task",
+            str(task_file),
+            "--site",
+            str(site_a_file),
+            "--site",
+            str(site_b_file),
+            "--workspace",
+            str(tmp_path / "ws_multi"),
+            "--dry-run",
+            "--skip-commit-check",
+        ]
+    )
+    assert rc_multi == 0
+    multi_out = json.loads(capsys.readouterr().out)
+    assert multi_out["mode"] == "dry-run"
+    assert multi_out["extra_sites"] == [
+        {
+            "arch": "sm_103",
+            "path": str(site_b_file.resolve()),
+            "site_id": "site_b",
+            "storage_mode": "shared_fs",
+        }
+    ]
+
+    # 3. Extra site with mismatched device.arch (sm_107 vs task sm_103) fails fast.
+    rc_mismatch = run_cli(
+        [
+            "--task",
+            str(task_file),
+            "--site",
+            str(site_a_file),
+            "--site",
+            str(site_mismatch_file),
+            "--workspace",
+            str(tmp_path / "ws_mismatch"),
+            "--dry-run",
+            "--skip-commit-check",
+        ]
+    )
+    assert rc_mismatch == 2
+    err_text = capsys.readouterr().err
+    assert "sm_107" in err_text
+    assert "sm_103" in err_text
+
+    # Even when task.yaml explicitly specifies device.arch, mismatched extra site is still rejected.
+    task_with_dev = {**task_raw, "device": {"arch": "sm_103", "gpus_per_node": 4}}
+    task_with_dev_file = tmp_path / "task_with_dev.yaml"
+    task_with_dev_file.write_text(yaml.safe_dump(task_with_dev), encoding="utf-8")
+    rc_mismatch_dev = run_cli(
+        [
+            "--task",
+            str(task_with_dev_file),
+            "--site",
+            str(site_a_file),
+            "--site",
+            str(site_mismatch_file),
+            "--workspace",
+            str(tmp_path / "ws_mismatch_dev"),
+            "--dry-run",
+            "--skip-commit-check",
+        ]
+    )
+    assert rc_mismatch_dev == 2
+    assert "sm_107" in capsys.readouterr().err
+
+
+def test_cli_multi_site_live_wiring_and_access_preflight_degradation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_flow.workflows.perf_optimize_v2.execution import lease_bridge as lb_mod
+    from agent_flow.workflows.perf_optimize_v2.execution.multi_site import MultiSiteSpoolExecutor
+    from agent_flow.workflows.perf_optimize_v2.run.workflow import (
+        PerfOptimizeV2Workflow,
+        WorkflowResult,
+    )
+
+    mnt_a = tmp_path / "mnt_a"
+    mnt_b = tmp_path / "mnt_b"
+    (mnt_a / "spools" / "bench").mkdir(parents=True)
+    (mnt_b / "spools" / "bench").mkdir(parents=True)
+
+    site_a_raw = _site_dict()
+    site_a_raw["device"]["arch"] = "sm_103"
+    site_a_raw["device"]["interconnect"] = "ib"
+    site_a_raw["environment"]["storage_mode"] = "shared_fs"
+    site_a_raw["environment"]["sessions"] = [
+        {"name": "bench-a", "spool": "/shared/a/spools/bench", "pool": "bench", "nodes": 2}
+    ]
+    site_a_raw["environment"]["lease"] = {
+        "provider": "slurm_broker",
+        "partition": "batch",
+        "account": "perf-acct",
+        "max_nodes": 4,
+        "max_concurrent_leases": 2,
+        "helper_extra_args": ["--cluster", "cluster-a"],
+        "storage_mode": "shared_fs",
+    }
+    site_a_raw["environment"]["access"] = {
+        "skill": "primary-access",
+        "helper_cmd": ["/opt/bin/slurm-broker"],
+        "check_cmd": ["/opt/bin/slurm-broker", "status", "cluster-a"],
+        "mount_map": {"/shared/a": str(mnt_a)},
+        "poll_interval_s": 20.0,
+    }
+    site_a_file = tmp_path / "site_a.yaml"
+    site_a_file.write_text(yaml.safe_dump(site_a_raw), encoding="utf-8")
+
+    site_b_raw = _site_dict()
+    site_b_raw["device"]["arch"] = "sm_103"
+    site_b_raw["device"]["interconnect"] = "roce"
+    site_b_raw["environment"]["storage_mode"] = "shared_fs"
+    site_b_raw["environment"]["sessions"] = [
+        {"name": "bench-b", "spool": "/shared/b/spools/bench", "pool": "bench", "nodes": 4}
+    ]
+    site_b_raw["environment"]["lease"] = {
+        "provider": "slurm_ssh",
+        "partition": "gpu-part",
+        "account": "perf-acct",
+        "max_nodes": 8,
+        "max_concurrent_leases": 3,
+        "storage_mode": "shared_fs",
+    }
+    site_b_raw["environment"]["access"] = {
+        "skill": "secondary-access",
+        "helper_cmd": ["/opt/venv/bin/python", "/opt/helpers/slurm_ssh.py"],
+        "check_cmd": ["/opt/venv/bin/python", "/opt/helpers/slurm_ssh.py", "check"],
+        "mount_map": {"/shared/b": str(mnt_b)},
+        "poll_interval_s": 240.0,
+    }
+    site_b_file = tmp_path / "site_b.yaml"
+    site_b_file.write_text(yaml.safe_dump(site_b_raw), encoding="utf-8")
+
+    task_raw = _base_task_dict()
+    task_raw["identity"]["arch"] = "sm_103"
+    del task_raw["identity"]["trtllm_repo_path"]
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(yaml.safe_dump(task_raw), encoding="utf-8")
+
+    checked_skills: list[str] = []
+    fail_skills: set[str] = {"secondary-access"}
+
+    def _fake_access_preflight(access_spec: object, **_kw: object) -> SimpleNamespace:
+        skill = str(getattr(access_spec, "skill", "") or "")
+        checked_skills.append(skill)
+        if skill in fail_skills:
+            return SimpleNamespace(ok=False, detail=f"{skill} tunnel down", skill=skill)
+        return SimpleNamespace(ok=True, detail="ok", skill=skill)
+
+    monkeypatch.setattr(lb_mod, "run_access_preflight", _fake_access_preflight)
+
+    captured_execs: list[MultiSiteSpoolExecutor] = []
+
+    def _capture_run(self: PerfOptimizeV2Workflow) -> WorkflowResult:
+        pf = self.preflight()
+        assert isinstance(self.spool_executor, MultiSiteSpoolExecutor)
+        captured_execs.append(self.spool_executor)
+        report = self.deliver("done")
+        return WorkflowResult(
+            verdict="done",
+            workspace=self.workspace,
+            report_path=report,
+            preflight=pf,
+            frontier_version=0,
+            e2e_reconcile_owed=0,
+        )
+
+    monkeypatch.setattr(PerfOptimizeV2Workflow, "run", _capture_run)
+
+    # 1. Primary passes, extra site fails access preflight -> warning + degraded healthy=False.
+    rc = run_cli(
+        [
+            "--task",
+            str(task_file),
+            "--site",
+            str(site_a_file),
+            "--site",
+            str(site_b_file),
+            "--workspace",
+            str(tmp_path / "ws_live_degrade"),
+            "--skip-commit-check",
+        ]
+    )
+    assert rc == 0
+    captured_io = capsys.readouterr()
+    assert "site_b" in captured_io.err
+    assert "healthy=False" in captured_io.err
+    assert checked_skills == ["primary-access", "secondary-access"]
+    assert len(captured_execs) == 1
+    router = captured_execs[0].router
+    assert router.site_ids == ("site_a", "site_b")
+    snap_b = router.cached_snapshot("site_b")
+    assert snap_b is not None and snap_b.healthy is False
+    assert router.probe_site("site_b").healthy is False
+
+    # 2. Primary fails access preflight -> fail-fast RuntimeError!
+    checked_skills.clear()
+    fail_skills.add("primary-access")
+    with pytest.raises(RuntimeError, match="primary-access tunnel down"):
+        run_cli(
+            [
+                "--task",
+                str(task_file),
+                "--site",
+                str(site_a_file),
+                "--site",
+                str(site_b_file),
+                "--workspace",
+                str(tmp_path / "ws_live_primary_fail"),
+                "--skip-commit-check",
+            ]
+        )
+    assert checked_skills == ["primary-access"]
+
+    # 3. --skip-access-check bypasses preflight for both primary and extra sites.
+    checked_skills.clear()
+    rc_skip = run_cli(
+        [
+            "--task",
+            str(task_file),
+            "--site",
+            str(site_a_file),
+            "--site",
+            str(site_b_file),
+            "--workspace",
+            str(tmp_path / "ws_live_skip"),
+            "--skip-commit-check",
+            "--skip-access-check",
+        ]
+    )
+    assert rc_skip == 0
+    capsys.readouterr()
+    assert checked_skills == []

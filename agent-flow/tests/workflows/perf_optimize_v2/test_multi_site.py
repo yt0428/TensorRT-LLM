@@ -1,0 +1,1567 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Pure-CPU unit tests for perf_optimize_v2.execution.multi_site."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import pytest
+
+from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
+    LeaseDemandDecision,
+    LeaseSpec,
+)
+from agent_flow.workflows.perf_optimize_v2.execution.multi_site import (
+    DEFAULT_MIN_PROBE_INTERVAL_S,
+    AdaptiveSiteRouter,
+    MultiSiteSpoolExecutor,
+    SiteEndpoint,
+    SiteQueueSnapshot,
+    parse_sinfo_squeue_snapshot,
+)
+from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
+    MountedSharedSpoolExecutor,
+    MountPathMapper,
+    RemoteSpoolConfig,
+)
+from agent_flow.workflows.perf_optimize_v2.run.orchestrator import JobPollResult
+from agent_flow.workflows.perf_optimize_v2.run.workflow import _fn_accepts_param, _invoke_flexible
+
+
+def _write_watcher(
+    spool_dir: Path,
+    watcher_id: str,
+    *,
+    alive_epoch: float,
+    free: Sequence[str] = ("0", "1", "2", "3"),
+    devices: Sequence[str] = ("0", "1", "2", "3"),
+    ends_at_epoch: float | None = None,
+    remaining_s: float | None = None,
+    slurm_job: str = "1001",
+    quarantined: Sequence[str] = (),
+    handover: Mapping[str, Any] | None = None,
+    lead: bool = False,
+) -> Path:
+    watchers_dir = spool_dir / "watchers"
+    watchers_dir.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "watcher": watcher_id,
+        "alive_epoch": alive_epoch,
+        "devices": list(devices),
+        "free": list(free),
+        "slurm_job": slurm_job,
+    }
+    if ends_at_epoch is not None:
+        payload["ends_at_epoch"] = ends_at_epoch
+    if remaining_s is not None:
+        payload["remaining_s"] = remaining_s
+    if quarantined:
+        payload["quarantined"] = list(quarantined)
+    if handover is not None:
+        payload["handover"] = dict(handover)
+    if lead:
+        payload["lead"] = True
+    target = watchers_dir / f"{watcher_id}.json"
+    target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return target
+
+
+def _make_mounted_executor(
+    tmp_path: Path,
+    site_id: str,
+    *,
+    gpus_per_node: int = 4,
+) -> tuple[MountedSharedSpoolExecutor, Path, str]:
+    local_root = tmp_path / f"mnt-{site_id}"
+    remote_root = f"/shared/{site_id}/perf-opt"
+    remote_spool = f"{remote_root}/spools/bench"
+    local_spool = local_root / "spools" / "bench"
+    for sub in ("pending", "running", "done", "logs", "cancel", "watchers"):
+        (local_spool / sub).mkdir(parents=True, exist_ok=True)
+    (local_root / "runs").mkdir(parents=True, exist_ok=True)
+    (local_root / "stage").mkdir(parents=True, exist_ok=True)
+
+    mapper = MountPathMapper(((remote_root, str(local_root)),))
+    cfg = RemoteSpoolConfig(
+        lease_job_id="10001",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        gpus_per_node=gpus_per_node,
+        storage_mode="shared_fs",
+        mount_map={remote_root: str(local_root)},
+    )
+    executor = MountedSharedSpoolExecutor(cfg, mount_map=mapper, spool_dir=remote_spool)
+    return executor, local_spool, remote_spool
+
+
+def _make_runner_dir(tmp_path: Path) -> Path:
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("launch_server.sh", "run_bench.sh", "run_accuracy.sh", "run_profile.sh"):
+        script = runner_dir / name
+        script.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        script.chmod(0o755)
+    return runner_dir
+
+
+class _FakeSpoolExecutor:
+    """Lightweight stub executor for verifying facade delegation across all phases."""
+
+    def __init__(
+        self,
+        site_id: str,
+        spool_dir: str,
+        *,
+        gpus_per_node: int = 4,
+        lease_decision: Any = None,
+        lease_error: Exception | None = None,
+        orphan_cancelled: Sequence[str] = (),
+    ) -> None:
+        self.site_id = site_id
+        self.default_spool_dir = spool_dir
+        self._gpus_per_node = gpus_per_node
+        self._lease_decision = lease_decision
+        self._lease_error = lease_error
+        self._orphan_cancelled = list(orphan_cancelled)
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._counter = 0
+
+    def free_gpus(self) -> int:
+        return self._gpus_per_node
+
+    def _next_job_id(self, prefix: str) -> str:
+        self._counter += 1
+        return f"{prefix}-{self.site_id}-{self._counter}"
+
+    def submit_sweep_plan(self, task: Any, **kwargs: Any) -> dict[str, Any]:
+        jid = self._next_job_id("sweep")
+        self.calls.append(("submit_sweep_plan", {"task": task, "job_id": jid, **kwargs}))
+        return {"job_id": jid, "spool": self.default_spool_dir, "phase": "sweep_plan"}
+
+    def collect_sweep_plan(
+        self, meta: Mapping[str, Any], *, rc: int | None = None
+    ) -> dict[str, Any]:
+        self.calls.append(("collect_sweep_plan", {"meta": dict(meta), "rc": rc}))
+        return {
+            "ok": True,
+            "rc": 0 if rc is None else rc,
+            "raw_result_paths": [f"/out/{self.site_id}/sweep.json"],
+            "artifacts": {"log_path": f"{self.default_spool_dir}/logs/{meta['job_id']}.log"},
+        }
+
+    def submit_bench_candidate(self, task: Any, **kwargs: Any) -> dict[str, Any]:
+        jid = self._next_job_id("bench")
+        self.calls.append(("submit_bench_candidate", {"task": task, "job_id": jid, **kwargs}))
+        return {"job_id": jid, "spool": self.default_spool_dir, "phase": "bench_candidate"}
+
+    def collect_bench_candidate(
+        self, meta: Mapping[str, Any], *, rc: int | None = None
+    ) -> dict[str, Any]:
+        self.calls.append(("collect_bench_candidate", {"meta": dict(meta), "rc": rc}))
+        return {
+            "ok": True,
+            "rc": 0 if rc is None else rc,
+            "raw_result_paths": [f"/out/{self.site_id}/bench.json"],
+            "artifacts": {"out_dir": str(meta.get("out_dir", ""))},
+        }
+
+    def run_bench_candidate(self, task: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("run_bench_candidate", {"task": task, **kwargs}))
+        return {"ok": True, "rc": 0, "artifacts": {"mode": "sync_bench"}}
+
+    def submit_profile_capture(self, task: Any, **kwargs: Any) -> dict[str, Any]:
+        jid = self._next_job_id("profile")
+        self.calls.append(("submit_profile_capture", {"task": task, "job_id": jid, **kwargs}))
+        return {"job_id": jid, "spool": self.default_spool_dir, "phase": "profile_capture"}
+
+    def collect_profile_capture(
+        self, meta: Mapping[str, Any], *, rc: int | None = None
+    ) -> dict[str, Any]:
+        self.calls.append(("collect_profile_capture", {"meta": dict(meta), "rc": rc}))
+        return {
+            "ok": True,
+            "rc": 0 if rc is None else rc,
+            "artifacts": {"trace_path": "t.nsys-rep"},
+        }
+
+    def run_profile_capture(self, task: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("run_profile_capture", {"task": task, **kwargs}))
+        return {"ok": True, "rc": 0, "artifacts": {"mode": "sync_profile"}}
+
+    def submit_milestone_reconcile(self, task: Any, **kwargs: Any) -> dict[str, Any]:
+        jid = self._next_job_id("milestone")
+        self.calls.append(("submit_milestone_reconcile", {"task": task, "job_id": jid, **kwargs}))
+        return {"job_id": jid, "spool": self.default_spool_dir, "phase": "milestone_reconcile"}
+
+    def collect_milestone_reconcile(
+        self, meta: Mapping[str, Any], *, rc: int | None = None
+    ) -> dict[str, Any]:
+        self.calls.append(("collect_milestone_reconcile", {"meta": dict(meta), "rc": rc}))
+        return {"ok": True, "rc": 0 if rc is None else rc, "artifacts": {"mode": "l2"}}
+
+    def run_milestone_reconcile(self, task: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("run_milestone_reconcile", {"task": task, **kwargs}))
+        return {"ok": True, "rc": 0, "artifacts": {"mode": "sync_milestone"}}
+
+    def poll_job(self, task: Any, job_id: str, spool: str = "") -> JobPollResult:
+        self.calls.append(("poll_job", {"task": task, "job_id": job_id, "spool": spool}))
+        return JobPollResult(done=True, rc=0, detail=f"done on {self.site_id}")
+
+    def reconcile_orphaned_pending(
+        self, active_job_ids: Sequence[str], *, reason: str = ""
+    ) -> list[str]:
+        self.calls.append(
+            ("reconcile_orphaned_pending", {"active": list(active_job_ids), "reason": reason})
+        )
+        return [jid for jid in self._orphan_cancelled if jid not in active_job_ids]
+
+    def ensure_capacity_for_pending(self, *, now: float | None = None) -> Any:
+        self.calls.append(("ensure_capacity_for_pending", {"now": now}))
+        if self._lease_error is not None:
+            raise self._lease_error
+        return self._lease_decision or LeaseDemandDecision(action="NOOP", reason="idle")
+
+
+# ---------------------------------------------------------------------------
+# 1. Validation & Probe Caching / Throttling / Degradation
+# ---------------------------------------------------------------------------
+
+
+def test_validation_errors() -> None:
+    fake = _FakeSpoolExecutor("site-a", "/shared/site-a/spool")
+    with pytest.raises(ValueError, match="non-empty"):
+        AdaptiveSiteRouter([])
+    with pytest.raises(ValueError, match="duplicate site_id"):
+        AdaptiveSiteRouter([SiteEndpoint("site-a", fake), SiteEndpoint("site-a", fake)])
+    with pytest.raises(ValueError, match="site_id"):
+        SiteEndpoint("  ", fake)
+    with pytest.raises(ValueError, match="gpus_per_node"):
+        SiteEndpoint("site-a", fake, gpus_per_node=0)
+    with pytest.raises(ValueError, match="min_probe_interval_s"):
+        SiteEndpoint("site-a", fake, min_probe_interval_s=-1.0)
+
+
+def test_probe_throttling_and_zero_network_watcher_refresh(tmp_path: Path) -> None:
+    exec_a, local_spool_a, _ = _make_mounted_executor(tmp_path, "site-a")
+    probe_calls = 0
+
+    def _probe_a() -> SiteQueueSnapshot:
+        nonlocal probe_calls
+        probe_calls += 1
+        return SiteQueueSnapshot(
+            site_id="site-a",
+            healthy=True,
+            idle_nodes=probe_calls,
+            schedulable_pending_jobs=5,
+            schedulable_pending_nodes=5,
+            fairshare=0.7,
+        )
+
+    assert DEFAULT_MIN_PROBE_INTERVAL_S == pytest.approx(180.0)
+    ep_a = SiteEndpoint(
+        site_id="site-a",
+        spool_executor=exec_a,
+        queue_probe_fn=_probe_a,
+    )
+    assert ep_a.min_probe_interval_s == pytest.approx(180.0)
+    router = AdaptiveSiteRouter([ep_a])
+
+    snap1 = router.probe_site("site-a", now=1000.0)
+    assert probe_calls == 1
+    assert snap1.idle_nodes == 1
+    assert snap1.alive_watchers == 0
+
+    # High-frequency calls inside min_probe_interval_s (180s) hit cache without invoking probe.
+    for ts in (1005.0, 1090.0, 1179.9):
+        cached = router.probe_site("site-a", now=ts)
+        assert cached.idle_nodes == 1
+    assert probe_calls == 1
+
+    # A new local watcher appears during cooldown: picked up with zero extra queue_probe_fn calls.
+    _write_watcher(
+        local_spool_a,
+        "w-01",
+        alive_epoch=1100.0,
+        free=("0", "1", "2", "3"),
+        ends_at_epoch=1110.0 + 3600.0,
+    )
+    snap_with_watcher = router.probe_site("site-a", now=1110.0)
+    assert probe_calls == 1
+    assert snap_with_watcher.alive_watchers == 1
+    assert snap_with_watcher.alive_free_gpus == 4
+    assert snap_with_watcher.alive_max_remaining_s == pytest.approx(3600.0)
+
+    # Once min_probe_interval_s (180s) elapses, queue_probe_fn runs again.
+    snap2 = router.probe_site("site-a", now=1180.0)
+    assert probe_calls == 2
+    assert snap2.idle_nodes == 2
+    assert snap2.alive_watchers == 1
+
+    # force=True bypasses cooldown immediately.
+    snap3 = router.probe_site("site-a", force=True, now=1185.0)
+    assert probe_calls == 3
+    assert snap3.idle_nodes == 3
+
+
+def test_probe_exception_degradation_and_recovery() -> None:
+    fake_a = _FakeSpoolExecutor("site-a", "/shared/site-a/spool")
+    fake_b = _FakeSpoolExecutor("site-b", "/shared/site-b/spool")
+
+    mode_a = {"state": "ok"}
+
+    def _probe_a() -> SiteQueueSnapshot:
+        if mode_a["state"] == "fail":
+            raise RuntimeError("ssh helper rate limited")
+        if mode_a["state"] == "bad_type":
+            return {"not": "a snapshot"}  # type: ignore[return-value]
+        return SiteQueueSnapshot(site_id="site-a", healthy=True, idle_nodes=6, fairshare=0.8)
+
+    def _probe_b() -> SiteQueueSnapshot:
+        raise TimeoutError("slurmctld timeout")
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint("site-a", fake_a, min_probe_interval_s=90.0, queue_probe_fn=_probe_a),
+            SiteEndpoint("site-b", fake_b, min_probe_interval_s=90.0, queue_probe_fn=_probe_b),
+        ],
+        unhealthy_after_failures=2,
+    )
+
+    # Cold-start failure on site-b immediately marks healthy=False without crashing.
+    snap_b = router.probe_site("site-b", now=100.0)
+    assert snap_b.healthy is False
+    assert "TimeoutError" in snap_b.detail
+
+    # Warm up site-a as healthy first.
+    snap_a_ok = router.probe_site("site-a", now=100.0)
+    assert snap_a_ok.healthy is True
+    assert snap_a_ok.idle_nodes == 6
+
+    # 1st transient failure on previously healthy site-a degrades safely (still healthy=True).
+    mode_a["state"] = "fail"
+    snap_a_f1 = router.probe_site("site-a", now=200.0)
+    assert snap_a_f1.healthy is True
+    assert snap_a_f1.idle_nodes == 6
+    assert "1 consecutive" in snap_a_f1.detail
+
+    # 2nd consecutive failure flips site-a to healthy=False.
+    snap_a_f2 = router.probe_site("site-a", now=300.0)
+    assert snap_a_f2.healthy is False
+    assert "2 consecutive" in snap_a_f2.detail
+
+    # When all probes are unhealthy, select_site gracefully falls back to first configured site.
+    fallback_sel = router.select_site(4, 1800, now=310.0)
+    assert fallback_sel.tier == "fallback"
+    assert fallback_sel.site_id == "site-a"
+    assert "unhealthy" in fallback_sel.reason
+
+    # Subsequent probe success restores healthy=True and resets failure counter.
+    mode_a["state"] = "ok"
+    snap_a_recovered = router.probe_site("site-a", now=400.0)
+    assert snap_a_recovered.healthy is True
+    assert snap_a_recovered.idle_nodes == 6
+
+    # Bad return type is also caught cleanly without crashing.
+    mode_a["state"] = "bad_type"
+    snap_bad_1 = router.probe_site("site-a", force=True, now=410.0)
+    snap_bad_2 = router.probe_site("site-a", force=True, now=420.0)
+    assert snap_bad_1.healthy is True
+    assert snap_bad_2.healthy is False
+    assert "TypeError" in snap_bad_2.detail
+
+
+def test_probe_site_thread_safe_no_stampede() -> None:
+    fake = _FakeSpoolExecutor("site-a", "/shared/site-a/spool")
+    call_count = 0
+    counter_lock = threading.Lock()
+
+    def _slow_probe() -> SiteQueueSnapshot:
+        nonlocal call_count
+        time.sleep(0.03)
+        with counter_lock:
+            call_count += 1
+        return SiteQueueSnapshot(site_id="site-a", healthy=True, idle_nodes=8)
+
+    router = AdaptiveSiteRouter(
+        [SiteEndpoint("site-a", fake, min_probe_interval_s=90.0, queue_probe_fn=_slow_probe)]
+    )
+    results: list[SiteQueueSnapshot] = []
+    errors: list[Exception] = []
+
+    def _worker() -> None:
+        try:
+            results.append(router.probe_site("site-a", now=500.0))
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    assert len(results) == 8
+    assert call_count == 1
+    assert all(r.idle_nodes == 8 for r in results)
+
+
+# ---------------------------------------------------------------------------
+# 2. Tier 1 (instant_free_watcher) & Tier 2 (fastest_queue) Routing
+# ---------------------------------------------------------------------------
+
+
+def test_tier1_prefers_instant_free_watcher_and_checks_handover_margin(tmp_path: Path) -> None:
+    exec_a, spool_a, _ = _make_mounted_executor(tmp_path, "site-a")
+    exec_b, spool_b, _ = _make_mounted_executor(tmp_path, "site-b")
+    exec_c, spool_c, _ = _make_mounted_executor(tmp_path, "site-c")
+
+    now = 2000.0
+    # site-a: alive watcher with 4 free GPUs, 3600s remaining (plenty for 1800s + 180s).
+    _write_watcher(spool_a, "wa", alive_epoch=now - 5, free=("0", "1", "2", "3"), remaining_s=3600)
+    # site-b: alive watcher with 4 free GPUs, 5400s remaining (more time left -> wins Tier 1).
+    _write_watcher(spool_b, "wb", alive_epoch=now - 5, free=("0", "1", "2", "3"), remaining_s=5400)
+    # site-c: 100 idle Slurm nodes, but watcher only has 1900s left (< 1800 + 180 = 1980s).
+    _write_watcher(spool_c, "wc", alive_epoch=now - 5, free=("0", "1", "2", "3"), remaining_s=1900)
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                exec_a,
+                priority=0,
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-a", idle_nodes=0),
+            ),
+            SiteEndpoint(
+                "site-b",
+                exec_b,
+                priority=1,
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-b", idle_nodes=0),
+            ),
+            SiteEndpoint(
+                "site-c",
+                exec_c,
+                priority=2,
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-c", idle_nodes=100),
+            ),
+        ]
+    )
+
+    sel = router.select_site(req_gpus=4, req_wall_s=1800, now=now)
+    assert sel.tier == "instant_free_watcher"
+    assert sel.site_id == "site-b"
+
+    # When both site-a and site-b tie on remaining_s, smaller priority wins.
+    _write_watcher(spool_b, "wb", alive_epoch=now - 5, free=("0", "1", "2", "3"), remaining_s=3600)
+    sel_tie = router.select_site(req_gpus=4, req_wall_s=1800, now=now)
+    assert sel_tie.tier == "instant_free_watcher"
+    assert sel_tie.site_id == "site-a"
+
+    # If a request needs 5000s (+180s > all watchers), fall through to Tier 2 (site-c has 100 idle).
+    sel_t2 = router.select_site(req_gpus=4, req_wall_s=5000, now=now)
+    assert sel_t2.tier == "fastest_queue"
+    assert sel_t2.site_id == "site-c"
+
+
+def test_tier1_multi_lease_does_not_combine_unrelated_allocations(tmp_path: Path) -> None:
+    exec_a, spool_a, _ = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, _spool_b, _ = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+    now = 3000.0
+
+    # Two separate Slurm allocations on site-a:
+    # - job 101: 2 nodes (8 free GPUs) expiring soon (300s left)
+    # - job 102: 1 node (4 free GPUs) with long remaining time (7200s left)
+    _write_watcher(
+        spool_a,
+        "w101-0",
+        alive_epoch=now,
+        free=("0", "1", "2", "3"),
+        remaining_s=300,
+        slurm_job="101",
+    )
+    _write_watcher(
+        spool_a,
+        "w101-1",
+        alive_epoch=now,
+        free=("0", "1", "2", "3"),
+        remaining_s=300,
+        slurm_job="101",
+    )
+    _write_watcher(
+        spool_a,
+        "w102-0",
+        alive_epoch=now,
+        free=("0", "1", "2", "3"),
+        remaining_s=7200,
+        slurm_job="102",
+    )
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                exec_a,
+                gpus_per_node=4,
+                max_nodes=4,
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    "site-a", idle_nodes=0, schedulable_pending_jobs=10
+                ),
+            ),
+            SiteEndpoint(
+                "site-b",
+                exec_b,
+                gpus_per_node=4,
+                max_nodes=4,
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    "site-b", idle_nodes=12, schedulable_pending_jobs=0
+                ),
+            ),
+        ]
+    )
+
+    # 8-GPU / 1800s request CANNOT fit on job 101 (only 300s) OR job 102 (only 4 GPUs) -> Tier 2 site-b.
+    sel_8 = router.select_site(req_gpus=8, req_wall_s=1800, now=now)
+    assert sel_8.tier == "fastest_queue"
+    assert sel_8.site_id == "site-b"
+
+    # 4-GPU / 1800s request DOES fit on job 102 -> Tier 1 site-a.
+    sel_4 = router.select_site(req_gpus=4, req_wall_s=1800, now=now)
+    assert sel_4.tier == "instant_free_watcher"
+    assert sel_4.site_id == "site-a"
+
+
+def test_tier2_routes_away_from_congested_site_a_to_open_site_b() -> None:
+    fake_a = _FakeSpoolExecutor("site-a", "/shared/site-a/spool")
+    fake_b = _FakeSpoolExecutor("site-b", "/shared/site-b/spool")
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                site_id="site-a",
+                spool_executor=fake_a,
+                priority=0,
+                interconnect_class="ib",
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    site_id="site-a",
+                    healthy=True,
+                    idle_nodes=0,
+                    schedulable_pending_jobs=64,
+                    schedulable_pending_nodes=64,
+                    fairshare=0.4,
+                ),
+            ),
+            SiteEndpoint(
+                site_id="site-b",
+                spool_executor=fake_b,
+                priority=1,
+                interconnect_class="roce",
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    site_id="site-b",
+                    healthy=True,
+                    idle_nodes=34,
+                    schedulable_pending_jobs=3,
+                    schedulable_pending_nodes=3,
+                    fairshare=0.99,
+                ),
+            ),
+        ]
+    )
+
+    sel = router.select_site(req_gpus=8, req_wall_s=3600, now=1000.0)
+    assert sel.tier == "fastest_queue"
+    assert sel.site_id == "site-b"
+    assert sel.snapshot.idle_nodes == 34
+    assert sel.snapshot.schedulable_pending_jobs == 3
+
+
+def test_tier2_scoring_tuple_ordering_and_capacity_filters() -> None:
+    fake_a = _FakeSpoolExecutor("site-a", "/shared/site-a/spool")
+    fake_b = _FakeSpoolExecutor("site-b", "/shared/site-b/spool")
+    fake_c = _FakeSpoolExecutor("site-c", "/shared/site-c/spool")
+
+    # site-a has 0 pending and enough idle nodes (2 >= needed 2) -> immediate flag = 1 beats site-b.
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                fake_a,
+                gpus_per_node=4,
+                max_nodes=4,
+                max_wall_s=7200,
+                priority=2,
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    "site-a",
+                    idle_nodes=2,
+                    schedulable_pending_jobs=0,
+                    schedulable_pending_nodes=0,
+                    fairshare=0.3,
+                ),
+            ),
+            SiteEndpoint(
+                "site-b",
+                fake_b,
+                gpus_per_node=4,
+                max_nodes=8,
+                max_wall_s=14400,
+                priority=0,
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    "site-b",
+                    idle_nodes=20,
+                    schedulable_pending_jobs=1,
+                    schedulable_pending_nodes=1,
+                    fairshare=0.95,
+                ),
+            ),
+            SiteEndpoint(
+                "site-c",
+                fake_c,
+                gpus_per_node=4,
+                max_nodes=2,
+                max_wall_s=3600,
+                priority=1,
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    "site-c",
+                    idle_nodes=2,
+                    schedulable_pending_jobs=0,
+                    schedulable_pending_nodes=0,
+                    fairshare=0.9,
+                ),
+            ),
+        ]
+    )
+
+    # For 8 GPUs / 7200s: site-c fails max_wall_s; site-a beats site-b via zero-pending immediate flag.
+    sel1 = router.select_site(req_gpus=8, req_wall_s=7200, now=100.0)
+    assert sel1.tier == "fastest_queue"
+    assert sel1.site_id == "site-a"
+
+    # For 8 GPUs / 10800s: only site-b satisfies max_wall_s >= 10800.
+    sel2 = router.select_site(req_gpus=8, req_wall_s=10800, now=100.0)
+    assert sel2.tier == "fastest_queue"
+    assert sel2.site_id == "site-b"
+
+    # For 64 GPUs: no site has max_gpus >= 64 -> graceful fallback to first site.
+    sel3 = router.select_site(req_gpus=64, req_wall_s=1800, now=100.0)
+    assert sel3.tier == "fallback"
+    assert sel3.site_id == "site-a"
+
+
+# ---------------------------------------------------------------------------
+# 3. preferred_site Pinning & require_same_interconnect Filtering
+# ---------------------------------------------------------------------------
+
+
+def test_preferred_site_pinning_and_interconnect_filtering() -> None:
+    fake_a = _FakeSpoolExecutor("site-a", "/shared/site-a/spool")
+    fake_b = _FakeSpoolExecutor("site-b", "/shared/site-b/spool")
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                site_id="site-a",
+                spool_executor=fake_a,
+                priority=0,
+                interconnect_class="ib",
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    site_id="site-a",
+                    healthy=True,
+                    idle_nodes=0,
+                    schedulable_pending_jobs=50,
+                    schedulable_pending_nodes=50,
+                ),
+            ),
+            SiteEndpoint(
+                site_id="site-b",
+                spool_executor=fake_b,
+                priority=1,
+                interconnect_class="roce",
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    site_id="site-b",
+                    healthy=True,
+                    idle_nodes=30,
+                    alive_watchers=1,
+                    alive_free_gpus=8,
+                    alive_max_remaining_s=10000.0,
+                ),
+            ),
+        ]
+    )
+
+    # Without pinning, site-b wins instantly via Tier 1 free watcher.
+    normal = router.select_site(req_gpus=4, req_wall_s=1800, now=100.0)
+    assert normal.tier == "instant_free_watcher"
+    assert normal.site_id == "site-b"
+
+    # Explicit preferred_site pins to site-a (e.g. same-cluster paired A/B comparison).
+    pinned = router.select_site(req_gpus=4, req_wall_s=1800, preferred_site="site-a", now=100.0)
+    assert pinned.tier == "pinned"
+    assert pinned.site_id == "site-a"
+
+    # require_same_interconnect="IB" (case-insensitive) excludes RoCE site-b and picks IB site-a.
+    ib_only = router.select_site(
+        req_gpus=4, req_wall_s=1800, require_same_interconnect="IB", now=100.0
+    )
+    assert ib_only.tier == "fastest_queue"
+    assert ib_only.site_id == "site-a"
+
+    # Unmatched interconnect falls back cleanly with diagnostic reason.
+    no_match = router.select_site(
+        req_gpus=4, req_wall_s=1800, require_same_interconnect="nvlink-fabric", now=100.0
+    )
+    assert no_match.tier == "fallback"
+    assert no_match.site_id == "site-a"
+    assert "interconnect" in no_match.reason
+
+
+# ---------------------------------------------------------------------------
+# 4. parse_sinfo_squeue_snapshot Slurm Output Parsing
+# ---------------------------------------------------------------------------
+
+
+def test_parse_sinfo_squeue_snapshot_tabular_excludes_held_and_dependency() -> None:
+    sinfo_stdout = """
+PARTITION AVAIL  TIMELIMIT  NODES  STATE NODELIST
+gpu*         up 4-00:00:00     34   idle node[001-034]
+gpu*         up 4-00:00:00     12  alloc node[035-046]
+gpu*         up 4-00:00:00      3    mix node[047-049]
+gpu*         up 4-00:00:00      2  drain node[050-051]
+gpu*         up 4-00:00:00      1  idle* node052
+maint      down 4-00:00:00     10   idle node[060-069]
+"""
+    squeue_stdout = """
+             JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)
+            100001       gpu   bench1    user1 PD       0:00      4 (Resources)
+            100002       gpu        S    user2 PD       0:00      2 (Priority)
+            100003       gpu   held_u    user3 PD       0:00      8 (JobHeldUser)
+            100004       gpu   held_a    user4 PD       0:00      8 (JobHeldAdmin)
+            100005       gpu   dep_ok    user5 PD       0:00     16 (Dependency)
+            100006       gpu  dep_bad    user6 PD       0:00     16 (DependencyNeverSatisfied)
+            100007       gpu deferred    user7 PD       0:00      4 (BeginTime)
+            100008       gpu  running    user8  R    1:23:45      4 node[035-038]
+            100009       gpu   ready0    user9 PD       0:00      1 (None)
+"""
+    snap = parse_sinfo_squeue_snapshot(
+        "site-b",
+        sinfo_stdout,
+        squeue_stdout,
+        fairshare=0.99,
+        probed_at=1234.5,
+    )
+    assert snap.site_id == "site-b"
+    assert snap.healthy is True
+    assert snap.idle_nodes == 34
+    assert snap.schedulable_pending_jobs == 3  # 100001, 100002, 100009
+    assert snap.schedulable_pending_nodes == 7  # 4 + 2 + 1
+    assert snap.fairshare == pytest.approx(0.99)
+    assert snap.probed_at == pytest.approx(1234.5)
+
+
+def test_parse_sinfo_squeue_snapshot_pipe_and_node_formats() -> None:
+    sinfo_pipe = "\n".join(
+        [
+            "NODES|STATE",
+            "12|idle",
+            "4|idle~",
+            "2|idle*",
+            "8|allocated",
+            "1|drained",
+        ]
+    )
+    squeue_pipe = "\n".join(
+        [
+            "JOBID|STATE|NODES|REASON",
+            "201|PENDING|4|Resources",
+            "202|PENDING|8|JobHeldUser",
+            "203|PENDING|6|Dependency:afterok:200",
+            "204|RUNNING|4|None",
+            "205|PD|2|Priority",
+        ]
+    )
+    snap_pipe = parse_sinfo_squeue_snapshot("site-a", sinfo_pipe, squeue_pipe, fairshare=0.65)
+    assert snap_pipe.idle_nodes == 16  # 12 + 4 (idle~)
+    assert snap_pipe.schedulable_pending_jobs == 2
+    assert snap_pipe.schedulable_pending_nodes == 6
+
+    # A/I/O/T format (`sinfo -h -o "%F"`) and per-node format (`sinfo -h -N -o "%N %T"`).
+    snap_aiot = parse_sinfo_squeue_snapshot("site-c", "10/25/3/38\n", "")
+    assert snap_aiot.idle_nodes == 25
+    assert snap_aiot.schedulable_pending_jobs == 0
+
+    snap_per_node = parse_sinfo_squeue_snapshot(
+        "site-d",
+        "node01 idle\nnode02 idle\nnode03 alloc\nnode04 idle*\n",
+        "PD|3|(Resources)\nPD|5|(Dependency)\n",
+    )
+    assert snap_per_node.idle_nodes == 2
+    assert snap_per_node.schedulable_pending_jobs == 1
+    assert snap_per_node.schedulable_pending_nodes == 3
+
+
+# ---------------------------------------------------------------------------
+# 5. MultiSiteSpoolExecutor Full Lifecycle + Crash Recovery
+# ---------------------------------------------------------------------------
+
+
+def test_multi_site_executor_submit_crash_restart_poll_and_collect(tmp_path: Path) -> None:
+    exec_a, spool_a, _remote_spool_a = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, remote_spool_b = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+    runner_dir = _make_runner_dir(tmp_path)
+    out_dir = tmp_path / "workspace" / "tasks" / "t1" / "sweep"
+    base_cfg = tmp_path / "base_serving_config.yaml"
+    base_cfg.write_text("tensor_parallel_size: 4\n", encoding="utf-8")
+
+    def _build_router() -> AdaptiveSiteRouter:
+        return AdaptiveSiteRouter(
+            [
+                SiteEndpoint(
+                    site_id="site-a",
+                    spool_executor=exec_a,
+                    gpus_per_node=4,
+                    max_nodes=8,
+                    priority=0,
+                    interconnect_class="ib",
+                    queue_probe_fn=lambda: SiteQueueSnapshot(
+                        site_id="site-a",
+                        healthy=True,
+                        idle_nodes=0,
+                        schedulable_pending_jobs=64,
+                        schedulable_pending_nodes=64,
+                        fairshare=0.5,
+                    ),
+                ),
+                SiteEndpoint(
+                    site_id="site-b",
+                    spool_executor=exec_b,
+                    gpus_per_node=4,
+                    max_nodes=8,
+                    priority=1,
+                    interconnect_class="roce",
+                    queue_probe_fn=lambda: SiteQueueSnapshot(
+                        site_id="site-b",
+                        healthy=True,
+                        idle_nodes=34,
+                        schedulable_pending_jobs=3,
+                        schedulable_pending_nodes=3,
+                        fairshare=0.99,
+                    ),
+                ),
+            ]
+        )
+
+    # Process 1: submit sweep plan -> auto-routed to site-b with site_id + interconnect tags.
+    multi_1 = MultiSiteSpoolExecutor(_build_router())
+    meta = multi_1.submit_sweep_plan(
+        {"id": "t1", "gpus": 4},
+        sweep_points=[{"point_id": "c16", "concurrency": 16}],
+        runner_dir=runner_dir,
+        out_dir=out_dir,
+        base_config_path=base_cfg,
+        wall_s=1800,
+    )
+    job_id = str(meta["job_id"])
+    assert meta["site_id"] == "site-b"
+    assert meta["interconnect_class"] == "roce"
+    assert meta["selection_tier"] == "fastest_queue"
+    assert meta["spool"] == remote_spool_b
+    assert (spool_b / "pending" / f"{job_id}.sh").is_file()
+    assert not (spool_a / "pending" / f"{job_id}.sh").exists()
+
+    # Simulate compute worker finishing the job on site-b and writing output artifacts.
+    (spool_b / "pending" / f"{job_id}.sh").unlink()
+    (spool_b / "done" / f"{job_id}.rc").write_text("0\n", encoding="utf-8")
+    (spool_b / "done" / f"{job_id}.json").write_text(
+        json.dumps({"rc": 0, "token": meta.get("token", "")}),
+        encoding="utf-8",
+    )
+    local_remote_out = exec_b._to_local(str(meta["remote_out_dir"]))
+    points_dir = local_remote_out / "points" / "c16"
+    points_dir.mkdir(parents=True, exist_ok=True)
+    (points_dir / "bench_result.json").write_text(
+        json.dumps({"throughput_tok_s": 4200.0}), encoding="utf-8"
+    )
+
+    # Process 2 (simulated crash restart): fresh MultiSiteSpoolExecutor with EMPTY in-memory map!
+    exec_a_restarted, _, _ = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b_restarted, _, _ = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+    router_restarted = AdaptiveSiteRouter(
+        [
+            SiteEndpoint("site-a", exec_a_restarted, interconnect_class="ib"),
+            SiteEndpoint("site-b", exec_b_restarted, interconnect_class="roce"),
+        ]
+    )
+    multi_restarted = MultiSiteSpoolExecutor(router_restarted)
+    assert multi_restarted._job_site_map == {}
+
+    # Poll purely by spool path (no in-memory map, no site_id arg).
+    polled = multi_restarted.poll_job(None, job_id, spool=meta["spool"])
+    assert polled.done is True
+    assert polled.rc == 0
+
+    # Also verify local mounted spool path reverse-lookup works after restart.
+    multi_restarted_local = MultiSiteSpoolExecutor(router_restarted)
+    polled_local = multi_restarted_local.poll_job(None, job_id, spool=str(spool_b))
+    assert polled_local.done is True
+    assert polled_local.rc == 0
+
+    # Collect even when site_id is stripped from meta -> spool reverse-lookup routes to site-b
+    # and re-tags site_id + interconnect_class on both top-level result and artifacts.
+    meta_without_site = {k: v for k, v in meta.items() if k != "site_id"}
+    collected = multi_restarted.collect_sweep_plan(meta_without_site, rc=0)
+    assert collected["ok"] is True
+    assert collected["rc"] == 0
+    assert collected["site_id"] == "site-b"
+    assert collected["interconnect_class"] == "roce"
+    assert collected["artifacts"]["site_id"] == "site-b"
+    assert collected["artifacts"]["interconnect_class"] == "roce"
+    assert (out_dir / "points" / "c16" / "bench_result.json").is_file()
+
+
+def test_multi_site_executor_all_phases_workflow_compat_and_orphans(tmp_path: Path) -> None:
+    fake_a = _FakeSpoolExecutor(
+        "site-a",
+        "/shared/site-a/spool",
+        gpus_per_node=4,
+        orphan_cancelled=("orphan-a1", "active-job"),
+    )
+    fake_b = _FakeSpoolExecutor(
+        "site-b",
+        "/shared/site-b/spool",
+        gpus_per_node=8,
+        orphan_cancelled=("orphan-b1",),
+    )
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                fake_a,
+                gpus_per_node=4,
+                interconnect_class="ib",
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-a", idle_nodes=1, fairshare=0.5),
+            ),
+            SiteEndpoint(
+                "site-b",
+                fake_b,
+                gpus_per_node=8,
+                interconnect_class="roce",
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-b", idle_nodes=10, fairshare=0.9),
+            ),
+        ]
+    )
+    multi = MultiSiteSpoolExecutor(router)
+    runner_dir = tmp_path / "runner"
+    out_dir = tmp_path / "out"
+
+    # Workflow signature compatibility: _fn_accepts_param(..., "paired_ab") stays False,
+    # and _invoke_flexible cleanly strips extra workflow context keys.
+    assert _fn_accepts_param(multi.submit_bench_candidate, "paired_ab") is False
+    bench_meta = _invoke_flexible(
+        multi.submit_bench_candidate,
+        task={"id": "t-bench"},
+        wf="ignored",
+        workflow="ignored",
+        workspace=tmp_path,
+        commit_sha="deadbeef",
+        runner_dir=runner_dir,
+        overlay_path=None,
+        out_dir=out_dir,
+        paired_ab=False,
+    )
+    assert bench_meta["site_id"] == "site-b"
+    assert bench_meta["interconnect_class"] == "roce"
+    bench_res = multi.collect_bench_candidate(bench_meta, rc=0)
+    assert bench_res["site_id"] == "site-b"
+    assert bench_res["interconnect_class"] == "roce"
+
+    # Pinned paired bench on site-a.
+    pinned_bench = multi.run_bench_candidate(
+        {"id": "t-ab"},
+        commit_sha="cafebabe",
+        runner_dir=runner_dir,
+        out_dir=out_dir,
+        preferred_site="site-a",
+    )
+    assert pinned_bench["site_id"] == "site-a"
+    assert pinned_bench["interconnect_class"] == "ib"
+
+    # Profile capture async & sync.
+    prof_meta = multi.submit_profile_capture(
+        {"id": "t-prof"}, runner_dir=runner_dir, out_dir=out_dir
+    )
+    assert prof_meta["site_id"] == "site-b"
+    prof_res = multi.collect_profile_capture(prof_meta, rc=0)
+    assert prof_res["site_id"] == "site-b"
+    prof_sync = multi.run_profile_capture(
+        {"id": "t-prof-sync"},
+        runner_dir=runner_dir,
+        out_dir=out_dir,
+        require_same_interconnect="ib",
+    )
+    assert prof_sync["site_id"] == "site-a"
+    assert prof_sync["interconnect_class"] == "ib"
+
+    # Milestone reconcile async & sync.
+    ms_meta = multi.submit_milestone_reconcile(
+        {"id": "t-ms"}, commit_sha="12345678", runner_dir=runner_dir, out_dir=out_dir
+    )
+    assert ms_meta["site_id"] == "site-b"
+    ms_res = multi.collect_milestone_reconcile(ms_meta, rc=0)
+    assert ms_res["site_id"] == "site-b"
+    ms_sync = multi.run_milestone_reconcile(
+        {"id": "t-ms-sync"}, commit_sha="12345678", runner_dir=runner_dir, out_dir=out_dir
+    )
+    assert ms_sync["site_id"] == "site-b"
+
+    # Orphan reconciliation spans all sites while preserving active_job_ids.
+    cancelled = multi.reconcile_orphaned_pending(["active-job"])
+    assert cancelled == ["orphan-a1", "orphan-b1"]
+
+    # Capacity & resource snapshot helpers.
+    assert multi.free_gpus() == 8
+    snap = multi.resource_snapshot()
+    assert snap["executor"] == "multi_site_spool"
+    assert set(snap["sites"]) == {"site-a", "site-b"}
+
+
+def test_ensure_capacity_for_pending_prioritizes_provisioned_with_site_id(tmp_path: Path) -> None:
+    exec_a, spool_a, remote_spool_a = _make_mounted_executor(tmp_path, "site-a")
+    exec_b, spool_b, remote_spool_b = _make_mounted_executor(tmp_path, "site-b")
+    exec_c = _FakeSpoolExecutor(
+        "site-c",
+        "/shared/site-c/spool",
+        lease_error=RuntimeError("transient broker error"),
+    )
+
+    spec_a = LeaseSpec(cluster="site-a", spool=remote_spool_a, nodes=1, gpus_per_node=4)
+    spec_b = LeaseSpec(cluster="site-b", spool=remote_spool_b, nodes=2, gpus_per_node=4)
+
+    ensure_calls: list[tuple[str, Path, int | None, int | None]] = []
+
+    def _fake_ensure(
+        spec: LeaseSpec,
+        local_spool: Path,
+        *,
+        broker_backend: Any = None,
+        session_entry_script: str = "",
+        max_wall_s: int | None = None,
+        max_nodes: int | None = None,
+        now: float | None = None,
+    ) -> LeaseDemandDecision:
+        del broker_backend, session_entry_script, now
+        ensure_calls.append((spec.cluster, local_spool, max_wall_s, max_nodes))
+        if spec.cluster == "site-a":
+            return LeaseDemandDecision(action="ALREADY_PENDING", job_id="7001", reason="queued")
+        return LeaseDemandDecision(
+            action="PROVISIONED",
+            job_id="8002",
+            nodes=2,
+            wall_time="04:00:00",
+            reason="submitted 2-node lease",
+            pending_jobs=("sweep-1",),
+        )
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                exec_a,
+                lease_spec=spec_a,
+                max_nodes=4,
+                max_wall_s=7200,
+                interconnect_class="ib",
+            ),
+            SiteEndpoint(
+                "site-b",
+                exec_b,
+                lease_spec=spec_b,
+                max_nodes=8,
+                max_wall_s=14400,
+                interconnect_class="roce",
+            ),
+            SiteEndpoint("site-c", exec_c, interconnect_class="ib"),
+        ]
+    )
+    multi = MultiSiteSpoolExecutor(router, lease_ensure_fn=_fake_ensure)
+
+    summary = multi.ensure_capacity_for_pending(now=5000.0)
+    # PROVISIONED on site-b wins over ALREADY_PENDING on site-a and error on site-c.
+    assert summary["action"] == "PROVISIONED"
+    assert summary["site_id"] == "site-b"
+    assert summary["interconnect_class"] == "roce"
+    assert summary["job_id"] == "8002"
+    assert summary["nodes"] == 2
+    assert summary["wall_time"] == "04:00:00"
+    assert len(summary["site_decisions"]) == 3
+    by_site = {d["site_id"]: d for d in summary["site_decisions"]}
+    assert by_site["site-a"]["action"] == "ALREADY_PENDING"
+    assert by_site["site-b"]["action"] == "PROVISIONED"
+    assert by_site["site-c"]["action"] == "NOOP"
+    assert "transient broker error" in by_site["site-c"]["error"]
+
+    assert ensure_calls == [
+        ("site-a", spool_a, 7200, 4),
+        ("site-b", spool_b, 14400, 8),
+    ]
+
+
+def test_tier1_ignores_stale_and_handover_successor_watchers(tmp_path: Path) -> None:
+    exec_a, spool_a, _ = _make_mounted_executor(tmp_path, "site-a")
+    exec_b, spool_b, _ = _make_mounted_executor(tmp_path, "site-b")
+    now = 4000.0
+
+    # site-a has a stale watcher (> 180s old) and a watcher already handing over to a successor.
+    _write_watcher(
+        spool_a, "w-stale", alive_epoch=now - 400.0, free=("0", "1", "2", "3"), remaining_s=7200
+    )
+    _write_watcher(
+        spool_a,
+        "w-handover",
+        alive_epoch=now - 5.0,
+        free=("0", "1", "2", "3"),
+        remaining_s=7200,
+        handover={"since": "2026-01-01T00:00:00Z", "successor": "w-next"},
+    )
+    # site-b has no queue_probe_fn (local-only mode) and one healthy free watcher.
+    _write_watcher(
+        spool_b, "w-live", alive_epoch=now - 2.0, free=("0", "1", "2", "3"), remaining_s=3600
+    )
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint("site-a", exec_a, priority=0),
+            SiteEndpoint("site-b", exec_b, priority=1),
+        ]
+    )
+    snap_a = router.probe_site("site-a", now=now)
+    assert snap_a.alive_watchers == 1  # w-handover is alive, w-stale is ignored
+    assert snap_a.alive_free_gpus == 0  # handing over to live successor -> 0 claimable GPUs
+
+    sel = router.select_site(req_gpus=4, req_wall_s=1800, now=now)
+    assert sel.tier == "instant_free_watcher"
+    assert sel.site_id == "site-b"
+
+
+def test_ensure_capacity_priority_exceeds_max_wall_over_already_pending() -> None:
+    fake_a = _FakeSpoolExecutor(
+        "site-a",
+        "/shared/site-a/spool",
+        lease_decision=LeaseDemandDecision(action="ALREADY_PENDING", job_id="100", reason="queued"),
+    )
+    fake_b = _FakeSpoolExecutor(
+        "site-b",
+        "/shared/site-b/spool",
+        lease_decision=LeaseDemandDecision(
+            action="EXCEEDS_MAX_WALL",
+            nodes=2,
+            wall_time="06:00:00",
+            reason="exceeds site-b 4h wall limit",
+        ),
+    )
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint("site-a", fake_a, interconnect_class="ib"),
+            SiteEndpoint("site-b", fake_b, interconnect_class="roce"),
+        ]
+    )
+    multi = MultiSiteSpoolExecutor(router)
+    summary = multi.ensure_capacity_for_pending()
+    assert summary["action"] == "EXCEEDS_MAX_WALL"
+    assert summary["site_id"] == "site-b"
+    assert summary["interconnect_class"] == "roce"
+    assert len(summary["site_decisions"]) == 2
+
+
+def test_execution_init_exports_multi_site_public_symbols() -> None:
+    from agent_flow.workflows.perf_optimize_v2 import execution as exec_pkg
+
+    expected = (
+        "AdaptiveSiteRouter",
+        "MultiSiteSpoolExecutor",
+        "SiteEndpoint",
+        "SiteQueueSnapshot",
+        "SiteSelection",
+        "SiteSelectionTier",
+        "parse_sinfo_squeue_snapshot",
+    )
+    for name in expected:
+        assert name in exec_pkg.__all__
+        assert hasattr(exec_pkg, name)
+
+
+def test_build_multi_site_spool_executor_on_demand_probe_and_routing(tmp_path: Path) -> None:
+    import yaml
+
+    from agent_flow.workflows.perf_optimize_v2.cli import _build_multi_site_spool_executor
+    from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
+        BrokerLeaseBackend,
+        CommandOutput,
+    )
+    from agent_flow.workflows.perf_optimize_v2.spec.task_schema import load_and_validate_task_yaml
+
+    mnt_a = tmp_path / "mnt-cluster-a"
+    mnt_b = tmp_path / "mnt-cluster-b"
+    for root in (mnt_a, mnt_b):
+        for sub in ("pending", "running", "done", "logs", "cancel", "watchers"):
+            (root / "spools" / "bench" / sub).mkdir(parents=True, exist_ok=True)
+        (root / "runs").mkdir(parents=True, exist_ok=True)
+        (root / "stage").mkdir(parents=True, exist_ok=True)
+
+    task_raw = {
+        "identity": {
+            "checkpoint_path": "/models/demo-model",
+            "arch": "sm_103",
+            "trtllm_repo_path": "/repos/TensorRT-LLM",
+            "base_ref": "upstream/main",
+        },
+        "scenario": {
+            "harness": "aiperf_agentx",
+            "harness_config": {"preset": "agentx_v2"},
+            "metric_policy": {
+                "x_axis": "interactivity_tok_s_user",
+                "y_axis": "throughput_tok_s_gpu",
+                "count_cached_tokens": True,
+            },
+            "invariants": {"max_seq_len": 131072},
+        },
+        "agents": {"defaults": {"backend": "devin", "model": "gemini-4-neon-xhigh"}},
+    }
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(yaml.safe_dump(task_raw), encoding="utf-8")
+
+    site_a_file = tmp_path / "site_a.yaml"
+    site_a_file.write_text(
+        yaml.safe_dump(
+            {
+                "device": {
+                    "arch": "sm_103",
+                    "gpu_name": "B300",
+                    "gpus_per_node": 4,
+                    "interconnect": "ib",
+                },
+                "environment": {
+                    "kind": "slurm_lease_spool",
+                    "storage_mode": "shared_fs",
+                    "sessions": [
+                        {
+                            "name": "bench-a",
+                            "spool": "/shared/cluster-a/spools/bench",
+                            "pool": "bench",
+                            "nodes": 2,
+                            "gpus_per_node": 4,
+                            "time_limit": "4h",
+                        }
+                    ],
+                    "lease": {
+                        "provider": "slurm_broker",
+                        "partition": "batch-a",
+                        "account": "perf-acct",
+                        "max_nodes": 4,
+                        "max_concurrent_leases": 2,
+                        "helper_extra_args": ["--cluster", "cluster-a"],
+                        "storage_mode": "shared_fs",
+                    },
+                    "access": {
+                        "helper_cmd": ["/opt/bin/slurm-broker", "--agent", "worker"],
+                        "mount_map": {"/shared/cluster-a": str(mnt_a)},
+                        "poll_interval_s": 15.0,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    site_b_file = tmp_path / "site_b.yaml"
+    site_b_file.write_text(
+        yaml.safe_dump(
+            {
+                "device": {
+                    "arch": "sm_103",
+                    "gpu_name": "B300",
+                    "gpus_per_node": 4,
+                    "interconnect": "roce",
+                },
+                "environment": {
+                    "kind": "slurm_lease_spool",
+                    "storage_mode": "shared_fs",
+                    "sessions": [
+                        {
+                            "name": "bench-b",
+                            "spool": "/shared/cluster-b/spools/bench",
+                            "pool": "bench",
+                            "nodes": 2,
+                            "gpus_per_node": 4,
+                            "time_limit": "6h",
+                        }
+                    ],
+                    "lease": {
+                        "provider": "slurm_ssh",
+                        "partition": "batch-b",
+                        "account": "perf-acct",
+                        "max_nodes": 8,
+                        "max_concurrent_leases": 3,
+                        "storage_mode": "shared_fs",
+                    },
+                    "access": {
+                        "helper_cmd": ["/opt/venv/bin/python", "/opt/helpers/slurm_ssh.py"],
+                        "mount_map": {"/shared/cluster-b": str(mnt_b)},
+                        "poll_interval_s": 240.0,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    spec_a = load_and_validate_task_yaml(task_file, site_path=site_a_file)
+    spec_b = load_and_validate_task_yaml(task_file, site_path=site_b_file)
+
+    probe_invocations: list[list[str]] = []
+    fail_site_b = {"active": False}
+
+    def _probe_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = [str(tok) for tok in argv]
+        probe_invocations.append(cmd)
+        if "query" in cmd and "cluster-a" in cmd:
+            if "sinfo" in cmd:
+                return CommandOutput(
+                    0,
+                    stdout=(
+                        "PARTITION AVAIL TIMELIMIT NODES STATE NODELIST\n"
+                        "batch-a      up  04:00:00    16 alloc node[01-16]\n"
+                    ),
+                )
+            if "squeue" in cmd:
+                return CommandOutput(
+                    0,
+                    stdout=(
+                        "JOBID PARTITION NAME USER ST TIME NODES NODELIST(REASON)\n"
+                        "101 batch-a j1 u1 PD 0:00 8 (Resources)\n"
+                        "102 batch-a j2 u2 PD 0:00 4 (Priority)\n"
+                    ),
+                )
+        if "/opt/helpers/slurm_ssh.py" in cmd and "exec" in cmd:
+            if fail_site_b["active"]:
+                raise RuntimeError("transient ssh transport drop")
+            if "sinfo" in cmd:
+                return CommandOutput(
+                    0,
+                    stdout=(
+                        "PARTITION AVAIL TIMELIMIT NODES STATE NODELIST\n"
+                        "batch-b      up  06:00:00    24  idle node[01-24]\n"
+                    ),
+                )
+            if "squeue" in cmd:
+                return CommandOutput(
+                    0,
+                    stdout=(
+                        "JOBID PARTITION NAME USER ST TIME NODES NODELIST(REASON)\n"
+                        "201 batch-b held u1 PD 0:00 8 (JobHeldUser)\n"
+                    ),
+                )
+        return CommandOutput(1, stderr=f"unexpected probe argv: {cmd}")
+
+    multi = _build_multi_site_spool_executor(
+        spec_a,
+        [("site-b", spec_b)],
+        primary_site_id="site-a",
+        probe_command_runner=_probe_runner,
+    )
+    assert isinstance(multi, MultiSiteSpoolExecutor)
+    # Strictly on-demand: constructing the executor executes zero probes!
+    assert probe_invocations == []
+
+    ep_a = multi.router.get_endpoint("site-a")
+    ep_b = multi.router.get_endpoint("site-b")
+    assert isinstance(ep_a.spool_executor, MountedSharedSpoolExecutor)
+    assert isinstance(ep_b.spool_executor, MountedSharedSpoolExecutor)
+    assert isinstance(ep_a.broker_backend, BrokerLeaseBackend)
+    assert ep_b.broker_backend is None
+    assert ep_a.session_entry_script == "/shared/cluster-a/spools/bench/session_entry.sh"
+    assert ep_b.session_entry_script == "/shared/cluster-b/spools/bench/session_entry.sh"
+    assert ep_a.max_nodes == 4 and ep_a.max_concurrent_leases == 2
+    assert ep_b.max_nodes == 8 and ep_b.max_concurrent_leases == 3
+    assert ep_a.min_probe_interval_s == pytest.approx(180.0)
+    assert ep_b.min_probe_interval_s == pytest.approx(240.0)
+    assert ep_a.interconnect_class == "ib" and ep_a.priority == 0
+    assert ep_b.interconnect_class == "roce" and ep_b.priority == 1
+
+    # Submitting triggers on-demand sinfo/squeue probes and routes to faster site-b (24 idle, 0 pending).
+    runner_dir = _make_runner_dir(tmp_path)
+    out_dir = tmp_path / "ws" / "tasks" / "t-route" / "sweep"
+    base_cfg = tmp_path / "base_cfg.yaml"
+    base_cfg.write_text("tensor_parallel_size: 4\n", encoding="utf-8")
+
+    meta = multi.submit_sweep_plan(
+        {"id": "t-route", "gpus": 4},
+        sweep_points=[{"point_id": "c16", "concurrency": 16}],
+        runner_dir=runner_dir,
+        out_dir=out_dir,
+        base_config_path=base_cfg,
+        wall_s=1800,
+    )
+    assert meta["site_id"] == "site-b"
+    assert meta["interconnect_class"] == "roce"
+    assert meta["selection_tier"] == "fastest_queue"
+    assert (mnt_b / "spools" / "bench" / "pending" / f"{meta['job_id']}.sh").is_file()
+    assert not (mnt_a / "spools" / "bench" / "pending" / f"{meta['job_id']}.sh").exists()
+
+    # Verify exact broker query & SSH helper exec argv shapes.
+    assert any(
+        cmd[:5] == ["/opt/bin/slurm-broker", "--agent", "worker", "query", "cluster-a"]
+        and "sinfo" in cmd
+        for cmd in probe_invocations
+    )
+    assert any(
+        cmd[:3] == ["/opt/venv/bin/python", "/opt/helpers/slurm_ssh.py", "exec"]
+        and "--" in cmd
+        and "squeue" in cmd
+        for cmd in probe_invocations
+    )
+
+    # Exception-safe degradation: probe exception on site-b never crashes and marks healthy=False.
+    fail_site_b["active"] = True
+    snap_b_degraded = multi.router.probe_site("site-b", force=True)
+    assert snap_b_degraded.healthy is False
+    assert "RuntimeError" in snap_b_degraded.detail
+    sel_after_fail = multi.router.select_site(req_gpus=4, req_wall_s=1800)
+    assert sel_after_fail.site_id == "site-a"
+
+
+def test_select_site_tier1_local_watcher_zero_queue_probes(tmp_path: Path) -> None:
+    exec_a, _spool_a, _ = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, _ = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+
+    now = 6000.0
+    _write_watcher(
+        spool_b,
+        "wb-live",
+        alive_epoch=now - 3.0,
+        free=("0", "1", "2", "3"),
+        remaining_s=5400.0,
+    )
+
+    probe_calls = {"site-a": 0, "site-b": 0}
+
+    def _probe_a() -> SiteQueueSnapshot:
+        probe_calls["site-a"] += 1
+        return SiteQueueSnapshot("site-a", idle_nodes=40, schedulable_pending_jobs=0)
+
+    def _probe_b() -> SiteQueueSnapshot:
+        probe_calls["site-b"] += 1
+        return SiteQueueSnapshot("site-b", idle_nodes=2, schedulable_pending_jobs=5)
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint("site-a", exec_a, priority=0, queue_probe_fn=_probe_a),
+            SiteEndpoint("site-b", exec_b, priority=1, queue_probe_fn=_probe_b),
+        ]
+    )
+
+    # Local watcher on site-b already satisfies (4 GPUs, 1800s): Tier 1 hits with ZERO queue probes.
+    sel = router.select_site(req_gpus=4, req_wall_s=1800, now=now)
+    assert sel.tier == "instant_free_watcher"
+    assert sel.site_id == "site-b"
+    assert probe_calls == {"site-a": 0, "site-b": 0}
+
+    # Explicit preferred_site on site-b with ready local watcher also skips queue_probe_fn.
+    pinned = router.select_site(req_gpus=4, req_wall_s=1800, preferred_site="site-b", now=now + 5.0)
+    assert pinned.tier == "pinned"
+    assert pinned.site_id == "site-b"
+    assert probe_calls == {"site-a": 0, "site-b": 0}
+
+    # Only when no local watcher fits (needs 10000s > 5400s) does select_site probe on demand.
+    sel_t2 = router.select_site(req_gpus=4, req_wall_s=10000, now=now + 10.0)
+    assert sel_t2.tier == "fastest_queue"
+    assert sel_t2.site_id == "site-a"
+    assert probe_calls == {"site-a": 1, "site-b": 1}
+
+    # Repeated call inside default 180s cooldown reuses cached queue probe results.
+    sel_t2_cached = router.select_site(req_gpus=4, req_wall_s=10000, now=now + 120.0)
+    assert sel_t2_cached.site_id == "site-a"
+    assert probe_calls == {"site-a": 1, "site-b": 1}
+
+
+def test_default_free_cross_site_routing_preserves_audit_tags(tmp_path: Path) -> None:
+    fake_a = _FakeSpoolExecutor("site-a", "/shared/site-a/spool", gpus_per_node=4)
+    fake_b = _FakeSpoolExecutor("site-b", "/shared/site-b/spool", gpus_per_node=4)
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                fake_a,
+                gpus_per_node=4,
+                max_nodes=8,
+                priority=0,
+                interconnect_class="ib",
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    "site-a",
+                    idle_nodes=0,
+                    schedulable_pending_jobs=40,
+                    schedulable_pending_nodes=40,
+                ),
+            ),
+            SiteEndpoint(
+                "site-b",
+                fake_b,
+                gpus_per_node=4,
+                max_nodes=8,
+                priority=1,
+                interconnect_class="roce",
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    "site-b",
+                    idle_nodes=20,
+                    schedulable_pending_jobs=0,
+                    schedulable_pending_nodes=0,
+                ),
+            ),
+        ]
+    )
+
+    multi = MultiSiteSpoolExecutor(router)
+    assert multi.require_same_interconnect is None
+
+    # Same-NVL72-domain 32-GPU Agg routes freely across ib/roce by fastest queue even if the task
+    # carries passive metadata fields, while stamping site_id & interconnect_class for audit.
+    meta = multi.submit_sweep_plan(
+        {"id": "t-agg32", "gpus": 32, "interconnect_class": "ib", "site_id": "site-a"},
+        sweep_points=[{"point_id": "c64", "concurrency": 64}],
+        runner_dir=tmp_path / "runner",
+        out_dir=tmp_path / "out",
+    )
+    assert meta["site_id"] == "site-b"
+    assert meta["interconnect_class"] == "roce"
+    assert meta["selection_tier"] == "fastest_queue"
+
+    collected = multi.collect_sweep_plan(meta, rc=0)
+    assert collected["site_id"] == "site-b"
+    assert collected["interconnect_class"] == "roce"
+    assert collected["artifacts"]["site_id"] == "site-b"
+    assert collected["artifacts"]["interconnect_class"] == "roce"
+
+    # Explicit require_same_interconnect or preferred_site locks to site-a (e.g. RDMA disagg / A/B).
+    locked_ic = multi.submit_sweep_plan(
+        {"id": "t-disagg", "gpus": 32},
+        sweep_points=[{"point_id": "c64", "concurrency": 64}],
+        runner_dir=tmp_path / "runner",
+        out_dir=tmp_path / "out",
+        require_same_interconnect="ib",
+    )
+    assert locked_ic["site_id"] == "site-a"
+    assert locked_ic["interconnect_class"] == "ib"
+
+    locked_pin = multi.submit_sweep_plan(
+        {"id": "t-ab", "gpus": 32},
+        sweep_points=[{"point_id": "c64", "concurrency": 64}],
+        runner_dir=tmp_path / "runner",
+        out_dir=tmp_path / "out",
+        preferred_site="site-a",
+    )
+    assert locked_pin["site_id"] == "site-a"
+    assert locked_pin["selection_tier"] == "pinned"

@@ -19,6 +19,7 @@ explicit role routing, ``flock(.orchestrator.lock)`` workspace claim,
 from __future__ import annotations
 
 import argparse
+import copy
 import fcntl
 import importlib
 import inspect
@@ -33,7 +34,7 @@ import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import IO, Any, Callable, Mapping
+from typing import IO, Any, Callable, Mapping, Sequence
 
 from .agents.roles import AgentConfigError, resolve_role_agents
 from .run.blackboard import BlackboardStore, read_json
@@ -55,7 +56,12 @@ from .run.orchestrator import (
     request_resume,
     request_stop,
 )
-from .spec.site_schema import SiteSchemaError
+from .spec.site_schema import (
+    DEFAULT_MAX_CONCURRENT_LEASES,
+    SiteSchemaError,
+    SiteSpec,
+    load_and_validate_site_yaml,
+)
 from .spec.task_schema import (
     AutonomyMode,
     TaskSchemaError,
@@ -918,9 +924,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--site",
+        action="append",
         type=Path,
         default=None,
-        help="Optional cluster site.yaml profile merged beneath task.yaml before validation.",
+        help=(
+            "Optional cluster site.yaml profile merged beneath task.yaml before validation. "
+            "Repeat --site to enable adaptive multi-site routing (first --site is primary)."
+        ),
     )
     parser.add_argument(
         "--workspace",
@@ -1208,10 +1218,170 @@ def _resolve_spool_job_timeout_s(task_spec: TaskSpec) -> float:
     return timeout_s
 
 
+_MULTI_SITE_MIN_PROBE_INTERVAL_S = 180.0
+_GENERIC_LEASE_PROVIDERS = frozenset({"", "native_slurm", "slurm_ssh", "slurm_broker", "custom"})
+_DURATION_UNIT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([smhd])$", re.IGNORECASE)
+_DURATION_HMS_RE = re.compile(r"^(?:(\d+)-)?(\d+):(\d{1,2})(?::(\d{1,2}))?$")
+
+
+def _parse_positive_duration_s(value: Any, *, default: int = 14400) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        secs = int(round(float(value)))
+        return secs if secs > 0 else default
+    text = str(value).strip()
+    if not text:
+        return default
+    try:
+        secs = int(round(float(text)))
+    except ValueError:
+        pass
+    else:
+        return secs if secs > 0 else default
+    unit_match = _DURATION_UNIT_RE.match(text)
+    if unit_match:
+        qty = float(unit_match.group(1))
+        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit_match.group(2).lower()]
+        secs = int(round(qty * mult))
+        return secs if secs > 0 else default
+    hms_match = _DURATION_HMS_RE.match(text)
+    if hms_match:
+        days = int(hms_match.group(1) or 0)
+        first = int(hms_match.group(2))
+        second = int(hms_match.group(3))
+        third = hms_match.group(4)
+        if third is not None:
+            secs = days * 86400 + first * 3600 + second * 60 + int(third)
+        elif days > 0:
+            secs = days * 86400 + first * 3600 + second * 60
+        else:
+            secs = first * 60 + second
+        return secs if secs > 0 else default
+    return default
+
+
+def _normalize_cmd_tokens(raw_cmd: Any) -> tuple[str, ...]:
+    if not raw_cmd:
+        return ()
+    if isinstance(raw_cmd, str):
+        cleaned = raw_cmd.strip()
+        return tuple(shlex.split(cleaned)) if cleaned else ()
+    if isinstance(raw_cmd, (list, tuple)):
+        return tuple(str(tok).strip() for tok in raw_cmd if str(tok).strip())
+    return ()
+
+
+def _parse_broker_cluster_and_prefix(raw_args: Sequence[str]) -> tuple[str, tuple[str, ...]]:
+    cluster = ""
+    prefix: list[str] = []
+    items = [str(a).strip() for a in raw_args if str(a).strip()]
+    idx = 0
+    while idx < len(items):
+        tok = items[idx]
+        if tok == "--cluster" and idx + 1 < len(items):
+            cluster = items[idx + 1]
+            idx += 2
+        elif tok.startswith("--cluster="):
+            cluster = tok.split("=", 1)[1].strip()
+            idx += 1
+        else:
+            prefix.append(tok)
+            idx += 1
+    return cluster, tuple(prefix)
+
+
+def _derive_site_id(
+    task_spec: TaskSpec,
+    *,
+    site_path: Path | None = None,
+    explicit_id: str = "",
+    index: int = 0,
+    used_ids: set[str] | None = None,
+) -> str:
+    base = explicit_id.strip()
+    env_spec = task_spec.environment
+    lease_cfg = env_spec.lease if env_spec is not None else None
+    broker_cluster = ""
+    if lease_cfg is not None and lease_cfg.helper_extra_args:
+        broker_cluster, _ = _parse_broker_cluster_and_prefix(lease_cfg.helper_extra_args)
+
+    if not base and site_path is not None:
+        stem = site_path.stem.strip()
+        if stem and stem.lower() != "site":
+            base = stem
+        elif broker_cluster:
+            base = broker_cluster
+        elif site_path.parent.name.strip():
+            base = site_path.parent.name.strip()
+        elif stem:
+            base = stem
+
+    if not base:
+        if broker_cluster:
+            base = broker_cluster
+        elif lease_cfg is not None and lease_cfg.provider.strip() not in _GENERIC_LEASE_PROVIDERS:
+            base = lease_cfg.provider.strip()
+        elif lease_cfg is not None and (
+            lease_cfg.job_name_prefix.strip() or lease_cfg.job_name.strip()
+        ):
+            base = (lease_cfg.job_name_prefix or lease_cfg.job_name).strip()
+        else:
+            base = f"site-{index}"
+
+    if used_ids is None:
+        return base
+    candidate = base
+    suffix = index
+    while candidate in used_ids:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    used_ids.add(candidate)
+    return candidate
+
+
+def _coerce_site_task_spec(
+    primary_task_spec: TaskSpec,
+    spec_or_site: TaskSpec | SiteSpec,
+) -> TaskSpec:
+    if isinstance(spec_or_site, TaskSpec):
+        return spec_or_site
+    if isinstance(spec_or_site, SiteSpec):
+        raw_copy = copy.deepcopy(dict(primary_task_spec.raw))
+        identity = primary_task_spec.identity
+        if spec_or_site.trtllm_repo_path:
+            identity = replace(identity, trtllm_repo_path=spec_or_site.trtllm_repo_path)
+            if isinstance(raw_copy.get("identity"), dict):
+                raw_copy["identity"]["trtllm_repo_path"] = spec_or_site.trtllm_repo_path
+        device = (
+            spec_or_site.device if spec_or_site.device is not None else primary_task_spec.device
+        )
+        environment = (
+            spec_or_site.environment
+            if spec_or_site.environment is not None
+            else primary_task_spec.environment
+        )
+        if device is not None:
+            raw_copy["device"] = device.to_dict()
+        if environment is not None:
+            raw_copy["environment"] = environment.to_dict()
+        return replace(
+            primary_task_spec,
+            identity=identity,
+            device=device,
+            environment=environment,
+            raw=raw_copy,
+        )
+    raise TypeError(
+        f"expected TaskSpec or SiteSpec for multi-site endpoint, got {type(spec_or_site).__name__}"
+    )
+
+
 def _build_spool_executor(
     task_spec: TaskSpec,
     *,
     lease_job_id: str = "",
+    prefer_site_access: bool = False,
 ) -> Any | None:
     """Build the live spool executor for ``slurm_lease_spool`` environments."""
     if task_spec.environment is None or task_spec.environment.kind != "slurm_lease_spool":
@@ -1233,15 +1403,21 @@ def _build_spool_executor(
     access_retries = _access_field(access, "transient_retries", None)
 
     mount_map_raw = os.environ.get(ENV_MOUNT_MAP, "").strip()
-    mapper = (
-        MountPathMapper.parse(mount_map_raw)
-        if mount_map_raw
-        else _parse_access_mount_map(access_mount_map, MountPathMapper)
-    )
+    site_mapper = _parse_access_mount_map(access_mount_map, MountPathMapper)
+    if prefer_site_access:
+        mapper = (
+            site_mapper
+            if bool(site_mapper)
+            else (MountPathMapper.parse(mount_map_raw) if mount_map_raw else site_mapper)
+        )
+    else:
+        mapper = MountPathMapper.parse(mount_map_raw) if mount_map_raw else site_mapper
     lease_provider = (
         task_spec.environment.lease.provider if task_spec.environment.lease is not None else ""
     )
-    resolved_job_id = str(lease_job_id or os.environ.get(ENV_LEASE_JOB_ID, "")).strip()
+    resolved_job_id = str(
+        lease_job_id or ("" if prefer_site_access else os.environ.get(ENV_LEASE_JOB_ID, ""))
+    ).strip()
     spool_dir = _resolve_primary_spool_dir(task_spec.environment)
     job_timeout_s = _resolve_spool_job_timeout_s(task_spec)
 
@@ -1269,7 +1445,7 @@ def _build_spool_executor(
             "job_timeout_s": job_timeout_s,
         }
         env_helper = os.environ.get(ENV_SLURM_HELPER, "").strip()
-        if not env_helper and access_helper_cmd:
+        if access_helper_cmd and (prefer_site_access or not env_helper):
             runner = _build_access_command_runner(
                 access_helper_cmd,
                 helper_extra_args=remote_cfg.helper_extra_args,
@@ -1288,6 +1464,386 @@ def _build_spool_executor(
             remote_kwargs["transient_retries"] = access_retries
         return SlurmRemoteSpoolExecutor(remote_cfg, **remote_kwargs)
     return None
+
+
+def _build_site_queue_probe(
+    site_id: str,
+    task_spec: TaskSpec,
+    *,
+    lease_spec: Any | None = None,
+    command_runner: Callable[[Sequence[str]], Any] | None = None,
+    timeout_s: int = 30,
+) -> Callable[[], Any]:
+    """Build a purely on-demand, exception-safe ``sinfo`` + ``squeue`` probe closure."""
+    from .execution.lease_bridge import (
+        DEFAULT_BROKER_CLI,
+        ENV_BROKER_CLUSTER,
+        CommandOutput,
+        default_broker_cli,
+        split_helper_cmd,
+    )
+    from .execution.multi_site import SiteQueueSnapshot, parse_sinfo_squeue_snapshot
+
+    env_spec = task_spec.environment
+    lease_cfg = env_spec.lease if env_spec is not None else None
+    access = _get_environment_access(task_spec)
+    helper_cmd_tokens = _normalize_cmd_tokens(_access_field(access, "helper_cmd", None))
+    if not helper_cmd_tokens and lease_spec is not None:
+        helper_cmd_tokens = _normalize_cmd_tokens(getattr(lease_spec, "helper_cmd", ()))
+
+    provider = (
+        lease_cfg.provider
+        if lease_cfg is not None
+        else str(getattr(lease_spec, "cluster", "") or "")
+    ).strip()
+    partition = (
+        lease_cfg.partition
+        if lease_cfg is not None
+        else str(getattr(lease_spec, "partition", "") or "")
+    ).strip()
+    lease_helper_extra = (
+        tuple(str(a).strip() for a in lease_cfg.helper_extra_args if str(a).strip())
+        if lease_cfg is not None
+        else tuple(
+            str(a).strip()
+            for a in (getattr(lease_spec, "helper_extra_args", ()) or ())
+            if str(a).strip()
+        )
+    )
+    part_args = ["-p", partition] if partition else []
+    eff_timeout = max(5, int(timeout_s))
+
+    missing_cluster_reason = ""
+    if provider == "slurm_broker":
+        spec_cluster, broker_extra = _parse_broker_cluster_and_prefix(lease_helper_extra)
+        resolved_cluster = spec_cluster or os.environ.get(ENV_BROKER_CLUSTER, "").strip()
+        cli_tokens = helper_cmd_tokens
+        if not cli_tokens:
+            cli_env = default_broker_cli()
+            cli_tokens = tuple(shlex.split(cli_env)) if cli_env else (DEFAULT_BROKER_CLI,)
+        broker_prefix = [*cli_tokens, *broker_extra]
+        if not resolved_cluster:
+            missing_cluster_reason = (
+                "broker queue probe requires --cluster in lease.helper_extra_args "
+                f"or {ENV_BROKER_CLUSTER}"
+            )
+            sinfo_argv: list[str] = []
+            squeue_argv: list[str] = []
+        else:
+            sinfo_argv = [*broker_prefix, "query", resolved_cluster, "sinfo", *part_args]
+            squeue_argv = [*broker_prefix, "query", resolved_cluster, "squeue", *part_args]
+    elif helper_cmd_tokens:
+        cmd_py, cmd_script, cmd_extra = split_helper_cmd(helper_cmd_tokens)
+        eff_py = cmd_py or ("python3" if cmd_script.endswith(".py") else "")
+        helper_prefix = [eff_py, cmd_script] if eff_py else [cmd_script]
+        if cmd_extra and not lease_helper_extra:
+            merged_extra = cmd_extra
+        elif cmd_extra and lease_helper_extra != cmd_extra:
+            merged_extra = (*cmd_extra, *lease_helper_extra)
+        else:
+            merged_extra = lease_helper_extra
+        has_target_flag = any(a == "--target" or a.startswith("--target=") for a in merged_extra)
+        has_timeout_flag = any(
+            a == "--timeout-seconds" or a.startswith("--timeout-seconds=") for a in merged_extra
+        )
+        exec_prefix = [
+            *helper_prefix,
+            "exec",
+            *merged_extra,
+            *([] if has_target_flag else ["--target", "login"]),
+            *([] if has_timeout_flag else ["--timeout-seconds", str(eff_timeout)]),
+            "--",
+        ]
+        sinfo_argv = [*exec_prefix, "sinfo", *part_args]
+        squeue_argv = [*exec_prefix, "squeue", *part_args]
+    else:
+        sinfo_argv = ["sinfo", *part_args]
+        squeue_argv = ["squeue", *part_args]
+
+    def _exec_cmd(argv: Sequence[str]) -> CommandOutput:
+        if command_runner is not None:
+            raw_out = command_runner(list(argv))
+            if isinstance(raw_out, CommandOutput):
+                return raw_out
+            if isinstance(raw_out, tuple) and len(raw_out) == 3:
+                return CommandOutput(
+                    returncode=int(raw_out[0]),
+                    stdout=str(raw_out[1] or ""),
+                    stderr=str(raw_out[2] or ""),
+                )
+            return CommandOutput(
+                returncode=int(getattr(raw_out, "returncode", 1)),
+                stdout=str(getattr(raw_out, "stdout", "") or ""),
+                stderr=str(getattr(raw_out, "stderr", "") or ""),
+            )
+        try:
+            proc = subprocess.run(
+                list(argv),
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout + 5,
+                check=False,
+            )
+            return CommandOutput(
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+        except subprocess.TimeoutExpired:
+            return CommandOutput(
+                returncode=124,
+                stdout="",
+                stderr=f"queue probe timed out after {eff_timeout}s",
+            )
+        except OSError as exc:
+            return CommandOutput(returncode=127, stdout="", stderr=str(exc))
+
+    def _probe() -> SiteQueueSnapshot:
+        now_ts = time.time()
+        if missing_cluster_reason:
+            return SiteQueueSnapshot(
+                site_id=site_id,
+                healthy=False,
+                probed_at=now_ts,
+                detail=missing_cluster_reason,
+            )
+        try:
+            sinfo_res = _exec_cmd(sinfo_argv)
+            if sinfo_res.returncode != 0:
+                err = (
+                    sinfo_res.stderr or sinfo_res.stdout or f"exit {sinfo_res.returncode}"
+                ).strip()
+                return SiteQueueSnapshot(
+                    site_id=site_id,
+                    healthy=False,
+                    probed_at=now_ts,
+                    detail=f"sinfo probe failed (rc={sinfo_res.returncode}): {err[:200]}",
+                )
+            squeue_res = _exec_cmd(squeue_argv)
+            if squeue_res.returncode != 0:
+                err = (
+                    squeue_res.stderr or squeue_res.stdout or f"exit {squeue_res.returncode}"
+                ).strip()
+                return SiteQueueSnapshot(
+                    site_id=site_id,
+                    healthy=False,
+                    probed_at=now_ts,
+                    detail=f"squeue probe failed (rc={squeue_res.returncode}): {err[:200]}",
+                )
+            return parse_sinfo_squeue_snapshot(
+                site_id,
+                sinfo_res.stdout,
+                squeue_res.stdout,
+                probed_at=now_ts,
+            )
+        except Exception as exc:
+            return SiteQueueSnapshot(
+                site_id=site_id,
+                healthy=False,
+                probed_at=now_ts,
+                detail=f"queue probe error ({type(exc).__name__}): {exc}",
+            )
+
+    return _probe
+
+
+def _build_multi_site_spool_executor(
+    primary_task_spec: TaskSpec,
+    extra_site_specs: Sequence[TaskSpec | SiteSpec | tuple[str | Path, TaskSpec | SiteSpec]],
+    *,
+    lease_job_id: str = "",
+    primary_site_id: str = "",
+    primary_site_path: Path | None = None,
+    probe_command_runner: Callable[[Sequence[str]], Any] | None = None,
+) -> Any:
+    """Build a :class:`MultiSiteSpoolExecutor` across primary and extra sites."""
+    from .execution.lease_bridge import BrokerLeaseBackend, LeaseSpec, split_helper_cmd
+    from .execution.multi_site import AdaptiveSiteRouter, MultiSiteSpoolExecutor, SiteEndpoint
+    from .execution.remote_spool import (
+        MountedSharedSpoolExecutor,
+        MountPathMapper,
+        RemoteSpoolConfig,
+    )
+
+    used_site_ids: set[str] = set()
+    resolved_primary_id = _derive_site_id(
+        primary_task_spec,
+        site_path=primary_site_path,
+        explicit_id=primary_site_id,
+        index=0,
+        used_ids=used_site_ids,
+    )
+    site_entries: list[tuple[str, TaskSpec]] = [(resolved_primary_id, primary_task_spec)]
+    for idx, item in enumerate(extra_site_specs, start=1):
+        item_explicit_id = ""
+        item_path: Path | None = None
+        if isinstance(item, tuple) and len(item) == 2:
+            raw_label, raw_spec = item
+            if isinstance(raw_label, Path):
+                item_path = raw_label
+            else:
+                item_explicit_id = str(raw_label).strip()
+            site_spec = _coerce_site_task_spec(primary_task_spec, raw_spec)
+        else:
+            site_spec = _coerce_site_task_spec(primary_task_spec, item)
+        sid = _derive_site_id(
+            site_spec,
+            site_path=item_path,
+            explicit_id=item_explicit_id,
+            index=idx,
+            used_ids=used_site_ids,
+        )
+        site_entries.append((sid, site_spec))
+
+    endpoints: list[SiteEndpoint] = []
+    for index, (site_id, site_spec) in enumerate(site_entries):
+        env_spec = site_spec.environment
+        if env_spec is None or env_spec.kind != "slurm_lease_spool":
+            raise ValueError(
+                f"multi-site spool execution requires environment.kind='slurm_lease_spool' "
+                f"for site {site_id!r}"
+            )
+        access = _get_environment_access(site_spec)
+        access_poll_s = _access_field(access, "poll_interval_s", None)
+        access_helper_tokens = _normalize_cmd_tokens(_access_field(access, "helper_cmd", None))
+        site_lease_job = (
+            str(lease_job_id or os.environ.get(ENV_LEASE_JOB_ID, "")).strip() if index == 0 else ""
+        )
+        site_executor = _build_spool_executor(
+            site_spec,
+            lease_job_id=site_lease_job,
+            prefer_site_access=True,
+        )
+        if site_executor is None:
+            if env_spec.storage_mode == "shared_fs":
+                remote_cfg = RemoteSpoolConfig.from_task_spec(
+                    site_spec,
+                    lease_job_id=site_lease_job or "mounted-spool",
+                    storage_mode="shared_fs",
+                )
+                mounted_kwargs: dict[str, Any] = {
+                    "mount_map": MountPathMapper(),
+                    "spool_dir": _resolve_primary_spool_dir(env_spec),
+                    "job_timeout_s": _resolve_spool_job_timeout_s(site_spec),
+                }
+                if isinstance(access_poll_s, (int, float)) and not isinstance(access_poll_s, bool):
+                    mounted_kwargs["poll_interval_s"] = float(access_poll_s)
+                site_executor = MountedSharedSpoolExecutor(remote_cfg, **mounted_kwargs)
+            else:
+                site_executor = _build_spool_executor(
+                    site_spec,
+                    lease_job_id=site_lease_job or "pending-lease",
+                    prefer_site_access=True,
+                )
+        if site_executor is None:
+            raise ValueError(f"failed to construct spool executor for site {site_id!r}")
+
+        bench_sessions = env_spec.bench_sessions()
+        primary_session = (
+            bench_sessions[0]
+            if bench_sessions
+            else (env_spec.sessions[0] if env_spec.sessions else None)
+        )
+        session_name = primary_session.name if primary_session is not None else None
+        lease_cfg = env_spec.lease
+        lease_spec: LeaseSpec | None = None
+        if lease_cfg is not None:
+            lease_spec = LeaseSpec.from_task_spec(site_spec, session_name=session_name)
+            if access_helper_tokens and not lease_spec.helper_cmd:
+                h_py, h_script, h_extra = split_helper_cmd(access_helper_tokens)
+                lease_spec = replace(
+                    lease_spec,
+                    helper_cmd=access_helper_tokens,
+                    helper_python=h_py or lease_spec.helper_python,
+                    helper_script=h_script or lease_spec.helper_script,
+                    helper_extra_args=(
+                        lease_spec.helper_extra_args
+                        if lease_spec.helper_extra_args or lease_cfg.provider == "slurm_broker"
+                        else h_extra
+                    ),
+                )
+
+        broker_backend: BrokerLeaseBackend | None = None
+        if (
+            lease_spec is not None
+            and lease_cfg is not None
+            and lease_cfg.provider == "slurm_broker"
+        ):
+            broker_backend = BrokerLeaseBackend(
+                spec=lease_spec,
+                broker_cli=lease_spec.helper_cmd or None,
+            )
+
+        remote_spool = (
+            (
+                (lease_spec.spool if lease_spec is not None and lease_spec.spool else "")
+                or _resolve_primary_spool_dir(env_spec)
+                or ""
+            )
+            .strip()
+            .rstrip("/")
+        )
+        session_entry_script = f"{remote_spool}/session_entry.sh" if remote_spool else ""
+
+        gpus_per_node = (
+            (primary_session.gpus_per_node if primary_session is not None else None)
+            or env_spec.gpus_per_node
+            or (site_spec.device.gpus_per_node if site_spec.device is not None else None)
+            or (lease_spec.gpus_per_node if lease_spec is not None else None)
+            or 4
+        )
+        max_nodes = (
+            lease_cfg.max_nodes
+            if lease_cfg is not None
+            else (primary_session.nodes if primary_session is not None else 1)
+        )
+        raw_wall = (
+            (lease_spec.wall_time if lease_spec is not None else None)
+            or (lease_cfg.time_limit if lease_cfg is not None else None)
+            or (primary_session.time_limit if primary_session is not None else None)
+        )
+        max_wall_s = _parse_positive_duration_s(raw_wall, default=14400)
+        max_concurrent_leases = (
+            lease_cfg.max_concurrent_leases
+            if lease_cfg is not None
+            else DEFAULT_MAX_CONCURRENT_LEASES
+        )
+        poll_val = (
+            float(access_poll_s)
+            if isinstance(access_poll_s, (int, float)) and not isinstance(access_poll_s, bool)
+            else 0.0
+        )
+        min_probe_interval_s = max(_MULTI_SITE_MIN_PROBE_INTERVAL_S, poll_val)
+        interconnect_class = (
+            site_spec.device.interconnect.strip()
+            if site_spec.device is not None and site_spec.device.interconnect
+            else ""
+        )
+        queue_probe_fn = _build_site_queue_probe(
+            site_id,
+            site_spec,
+            lease_spec=lease_spec,
+            command_runner=probe_command_runner,
+        )
+        endpoints.append(
+            SiteEndpoint(
+                site_id=site_id,
+                spool_executor=site_executor,
+                lease_spec=lease_spec,
+                broker_backend=broker_backend,
+                session_entry_script=session_entry_script,
+                gpus_per_node=int(gpus_per_node),
+                max_nodes=int(max_nodes),
+                max_wall_s=int(max_wall_s),
+                max_concurrent_leases=int(max_concurrent_leases),
+                priority=index,
+                min_probe_interval_s=min_probe_interval_s,
+                interconnect_class=interconnect_class,
+                queue_probe_fn=queue_probe_fn,
+            )
+        )
+
+    return MultiSiteSpoolExecutor(AdaptiveSiteRouter(endpoints))
 
 
 def _render_monitor_companion_prompt(workspace: Path) -> str:
@@ -1428,8 +1984,18 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(args_list)
 
+    raw_sites = args.site
+    if raw_sites is None:
+        site_paths: list[Path] = []
+    elif isinstance(raw_sites, list):
+        site_paths = list(raw_sites)
+    else:
+        site_paths = [raw_sites]
+    primary_site_path = site_paths[0] if site_paths else None
+    extra_site_paths = site_paths[1:]
+
     try:
-        task_spec = load_and_validate_task_yaml(args.task, site_path=args.site)
+        task_spec = load_and_validate_task_yaml(args.task, site_path=primary_site_path)
     except (TaskSchemaError, SiteSchemaError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -1440,6 +2006,49 @@ def run_cli(argv: list[str] | None = None) -> int:
         else ("unattended" if args.unattended else task_spec.autonomy)
     )
     effective_task_spec = replace(task_spec, autonomy=effective_autonomy)
+
+    used_site_ids: set[str] = set()
+    primary_site_id = _derive_site_id(
+        effective_task_spec,
+        site_path=primary_site_path,
+        index=0,
+        used_ids=used_site_ids,
+    )
+    extra_site_entries: list[tuple[str, Path, TaskSpec]] = []
+    if extra_site_paths:
+        try:
+            for idx, extra_path in enumerate(extra_site_paths, start=1):
+                extra_site_spec = load_and_validate_site_yaml(extra_path)
+                if (
+                    extra_site_spec.device is not None
+                    and extra_site_spec.device.arch != effective_task_spec.identity.arch
+                ):
+                    raise SiteSchemaError(
+                        f"extra site '{extra_path}' device.arch "
+                        f"({extra_site_spec.device.arch!r}) conflicts with task "
+                        f"identity.arch ({effective_task_spec.identity.arch!r})"
+                    )
+                extra_task_spec = load_and_validate_task_yaml(args.task, site=extra_site_spec)
+                if (
+                    extra_task_spec.device is not None
+                    and extra_task_spec.device.arch != effective_task_spec.identity.arch
+                ):
+                    raise SiteSchemaError(
+                        f"extra site '{extra_path}' device.arch "
+                        f"({extra_task_spec.device.arch!r}) conflicts with task "
+                        f"identity.arch ({effective_task_spec.identity.arch!r})"
+                    )
+                extra_effective = replace(extra_task_spec, autonomy=effective_autonomy)
+                extra_sid = _derive_site_id(
+                    extra_effective,
+                    site_path=extra_path,
+                    index=idx,
+                    used_ids=used_site_ids,
+                )
+                extra_site_entries.append((extra_sid, extra_path, extra_effective))
+        except (TaskSchemaError, SiteSchemaError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
     try:
         role_agents = resolve_role_agents(effective_task_spec.raw)
@@ -1473,6 +2082,20 @@ def run_cli(argv: list[str] | None = None) -> int:
             "roles": {role: cfg.to_dict() for role, cfg in role_agents.items()},
             "manifest": manifest,
         }
+        if extra_site_entries:
+            preview["extra_sites"] = [
+                {
+                    "site_id": sid,
+                    "path": str(spath.resolve()),
+                    "arch": (
+                        espec.device.arch if espec.device is not None else espec.identity.arch
+                    ),
+                    "storage_mode": (
+                        espec.environment.storage_mode if espec.environment is not None else ""
+                    ),
+                }
+                for sid, spath, espec in extra_site_entries
+            ]
         print(json.dumps(preview, indent=2, sort_keys=True))
         # Release lock cleanly on dry-run exit so subsequent runs are not blocked in-process.
         try:
@@ -1492,11 +2115,26 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     from .run.workflow import PerfOptimizeV2Workflow
 
+    extra_site_access: dict[str, Any] | None = None
     try:
-        spool_executor = _build_spool_executor(
-            effective_task_spec,
-            lease_job_id=str(args.lease_job_id or ""),
-        )
+        if extra_site_entries:
+            spool_executor = _build_multi_site_spool_executor(
+                effective_task_spec,
+                [(sid, espec) for sid, _spath, espec in extra_site_entries],
+                lease_job_id=str(args.lease_job_id or ""),
+                primary_site_id=primary_site_id,
+                primary_site_path=primary_site_path,
+            )
+            extra_site_access = {
+                sid: _get_environment_access(espec)
+                for sid, _spath, espec in extra_site_entries
+                if _get_environment_access(espec) is not None
+            }
+        else:
+            spool_executor = _build_spool_executor(
+                effective_task_spec,
+                lease_job_id=str(args.lease_job_id or ""),
+            )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         try:
@@ -1510,26 +2148,32 @@ def run_cli(argv: list[str] | None = None) -> int:
     if args.spawn_monitor:
         _spawn_monitor_companion(args.workspace)
 
-    has_slurm_lease = (
-        effective_task_spec.environment is not None
-        and effective_task_spec.environment.kind == "slurm_lease_spool"
-        and effective_task_spec.environment.lease is not None
+    has_slurm_lease = any(
+        spec.environment is not None
+        and spec.environment.kind == "slurm_lease_spool"
+        and spec.environment.lease is not None
+        for spec in (effective_task_spec, *(espec for _sid, _spath, espec in extra_site_entries))
     )
+    workflow_kwargs: dict[str, Any] = {
+        "role_agents": role_agents,
+        "spool_executor": spool_executor,
+        "enable_primers": args.enable_primers,
+        "enable_auto_lease": bool(has_slurm_lease and not args.no_auto_lease),
+        "autonomy_override": effective_autonomy,
+        "skip_access_check": args.skip_access_check,
+        "max_parallel": args.max_parallel_tasks,
+        "revision_cap": args.revision_cap,
+        "max_attempts": args.max_attempts,
+        "event_window_s": args.event_window_s,
+        "log": lambda msg: print(msg, flush=True),
+    }
+    if extra_site_access:
+        workflow_kwargs["extra_site_access"] = extra_site_access
     try:
         workflow = PerfOptimizeV2Workflow(
             effective_task_spec,
             args.workspace,
-            role_agents=role_agents,
-            spool_executor=spool_executor,
-            enable_primers=args.enable_primers,
-            enable_auto_lease=bool(has_slurm_lease and not args.no_auto_lease),
-            autonomy_override=effective_autonomy,
-            skip_access_check=args.skip_access_check,
-            max_parallel=args.max_parallel_tasks,
-            revision_cap=args.revision_cap,
-            max_attempts=args.max_attempts,
-            event_window_s=args.event_window_s,
-            log=lambda msg: print(msg, flush=True),
+            **workflow_kwargs,
         )
         result = workflow.run()
     finally:
