@@ -878,6 +878,7 @@ def _tp_allreduce_bf16_oneshot_lamport_serving_kernel(
                             )
                 clear_vector_idx = clear_vector_idx + clear_stride
             _fence_acq_rel_sys()
+        prims.barrier_cta_sync(0)
 
     base_idx = (bidx * bdim + tidx) * _BF16_VEC_SIZE
     if base_idx < active_numel:
@@ -1673,15 +1674,19 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                 scope="gpu",
             )
         signal_i64 = cutlass.Int64(signal_i32)
-        if (not AGGREGATE_SIGNAL_AT_CLUSTER_ROOT) and (not LAST_CTA_SIGNAL_ADVANCE) and tidx == 0:
-            prims.red(
-                prims.ReductionOp.ADD,
-                prims.ReductionType.S32,
-                state_counter_ptr,
-                cutlass.Int32(1),
-                mem_order=prims.MemOrder.RELEASE,
-                mem_scope=prims.MemScope.GPU,
-            )
+        if cutlass.const_expr(
+            (not AGGREGATE_SIGNAL_AT_CLUSTER_ROOT) and (not LAST_CTA_SIGNAL_ADVANCE)
+        ):
+            prims.barrier_cta_sync(0)
+            if tidx == 0:
+                prims.red(
+                    prims.ReductionOp.ADD,
+                    prims.ReductionType.S32,
+                    state_counter_ptr,
+                    cutlass.Int32(1),
+                    mem_order=prims.MemOrder.RELEASE,
+                    mem_scope=prims.MemScope.GPU,
+                )
 
     # This is deliberately after the device signal snapshot: a PDL successor
     # may start immediately, but its entry wait cannot observe stale slot state.
@@ -1798,8 +1803,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                                 )
                     clear_vector_idx = clear_vector_idx + clear_stride
                 _fence_acq_rel_sys()
-        if cutlass.const_expr(THREADS_PER_BLOCK * _BF16_VEC_SIZE > cols_per_cta):
-            prims.barrier_cta_sync(0)
+        prims.barrier_cta_sync(0)
 
     if IKET_PHASES:
         cute.experimental.iket.range_pop()
@@ -2774,15 +2778,19 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                 scope="gpu",
             )
         signal_i64 = cutlass.Int64(signal_i32)
-        if (not AGGREGATE_SIGNAL_AT_CLUSTER_ROOT) and (not LAST_CTA_SIGNAL_ADVANCE) and tidx == 0:
-            prims.red(
-                prims.ReductionOp.ADD,
-                prims.ReductionType.S32,
-                state_counter_ptr,
-                cutlass.Int32(1),
-                mem_order=prims.MemOrder.RELEASE,
-                mem_scope=prims.MemScope.GPU,
-            )
+        if cutlass.const_expr(
+            (not AGGREGATE_SIGNAL_AT_CLUSTER_ROOT) and (not LAST_CTA_SIGNAL_ADVANCE)
+        ):
+            prims.barrier_cta_sync(0)
+            if tidx == 0:
+                prims.red(
+                    prims.ReductionOp.ADD,
+                    prims.ReductionType.S32,
+                    state_counter_ptr,
+                    cutlass.Int32(1),
+                    mem_order=prims.MemOrder.RELEASE,
+                    mem_scope=prims.MemScope.GPU,
+                )
 
     # Deliberately after the device signal snapshot: a PDL successor may start
     # immediately, but its entry wait cannot observe stale slot state.
@@ -2897,8 +2905,7 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                                 )
                     clear_vector_idx = clear_vector_idx + clear_stride
                 _fence_acq_rel_sys()
-        if cutlass.const_expr(THREADS_PER_BLOCK * _BF16_VEC_SIZE > cols_per_cta):
-            prims.barrier_cta_sync(0)
+        prims.barrier_cta_sync(0)
 
     if IKET_PHASES:
         cute.experimental.iket.range_pop()
@@ -4236,6 +4243,7 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
     )
     active_vectors_i32 = (m_rows * cutlass.Int32(N)) // cutlass.Int32(_BF16_VEC_SIZE)
     if USE_DEVICE_SIGNAL_STATE:
+        prims.barrier_cta_sync(0)
         if tidx == 0:
             _advance_signal_if_last_cta(
                 state_counter_ptr,
