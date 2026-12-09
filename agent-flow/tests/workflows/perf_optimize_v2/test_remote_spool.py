@@ -2509,3 +2509,40 @@ def test_remote_spool_default_job_timeout_14400_dynamic_wait_and_sweep_split(
     finally:
         stop_ev.set()
         t.join(timeout=2.0)
+
+
+def test_mount_path_mapper_avoids_double_mapping_local_mount_under_remote_home(
+    tmp_path: Path,
+) -> None:
+    """Already-local mounted paths must not be re-mapped by an overlapping /home/<user> prefix."""
+    local_home = tmp_path / "home" / "alice"
+    local_scratch_mnt = local_home / "mnt" / "cluster-a" / "scratch"
+    local_home_mnt = local_home / "mnt" / "cluster-a" / "home"
+    spool_done = local_scratch_mnt / "perf-opt-v2" / "spools" / "main" / "done"
+    spool_done.mkdir(parents=True)
+    (spool_done / "job-1.rc").write_text("2\n", encoding="utf-8")
+
+    mapper = MountPathMapper(
+        (
+            ("/scratch/projects/perf/users/alice", str(local_scratch_mnt)),
+            (str(local_home), str(local_home_mnt)),
+        )
+    )
+    local_spool = local_scratch_mnt / "perf-opt-v2" / "spools" / "main"
+    # Already-local path stays unchanged instead of becoming .../mnt/cluster-a/home/mnt/cluster-a/scratch/...
+    assert mapper.to_local(str(local_spool)) == local_spool
+    # Genuine remote paths under both prefixes still translate cleanly.
+    assert (
+        mapper.to_local("/scratch/projects/perf/users/alice/perf-opt-v2/spools/main") == local_spool
+    )
+    assert mapper.to_local(str(local_home / "slurm-123.out")) == local_home_mnt / "slurm-123.out"
+
+    cfg = RemoteSpoolConfig(
+        lease_job_id="12345",
+        remote_root="/scratch/projects/perf/users/alice/perf-opt-v2",
+        storage_mode="shared_fs",
+    )
+    executor = MountedSharedSpoolExecutor(cfg, mount_map=mapper)
+    res = executor.poll_job(None, "job-1", spool=str(local_spool))
+    assert res.done is True
+    assert res.rc == 2
