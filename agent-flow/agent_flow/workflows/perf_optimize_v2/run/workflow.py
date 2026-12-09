@@ -2583,6 +2583,7 @@ class PerfOptimizeV2Workflow:
                 cand_samples[0],
                 cached_base,
                 policy=noise_policy,
+                pareto_2d=(self.task_spec.objective.mode == "full_pareto"),
             )
             if (
                 not submission_invalid_reasons

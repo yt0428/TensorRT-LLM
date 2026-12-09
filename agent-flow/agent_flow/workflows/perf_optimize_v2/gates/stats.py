@@ -187,6 +187,8 @@ def judge_single_arm_vs_cache(
     cached_baseline: BenchSample | None,
     policy: NoisePolicy | None = None,
     same_host_and_adapter: bool = True,
+    *,
+    pareto_2d: bool = False,
 ) -> ComparisonVerdict:
     """Evaluate a single-arm candidate run against a cached same-host baseline.
 
@@ -301,7 +303,41 @@ def judge_single_arm_vs_cache(
     fast_threshold = max(pol.gray_zone_pct, 2.0 * pol.min_rel_pct)
 
     verdict: SingleArmVerdictKind
-    if rel_delta >= fast_threshold:
+    if pareto_2d and cached_baseline.x_value > 0 and cached_baseline.y_value > 0:
+        x_delta = _signed_rel_delta_pct(
+            cached_baseline.x_value, candidate.x_value, higher_is_better=True
+        )
+        y_delta = _signed_rel_delta_pct(
+            cached_baseline.y_value, candidate.y_value, higher_is_better=True
+        )
+        no_regress = -pol.min_rel_pct
+        if (y_delta >= fast_threshold and x_delta >= no_regress) or (
+            x_delta >= fast_threshold and y_delta >= no_regress
+        ):
+            verdict = "WIN_FAST"
+            rel_delta = max(x_delta, y_delta)
+            reason = (
+                f"Single-arm 2D Pareto win (x={x_delta:+.2f}%, y={y_delta:+.2f}%) >= "
+                f"fast threshold +{fast_threshold:.2f}% with no regression "
+                f"(floor {no_regress:+.2f}%; skipping redundant baseline rerun)."
+            )
+        elif (y_delta <= -fast_threshold and x_delta <= pol.min_rel_pct) or (
+            x_delta <= -fast_threshold and y_delta <= pol.min_rel_pct
+        ):
+            verdict = "LOSS_FAST"
+            rel_delta = min(x_delta, y_delta)
+            reason = (
+                f"Single-arm 2D Pareto loss (x={x_delta:+.2f}%, y={y_delta:+.2f}%) <= "
+                f"-fast threshold -{fast_threshold:.2f}% (clear regression)."
+            )
+        else:
+            verdict = "NEED_PAIRED_AB"
+            rel_delta = max(x_delta, y_delta) if abs(x_delta) >= abs(y_delta) else y_delta
+            reason = (
+                f"Single-arm 2D delta (x={x_delta:+.2f}%, y={y_delta:+.2f}%) falls inside "
+                f"gray/tradeoff band (+/-{fast_threshold:.2f}%); escalating to same-host paired A/B."
+            )
+    elif rel_delta >= fast_threshold:
         verdict = "WIN_FAST"
         reason = (
             f"Single-arm delta {rel_delta:+.2f}% >= fast threshold +{fast_threshold:.2f}% "
