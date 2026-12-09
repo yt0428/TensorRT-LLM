@@ -1757,8 +1757,16 @@ class MountPathMapper:
         return any(_is_under_prefix(norm, l_pref) for _, l_pref in self.entries)
 
     def to_local(self, remote_path: str | Path, *, strict: bool = True) -> Path:
-        """Translate a canonical remote shared-FS path to its local mounted :class:`Path`."""
+        """Translate a canonical remote shared-FS path to its local mounted :class:`Path`.
+
+        If ``remote_path`` is already under a configured local mount prefix (e.g. a worker
+        persisted the local SSHFS mount path in ``waiting_spool`` while another mapping has
+        ``/home/user -> /home/user/mnt/cluster/home``), return it unchanged without
+        double-mapping.
+        """
         norm = _norm_posix(str(remote_path))
+        if self.has_local(norm):
+            return Path(norm)
         ordered = sorted(self.entries, key=lambda pair: len(pair[0]), reverse=True)
         for remote_prefix, local_prefix in ordered:
             if not _is_under_prefix(norm, remote_prefix):
