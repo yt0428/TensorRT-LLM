@@ -1351,3 +1351,23 @@ def test_initialize_dummy_weights_populates_int32_fp8_scales():
         assert bool((stub.w["l0_mlp_gu_s"].data == 0x7F7F7F7F).all()), cls.__name__
         assert bool((stub.w["l0_wo_s"].data == 0x7F7F7F7F).all()), cls.__name__
         assert torch.equal(_decode_sf(stub.w["l0_mlp_gu_s"].data, 4, 8), torch.ones((4, 8)))
+
+
+def test_sm103_tp_dual_fp8_scale_views_preserve_deepgemm_and_r128c4():
+    """SM103 TP dual scale preparation preserves MN-major int32 scales and derives exact R128c4."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_mx_gemv import (  # noqa: E501
+        prepare_r128c4_weight_scale,
+        r128c4_to_deepgemm_weight_scale,
+    )
+
+    gen = torch.Generator().manual_seed(7)
+    for n_blk, k_blk in ((16, 48), (48, 16), (48, 6), (32, 48)):
+        exps = torch.randint(-12, 8, (n_blk, k_blk), generator=gen)
+        grid = torch.ldexp(torch.ones((n_blk, k_blk), dtype=torch.float32), exps)
+        storage = _packed(grid)
+        dg_view = storage.t()
+        r128c4 = prepare_r128c4_weight_scale(dg_view, k_blk * 128)
+        assert r128c4.dtype == torch.uint8 and r128c4.numel() == (n_blk * 128) * (k_blk * 4)
+        recovered = r128c4_to_deepgemm_weight_scale(r128c4, n_blk * 128, k_blk * 128)
+        assert recovered.stride() == dg_view.stride()
+        assert torch.equal(recovered, dg_view)

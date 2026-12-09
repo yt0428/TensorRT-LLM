@@ -1,0 +1,131 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU config/scale-layout tests and SM103 GPU tests for `ml4_mx_gemv` and `ml4_mx_gemv_swiglu`."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_mx_gemv import (  # noqa: E501
+    ML4_GEMV_CONFIGS,
+    ML4_GEMV_MAX_M,
+    ML4_PROJECTIONS,
+    get_config,
+    ml4_mx_gemv,
+    ml4_mx_gemv_swiglu,
+    prepare_r128c4_weight_scale,
+    r128c4_to_deepgemm_weight_scale,
+    serves,
+)
+
+__extra_import_path__ = ["../../../../.."]
+from _validating import assert_within_ulp, certifying  # noqa: E402,F401
+
+_IS_SM103 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
+_requires_sm103 = pytest.mark.skipif(not _IS_SM103, reason="requires GB300/SM103")
+
+
+def _input(m: int, k: int, seed: int) -> torch.Tensor:
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn((m, k), dtype=torch.bfloat16, device="cuda", generator=gen)
+    exponents = torch.randint(-12, 13, (m, k // 128, 1), device="cuda", generator=gen)
+    x.copy_(torch.ldexp(x.reshape(m, k // 128, 128).float(), exponents).reshape(m, k))
+    x[0, :128] = 0
+    return x.contiguous()
+
+
+def _weights(n: int, k: int, seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    w = _input(n, k, seed)
+    w_q, ws_dg = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(w, False)
+    ws_r128c4 = prepare_r128c4_weight_scale(ws_dg, k)
+    return w_q, ws_r128c4, ws_dg
+
+
+@pytest.mark.cpu_only
+def test_gemv_shapes_and_dual_scale_roundtrip() -> None:
+    """Configured ML4 SM103 shapes respect per-shape GB300 cutoffs and dual-scale roundtrips."""
+    for name, (n, k) in ML4_PROJECTIONS.items():
+        if (n, k) not in ML4_GEMV_CONFIGS:
+            assert not serves(n, k, 4, x_bf16=True), f"expected DeepGEMM fallback for {name}"
+            continue
+        cfg = get_config(n, k, m=4)
+        assert cfg is not None, f"missing config for {name}"
+        for m in (1, 4, 8):
+            assert serves(n, k, m, x_bf16=True), (name, m)
+        max_m = ML4_GEMV_MAX_M[(n, k)]
+        assert not serves(n, k, max_m + 1, x_bf16=True), (name, max_m)
+    assert serves(6144, 1536, 8, x_bf16=True, x_swiglu=True)
+    assert not serves(6144, 1536, 16, x_bf16=True, x_swiglu=True)
+    assert not serves(6144, 6144, 4, x_bf16=True, x_swiglu=True)
+
+    gen = torch.Generator().manual_seed(42)
+    for n, k in ((512, 6144), (2048, 6144), (6144, 2048), (6144, 768), (6144, 384)):
+        k_blk = k // 128
+        words = (k_blk + 3) // 4
+        exps = torch.randint(100, 150, (n // 128, k_blk), dtype=torch.int64, generator=gen)
+        padded = torch.zeros((n // 128, words * 4), dtype=torch.int64)
+        padded[:, :k_blk] = exps
+        packed = (
+            padded[:, 0::4]
+            | (padded[:, 1::4] << 8)
+            | (padded[:, 2::4] << 16)
+            | (padded[:, 3::4] << 24)
+        )
+        packed = torch.where(packed >= 2**31, packed - 2**32, packed).to(torch.int32)
+        dg_sf = packed.repeat_interleave(128, dim=0).t().contiguous().t()
+        r128c4 = prepare_r128c4_weight_scale(dg_sf, k)
+        roundtrip = r128c4_to_deepgemm_weight_scale(r128c4, n, k)
+        assert roundtrip.shape == dg_sf.shape and roundtrip.stride() == (1, n)
+        assert torch.equal(roundtrip, dg_sf)
+
+
+@_requires_sm103
+@pytest.mark.parametrize("cell", ml4_mx_gemv.CELLS, ids=[c.why[:48] for c in ml4_mx_gemv.CELLS])
+def test_ml4_mx_gemv_cells(cell, certifying) -> None:  # noqa: F811
+    certifying(ml4_mx_gemv)
+    m, n, k = cell.spec["m"], cell.spec["n"], cell.spec["k"]
+    w, ws_r128c4, ws_dg = _weights(n, k, seed=101 + n + k)
+    x = _input(m, k, seed=202 + m)
+    out = ml4_mx_gemv(x, w, ws_r128c4, weight_scale_dg=ws_dg)
+    assert out is not None
+    expected = ml4_mx_gemv.reference(x, w, ws_r128c4)
+    assert_within_ulp(out, expected, element_ulp=4.0, rms_ulp=2.0)
+    if m > 48:
+        out_no_dg = ml4_mx_gemv(x, w, ws_r128c4)
+        assert torch.equal(out_no_dg.view(torch.int16), out.view(torch.int16))
+
+
+@_requires_sm103
+@pytest.mark.parametrize(
+    "cell", ml4_mx_gemv_swiglu.CELLS, ids=[c.why[:48] for c in ml4_mx_gemv_swiglu.CELLS]
+)
+def test_ml4_mx_gemv_swiglu_cells(cell, certifying) -> None:  # noqa: F811
+    certifying(ml4_mx_gemv_swiglu)
+    m, n, k = cell.spec["m"], cell.spec["n"], cell.spec["k"]
+    w, ws_r128c4, ws_dg = _weights(n, k, seed=707 + k)
+    gu = torch.randn((m, 2 * k), dtype=torch.bfloat16, device="cuda")
+    out = ml4_mx_gemv_swiglu(gu, w, ws_r128c4, weight_scale_dg=ws_dg)
+    assert out is not None
+    expected = ml4_mx_gemv_swiglu.reference(gu, w, ws_r128c4)
+    assert_within_ulp(out, expected, element_ulp=4.0, rms_ulp=2.0)
+
+
+@_requires_sm103
+def test_ml4_mx_gemv_cuda_graph_replay() -> None:
+    """CUDA-graph capture and replay matches eager output bitwise across fresh inputs."""
+    m, n, k = 8, 2048, 6144
+    w, ws_r128c4, ws_dg = _weights(n, k, seed=313)
+    x = _input(m, k, seed=414)
+    eager0 = ml4_mx_gemv(x, w, ws_r128c4, weight_scale_dg=ws_dg)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = ml4_mx_gemv(x, w, ws_r128c4, weight_scale_dg=ws_dg)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured.view(torch.int16), eager0.view(torch.int16))
+    x.copy_(_input(m, k, seed=515))
+    graph.replay()
+    torch.cuda.synchronize()
+    eager1 = ml4_mx_gemv(x, w, ws_r128c4, weight_scale_dg=ws_dg)
+    assert torch.equal(captured.view(torch.int16), eager1.view(torch.int16))

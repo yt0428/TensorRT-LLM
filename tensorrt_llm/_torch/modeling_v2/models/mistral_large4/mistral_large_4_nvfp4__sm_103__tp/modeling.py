@@ -197,6 +197,13 @@ from ..deployment import check_deployment as _check_deployment
 from ..draft import DraftModel
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
+from .ops.gemm.ml4_ix_q_fused import DEFAULT_MAX_TOKENS as _ML4_IXQ_DEFAULT_MAX_TOKENS
+from .ops.gemm.ml4_ix_q_fused import ml4_ix_q_fused
+from .ops.gemm.ml4_ix_q_fused import precompile as precompile_ml4_ix_q_fused
+from .ops.gemm.ml4_mx_gemv import MAX_TOKENS as _ML4_GEMV_MAX_TOKENS
+from .ops.gemm.ml4_mx_gemv import MMA_WIDTHS as _ML4_GEMV_MMA_WIDTHS
+from .ops.gemm.ml4_mx_gemv import ml4_mx_gemv, ml4_mx_gemv_swiglu, prepare_r128c4_weight_scale
+from .ops.gemm.ml4_mx_gemv import precompile as precompile_ml4_gemv
 
 # fp8_mqa_logits allocates a `[q_rows, kv_rows]` fp32 score matrix per call; the context
 # queries are tiled to keep it under the engine's budget (`_prefill_logits_budget`). Context
@@ -206,12 +213,51 @@ from . import weights as _weights
 _PREFILL_LOGITS_CEILING = 1 << 28
 
 
-def _layer_views(core: "MistralLarge4TpModelingV2") -> list[SimpleNamespace]:
+def _precompile_target_gemv(
+    core: "MistralLarge4TpModelingV2", layers: list[SimpleNamespace]
+) -> None:
+    """Precompile low-M FP8 GEMV and fused indexer Q-side kernels ahead of CUDA-graph capture."""
+    if not layers or not layers[0].wq.is_cuda or torch.cuda.is_current_stream_capturing():
+        return
+    L0 = layers[0]
+    dense_layer = next((L for L in layers if L.moe is None), None)
+    moe_layer = next((L for L in layers if L.moe is not None), None)
+    ix_layer = next((L for L in layers if L.indexer is not None), None)
+    m_buckets = [w for w in _ML4_GEMV_MMA_WIDTHS if w <= core.max_num_tokens]
+    if 0 < core.max_num_tokens <= _ML4_GEMV_MAX_TOKENS and core.max_num_tokens not in m_buckets:
+        m_buckets.append(core.max_num_tokens)
+    for m in sorted(set(m_buckets)):
+        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m)
+        precompile_ml4_gemv(L0.wo, L0.wo_s_r128c4, m)
+        if dense_layer is not None:
+            precompile_ml4_gemv(dense_layer.mlp_gu, dense_layer.mlp_gu_s_r128c4, m)
+            precompile_ml4_gemv(dense_layer.mlp_dn, dense_layer.mlp_dn_s_r128c4, m, x_swiglu=True)
+            precompile_ml4_gemv(dense_layer.mlp_dn, dense_layer.mlp_dn_s_r128c4, m, x_swiglu=False)
+        if moe_layer is not None:
+            precompile_ml4_gemv(moe_layer.mlp_gu, moe_layer.mlp_gu_s_r128c4, m)
+            precompile_ml4_gemv(moe_layer.mlp_dn, moe_layer.mlp_dn_s_r128c4, m, x_swiglu=True)
+            precompile_ml4_gemv(moe_layer.mlp_dn, moe_layer.mlp_dn_s_r128c4, m, x_swiglu=False)
+        if ix_layer is not None:
+            precompile_ml4_gemv(ix_layer.indexer.wq_b, ix_layer.indexer.wq_b_s_r128c4, m)
+    if ix_layer is not None and core.max_num_tokens > 0:
+        precompile_ml4_ix_q_fused(
+            ix_layer.indexer.wq_b,
+            ix_layer.indexer.wq_b_s_r128c4,
+            min(_ML4_IXQ_DEFAULT_MAX_TOKENS, core.max_num_tokens),
+            inline_wp=False,
+        )
+
+
+def _layer_views(
+    core: "MistralLarge4TpModelingV2", *, prepare_r128c4: bool = False
+) -> list[SimpleNamespace]:
     """Every layer's operands, as the views the entries read: GEMM operands transposed (`.t()`,
     the column-major `[K, N]` cuBLAS and the FP8 GEMM read), the FP8 scale storage transposed to
-    the MN-major operand, `wkv_b` split into the absorption pair, and the NVFP4 MoE's call
-    scalars (`_moe_scalars`). `next_norm` is the next layer's input norm, the final norm after
-    the last layer. A sharer's absorption pair is its own `wkv_b`; its latent is its source's."""
+    the MN-major operand (plus precomputed R128c4 uint8 scales when `prepare_r128c4=True` for
+    low-M decode GEMV and fused indexer Q), `wkv_b` split into the absorption pair, and the NVFP4
+    MoE's call scalars (`_moe_scalars`). `next_norm` is the next layer's input norm, the final norm
+    after the last layer. A sharer's absorption pair is its own `wkv_b`; its latent is its
+    source's."""
     w = core.w
     heads, v_dim, kv_lora = core.heads, core.v_dim, core.kv_lora
     layers = []
@@ -223,11 +269,17 @@ def _layer_views(core: "MistralLarge4TpModelingV2") -> list[SimpleNamespace]:
         owner = core.kv_source[i] == i
         ix = None
         if core.full_indexer[i]:
+            ix_wq_b_s = w[p + "ix_wq_b_s"].t()
             ix = SimpleNamespace(
                 q_norm_w=w[p + "ix_q_norm_w"],
                 q_norm_b=w[p + "ix_q_norm_b"],
                 wq_b=w[p + "ix_wq_b"],
-                wq_b_s=w[p + "ix_wq_b_s"].t(),
+                wq_b_s=ix_wq_b_s,
+                wq_b_s_r128c4=(
+                    prepare_r128c4_weight_scale(ix_wq_b_s, w[p + "ix_wq_b"].shape[1])
+                    if prepare_r128c4
+                    else None
+                ),
                 wk_wp=w[p + "ix_wk_wp"].t(),
                 k_norm_w=w[p + "ix_k_norm_w"],
                 k_norm_b=w[p + "ix_k_norm_b"],
@@ -245,6 +297,10 @@ def _layer_views(core: "MistralLarge4TpModelingV2") -> list[SimpleNamespace]:
                 fc2_s=w[p + "fc2_s"],
                 **vars(_moe_scalars(w[p + "isc1"], w[p + "isc2"], w[p + "ws2_13"], w[p + "ws2_2"])),
             )
+        wq_s = w[p + "wq_s"].t()
+        wo_s = w[p + "wo_s"].t()
+        mlp_gu_s = w[p + "mlp_gu_s"].t()
+        mlp_dn_s = w[p + "mlp_dn_s"].t()
         layers.append(
             SimpleNamespace(
                 index=i,
@@ -254,7 +310,12 @@ def _layer_views(core: "MistralLarge4TpModelingV2") -> list[SimpleNamespace]:
                 kv_source=core.kv_source[i],
                 attn_norm=w[p + "attn_norm"],
                 wq=w[p + "wq"],
-                wq_s=w[p + "wq_s"].t(),
+                wq_s=wq_s,
+                wq_s_r128c4=(
+                    prepare_r128c4_weight_scale(wq_s, w[p + "wq"].shape[1])
+                    if prepare_r128c4
+                    else None
+                ),
                 ssmax_s=w[p + "ssmax_s"],
                 ssmax_b=w[p + "ssmax_b"],
                 wkv_a=w[p + "wkv_a"].t() if owner else None,
@@ -262,12 +323,27 @@ def _layer_views(core: "MistralLarge4TpModelingV2") -> list[SimpleNamespace]:
                 k_b=kvb[:hn].reshape(heads, nope, kv_lora),
                 v_b_t=torch.transpose(kvb[hn:].reshape(heads, v_dim, kv_lora), 1, 2),
                 wo=w[p + "wo"],
-                wo_s=w[p + "wo_s"].t(),
+                wo_s=wo_s,
+                wo_s_r128c4=(
+                    prepare_r128c4_weight_scale(wo_s, w[p + "wo"].shape[1])
+                    if prepare_r128c4
+                    else None
+                ),
                 ffn_norm=w[p + "ffn_norm"],
                 mlp_gu=w[p + "mlp_gu"],
-                mlp_gu_s=w[p + "mlp_gu_s"].t(),
+                mlp_gu_s=mlp_gu_s,
+                mlp_gu_s_r128c4=(
+                    prepare_r128c4_weight_scale(mlp_gu_s, w[p + "mlp_gu"].shape[1])
+                    if prepare_r128c4
+                    else None
+                ),
                 mlp_dn=w[p + "mlp_dn"],
-                mlp_dn_s=w[p + "mlp_dn_s"].t(),
+                mlp_dn_s=mlp_dn_s,
+                mlp_dn_s_r128c4=(
+                    prepare_r128c4_weight_scale(mlp_dn_s, w[p + "mlp_dn"].shape[1])
+                    if prepare_r128c4
+                    else None
+                ),
                 indexer=ix,
                 moe=moe,
                 next_norm=(
@@ -1100,9 +1176,10 @@ class DecodeTarget:
         fixes is read off `self.core` at the call."""
         self.core = core
         self._contract_pending = step_contract_enabled()
-        self._layers = _layer_views(core)
+        self._layers = _layer_views(core, prepare_r128c4=True)
         self._embed = core.w["embed"]
         self._norm0 = core.w["l0_attn_norm"]
+        _precompile_target_gemv(core, self._layers)
 
     def _check_step_contract(self, md) -> None:
         """Opt-in first-forward fail-fast: calling `step_args` reads every metadata field this
@@ -1122,12 +1199,6 @@ class DecodeTarget:
         step = _step_common(md, self.core.indexer_layers)
         step.update(num_contexts=0, num_ctx_tokens=0)
         return step
-
-    def _linear_fp8(self, x, w, w_s):
-        """`x @ w.T`: the bf16 activation quantized 1x128 with power-of-two scales, then the
-        DeepGEMM block-scale GEMM against the load-time UE8M0 weight scales."""
-        codes, scale = fp8_quantize_1x128_packed_ue8m0(x)
-        return fp8_prequantized_swap_ab_gemm(codes, scale, w, w_s, torch.bfloat16, True)
 
     def _latent(self, x, L, nope_lat):
         """`[RMSNorm(c_kv) | k_pe]`, 576 wide: a RoPE owner's kv_a row, normalized in place; a
@@ -1159,15 +1230,27 @@ class DecodeTarget:
         )  # fmt: skip
         if skip_gen:
             return
-        qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
-        q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
-        q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
+        q_fp8 = torch.empty(
+            [rows, core.idx_heads, core.idx_dim], dtype=torch.float8_e4m3fn, device=x.device
+        )
         weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
-        # SSMax, rope, e4m3 and the head weights (read in place out of `kw`) in one launch.
-        q_fp8, weights = ssmax_indexer_q_side_fused(
-            q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
-            core.idx_weight_scale, q_fp8, weights,
-        )  # fmt: skip
+        ml4_ix_q_fused(
+            x,
+            ix.q_norm_w,
+            ix.q_norm_b,
+            core.idx_eps,
+            ix.wq_b,
+            ix.wq_b_s_r128c4,
+            pos,
+            ix.ssmax_s,
+            ix.ssmax_b,
+            table,
+            core.idx_weight_scale,
+            q_fp8,
+            weights,
+            kw_w=kw[:, core.idx_dim :],
+            weight_scale_dg=ix.wq_b_s,
+        )
         num_gens = step["num_seqs"]
         next_n = rows // num_gens
         kv_lens = step["kv_lens_cuda"][:num_gens]
@@ -1193,8 +1276,8 @@ class DecodeTarget:
         dense layer; on a MoE layer every routed expert's width slice plus the shared expert's
         slice."""
         core = self.core
-        act = flashinfer_silu_and_mul(self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s))
-        shared = self._linear_fp8(act, L.mlp_dn, L.mlp_dn_s)
+        gu = ml4_mx_gemv(o, L.mlp_gu, L.mlp_gu_s_r128c4, weight_scale_dg=L.mlp_gu_s)
+        shared = ml4_mx_gemv_swiglu(gu, L.mlp_dn, L.mlp_dn_s_r128c4, weight_scale_dg=L.mlp_dn_s)
         m = L.moe
         if m is None:
             return shared
@@ -1252,7 +1335,7 @@ class DecodeTarget:
         spec_metadata = kwargs.get("spec_metadata")
         for layer_idx, L in enumerate(self._layers):
             attn_out = self._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen)
-            partial = self._linear_fp8(attn_out, L.wo, L.wo_s)
+            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s)
             o = cute_dsl_allreduce_add_rmsnorm(
                 partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
             )
@@ -1289,7 +1372,7 @@ class DecodeTarget:
         live heads read in place under `gen_attn_flash_mla` with the fused glue)."""
         core = self.core
         rows = x.shape[0]
-        q = self._linear_fp8(x, L.wq, L.wq_s)
+        q = ml4_mx_gemv(x, L.wq, L.wq_s_r128c4, weight_scale_dg=L.wq_s)
         q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
         fq = s.fused_q[:, : core.heads]
         # SSMax in place; its rope half (a NoPE layer's zero) into the absorbed query's tail.
