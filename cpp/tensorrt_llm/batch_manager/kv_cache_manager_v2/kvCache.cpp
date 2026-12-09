@@ -960,8 +960,7 @@ DiskIoStatus KvCache::pollDiskReads(bool wait)
     auto const apiLock = mManager->lockExclusive();
     auto& storageMgr = mManager->storage();
     DiskIoChannel const* const diskIo = storageMgr.diskIo();
-    bool const checkRemoteEvents = storageMgr.hasRemoteLevel();
-    if (diskIo == nullptr && !checkRemoteEvents)
+    if (diskIo == nullptr)
     {
         return DiskIoStatus::kOk;
     }
@@ -969,7 +968,7 @@ DiskIoStatus KvCache::pollDiskReads(bool wait)
     {
         return DiskIoStatus::kFailed;
     }
-    auto* engine = diskIo != nullptr ? &diskIo->engine() : nullptr;
+    auto& engine = diskIo->engine();
     std::vector<SharedPtr<Page>> pages;
     for (auto const& activePage : _activePages())
     {
@@ -985,42 +984,24 @@ DiskIoStatus KvCache::pollDiskReads(bool wait)
         {
             return DiskIoStatus::kFailed;
         }
-        if (engine != nullptr && page->diskIoTicket != kNoDiskIoTicket)
+        DiskIoTicket const ticket = page->diskIoTicket;
+        if (ticket == kNoDiskIoTicket)
         {
-            DiskIoStatus const status = wait ? engine->wait(page->diskIoTicket) : engine->query(page->diskIoTicket);
-            if (status == DiskIoStatus::kPending)
-            {
-                pending = true;
-            }
-            else if (status == DiskIoStatus::kOk)
-            {
-                page->diskIoTicket = kNoDiskIoTicket;
-            }
-            else
-            {
-                storageMgr.reapDiskIo();
-                return DiskIoStatus::kFailed;
-            }
+            continue;
         }
-        if (checkRemoteEvents && page->remoteOnboardPending)
+        DiskIoStatus const status = wait ? engine.wait(ticket) : engine.query(ticket);
+        if (status == DiskIoStatus::kPending)
         {
-            if (storageMgr.cacheTier(page->cacheLevel) != CacheTier::HOST_MEM || page->readyEvent.isClosed())
-            {
-                page->remoteOnboardPending = false;
-            }
-            else if (wait)
-            {
-                page->readyEvent.synchronize();
-                page->remoteOnboardPending = false;
-            }
-            else if (page->readyEvent.queryComplete())
-            {
-                page->remoteOnboardPending = false;
-            }
-            else
-            {
-                pending = true;
-            }
+            pending = true;
+        }
+        else if (status == DiskIoStatus::kOk)
+        {
+            page->diskIoTicket = kNoDiskIoTicket;
+        }
+        else
+        {
+            storageMgr.reapDiskIo();
+            return DiskIoStatus::kFailed;
         }
     }
     if (pending)
@@ -1029,10 +1010,7 @@ DiskIoStatus KvCache::pollDiskReads(bool wait)
     }
     // A completed read implies that every earlier transfer of the same data completed too, since each
     // waited for the previous one on the GPU. Settling them now surfaces a failed earlier write.
-    if (diskIo != nullptr)
-    {
-        storageMgr.reapDiskIo();
-    }
+    storageMgr.reapDiskIo();
     bool const anyFailed
         = std::any_of(pages.begin(), pages.end(), [](SharedPtr<Page> const& page) { return page->ioFailed; });
     return anyFailed ? DiskIoStatus::kFailed : DiskIoStatus::kOk;

@@ -2536,8 +2536,6 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 // an unfenced transfer, or kept as a retained disk copy.
                 Slot srcSlot = srcPages.at(i)->exchangeSlot(std::move(dstSlots.at(i)));
                 srcPages.at(i)->cacheLevel = dstLevel;
-                srcPages.at(i)->remoteOnboardPending
-                    = (cacheTier(dstLevel) == CacheTier::HOST_MEM && cacheTier(srcLevel) == CacheTier::REMOTE);
                 if (reusedCopy.at(i))
                 {
                     --unusedTakenCopies;

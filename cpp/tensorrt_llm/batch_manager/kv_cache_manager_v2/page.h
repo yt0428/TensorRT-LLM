@@ -64,9 +64,6 @@ public:
     // A disk transfer of this page's data failed, so the data is garbage. The page has left the radix
     // tree and no owner may use it.
     bool ioFailed = false;
-    // Set when this page was migrated asynchronously from REMOTE into HOST_MEM so pollDiskReads()
-    // tracks its readyEvent without mistaking ordinary GPU->Host evictions for pending onboards.
-    bool remoteOnboardPending = false;
 
     Page(StorageManager* mgr, LifeCycleId lc, CacheLevel level, Priority prio);
 
