@@ -1697,7 +1697,7 @@ def test_cli_auto_dispatches_mounted_shared_spool_executor(
 
 
 def test_remote_spool_base_config_server_nsys_wall_s_setup_and_active_src(tmp_path: Path) -> None:
-    """Verify --base-config, --ready-timeout 900, server-side nsys, wall_s, setup, and active_src."""
+    """Verify --base-config, --ready-timeout 1800, server-side nsys, wall_s, setup, and active_src."""
     repo = tmp_path / "repo"
     full_sha = _init_git_repo(repo)
     local_mount = tmp_path / "local_mount"
@@ -1871,7 +1871,7 @@ def test_remote_spool_base_config_server_nsys_wall_s_setup_and_active_src(tmp_pa
         assert "ulimit -s 65536" in prof_sh
         assert "unset UCX_CUDA_IPC_ENABLE_MNNVL" in prof_sh
         assert "--base-config" in prof_sh and "config/base_serving_config.yaml" in prof_sh
-        assert "--ready-timeout 900" in prof_sh
+        assert "--ready-timeout 1800" in prof_sh
         # Server-side profiling invariant: run_profile.sh wraps launch_server.sh (not run_bench.sh).
         idx_prof = prof_sh.index("runner/run_profile.sh")
         idx_srv = prof_sh.index("runner/launch_server.sh")
@@ -1918,7 +1918,7 @@ def test_remote_spool_base_config_server_nsys_wall_s_setup_and_active_src(tmp_pa
         assert sweep["ok"] is True
         assert "wall=1200" in captured_scripts["sweep"]
         assert "--base-config" in captured_scripts["sweep"]
-        assert "--ready-timeout 900" in captured_scripts["sweep"]
+        assert "--ready-timeout 1800" in captured_scripts["sweep"]
 
         mile = executor.run_milestone_reconcile(
             {"id": "m1"},
@@ -1929,7 +1929,7 @@ def test_remote_spool_base_config_server_nsys_wall_s_setup_and_active_src(tmp_pa
         assert mile["ok"] is True
         assert "wall=1500" in captured_scripts["milestone"]
         assert "--base-config" in captured_scripts["milestone"]
-        assert "--ready-timeout 900" in captured_scripts["milestone"]
+        assert "--ready-timeout 1800" in captured_scripts["milestone"]
     finally:
         stop_ev.set()
         t.join(timeout=2.0)

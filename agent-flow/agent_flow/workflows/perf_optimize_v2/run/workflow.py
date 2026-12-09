@@ -2959,6 +2959,46 @@ class PerfOptimizeV2Workflow:
             self._clear_async_job(task.id)
             return WorkerOutcome.from_raw(raw_res), None, ctx
 
+        has_any_bench_output = bool(
+            raw_res.get("raw_result_paths")
+            or raw_res.get("candidate_output_paths")
+            or raw_res.get("harness_output_path")
+            or raw_res.get("bench_json_path")
+            or raw_res.get("candidate_output_path")
+            or raw_res.get("result_path")
+            or (
+                isinstance(raw_res.get("x_value"), (int, float))
+                and isinstance(raw_res.get("y_value"), (int, float))
+            )
+        )
+        if (job_rc == 124) or (
+            raw_res.get("ok") is False
+            and not has_any_bench_output
+            and raw_res.get("provenance_ok") is not False
+        ):
+            self._clear_async_job(task.id)
+            rec_job_id = str(async_rec.get("job_id") or raw_res.get("job_id") or "").strip()
+            detail = str(
+                raw_res.get("detail") or raw_res.get("error") or f"exit rc={job_rc}"
+            ).strip()
+            self.log(
+                f"[check-runner] transient bench failure/timeout for {target_id} "
+                f"(job={rec_job_id}, rc={job_rc}): {detail}; returning BLOCKED(environment)"
+            )
+            return (
+                WorkerOutcome(
+                    decision="BLOCKED",
+                    blocked_reason="environment",
+                    summary=(
+                        f"async bench job {rec_job_id or target_id} did not produce benchmark "
+                        f"outputs (rc={job_rc}): {detail}"
+                    ),
+                    payload=dict(raw_res),
+                ),
+                None,
+                ctx,
+            )
+
         assert self.integrator is not None
         tree = self.integrator.tree(target_id)
         branch = str(ctx.get("branch") or self.integrator.branch(target_id))

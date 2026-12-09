@@ -4119,3 +4119,51 @@ def test_workflow_bench_invoke_ctx_repo_path_frontier_anchor_seed_match_and_prov
     assert prov_out_with_json.decision == "GATE_REJECTED"
     assert "provenance_ok=False" in prov_out_with_json.summary
     assert "staged commit mismatch" in prov_out_with_json.summary
+
+
+def test_collect_async_bench_candidate_timeout_returns_blocked_environment(tmp_path: Path) -> None:
+    """Server startup timeout (rc=124) without bench outputs maps to retryable BLOCKED(environment)."""
+    repo = _make_signed_repo(tmp_path)
+    site_path, task_path = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    ws = tmp_path / "ws"
+
+    class _TimeoutAsyncSpool:
+        def submit_bench_candidate(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {"job_id": "bench-timeout-1", "spool": str(tmp_path / "spool")}
+
+        def collect_bench_candidate(
+            self, _meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            return {
+                "ok": False,
+                "rc": rc,
+                "job_id": "bench-timeout-1",
+                "raw_result_paths": [],
+                "detail": "launch_server.sh timed out after 900s",
+            }
+
+        def poll_job(self, *_args: Any, **_kwargs: Any) -> JobPollResult:
+            return JobPollResult(done=True, rc=124, detail="timeout")
+
+    spec = load_and_validate_task_yaml(task_path, site_path=site_path)
+    wf = PerfOptimizeV2Workflow(
+        spec, ws, spool_executor=_TimeoutAsyncSpool(), skip_access_check=True
+    )
+    wf.preflight()
+    task = PerfTask(id="opt-timeout", kind="optimize", goal="verify timeout classification")
+    outcome, receipt, _ctx = wf._collect_async_bench_candidate(
+        task,
+        {
+            "job_id": "bench-timeout-1",
+            "spool": str(tmp_path / "spool"),
+            "meta": {"job_id": "bench-timeout-1"},
+            "context": {"target_task_id": "opt-timeout"},
+        },
+        job_rc=124,
+        poll_verified=True,
+    )
+    assert receipt is None
+    assert outcome is not None
+    assert outcome.decision == "BLOCKED"
+    assert outcome.blocked_reason == "environment"
+    assert "rc=124" in outcome.summary
