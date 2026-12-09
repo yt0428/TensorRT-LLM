@@ -1651,6 +1651,47 @@ bool KvCacheManager::hasDiskResidentPrefix(ReuseScope reuseScope, TokenSpan inpu
     return false;
 }
 
+bool KvCacheManager::hasColdResidentPrefix(ReuseScope reuseScope, TokenSpan inputTokens, bool knownNoDigest)
+{
+    KVCM2_REJECT_IF_POISONED();
+    _unlinkPagesIfARemoteLevelFailed();
+    auto const apiLock = lockShared();
+    auto const* diskIo = mStorage->diskIo();
+    bool const hasRemote = mStorage->hasRemoteLevel();
+    if (diskIo == nullptr && !hasRemote)
+    {
+        return false;
+    }
+    auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
+    auto* engine = diskIo != nullptr ? &diskIo->engine() : nullptr;
+    for (auto const* block : match.blocks)
+    {
+        for (LifeCycleId lc{0}; lc < block->numLifeCycles(); ++lc)
+        {
+            auto const* page = block->getPage(lc);
+            if (page == nullptr)
+            {
+                continue;
+            }
+            CacheTier const tier = mStorage->cacheTier(page->cacheLevel);
+            if (tier == CacheTier::DISK)
+            {
+                return true;
+            }
+            if (tier == CacheTier::REMOTE && !mStorage->isRemoteLevelFailed(page->cacheLevel))
+            {
+                return true;
+            }
+            if (engine != nullptr && page->diskIoTicket != kNoDiskIoTicket
+                && engine->query(page->diskIoTicket) == DiskIoStatus::kPending)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void KvCacheManager::commitCachedTokensByLevel(CountsByLevel const& counts)
 {
     TLLM_CHECK_DEBUG(std::all_of(counts.begin(), counts.end(), [](int64_t count) { return count >= 0; }));

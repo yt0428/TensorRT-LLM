@@ -244,6 +244,11 @@ public:
     bool hasDiskResidentPrefix(
         ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
 
+    // Read-only check whether the matched prefix currently has any page on a cold tier below host
+    // (disk or live remote) or an in-flight disk read.
+    [[nodiscard]] bool hasColdResidentPrefix(
+        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
+
     // ---- Memory pool queries -----------------------------------------------
 
     // Base address of the memory pool. When indexMode is PER_LAYER, returns pool group base

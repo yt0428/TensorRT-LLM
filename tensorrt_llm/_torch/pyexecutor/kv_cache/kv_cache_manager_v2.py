@@ -2684,7 +2684,11 @@ class KVCacheManagerV2(BaseResourceManager):
         # memory passes their sizing; the manager then accounts for that memory.
         if sparse_kv_offload_config is not None:
             self._check_sparse_kv_offload_config(
-                sparse_kv_offload_config, kv_cache_config, mapping, spec_config=spec_config
+                sparse_kv_offload_config,
+                kv_cache_config,
+                mapping,
+                spec_config=spec_config,
+                remote_donor=self._remote_donor,
             )
         self._sparse_kv_offload = sparse_kv_offload_config
         self._validate_speculative_config(spec_config)
@@ -8043,7 +8047,7 @@ class KVCacheManagerV2(BaseResourceManager):
     @property
     def has_remote_cache_level(self) -> bool:
         """True when this manager has a remote cache level (remote_cache_config.level)."""
-        return CacheTier.REMOTE in self.impl.cache_tier_list
+        return CacheTier.REMOTE in getattr(self.impl, "cache_tier_list", ())
 
     @property
     def any_remote_level_failed(self) -> bool:
@@ -9465,6 +9469,7 @@ class KVCacheManagerV2(BaseResourceManager):
         mapping: Mapping,
         *,
         spec_config: Optional["DecodingBaseConfig"],
+        remote_donor: Optional["RemoteMemDonor"] = None,
     ) -> None:
         """Reject sparse KV cache offload settings any rank cannot honor.
 
@@ -9502,8 +9507,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 "sparse_attention_config.enable_kv_cache_offload."
             )
         elif host_history_size is not None:
+            donation_started = remote_donor is not None
+            if donation_started:
+                remote_donor.wait_started()
             limits = get_host_memory_limits(mapping)
-            # An explicit host cache tier and any co-located remote-tier donation are
+            # An explicit host cache tier and any not-yet-started remote-tier donation are
             # pinned beside the offloaded sparse history on the same rank.
             host_tier_size = max(0, kv_cache_config.host_cache_size or 0)
             remote_cfg = kv_cache_config.remote_cache_config
@@ -9512,26 +9520,31 @@ class KVCacheManagerV2(BaseResourceManager):
                 if remote_cfg is not None and remote_cfg.donor is not None
                 else 0
             )
+            pending_donor_size = 0 if donation_started else remote_donor_size
+            pending_pinned = host_history_size + host_tier_size + pending_donor_size
             total_pinned = host_history_size + host_tier_size + remote_donor_size
-            pinned = (
+            pinned_pending_desc = (
                 f"The KV cache offload host_history_size ({host_history_size / (1 << 30):.2f}GiB)"
             )
             if host_tier_size:
-                pinned += (
+                pinned_pending_desc += (
                     f" plus kv_cache_config.host_cache_size ({host_tier_size / (1 << 30):.2f}GiB)"
                 )
+            pinned_total_desc = pinned_pending_desc
             if remote_donor_size:
-                pinned += (
+                pinned_total_desc += (
                     f" plus remote_cache_config.donor.size ({remote_donor_size / (1 << 30):.2f}GiB)"
                 )
-            if total_pinned > limits.rank_share:
+            if pending_donor_size:
+                pinned_pending_desc = pinned_total_desc
+            if pending_pinned > limits.rank_share:
                 error = ValueError(
-                    f"{pinned} exceeds this rank's {limits.rank_share / (1 << 30):.2f}GiB share of "
+                    f"{pinned_pending_desc} exceeds this rank's {limits.rank_share / (1 << 30):.2f}GiB share of "
                     f"available host memory ({limits.local_ranks} rank(s) on this node)."
                 )
             elif total_pinned > limits.memlock_limit:
                 error = ValueError(
-                    f"{pinned} exceeds the {limits.memlock_limit / (1 << 30):.2f}GiB "
+                    f"{pinned_total_desc} exceeds the {limits.memlock_limit / (1 << 30):.2f}GiB "
                     "RLIMIT_MEMLOCK limit."
                 )
         _raise_on_every_rank(error, mapping, "The sparse KV cache offload config check")
@@ -12119,7 +12132,18 @@ class KVCacheManagerV2(BaseResourceManager):
         ready = getattr(self, "_ready_context_onboards", None)
         if ready is not None and req_id in ready:
             onboard = ready[req_id]
-            if not onboard.kv_cache.prefetch(CACHE_LEVEL1):
+            try:
+                prefetched = onboard.kv_cache.prefetch(CACHE_LEVEL1)
+            except RemoteMemError as error:
+                ready.pop(req_id, None)
+                onboard.kv_cache.close()
+                self._iter_onboard_failures += 1
+                logger.warning(
+                    f"KV cache onboarding failed on remote tier for request {req_id}; "
+                    f"its affected blocks will be recomputed: {error}"
+                )
+                return ContextOnboardStatus.NO_DISK_WORK
+            if not prefetched:
                 ready.pop(req_id, None)
                 onboard.kv_cache.close()
                 return ContextOnboardStatus.OUT_OF_PAGES
@@ -12145,7 +12169,16 @@ class KVCacheManagerV2(BaseResourceManager):
             ReuseScope(lora_id=req.lora_task_id, salt=salt_int), tokens
         )
         try:
-            if not kv_cache.prefetch(CACHE_LEVEL1):
+            try:
+                prefetched = kv_cache.prefetch(CACHE_LEVEL1)
+            except RemoteMemError as error:
+                self._iter_onboard_failures += 1
+                logger.warning(
+                    f"KV cache onboarding failed on remote tier for request {req_id}; "
+                    f"its affected blocks will be recomputed: {error}"
+                )
+                return ContextOnboardStatus.NO_DISK_WORK
+            if not prefetched:
                 return ContextOnboardStatus.OUT_OF_PAGES
             if kv_cache.poll_disk_reads() == DiskIoStatus.PENDING:
                 self._context_onboards[req_id] = _ContextOnboard(
@@ -12207,7 +12240,18 @@ class KVCacheManagerV2(BaseResourceManager):
                 continue
             if skip_request_ids is not None and request_id in skip_request_ids:
                 continue
-            if not onboard.kv_cache.prefetch(CACHE_LEVEL1):
+            try:
+                prefetched = onboard.kv_cache.prefetch(CACHE_LEVEL1)
+            except RemoteMemError as error:
+                ready.pop(request_id, None)
+                onboard.kv_cache.close()
+                self._iter_onboard_failures += 1
+                logger.warning(
+                    f"KV cache re-onboarding failed on remote tier for request {request_id}; "
+                    f"its affected blocks will be recomputed: {error}"
+                )
+                continue
+            if not prefetched:
                 ready.pop(request_id, None)
                 onboard.kv_cache.close()
                 oom_requests.append(onboard.request)

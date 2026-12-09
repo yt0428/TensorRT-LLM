@@ -354,6 +354,12 @@ public:
         return mHasRemoteLevel;
     }
 
+    //! Whether `level` is a remote level whose client has failed.
+    [[nodiscard]] bool isRemoteLevelFailed(CacheLevel level) const noexcept
+    {
+        return remoteLevelFailed(level);
+    }
+
     //! Release the staging leases of remote transfers that have quiesced since their deadline; returns how many
     //! remain out of use.
     size_t reapQuiescedRemoteTransfers() noexcept;
@@ -675,7 +681,8 @@ private:
     //! A cold-to-cold migration where either side is a remote level, through the page-staging buffer. A failed
     //! transfer on the host throws RemoteMemError before any page is pointed at its new slot.
     void submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel srcLevel, PoolGroupIndex dstPgIdx,
-        PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
+        PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
+        std::vector<DiskIoTicket>* pageTickets = nullptr);
 
     template <typename Submit>
     bool submitColdPageCodec(PageIndexLocation location, PageIndexPair const* pageIndices, size_t numPages,
@@ -762,6 +769,7 @@ private:
     bool mUnfencedDiskWrites = false;
     double mHostReserveFraction = 0.0;
     size_t mMaxPendingWriteBytes = 0;
+    TypedVec<PoolGroupIndex, uint8_t> mHostToRemoteRefilling;
     uint64_t mReserveEvictedPages = 0;
     uint64_t mReserveDeferredPages = 0;
     uint64_t mLastLevelDroppedPages = 0;
@@ -827,10 +835,15 @@ private:
     std::optional<TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>>> mSleepingPoolSlots;
 
     static constexpr size_t kDefaultPageStagingBytes = 64u << 20u;
+    static constexpr size_t kRemoteHotStagingBytes = 128u << 20u;
+    static constexpr size_t kRemoteHotChunkBytes = 32u << 20u;
     static constexpr size_t kRemoteColdStagingBytes = 128u << 20u;
-    static constexpr size_t kRemoteColdChunkBytes = 64u << 20u;
+    static constexpr size_t kRemoteColdChunkBytes = 32u << 20u;
     static constexpr size_t kRemoteDiskStagingBytes = 512u << 20u;
     static constexpr size_t kRemoteDiskChunkBytes = 32u << 20u;
+    static constexpr size_t kMaxHostToRemoteReserveBytes = size_t{2} << 30u;
+    static constexpr double kHostToRemoteLowRatio = 0.5;
+    static constexpr double kHostToRemoteHighRatio = 0.9;
     static constexpr size_t kPageStagingDepth = 3;
     static constexpr size_t kMaxIndexBatchBytes = 64u << 10u;
     static constexpr size_t kIndexStagingBytes = 256u << 10u;

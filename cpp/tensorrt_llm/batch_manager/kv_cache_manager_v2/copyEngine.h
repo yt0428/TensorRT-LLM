@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cuda.h>
+#include <optional>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -53,13 +54,15 @@ public:
 
     // Transfer numBytes per task. Tasks must all share the same source and destination tiers.
     void transfer(CacheTier dstTier, CacheTier srcTier, size_t numBytes, std::vector<CopyTask> const& tasks,
-        CUstream stream, std::vector<DiskIoTicket>* taskTickets = nullptr, bool fenceDisk = true);
+        CUstream stream, std::vector<DiskIoTicket>* taskTickets = nullptr, bool fenceDisk = true,
+        std::optional<DiskIoPriority> diskPriority = std::nullopt);
 
 private:
     [[nodiscard]] StagingBufferManager& pageStagingManager() const;
 
     DiskIoTicket submitDisk(CacheTier dstTier, CacheTier srcTier, size_t numBytes, std::vector<CopyTask> const& tasks,
-        size_t begin, size_t end, CUstream stream, bool fence = true);
+        size_t begin, size_t end, CUstream stream, bool fence = true,
+        std::optional<DiskIoPriority> priorityOverride = std::nullopt);
 
     template <CacheTier DstTier, CacheTier MidTier, CacheTier SrcTier>
     void twoHopTransfer(
