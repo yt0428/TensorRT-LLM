@@ -137,12 +137,17 @@ echo "orchestrator_pid=$!"
 devin-orch spawn \
   --title "Monitor: <campaign>" \
   --cwd "<ws>" \
+  --mode bypass \
   --no-reply \
   --prompt-file "<ws>/monitor_prompt.md"
 ```
 
-*(You may pass `--prompt "..."` directly or write the rendered template below to
-`<ws>/monitor_prompt.md` with `<ws>` and `<campaign>` substituted.)*
+*(Pass `--mode bypass` so unattended `devin-orch watch` attachment is never
+stalled by interactive permission prompts — the Monitor prompt strictly enforces
+read-only workspace inspection and two-stage user confirmation before running
+any control-plane CLI command. You may also pass `--prompt "..."` directly or
+write the rendered template below to `<ws>/monitor_prompt.md` with `<ws>` and
+`<campaign>` substituted.)*
 
 ### Step 3.3: Monitor Companion Prompt Template (Copy-Pasteable)
 
@@ -160,13 +165,15 @@ campaign **`<campaign>`** running in workspace:
 1. **Immediate 0-Token Watch Setup**:
    - Run `perf-opt-v2 monitor status --workspace "<ws>"` once to confirm the
      campaign state and inspect any existing milestones or pending approvals.
-   - Start a single detached 0-token watcher with `devin-orch watch` that polls
+   - Extract your `session_id` from the JSON returned by `devin-orch whoami`
+     (**NEVER** pass raw `$(devin-orch whoami)` JSON directly to `--to`!) and
+     start a single detached 0-token watcher with `devin-orch watch` that polls
      `<ws>/milestones.jsonl`, `<ws>/approvals/pending/`, and
      `<ws>/dispatch/orchestrator.exit` and wakes ONLY on changes or exit:
      ```bash
-     MY_ID="$(devin-orch whoami)"
+     MY_SID="$(devin-orch whoami | python3 -c 'import json,sys; print(json.load(sys.stdin)["session_id"])')"
      devin-orch watch \
-       --to "$MY_ID" \
+       --to "$MY_SID" \
        --label "perfopt-monitor" \
        --interval 15 \
        --max-seconds 86400 \
@@ -180,7 +187,7 @@ campaign **`<campaign>`** running in workspace:
      pending = sorted(p.name for p in pend_dir.glob(\"*.json\")) if pend_dir.is_dir() else []
      ms_lines = ms.read_text(encoding=\"utf-8\").splitlines() if ms.is_file() else []
      ms_tail = ms_lines[-1] if ms_lines else \"\"
-     ms_hash = hashlib.sha1(\"\n\".join(ms_lines).encode()).hexdigest()[:12]
+     ms_hash = hashlib.sha1(chr(10).join(ms_lines).encode()).hexdigest()[:12]
      state = \"ORCHESTRATOR_EXITED\" if ex.is_file() else \"RUNNING\"
      print(json.dumps({
          \"state\": state,

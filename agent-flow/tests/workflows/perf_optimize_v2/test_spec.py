@@ -727,6 +727,7 @@ def test_cli_spawn_monitor_and_build_spool_executor_x_f1(
         spawned_cmds.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, stdout="spawned monitor-1\n", stderr="")
 
+    real_subprocess_run = subprocess.run
     monkeypatch.setattr(
         shutil, "which", lambda name: "/usr/local/bin/devin-orch" if name == "devin-orch" else None
     )
@@ -737,9 +738,41 @@ def test_cli_spawn_monitor_and_build_spool_executor_x_f1(
     assert cmd[:4] == ["/usr/local/bin/devin-orch", "spawn", "--title", "Monitor: campaign-demo"]
     assert "--no-reply" in cmd
     assert str(ws.resolve()) in cmd
+    assert "--mode" in cmd
+    mode_idx = cmd.index("--mode")
+    assert cmd[mode_idx + 1] == "bypass"
     assert "--prompt" in cmd
+    prompt_text = cmd[cmd.index("--prompt") + 1]
+    assert 'json.load(sys.stdin)["session_id"]' in prompt_text
+    assert '--to "$MY_SID"' in prompt_text
+    assert 'MY_ID="$(devin-orch whoami)"' not in prompt_text
 
-    # 3. X#F1: _build_spool_executor explicitly passes bench session spool_dir & reads access.mount_map!
+    # Execute the exact --poll-cmd embedded in the Monitor Companion prompt to verify quoting.
+    poll_marker = "--poll-cmd '"
+    assert poll_marker in prompt_text
+    poll_cmd = prompt_text.split(poll_marker, 1)[1].split("'\n```", 1)[0]
+    poll_run = real_subprocess_run(
+        ["bash", "-c", poll_cmd],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    poll_data = json.loads(poll_run.stdout)
+    assert poll_data["state"] == "RUNNING"
+    assert poll_data["milestones_count"] == 0
+    assert poll_data["pending_approvals"] == []
+
+    # Verify SKILL.md Monitor Companion template matches --mode bypass and JSON session_id parsing.
+    skill_md = (
+        Path(__file__).resolve().parents[3] / ".devin" / "skills" / "perf-optimize-v2" / "SKILL.md"
+    )
+    skill_text = skill_md.read_text(encoding="utf-8")
+    assert "--mode bypass" in skill_text
+    assert 'json.load(sys.stdin)["session_id"]' in skill_text
+    assert 'MY_ID="$(devin-orch whoami)"' not in skill_text
+
+    # 3. X#F1: _build_spool_executor explicitly passes bench session spool_dir, access.mount_map,
+    # and scales job_timeout_s >= 14400.0s for 3600s AgentX runs!
     monkeypatch.delenv(ENV_MOUNT_MAP, raising=False)
     monkeypatch.delenv("PERFOPT_SLURM_HELPER", raising=False)
     site_raw = _site_dict()
@@ -750,7 +783,10 @@ def test_cli_spawn_monitor_and_build_spool_executor_x_f1(
     site_raw["environment"]["lease"]["provider"] = "slurm_broker"
     site_file = tmp_path / "site_broker.yaml"
     site_file.write_text(yaml.safe_dump(site_raw), encoding="utf-8")
-    task_raw = _base_task_dict()
+    task_raw = _base_task_dict(
+        harness="aiperf_agentx",
+        harness_config={"preset": "agentx_v2", "duration_s": 3600},
+    )
     del task_raw["identity"]["trtllm_repo_path"]
     task_file = tmp_path / "task_broker.yaml"
     task_file.write_text(yaml.safe_dump(task_raw), encoding="utf-8")
@@ -765,8 +801,10 @@ def test_cli_spawn_monitor_and_build_spool_executor_x_f1(
     assert mounted_exec.default_spool_dir == "/shared/spools/bench"
     assert mounted_exec.mount_map.has_remote("/shared/spools/bench")
     assert mounted_exec.poll_interval_s == 12.0
+    assert mounted_exec.job_timeout_s >= 14400.0
 
-    # 4. SlurmRemoteSpoolExecutor recognizes environment.access.helper_cmd & poll_interval_s.
+    # 4. SlurmRemoteSpoolExecutor recognizes environment.access.helper_cmd, poll_interval_s, and
+    # scaled job_timeout_s.
     site_ssh = _site_dict()
     site_ssh_file = tmp_path / "site_ssh.yaml"
     site_ssh_file.write_text(yaml.safe_dump(site_ssh), encoding="utf-8")
@@ -779,3 +817,4 @@ def test_cli_spawn_monitor_and_build_spool_executor_x_f1(
     ssh_exec = _build_spool_executor(spec_ssh, lease_job_id="3527761")
     assert isinstance(ssh_exec, SlurmRemoteSpoolExecutor)
     assert ssh_exec.poll_interval_s == 18.0
+    assert ssh_exec.job_timeout_s >= 14400.0

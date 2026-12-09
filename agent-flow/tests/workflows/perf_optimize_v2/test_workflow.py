@@ -2392,3 +2392,232 @@ def test_workflow_supervised_gate_h2_waits_for_approve_grant_then_replays_merge(
     assert "PAUSED" in ms_events
     assert "APPROVAL_DECIDED" in ms_events
     assert "RESUMED" in ms_events
+
+
+def test_workflow_passes_num_gpus_and_rejects_submission_invalid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify parse_harness_result receives resolved num_gpus and submission_valid=False is rejected."""
+    from agent_flow.workflows.perf_optimize_v2.execution.harness_adapters import HarnessResult
+    from agent_flow.workflows.perf_optimize_v2.execution.harness_adapters import (
+        parse_harness_result as real_parse_harness_result,
+    )
+    from agent_flow.workflows.perf_optimize_v2.run import workflow as wf_mod
+
+    repo = _make_signed_repo(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+
+    # Set seed_configs[0] to TP4 (4 GPUs) while device.gpus_per_node is 8, proving seed_configs[0]
+    # takes precedence over device.gpus_per_node when raw_res/task omit gpus.
+    task_data = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+    task_data.setdefault("search_space", {})["seed_configs"] = [
+        {"name": "agg_tp4_seed", "tensor_parallel_size": 4, "pipeline_parallel_size": 1}
+    ]
+    task_yaml.write_text(yaml.safe_dump(task_data), encoding="utf-8")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    # AgentX JSON WITHOUT num_gpus inside JSON: total=400_000_000 tokens over 1000s = 400_000 tok/s.
+    # For 4 GPUs -> 100_000 tok/s/GPU; for 16 GPUs -> 25_000 tok/s/GPU (never 400_000!).
+    def _write_raw_agentx_no_gpus(path: Path, total_tokens: int, x_val: float) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "duration_s": 1000.0,
+                    "total_usage_prompt_tokens": int(total_tokens * 0.99),
+                    "total_usage_completion_tokens": int(total_tokens * 0.01),
+                    "interactivity_tok_s_user": x_val,
+                    "failed_requests": 0,
+                    "fatal_errors": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    parse_calls: list[tuple[str, int | None]] = []
+    force_invalid_files: set[str] = set()
+
+    def _spy_parse(harness: Any, path: str | Path, **kwargs: Any) -> HarnessResult:
+        parse_calls.append((Path(path).name, kwargs.get("num_gpus")))
+        res = real_parse_harness_result(harness, path, **kwargs)
+        if Path(path).name in force_invalid_files:
+            return HarnessResult(
+                x_value=res.x_value,
+                y_value=res.y_value,
+                failed_requests=res.failed_requests,
+                fatal_errors=res.fatal_errors,
+                dwpd=res.dwpd,
+                ttft_p99_ms=res.ttft_p99_ms,
+                raw_path=res.raw_path,
+                harness=res.harness,
+                count_cached_tokens=res.count_cached_tokens,
+                num_gpus=res.num_gpus,
+                extra_metrics={
+                    **res.extra_metrics,
+                    "submission_valid": False,
+                    "metric_duration_coverage": 0.42,
+                },
+            )
+        return res
+
+    monkeypatch.setattr(wf_mod, "parse_harness_result", _spy_parse)
+
+    # 1. frontier_scout: passes gpus=4 (TP4) and gpus=16 (Disagg) to parse_harness_result.
+    tp4_json = _write_raw_agentx_no_gpus(tmp_path / "tp4_c4.json", 400_000_000, 220.0)
+    disagg16_json = _write_raw_agentx_no_gpus(tmp_path / "disagg_16g.json", 1_600_000_000, 140.0)
+
+    def _analyst_agent(meta: dict[str, Any], prompt: str) -> str:
+        dec_path = _extract_decision_path(prompt)
+        dec_path.write_text(
+            yaml.safe_dump(
+                {
+                    "decision": "ANALYSIS_READY",
+                    "summary": "2-point sweep ready",
+                    "sweep_plan": {
+                        "points": [
+                            {
+                                "point_id": "tp4_c4",
+                                "regime": "ull",
+                                "deployment": "agg",
+                                "topology": "tp4",
+                                "gpus": 4,
+                                "concurrency": 4,
+                            },
+                            {
+                                "point_id": "disagg_16g",
+                                "regime": "max_tput",
+                                "deployment": "disagg",
+                                "topology": "2p1d",
+                                "num_ctx_gpus": 8,
+                                "num_gen_gpus": 8,
+                                "concurrency": 360,
+                            },
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return "ready"
+
+    ws = tmp_path / "ws_gpus"
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_analyst_agent),
+        sweep_plan_fn=lambda **_kw: {
+            "ok": True,
+            "raw_result_paths": [str(tp4_json), str(disagg16_json)],
+        },
+        enable_challenger=False,
+    )
+    wf.preflight()
+    scout_out = wf._run_analyst_task(
+        PerfTask(id="scout-1", kind="frontier_scout", goal="scout", gpus=4), None
+    )
+    assert scout_out.decision == "ANALYSIS_READY"
+    assert ("tp4_c4.json", 4) in parse_calls
+    assert ("disagg_16g.json", 16) in parse_calls
+    pts = {pt.id: pt for pt in wf.blackboard.load_frontier().points}
+    assert pts["tp4_c4"].gpus == 4
+    assert pts["tp4_c4"].y_value == pytest.approx(100_000.0)
+    assert pts["disagg_16g"].gpus == 16
+    assert pts["disagg_16g"].y_value == pytest.approx(100_000.0)
+
+    # 2. frontier_scout rejects submission_valid=False point and does NOT upsert it to frontier.
+    invalid_scout_json = _write_raw_agentx_no_gpus(
+        tmp_path / "invalid_scout.json", 800_000_000, 300.0
+    )
+    force_invalid_files.add("invalid_scout.json")
+    wf._sweep_plan_fn = lambda **_kw: {
+        "ok": True,
+        "raw_result_paths": [str(invalid_scout_json)],
+    }
+    bad_scout = wf._run_analyst_task(
+        PerfTask(id="scout-invalid", kind="frontier_scout", goal="invalid scout", gpus=4), None
+    )
+    assert bad_scout.decision == "GATE_REJECTED"
+    assert "submission_valid=False" in bad_scout.summary
+    assert "tp4_c4" in {pt.id for pt in wf.blackboard.load_frontier().points}
+    assert len(wf.blackboard.load_frontier().points) == 2
+
+    # 3. CheckRunner / verify_and_land: resolves num_gpus=4 from seed_configs[0] when raw_res &
+    # task omit gpus, and rejects submission_valid=False without merging or advancing frontier!
+    assert wf.integrator is not None
+    wt_bad = wf.integrator.open("opt-invalid")
+    (wt_bad / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 10\n", encoding="utf-8"
+    )
+    _git(wt_bad, "add", "models/fast_op.py")
+    _git(wt_bad, "commit", "-s", "-m", "candidate with invalid submission")
+
+    invalid_cand_json = _write_raw_agentx_no_gpus(
+        tmp_path / "cand_invalid.json", 480_000_000, 250.0
+    )
+    force_invalid_files.add("cand_invalid.json")
+    wf._bench_candidate_fn = lambda **_kw: {
+        "ok": True,
+        "point_id": "tp4_c4",
+        "regime": "ull",
+        "raw_result_paths": [str(invalid_cand_json)],
+    }
+    bad_land = wf._run_verify_and_land(
+        PerfTask(id="land-invalid", kind="verify_and_land", goal="land", ref="opt-invalid", gpus=0)
+    )
+    assert ("cand_invalid.json", 4) in parse_calls
+    assert bad_land.decision == "GATE_REJECTED"
+    assert "submission_valid=False" in bad_land.summary
+    assert "x * 10" not in (repo / "models" / "fast_op.py").read_text(encoding="utf-8")
+    assert wf.blackboard.load_frontier().by_id()["tp4_c4"].y_value == pytest.approx(100_000.0)
+
+    # 4. Valid candidate with seed_configs[0] num_gpus=4 computes 480M/1000/4 = 120k (+20% WIN_FAST).
+    valid_cand_json = _write_raw_agentx_no_gpus(tmp_path / "cand_valid.json", 480_000_000, 250.0)
+    wt_ok = wf.integrator.open("opt-valid")
+    (wt_ok / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 3\n", encoding="utf-8"
+    )
+    _git(wt_ok, "add", "models/fast_op.py")
+    _git(wt_ok, "commit", "-s", "-m", "valid tp4 candidate")
+    wf._bench_candidate_fn = lambda **_kw: {
+        "ok": True,
+        "point_id": "tp4_c4",
+        "regime": "ull",
+        "raw_result_paths": [str(valid_cand_json)],
+    }
+    ok_land = wf._run_verify_and_land(
+        PerfTask(id="land-valid", kind="verify_and_land", goal="land", ref="opt-valid", gpus=0)
+    )
+    assert ("cand_valid.json", 4) in parse_calls
+    assert ok_land.decision == "DONE", ok_land.summary
+    updated_pt = wf.blackboard.load_frontier().by_id()["tp4_c4"]
+    assert updated_pt.gpus == 4
+    assert updated_pt.y_value == pytest.approx(120_000.0)
+
+    # 5. PerfOptimizeV2Workflow.run() wires on_heartbeat=self._write_heartbeat into orchestrator.
+    ws_hb = tmp_path / "ws_wf_hb"
+
+    def _done_agent(_meta: dict[str, Any], prompt: str) -> str:
+        dec_path = _extract_decision_path(prompt)
+        dec_path.write_text(
+            yaml.safe_dump({"decision": "DONE", "summary": "immediate done"}),
+            encoding="utf-8",
+        )
+        return "done"
+
+    wf_hb = PerfOptimizeV2Workflow(
+        spec,
+        ws_hb,
+        backend=FakeDevinBackend(_done_agent),
+        poll_s=0.01,
+        event_window_s=0.0,
+        enable_challenger=False,
+    )
+    res_hb = wf_hb.run()
+    assert res_hb.verdict == "done"
+    assert wf_hb.orchestrator is not None
+    assert wf_hb.orchestrator._on_heartbeat == wf_hb._write_heartbeat
+    assert (ws_hb / "dispatch" / "orchestrator.heartbeat").is_file()

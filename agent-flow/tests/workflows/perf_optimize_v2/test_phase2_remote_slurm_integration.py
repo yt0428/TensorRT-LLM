@@ -17,7 +17,11 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     render_slurm_lease_sbatch,
     run_access_preflight,
 )
-from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import RemoteSpoolConfig
+from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
+    MountedSharedSpoolExecutor,
+    RemoteSpoolConfig,
+    _resolve_job_wall_s,
+)
 from agent_flow.workflows.perf_optimize_v2.execution.runner_bootstrap import (
     REQUIRED_RUNNER_SCRIPTS,
     validate_runner_dir,
@@ -384,3 +388,152 @@ def test_phase2_access_spec_seed_config_and_runner_loopback_end_to_end(tmp_path:
     assert "-u MASTER_ADDR -u MASTER_PORT -u RANK -u LOCAL_RANK -u WORLD_SIZE" in launch_txt
     assert "127.0.0.1" in launch_txt
     assert "--random-ids" in bench_txt
+
+
+def test_phase2_agentx_3600s_multinode_runner_and_spool_wiring(tmp_path: Path) -> None:
+    """Verify end-to-end 3600s AgentX runner templates, seed metadata stripping, and spool wall limits."""
+    repo = tmp_path / "trtllm"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Perf Tester")
+    _git(repo, "config", "user.email", "perf@example.com")
+    _git(repo, "config", "commit.gpgsign", "false")
+    (repo / "README.md").write_text("agentx integration\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-s", "-m", "init")
+
+    mounted_local = tmp_path / "mounted_cluster"
+    mounted_local.mkdir()
+    site_path = tmp_path / "site.yaml"
+    site_path.write_text(
+        yaml.safe_dump(
+            {
+                "trtllm_repo_path": str(repo),
+                "device": {"arch": "sm_103", "gpu_name": "GPU-X", "gpus_per_node": 4},
+                "environment": {
+                    "kind": "slurm_lease_spool",
+                    "storage_mode": "shared_fs",
+                    "python": "/opt/venv/bin/python",
+                    "container_image": "/raid/tmp/perf-opt-v2/runtime.sqsh",
+                    "mounts": [
+                        "/raid/tmp/models:/mnt/checkpoint:ro",
+                        "/raid/tmp/perf-opt-v2/src:/workspace/TensorRT-LLM",
+                    ],
+                    "gpus_per_node": 4,
+                    "sessions": [
+                        {
+                            "name": "bench-2n",
+                            "spool": "/raid/tmp/perf-opt-v2/spools/bench",
+                            "pool": "bench",
+                            "exclusive": True,
+                            "nodes": 2,
+                            "gpus_per_node": 4,
+                            "time_limit": "04:00:00",
+                            "handover_lead": "15m",
+                        }
+                    ],
+                    "lease": {
+                        "provider": "cluster-a",
+                        "partition": "gpu-part",
+                        "account": "perf-acct",
+                        "time_limit": "04:00:00",
+                        "handover_lead": "15m",
+                    },
+                    "access": {
+                        "helper_cmd": ["/opt/venv/bin/python", "/opt/slurm_helper.py"],
+                        "mount_map": {"/raid/tmp": str(mounted_local)},
+                    },
+                },
+                "agents": {
+                    "defaults": {
+                        "backend": "devin",
+                        "model": "gemini-4-neon-xhigh",
+                        "reasoning_effort": "high",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "agentx_preset.yaml").write_text(
+        "benchmark:\n  duration_s: 3600\n", encoding="utf-8"
+    )
+    task_path = tmp_path / "task.yaml"
+    task_path.write_text(
+        yaml.safe_dump(
+            {
+                "identity": {
+                    "checkpoint_path": "/mnt/checkpoint",
+                    "arch": "sm_103",
+                    "base_ref": "HEAD",
+                },
+                "scenario": {
+                    "harness": "aiperf_agentx",
+                    "harness_config": {
+                        "duration_s": 3600,
+                        "config_file": "./agentx_preset.yaml",
+                        "extra_args": ["--public-dataset", "trace_corpus"],
+                    },
+                    "metric_policy": {
+                        "x_axis": "interactivity_tok_s_user",
+                        "y_axis": "throughput_tok_s_gpu",
+                        "count_cached_tokens": True,
+                    },
+                    "invariants": {"max_seq_len": 1048576},
+                },
+                "search_space": {
+                    "deployments": ["agg", "disagg"],
+                    "approaches": ["config"],
+                    "seed_configs": [
+                        {
+                            "name": "disagg_ctx_seed",
+                            "role": "ctx",
+                            "max_batch_size": 128,
+                        }
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    spec = load_and_validate_task_yaml(task_path, site_path=site_path)
+    remote_cfg = RemoteSpoolConfig.from_task_spec(spec, lease_job_id="991122")
+    assert remote_cfg.scenario_harness == "aiperf_agentx"
+    assert remote_cfg.scenario_duration_s == 3600
+    assert remote_cfg.session_time_limit_s == 14400
+    assert remote_cfg.session_handover_lead_s == 900
+    seed_yaml = yaml.safe_load(remote_cfg.base_serving_config_yaml)
+    assert "name" not in seed_yaml and "role" not in seed_yaml
+    assert seed_yaml["max_batch_size"] == 128
+
+    executor = MountedSharedSpoolExecutor(remote_cfg)
+    assert executor.job_timeout_s == 14400.0
+    assert _resolve_job_wall_s({"id": "pt1"}, None, config=remote_cfg, num_points=1) == 6600
+    assert _resolve_job_wall_s({"id": "pt2"}, None, config=remote_cfg, num_points=2) == 11400
+
+    ws = tmp_path / "ws"
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        access_command_runner=lambda argv: CommandOutput(0, stdout="ok"),
+    )
+    wf.preflight()
+
+    launch_txt = (ws / "runner" / "launch_server.sh").read_text(encoding="utf-8")
+    bench_txt = (ws / "runner" / "run_bench.sh").read_text(encoding="utf-8")
+    _bash_syntax_ok(launch_txt, tmp_path, "agentx_launch.sh")
+    _bash_syntax_ok(bench_txt, tmp_path, "agentx_bench.sh")
+
+    assert "OMPI_COMM_WORLD_LOCAL_RANK" in launch_txt
+    assert "SLURM_LOCALID" in launch_txt
+    assert "PMI_LOCAL_RANK" in launch_txt
+    assert "--unset-forced-al" in launch_txt
+    assert "SEED_METADATA_KEYS" in launch_txt
+
+    aiperf_section = bench_txt.split("aiperf_agentx)", 1)[1].split("ibc_trtllm|custom_cmd)", 1)[0]
+    assert "--config-file" not in aiperf_section
+    assert "--output-artifact-dir" in aiperf_section
+    assert "--ui simple" in aiperf_section
+    assert "--extra-inputs skip_special_tokens:false" in aiperf_section
+    assert "--max-context-length" in aiperf_section

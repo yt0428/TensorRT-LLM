@@ -37,6 +37,11 @@ from agent_flow.workflows.perf_optimize_v2.execution import (
     SlurmRemoteSpoolExecutor,
     make_slurm_remote_runner,
 )
+from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
+    DEFAULT_JOB_TIMEOUT_S,
+    _resolve_job_wall_s,
+    assess_wall_time_budget,
+)
 from agent_flow.workflows.perf_optimize_v2.run.orchestrator import JobPollResult
 from agent_flow.workflows.perf_optimize_v2.run.workflow import (
     PerfOptimizeV2Workflow,
@@ -2171,3 +2176,336 @@ def test_mounted_preflight_container_paths_skip_sqsh_and_official_metadata_44_fi
     )
     assert run_cnt.returncode == 0, run_cnt.stderr
     assert "MODEL_SHARDS_PRESENT=44" in run_cnt.stdout
+
+
+def test_resolve_job_wall_s_long_agentx_session_cap_explicit_and_lease_budget() -> None:
+    """Verify 3600s AgentX wall_s floor, removal of 2700s cap, session cap, and lease budget."""
+    # 1. 2700s hard cap is gone: est_minutes=90 resolves to 5400s.
+    assert _resolve_job_wall_s({"id": "t1", "est_minutes": 90}, None) == 5400
+    assert _resolve_job_wall_s({"id": "t1", "resources": {"est_minutes": 160}}, None) == 9600
+
+    # 2. 3600s AgentX floor: 1 point >= 6600s, 2 points >= 11400s (even if est_minutes=90 or absent).
+    agentx_scenario = {"harness": "aiperf_agentx", "harness_config": {"duration_s": 3600}}
+    assert (
+        _resolve_job_wall_s(
+            {"id": "a1", "est_minutes": 90}, None, scenario=agentx_scenario, num_points=1
+        )
+        == 6600
+    )
+    assert (
+        _resolve_job_wall_s(
+            {"id": "a2", "est_minutes": 90}, None, scenario=agentx_scenario, num_points=2
+        )
+        == 11400
+    )
+    assert (
+        _resolve_job_wall_s({"id": "a3", "scenario": agentx_scenario}, None, num_points=1) == 6600
+    )
+    assert (
+        _resolve_job_wall_s({"id": "a4", "scenario": agentx_scenario}, None, num_points=2) == 11400
+    )
+
+    # 3. Non-AgentX long benchmark (duration_s >= 600) also gets setup + per-point buffer floor.
+    long_bench = {"harness": "trtllm_bench", "harness_config": {"duration_s": 600}}
+    assert _resolve_job_wall_s({"id": "l1"}, None, scenario=long_bench, num_points=1) == 3600
+
+    # 4. Unconfigured session cap defaults to 13500s (3.75h); configured session.time_limit - handover_lead respected.
+    assert _resolve_job_wall_s({"id": "big", "est_minutes": 300}, None) == 13500
+    assert (
+        _resolve_job_wall_s(
+            {"id": "big6h", "est_minutes": 300},
+            None,
+            session_time_limit_s="06:00:00",
+            handover_lead_s="15m",
+        )
+        == 18000
+    )
+    assert (
+        _resolve_job_wall_s(
+            {"id": "big6h_cap", "est_minutes": 400},
+            None,
+            session_time_limit_s="06:00:00",
+            handover_lead_s="15m",
+        )
+        == 20700
+    )
+
+    # 5. Explicit wall_s supported up to 21600s (6h).
+    assert _resolve_job_wall_s({"id": "exp6h"}, 21600) == 21600
+    assert _resolve_job_wall_s({"id": "exp_task", "resources": {"wall_s": 18000}}, None) == 18000
+
+    # 6. lease_remaining_s never truncates 3600s AgentX down to 2700s; assess_wall_time_budget splits or warns.
+    assert (
+        _resolve_job_wall_s(
+            {"id": "tight"},
+            None,
+            scenario=agentx_scenario,
+            num_points=1,
+            lease_remaining_s=3000,
+        )
+        == 6600
+    )
+    split_budget = assess_wall_time_budget(
+        11400,
+        7200,
+        num_points=2,
+        single_point_wall_s=6600,
+    )
+    assert split_budget["fits"] is False
+    assert split_budget["should_split"] is True
+    assert split_budget["recommended_points_per_job"] == 1
+    assert split_budget["wall_s"] == 11400
+    assert "splitting" in split_budget["warning"]
+
+    warn_budget = assess_wall_time_budget(6600, 3000, num_points=1, single_point_wall_s=6600)
+    assert warn_budget["fits"] is False
+    assert warn_budget["should_split"] is False
+    assert warn_budget["wall_s"] == 6600
+    assert "preserving full wall_s=6600s" in warn_budget["warning"]
+
+
+def test_remote_spool_default_job_timeout_14400_dynamic_wait_and_sweep_split(
+    tmp_path: Path,
+) -> None:
+    """Verify 14400s default job_timeout_s, dynamic wait_timeout_s >= wall_s+900, and sweep splitting."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    local_mount = tmp_path / "mnt"
+    local_mount.mkdir()
+    remote_prefix = "/cluster/shared/acct"
+    remote_root = f"{remote_prefix}/perf-opt-v2"
+    remote_spool = f"{remote_root}/spools/bench"
+
+    site_path = tmp_path / "site.yaml"
+    site_path.write_text(
+        yaml.safe_dump(
+            {
+                "trtllm_repo_path": str(repo),
+                "device": {"arch": "sm_103", "gpu_name": "GPU-X", "gpus_per_node": 4},
+                "environment": {
+                    "kind": "slurm_lease_spool",
+                    "storage_mode": "shared_fs",
+                    "python": "/opt/venv/bin/python",
+                    "container_image": f"{remote_root}/runtime.sqsh",
+                    "mounts": [
+                        f"{remote_prefix}/models:/mnt/checkpoint:ro",
+                        f"{remote_root}/src:/workspace/TensorRT-LLM",
+                    ],
+                    "gpus_per_node": 4,
+                    "sessions": [
+                        {
+                            "name": "bench-1n",
+                            "spool": remote_spool,
+                            "pool": "bench",
+                            "exclusive": True,
+                            "nodes": 1,
+                            "gpus_per_node": 4,
+                            "time_limit": "04:00:00",
+                            "handover_lead": "15m",
+                        }
+                    ],
+                    "lease": {
+                        "provider": "slurm_broker",
+                        "partition": "gpu-part",
+                        "account": "perf-acct",
+                        "storage_mode": "shared_fs",
+                        "time_limit": "04:00:00",
+                        "handover_lead": "15m",
+                    },
+                    "access": {
+                        "helper_cmd": ["/opt/bin/slurm-broker"],
+                        "mount_map": {remote_prefix: str(local_mount)},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "agentx_preset.yaml").write_text(
+        "benchmark:\n  duration_s: 3600\n", encoding="utf-8"
+    )
+    task_path = tmp_path / "task.yaml"
+    task_path.write_text(
+        yaml.safe_dump(
+            {
+                "identity": {
+                    "checkpoint_path": "/mnt/checkpoint",
+                    "arch": "sm_103",
+                    "trtllm_repo_path": str(repo),
+                    "base_ref": "HEAD",
+                },
+                "scenario": {
+                    "harness": "aiperf_agentx",
+                    "harness_config": {"duration_s": 3600, "config_file": "./agentx_preset.yaml"},
+                    "metric_policy": {
+                        "x_axis": "interactivity_tok_s_user",
+                        "y_axis": "throughput_tok_s_gpu",
+                        "count_cached_tokens": True,
+                    },
+                },
+                "search_space": {
+                    "deployments": ["agg"],
+                    "approaches": ["config"],
+                    "seed_configs": [
+                        {
+                            "name": "agg_tp4_seed",
+                            "role": "agg",
+                            "max_batch_size": 20,
+                        }
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec = load_and_validate_task_yaml(task_path, site_path=site_path)
+    cfg = RemoteSpoolConfig.from_task_spec(spec, lease_job_id="889900")
+    assert cfg.scenario_harness == "aiperf_agentx"
+    assert cfg.scenario_duration_s == 3600
+    assert cfg.session_time_limit_s == 14400
+    assert cfg.session_handover_lead_s == 900
+    parsed_seed = yaml.safe_load(cfg.base_serving_config_yaml)
+    assert "name" not in parsed_seed
+    assert "role" not in parsed_seed
+    assert parsed_seed["max_batch_size"] == 20
+
+    # Default job_timeout_s upgraded to 14400s on both executors.
+    default_mounted = MountedSharedSpoolExecutor(cfg)
+    default_slurm = SlurmRemoteSpoolExecutor(cfg, command_runner=lambda _: CommandOutput(0))
+    assert default_mounted.job_timeout_s == DEFAULT_JOB_TIMEOUT_S == 14400.0
+    assert default_slurm.job_timeout_s == DEFAULT_JOB_TIMEOUT_S == 14400.0
+
+    # Spy on _wait_for_handle timeout_s and captured #spool wall= for 2-point 3600s sweep.
+    executor = MountedSharedSpoolExecutor(cfg, poll_interval_s=0.01, job_timeout_s=3600.0)
+    local_spool = executor.mount_map.to_local(remote_spool)
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    for name in ("launch_server.sh", "run_bench.sh", "run_profile.sh", "run_accuracy.sh"):
+        p = runner_dir / name
+        p.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    recorded_wait_timeouts: list[float | None] = []
+    orig_wait = executor._wait_for_handle
+
+    def _spy_wait(
+        task: Any, handle: RemoteJobHandle, *, timeout_s: float | None = None
+    ) -> JobPollResult:
+        recorded_wait_timeouts.append(timeout_s)
+        return orig_wait(task, handle, timeout_s=timeout_s)
+
+    executor._wait_for_handle = _spy_wait  # type: ignore[method-assign]
+
+    captured_scripts: list[str] = []
+    stop_ev = threading.Event()
+
+    def _watcher() -> None:
+        pdir = local_spool / "pending"
+        ddir = local_spool / "done"
+        ldir = local_spool / "logs"
+        while not stop_ev.is_set():
+            if pdir.is_dir():
+                for sp in sorted(pdir.glob("*.sh")):
+                    jname = sp.stem
+                    txt = sp.read_text(encoding="utf-8")
+                    captured_scripts.append(txt)
+                    tok_m = re.search(r"token=([0-9a-f]+)", txt)
+                    tok = tok_m.group(1) if tok_m else ""
+                    sp.unlink(missing_ok=True)
+                    m_out = re.search(r"mkdir -p '?([^\s']+)'?", txt)
+                    assert m_out is not None
+                    l_out = executor.mount_map.to_local(m_out.group(1))
+                    l_out.mkdir(parents=True, exist_ok=True)
+                    (l_out / "provenance.json").write_text(
+                        json.dumps({"ok": True}), encoding="utf-8"
+                    )
+                    (l_out / "profile_export_aiperf.json").write_text(
+                        '{"x_value": 120.0, "y_value": 50000.0}\n', encoding="utf-8"
+                    )
+                    ldir.mkdir(parents=True, exist_ok=True)
+                    ddir.mkdir(parents=True, exist_ok=True)
+                    (ldir / f"{jname}.log").write_text("ok\n", encoding="utf-8")
+                    (ddir / f"{jname}.json").write_text(
+                        json.dumps({"rc": 0, "token": tok, "reason": "exit"}), encoding="utf-8"
+                    )
+                    (ddir / f"{jname}.rc").write_text("0\n", encoding="utf-8")
+            time.sleep(0.01)
+
+    t = threading.Thread(target=_watcher, daemon=True)
+    t.start()
+    try:
+        # 1. Full 2-point 3600s AgentX sweep -> wall=11400, dynamic wait timeout == 11400 + 900 == 12300.0!
+        res2 = executor.run_sweep_plan(
+            {"id": "agentx-2pt", "est_minutes": 90},
+            sweep_points=[
+                {"point_id": "c4", "concurrency": 4},
+                {"point_id": "c16", "concurrency": 16},
+            ],
+            runner_dir=runner_dir,
+            out_dir=tmp_path / "out_2pt",
+        )
+        assert res2["ok"] is True
+        assert "wall=11400" in captured_scripts[-1]
+        assert recorded_wait_timeouts[-1] == pytest.approx(12300.0)
+
+        # 2. When watcher reports remaining_s=7200 (< 11400 for 2pts, >= 6600 for 1pt),
+        #    run_sweep_plan smartly splits into 2 single-point batches each with wall=6600!
+        captured_scripts.clear()
+        recorded_wait_timeouts.clear()
+        wdir = local_spool / "watchers"
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / "w0.json").write_text(
+            json.dumps(
+                {
+                    "watcher": "w0",
+                    "alive_epoch": time.time(),
+                    "remaining_s": 7200.0,
+                    "devices": [0, 1, 2, 3],
+                    "free": [0, 1, 2, 3],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_split = executor.run_sweep_plan(
+            {"id": "agentx-split", "est_minutes": 180},
+            sweep_points=[
+                {"point_id": "c4", "concurrency": 4},
+                {"point_id": "c16", "concurrency": 16},
+            ],
+            runner_dir=runner_dir,
+            out_dir=tmp_path / "out_split",
+        )
+        assert res_split["ok"] is True
+        assert res_split["artifacts"]["split_batches"] == "2"
+        assert "splitting" in res_split["artifacts"]["wall_time_advisory"]
+        assert len(captured_scripts) == 2
+        assert all("wall=6600" in sc for sc in captured_scripts)
+        assert all(wt == pytest.approx(7500.0) for wt in recorded_wait_timeouts)
+        assert len(res_split["raw_result_paths"]) == 2
+
+        # 3. When remaining_s=3000 (< 6600 even for 1 point), preserves wall=6600 (never 2700) + emits advisory!
+        captured_scripts.clear()
+        (wdir / "w0.json").write_text(
+            json.dumps(
+                {
+                    "watcher": "w0",
+                    "alive_epoch": time.time(),
+                    "remaining_s": 3000.0,
+                    "devices": [0, 1, 2, 3],
+                    "free": [0, 1, 2, 3],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_tight = executor.run_sweep_plan(
+            {"id": "agentx-1pt-tight"},
+            sweep_points=[{"point_id": "c4", "concurrency": 4}],
+            runner_dir=runner_dir,
+            out_dir=tmp_path / "out_tight",
+        )
+        assert res_tight["ok"] is True
+        assert "wall=6600" in captured_scripts[-1]
+        assert "preserving full wall_s=6600s" in res_tight["artifacts"]["wall_time_advisory"]
+    finally:
+        stop_ev.set()
+        t.join(timeout=2.0)

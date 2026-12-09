@@ -76,6 +76,7 @@ DEFAULT_MAX_PARALLEL_TASKS = 8
 DEFAULT_REVISION_CAP = 5
 DEFAULT_EVENT_WINDOW_S = 900.0
 DEFAULT_POLL_S = 2.0
+DEFAULT_HEARTBEAT_INTERVAL_S = 15.0
 MAX_REFUSALS = 3
 MAX_PLANNER_FAILURES = 5
 PLANNER_RETRY_S = 30.0
@@ -683,6 +684,8 @@ class PerfGraphOrchestrator:
         planner_retry_s: float = PLANNER_RETRY_S,
         inbox_settle_s: float = 0.0,
         inbox_now_immediate: bool = True,
+        on_heartbeat: Callable[[], None] | None = None,
+        heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
     ) -> None:
         self.s = services
         self.workspace = Path(workspace)
@@ -708,6 +711,9 @@ class PerfGraphOrchestrator:
         self.planner_retry_s = max(0.0, float(planner_retry_s))
         self.inbox_settle_s = max(0.0, float(inbox_settle_s))
         self.inbox_now_immediate = inbox_now_immediate
+        self._on_heartbeat = on_heartbeat
+        self.heartbeat_interval_s = max(0.0, float(heartbeat_interval_s))
+        self._last_heartbeat_at: float | None = None
 
         self._graph_lock = threading.RLock()
         self._downstream_verify_ids: frozenset[str] = frozenset()
@@ -874,6 +880,26 @@ class PerfGraphOrchestrator:
         fn = getattr(self.s, "checkpoint", None)
         if callable(fn):
             fn()
+
+    def _maybe_heartbeat(self, *, force: bool = False) -> None:
+        """Invoke ``on_heartbeat`` throttled by ``heartbeat_interval_s``."""
+        if self._on_heartbeat is None:
+            return
+        now_mono = time.monotonic()
+        if (
+            not force
+            and self._last_heartbeat_at is not None
+            and (now_mono - self._last_heartbeat_at) < self.heartbeat_interval_s
+        ):
+            return
+        try:
+            self._on_heartbeat()
+        except OSError as exc:
+            if exc.errno not in STORAGE_FULL:
+                raise
+            self._log(f"[heartbeat] write skipped ({exc})")
+            return
+        self._last_heartbeat_at = now_mono
 
     def _stage_notes(self) -> list[str]:
         fn = getattr(self.s, "stage_notes", None)
@@ -1680,6 +1706,12 @@ class PerfGraphOrchestrator:
         if self.max_wall_hours is not None:
             wall_left_s = (self.max_wall_hours - self.current_wall_hours()) * 3600.0
             timeout = min(timeout, max(wall_left_s, 0.0))
+        if self._on_heartbeat is not None and self.heartbeat_interval_s > 0:
+            if self._last_heartbeat_at is None:
+                timeout = 0.0
+            else:
+                hb_left = self._last_heartbeat_at + self.heartbeat_interval_s - time.monotonic()
+                timeout = min(timeout, max(hb_left, 0.0))
         return max(timeout, 0.0)
 
     def _wait_step(self) -> None:
@@ -1689,6 +1721,7 @@ class PerfGraphOrchestrator:
             wait(futures, timeout=timeout, return_when=FIRST_COMPLETED)
         elif timeout > 0:
             time.sleep(timeout)
+        self._maybe_heartbeat()
 
     def _record_finished(self) -> None:
         for tid, future in list(self._running.items()):
@@ -1716,7 +1749,9 @@ class PerfGraphOrchestrator:
         planner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="perfv2-planner")
         crashed = False
         try:
-            return self._drive(task_pool, planner_pool)
+            verdict = self._drive(task_pool, planner_pool)
+            self._maybe_heartbeat()
+            return verdict
         except (Exception, KeyboardInterrupt):
             crashed = True
             self._record_finished()
@@ -1734,7 +1769,9 @@ class PerfGraphOrchestrator:
         self._paused_state = None
         self._stop_logged = False
         self._force_stopped = False
+        self._last_heartbeat_at = None
         self._refresh_downstream_verify_snapshot()
+        self._maybe_heartbeat(force=True)
 
         if self._budget_exhausted_reason() is not None:
             self.wall_hours_used = self.current_wall_hours()
@@ -1759,6 +1796,7 @@ class PerfGraphOrchestrator:
             self._wake_planner(planner_pool)
 
         while True:
+            self._maybe_heartbeat()
             # 1. Reap completed worker futures and account GPU-hours.
             for tid, future in list(self._running.items()):
                 if not future.done():
@@ -2019,6 +2057,7 @@ __all__ = [
     "CallbackPerfServices",
     "DEFAULT_ENVIRONMENT_RETRIES",
     "DEFAULT_EVENT_WINDOW_S",
+    "DEFAULT_HEARTBEAT_INTERVAL_S",
     "DEFAULT_INFRA_RETRIES",
     "DEFAULT_MAX_PARALLEL_TASKS",
     "DEFAULT_POLL_S",
