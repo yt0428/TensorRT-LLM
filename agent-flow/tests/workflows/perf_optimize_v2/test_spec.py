@@ -32,10 +32,12 @@ from agent_flow.workflows.perf_optimize_v2.cli import (
     trial_commit,
 )
 from agent_flow.workflows.perf_optimize_v2.spec.site_schema import (
+    DEFAULT_MAX_CONCURRENT_LEASES,
     SiteSchemaError,
     load_and_validate_site_yaml,
     merge_site_into_task,
 )
+from agent_flow.workflows.perf_optimize_v2.spec.site_schema import LeaseSpec as SiteLeaseSpec
 from agent_flow.workflows.perf_optimize_v2.spec.task_schema import (
     AiperfAgentxConfig,
     CustomCmdConfig,
@@ -152,6 +154,34 @@ def test_site_yaml_validates_pools_caches_and_lease(tmp_path: Path) -> None:
     assert "spoolctl submit" in site.environment.describe()
     assert site.environment.lease is not None
     assert site.environment.lease.provider == "slurm_ssh"
+    assert site.environment.lease.max_concurrent_leases == DEFAULT_MAX_CONCURRENT_LEASES
+    assert f"max_concurrent_leases={DEFAULT_MAX_CONCURRENT_LEASES}" in site.environment.describe()
+    assert SiteLeaseSpec.from_dict(site.environment.lease.to_dict()) == site.environment.lease
+    assert (
+        SiteLeaseSpec.from_dict({"provider": "slurm_ssh", "max_nodes": 2}).max_concurrent_leases
+        == DEFAULT_MAX_CONCURRENT_LEASES
+    )
+
+    # Explicit max_concurrent_leases round-trips and invalid values are rejected.
+    multi_raw = _site_dict()
+    multi_raw["environment"]["lease"]["max_concurrent_leases"] = 3
+    multi_file = tmp_path / "multi_lease_site.yaml"
+    multi_file.write_text(yaml.safe_dump(multi_raw), encoding="utf-8")
+    multi_site = load_and_validate_site_yaml(multi_file)
+    assert multi_site.environment is not None and multi_site.environment.lease is not None
+    assert multi_site.environment.lease.max_concurrent_leases == 3
+    assert multi_site.environment.lease.to_dict()["max_concurrent_leases"] == 3
+    assert (
+        SiteLeaseSpec.from_dict(multi_site.environment.lease.to_dict()).max_concurrent_leases == 3
+    )
+
+    for bad_val in (0, -2, True, "3"):
+        bad_leases = _site_dict()
+        bad_leases["environment"]["lease"]["max_concurrent_leases"] = bad_val
+        bad_leases_file = tmp_path / "bad_max_leases.yaml"
+        bad_leases_file.write_text(yaml.safe_dump(bad_leases), encoding="utf-8")
+        with pytest.raises(SiteSchemaError, match="max_concurrent_leases"):
+            load_and_validate_site_yaml(bad_leases_file)
 
     # Custom site-defined slug providers are also accepted; malformed slugs are rejected.
     custom_raw = _site_dict()

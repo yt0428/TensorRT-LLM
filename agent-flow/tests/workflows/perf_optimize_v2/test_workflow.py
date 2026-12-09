@@ -3160,3 +3160,81 @@ def test_workflow_startup_reconcile_orphaned_pending_and_auto_lease_wiring(
     wf_default = PerfOptimizeV2Workflow(spec, tmp_path / "ws_default_off")
     assert wf_default.enable_auto_lease is False
     assert wf_default._build_lease_tick_fn(default_spool=str(spool)) is None
+
+
+def test_workflow_lease_tick_forwards_max_concurrent_leases_and_max_nodes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _lease_tick passes max_nodes and max_concurrent_leases into ensure_capacity_for_pending."""
+    from agent_flow.workflows.perf_optimize_v2.execution import lease_bridge as lb_mod
+
+    repo = _make_signed_repo(tmp_path)
+    spool = tmp_path / "spool_multi"
+    spool.mkdir(parents=True)
+    site_yaml, task_yaml = _write_site_and_task(
+        tmp_path, repo, spool_dir=spool, env_kind="slurm_lease_spool"
+    )
+    site_data = yaml.safe_load(site_yaml.read_text(encoding="utf-8"))
+    site_data["environment"]["lease"]["max_nodes"] = 4
+    site_data["environment"]["lease"]["max_concurrent_leases"] = 3
+    site_yaml.write_text(yaml.safe_dump(site_data), encoding="utf-8")
+
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+    assert spec.environment is not None and spec.environment.lease is not None
+    assert spec.environment.lease.max_nodes == 4
+    assert spec.environment.lease.max_concurrent_leases == 3
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _capture_ensure_capacity(
+        lease_spec: Any,
+        spool_local_dir: Path,
+        *,
+        broker_backend: Any = None,
+        session_entry_script: str = "",
+        max_nodes: int | None = None,
+        max_concurrent_leases: int | None = None,
+    ) -> lb_mod.LeaseDemandDecision:
+        seen_calls.append(
+            {
+                "lease_spec": lease_spec,
+                "spool_local_dir": Path(spool_local_dir),
+                "broker_backend": broker_backend,
+                "session_entry_script": session_entry_script,
+                "max_nodes": max_nodes,
+                "max_concurrent_leases": max_concurrent_leases,
+            }
+        )
+        return lb_mod.LeaseDemandDecision(
+            action="PROVISIONED",
+            job_id="889900",
+            nodes=1,
+            wall_time="02:00:00",
+            reason=(
+                "provisioned 1-node lease 889900 (wall=02:00:00; active_leases=1->2, "
+                "blocked_pending=3, effective_after_running_s=2244s)"
+            ),
+            pending_jobs=("job-1", "job-2", "job-3"),
+        )
+
+    monkeypatch.setattr(lb_mod, "ensure_capacity_for_pending", _capture_ensure_capacity)
+
+    wf = PerfOptimizeV2Workflow(spec, tmp_path / "ws_multi", enable_auto_lease=True)
+    tick_fn = wf._build_lease_tick_fn(default_spool=str(spool))
+    assert tick_fn is not None
+
+    result = tick_fn()
+    assert result is not None
+    assert result["action"] == "PROVISIONED"
+    assert result["job_id"] == "889900"
+    assert result["nodes"] == 1
+    assert result["wall_time"] == "02:00:00"
+    assert "effective_after_running_s=2244s" in result["reason"]
+
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["max_nodes"] == 4
+    assert seen_calls[0]["max_concurrent_leases"] == 3
+    assert seen_calls[0]["lease_spec"].max_concurrent_leases == 3
+    assert seen_calls[0]["spool_local_dir"] == spool
+    assert seen_calls[0]["session_entry_script"] == f"{spool}/session_entry.sh"
