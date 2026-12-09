@@ -324,7 +324,7 @@ def test_run_bench_profile_and_accuracy_l2_behavioral(tmp_path: Path) -> None:
     fake_aiperf.write_text(
         "#!/usr/bin/env bash\n"
         "while [[ $# -gt 0 ]]; do\n"
-        '  if [[ "$1" == "--artifact-dir" ]]; then ART="$2"; shift 2; else shift; fi\n'
+        '  if [[ "$1" == "--output-artifact-dir" ]]; then ART="$2"; shift 2; else shift; fi\n'
         "done\n"
         'echo \'{"x_value": 120.0, "y_value": 1500.0}\' > "$ART/profile_export_aiperf.json"\n',
         encoding="utf-8",
@@ -1110,3 +1110,363 @@ def test_run_bench_auto_appends_random_ids_without_duplicating(tmp_path: Path) -
     assert r3.returncode == 0, r3.stderr
     a3 = json.loads(args_dump.read_text(encoding="utf-8"))
     assert "--random-ids" not in a3
+
+
+def test_run_bench_aiperf_agentx_flags_no_config_file_and_dedup(tmp_path: Path) -> None:
+    """Verify aiperf_agentx omits --config-file, uses --output-artifact-dir, and injects required flags."""
+    task, site = _sample_task_and_site(tmp_path)
+    task["scenario"]["harness"] = "aiperf_agentx"
+    task["scenario"]["harness_config"] = {
+        "duration_s": 3600,
+        "config_file": "./agentx_preset.yaml",
+        "extra_args": ["--public-dataset", "trace_corpus"],
+    }
+    task["scenario"]["invariants"] = {"max_seq_len": 1048576}
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+
+    bench_script = runner_dir / "run_bench.sh"
+    check = subprocess.run(
+        ["bash", "-n", str(bench_script)], capture_output=True, text=True, check=False
+    )
+    assert check.returncode == 0, check.stderr
+
+    args_dump = tmp_path / "agentx_args.json"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_agentx = fake_bin / "agentx"
+    fake_agentx.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(args_dump)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+        "args = sys.argv[1:]\n"
+        "out = Path(args[args.index('--output-artifact-dir') + 1])\n"
+        "payload = json.dumps({'x_value': 100.0, 'y_value': 5000.0})\n"
+        "(out / 'profile_export_aiperf.json').write_text(payload, encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    fake_agentx.chmod(0o755)
+
+    base_env = {
+        **os.environ,
+        "PYTHON_BIN": sys.executable,
+        "IDLE_SETTLE_S": "0",
+        "AIPERF_BIN": str(fake_agentx),
+    }
+    base_env.pop("AIPERF_CONFIG_FILE", None)
+
+    # 1. Default run with campaign metadata config_file baked in AND --config-file passed on CLI:
+    #    MUST NOT forward --config-file or --config, MUST pass official flags.
+    out1 = tmp_path / "out1"
+    r1 = subprocess.run(
+        [
+            str(bench_script),
+            "--out-dir",
+            str(out1),
+            "--concurrency",
+            "16",
+            "--config-file",
+            "./campaign_preset.yaml",
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r1.returncode == 0, r1.stderr
+    a1 = json.loads(args_dump.read_text(encoding="utf-8"))
+    assert a1[0] == "profile"
+    assert "--config-file" not in a1
+    assert "--config" not in a1
+    assert "--artifact-dir" not in a1
+    assert a1[a1.index("--output-artifact-dir") + 1] == str(out1)
+    assert a1[a1.index("--benchmark-duration") + 1] == "3600"
+    assert a1[a1.index("--concurrency") + 1] == "16"
+    assert a1[a1.index("--ui") + 1] == "simple"
+    assert a1[a1.index("--extra-inputs") + 1] == "skip_special_tokens:false"
+    assert a1[a1.index("--max-context-length") + 1] == "1048576"
+    assert "--public-dataset" in a1 and a1[a1.index("--public-dataset") + 1] == "trace_corpus"
+
+    # 2. Explicit --aiperf-config forwards --config (still never --config-file).
+    aiperf_cfg = tmp_path / "aiperf_cfg.yaml"
+    aiperf_cfg.write_text("endpoint: {}\n", encoding="utf-8")
+    r2 = subprocess.run(
+        [
+            str(bench_script),
+            "--out-dir",
+            str(tmp_path / "out2"),
+            "--aiperf-config",
+            str(aiperf_cfg),
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r2.returncode == 0, r2.stderr
+    a2 = json.loads(args_dump.read_text(encoding="utf-8"))
+    assert "--config-file" not in a2
+    assert a2[a2.index("--config") + 1] == str(aiperf_cfg)
+
+    # 3. Env AIPERF_CONFIG_FILE only forwards --config when the file exists.
+    r3_missing = subprocess.run(
+        [str(bench_script), "--out-dir", str(tmp_path / "out3m")],
+        env={**base_env, "AIPERF_CONFIG_FILE": str(tmp_path / "does_not_exist.yaml")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r3_missing.returncode == 0, r3_missing.stderr
+    assert "--config" not in json.loads(args_dump.read_text(encoding="utf-8"))
+
+    r3_exists = subprocess.run(
+        [str(bench_script), "--out-dir", str(tmp_path / "out3e")],
+        env={**base_env, "AIPERF_CONFIG_FILE": str(aiperf_cfg)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r3_exists.returncode == 0, r3_exists.stderr
+    a3 = json.loads(args_dump.read_text(encoding="utf-8"))
+    assert a3[a3.index("--config") + 1] == str(aiperf_cfg)
+
+    # 4. Explicit overrides in EXTRA_ARGS are not duplicated; unrelated --extra-inputs still gets skip_special_tokens.
+    r4 = subprocess.run(
+        [
+            str(bench_script),
+            "--out-dir",
+            str(tmp_path / "out4"),
+            "--",
+            "--ui",
+            "none",
+            "--max-context-length",
+            "65536",
+            "--extra-inputs",
+            "max_completion_tokens:1",
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r4.returncode == 0, r4.stderr
+    a4 = json.loads(args_dump.read_text(encoding="utf-8"))
+    assert a4.count("--ui") == 1
+    assert a4[a4.index("--ui") + 1] == "none"
+    assert a4.count("--max-context-length") == 1
+    assert a4[a4.index("--max-context-length") + 1] == "65536"
+    extra_vals = [a4[i + 1] for i, tok in enumerate(a4[:-1]) if tok == "--extra-inputs"]
+    assert "skip_special_tokens:false" in extra_vals
+    assert "max_completion_tokens:1" in extra_vals
+
+    r5 = subprocess.run(
+        [
+            str(bench_script),
+            "--out-dir",
+            str(tmp_path / "out5"),
+            "--",
+            "--extra-inputs",
+            "skip_special_tokens:false",
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r5.returncode == 0, r5.stderr
+    a5 = json.loads(args_dump.read_text(encoding="utf-8"))
+    assert a5.count("--extra-inputs") == 1
+
+
+def test_launch_server_multinode_local_rank_seed_metadata_strip_and_unset_forced_al(
+    tmp_path: Path,
+) -> None:
+    """Verify multi-node LOCAL_RANK, seed metadata stripping (name/role), and --unset-forced-al."""
+    task, site = _sample_task_and_site(tmp_path)
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+
+    launch_script = runner_dir / "launch_server.sh"
+    check = subprocess.run(
+        ["bash", "-n", str(launch_script)], capture_output=True, text=True, check=False
+    )
+    assert check.returncode == 0, check.stderr
+
+    class _HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200 if self.path == "/health" else 404)
+            self.end_headers()
+            if self.path == "/health":
+                self.wfile.write(b"ok")
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        rank_env_dump = tmp_path / "rank_env.json"
+
+        # Fake trtllm-serve / trtllm-llmapi-launch dumping relevant env vars.
+        dump_body = (
+            "#!/usr/bin/env bash\n"
+            f"{sys.executable!r} - {str(rank_env_dump)!r} <<'PY'\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "Path(sys.argv[1]).write_text(json.dumps({\n"
+            "  'MASTER_ADDR': os.environ.get('MASTER_ADDR'),\n"
+            "  'RANK': os.environ.get('RANK'),\n"
+            "  'LOCAL_RANK': os.environ.get('LOCAL_RANK'),\n"
+            "  'WORLD_SIZE': os.environ.get('WORLD_SIZE'),\n"
+            "  'FORCED_AL': os.environ.get('TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS'),\n"
+            "}), encoding='utf-8')\n"
+            "PY\n"
+            "sleep 60\n"
+        )
+        for tool in ("trtllm-serve", "trtllm-llmapi-launch"):
+            p = fake_bin / tool
+            p.write_text(dump_body, encoding="utf-8")
+            p.chmod(0o755)
+
+        # Fake mpirun that forwards TEST_OMPI_RANK / local rank vars into rank_cache_shim.
+        fake_mpirun = fake_bin / "mpirun"
+        fake_mpirun.write_text(
+            "#!/usr/bin/env bash\n"
+            'while [[ $# -gt 0 && "$1" != "bash" ]]; do shift; done\n'
+            'export OMPI_COMM_WORLD_RANK="${TEST_OMPI_RANK:-5}"\n'
+            'export OMPI_COMM_WORLD_SIZE="${TEST_OMPI_SIZE:-8}"\n'
+            'if [[ -n "${TEST_OMPI_LOCAL_RANK:-}" ]]; then\n'
+            '  export OMPI_COMM_WORLD_LOCAL_RANK="$TEST_OMPI_LOCAL_RANK"\n'
+            "else\n"
+            "  unset OMPI_COMM_WORLD_LOCAL_RANK\n"
+            "fi\n"
+            'if [[ -n "${TEST_SLURM_LOCALID:-}" ]]; then\n'
+            '  export SLURM_LOCALID="$TEST_SLURM_LOCALID"\n'
+            "else\n"
+            "  unset SLURM_LOCALID\n"
+            "fi\n"
+            'if [[ -n "${TEST_PMI_LOCAL_RANK:-}" ]]; then\n'
+            '  export PMI_LOCAL_RANK="$TEST_PMI_LOCAL_RANK"\n'
+            "else\n"
+            "  unset PMI_LOCAL_RANK\n"
+            "fi\n"
+            'exec "$@"\n',
+            encoding="utf-8",
+        )
+        fake_mpirun.chmod(0o755)
+
+        base_cfg = tmp_path / "seed_base.yaml"
+        base_cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "name": "disagg_ctx_seed",
+                    "role": "ctx",
+                    "max_seq_len": 1048576,
+                    "max_batch_size": 128,
+                }
+            ),
+            encoding="utf-8",
+        )
+        base_env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "PYTHON_BIN": sys.executable,
+            "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "1.772",
+        }
+        wait_for_dump = f"for _ in $(seq 1 50); do [ -f {str(rank_env_dump)!r} ] && exit 0; sleep 0.1; done; exit 1"
+
+        def _run_case(
+            label: str, extra_args: list[str], extra_env: dict[str, str]
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            rank_env_dump.unlink(missing_ok=True)
+            out_dir = tmp_path / f"out_{label}"
+            res = subprocess.run(
+                [
+                    str(launch_script),
+                    "--port",
+                    str(port),
+                    "--base-config",
+                    str(base_cfg),
+                    "--out-dir",
+                    str(out_dir),
+                    "--ready-timeout",
+                    "10",
+                    "--wait-cmd",
+                    wait_for_dump,
+                    *extra_args,
+                ],
+                env={**base_env, **extra_env},
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            assert res.returncode == 0, f"{label} failed: {res.stderr}"
+            merged = yaml.safe_load(
+                (out_dir / "merged_serving_config.yaml").read_text(encoding="utf-8")
+            )
+            env_seen = json.loads(rank_env_dump.read_text(encoding="utf-8"))
+            return merged, env_seen
+
+        # 1. OMPI_COMM_WORLD_LOCAL_RANK priority + PERFOPT_MASTER_ADDR + seed name/role stripped.
+        merged_1, env_1 = _run_case(
+            "ompi_local",
+            ["--tp", "8"],
+            {
+                "TEST_OMPI_RANK": "5",
+                "TEST_OMPI_LOCAL_RANK": "1",
+                "PERFOPT_MASTER_ADDR": "10.0.0.1",
+            },
+        )
+        assert "name" not in merged_1
+        assert "role" not in merged_1
+        assert merged_1["max_seq_len"] == 1048576
+        assert merged_1["max_batch_size"] == 128
+        assert env_1["RANK"] == "5"
+        assert env_1["LOCAL_RANK"] == "1"
+        assert env_1["WORLD_SIZE"] == "8"
+        assert env_1["MASTER_ADDR"] == "10.0.0.1"
+        assert env_1["FORCED_AL"] == "1.772"
+
+        # 2. SLURM_LOCALID priority when OMPI_COMM_WORLD_LOCAL_RANK is absent.
+        _, env_2 = _run_case(
+            "slurm_local",
+            ["--tp", "8"],
+            {"TEST_OMPI_RANK": "6", "TEST_SLURM_LOCALID": "2"},
+        )
+        assert env_2["LOCAL_RANK"] == "2"
+
+        # 3. PMI_LOCAL_RANK priority when OMPI & SLURM local ranks are absent.
+        _, env_3 = _run_case(
+            "pmi_local",
+            ["--tp", "8"],
+            {"TEST_OMPI_RANK": "7", "TEST_PMI_LOCAL_RANK": "3"},
+        )
+        assert env_3["LOCAL_RANK"] == "3"
+
+        # 4. Modulo fallback (_RANK % GPUS_PER_NODE) when no local rank env is set (rank 5 % 4 == 1).
+        _, env_4 = _run_case(
+            "mod_fallback",
+            ["--tp", "8", "--unset-forced-al"],
+            {"TEST_OMPI_RANK": "5"},
+        )
+        assert env_4["RANK"] == "5"
+        assert env_4["LOCAL_RANK"] == "1"
+        assert env_4["FORCED_AL"] is None
+
+        # 5. Single-process (--tp 1) with --unset-forced-al also clears forced AL.
+        _, env_5 = _run_case(
+            "tp1_unset",
+            ["--tp", "1", "--unset-forced-al"],
+            {},
+        )
+        assert env_5["FORCED_AL"] is None
+    finally:
+        server.shutdown()
+        server.server_close()

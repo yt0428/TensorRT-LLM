@@ -32,7 +32,7 @@ class HarnessResult:
     harness: str = ""
     count_cached_tokens: bool = False
     num_gpus: int = 1
-    extra_metrics: dict[str, float] = field(default_factory=dict)
+    extra_metrics: dict[str, float | bool] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this harness result to a plain mapping."""
@@ -60,7 +60,9 @@ class HarnessResult:
         path_triggered: bool = True,
     ) -> BenchSample:
         """Convert this harness result into a :class:`BenchSample` for statistical gating."""
-        extra = dict(self.extra_metrics)
+        extra: dict[str, float] = {
+            k: float(v) if isinstance(v, bool) else v for k, v in self.extra_metrics.items()
+        }
         if self.dwpd is not None:
             extra.setdefault("dwpd", self.dwpd)
         if self.ttft_p99_ms is not None:
@@ -242,6 +244,15 @@ def _extract_error_counts(data: Mapping[str, Any]) -> tuple[int, int]:
             if item is not None and (not isinstance(item, str) or bool(item.strip()))
         )
 
+    error_summary_list_count = 0
+    raw_summary = data.get("error_summary")
+    if isinstance(raw_summary, list):
+        for entry in raw_summary:
+            if isinstance(entry, Mapping):
+                cnt = _as_int(entry.get("count"), default=0)
+                if cnt > 0:
+                    error_summary_list_count += cnt
+
     failed = None
     for candidate in (
         data.get("failed_requests"),
@@ -263,9 +274,9 @@ def _extract_error_counts(data: Mapping[str, Any]) -> tuple[int, int]:
         elif isinstance(raw_errors, list) and completed >= 0:
             failed = max(errors_list_count, len(raw_errors) - completed)
         else:
-            failed = errors_list_count
+            failed = max(errors_list_count, error_summary_list_count)
     else:
-        failed = max(failed, errors_list_count)
+        failed = max(failed, errors_list_count, error_summary_list_count)
 
     fatal = 0
     for candidate in (
@@ -278,6 +289,43 @@ def _extract_error_counts(data: Mapping[str, Any]) -> tuple[int, int]:
             fatal = int(candidate)
             break
     return max(0, failed), max(0, fatal)
+
+
+def _extract_metric_duration_coverage(raw: Any) -> float | None:
+    """Extract a scalar duration coverage ratio from scalar, mapping, or phase list."""
+    direct = _as_float(raw)
+    if direct is not None:
+        return direct
+    ratio_keys = (
+        "ratio",
+        "min_ratio",
+        "coverage",
+        "ttft_ratio",
+        "inter_token_latency_ratio",
+        "itl_ratio",
+    )
+    if isinstance(raw, Mapping):
+        vals = [val for key in ratio_keys if (val := _as_float(raw.get(key))) is not None]
+        return min(vals) if vals else None
+    if isinstance(raw, list):
+        phase_dicts = [item for item in raw if isinstance(item, Mapping)]
+        if phase_dicts:
+            prof_dicts = [
+                item
+                for item in phase_dicts
+                if str(item.get("phase_name") or "").strip().lower() == "profiling"
+            ]
+            target_dicts = prof_dicts or phase_dicts
+            vals = [
+                val
+                for item in target_dicts
+                for key in ratio_keys
+                if (val := _as_float(item.get(key))) is not None
+            ]
+            return min(vals) if vals else None
+        scalar_vals = [val for item in raw if (val := _as_float(item)) is not None]
+        return min(scalar_vals) if scalar_vals else None
+    return None
 
 
 def _compute_uncached_y_value(data: Mapping[str, Any], num_gpus: int) -> float | None:
@@ -416,15 +464,29 @@ def parse_aiperf_agentx_json(
         )
     data, raw_path = _load_json_mapping(path)
     gpus = _resolve_num_gpus(data, num_gpus, default_num_gpus=default_num_gpus)
-    x_val = _extract_x_interactivity(data)
+
+    itl_p50 = _as_float(_nested_get(data, "inter_token_latency", "p50"))
+    itl_p90 = _as_float(_nested_get(data, "inter_token_latency", "p90"))
+    inverse_itl_p50 = (1000.0 / itl_p50) if (itl_p50 is not None and itl_p50 > 0) else None
+    inverse_itl_p90 = (1000.0 / itl_p90) if (itl_p90 is not None and itl_p90 > 0) else None
+
+    # Prefer explicit single-value interactivity override, then official AgentX x50
+    # (1000.0 / inter_token_latency.p50), then generic interactivity fallbacks.
+    x_val = _as_float(data.get("x_value"))
+    if x_val is None:
+        x_val = _as_float(data.get("active_decode_throughput_per_user"))
+    if x_val is None and inverse_itl_p50 is not None:
+        x_val = inverse_itl_p50
+    if x_val is None:
+        x_val = _extract_x_interactivity(data)
 
     y_val: float | None = None
     # 1. Explicit token counts + duration (AgentX includes cached input tokens).
     duration_s = _as_float(data.get("duration_s"))
     if duration_s is None:
-        duration_s = _as_float(data.get("benchmark_duration"))
+        duration_s = _metric_stat(data.get("benchmark_duration"), "avg")
     if duration_s is None:
-        duration_s = _as_float(data.get("duration"))
+        duration_s = _metric_stat(data.get("duration"), "avg")
     if duration_s is not None and duration_s > 0:
         usage_prompt = _as_float(data.get("total_usage_prompt_tokens"))
         usage_completion = _as_float(data.get("total_usage_completion_tokens"))
@@ -495,13 +557,44 @@ def parse_aiperf_agentx_json(
         )
 
     failed, fatal = _extract_error_counts(data)
-    extra: dict[str, float] = {}
+    extra: dict[str, float | bool] = {}
     cached_hit = _as_float(data.get("cache_hit_rate"))
     if cached_hit is not None:
         extra["cache_hit_rate"] = cached_hit
-    itl_p90 = _nested_get(data, "inter_token_latency", "p90")
-    if _as_float(itl_p90) is not None:
-        extra["itl_p90_ms"] = float(itl_p90)
+    if itl_p50 is not None:
+        extra["itl_p50_ms"] = itl_p50
+    if inverse_itl_p50 is not None:
+        extra["inverse_itl_p50"] = inverse_itl_p50
+    if itl_p90 is not None:
+        extra["itl_p90_ms"] = itl_p90
+    if inverse_itl_p90 is not None:
+        extra["inverse_itl_p90"] = inverse_itl_p90
+
+    metadata = data.get("metadata") if isinstance(data.get("metadata"), Mapping) else {}
+    raw_submission_valid = metadata.get("submission_valid")
+    if not isinstance(raw_submission_valid, bool) and isinstance(
+        data.get("submission_valid"), bool
+    ):
+        raw_submission_valid = data.get("submission_valid")
+    if isinstance(raw_submission_valid, bool):
+        extra["submission_valid"] = raw_submission_valid
+        if raw_submission_valid is False:
+            failed = max(failed, 1)
+    if data.get("was_cancelled") is True:
+        failed = max(failed, 1)
+        extra.setdefault("submission_valid", False)
+
+    coverage = _extract_metric_duration_coverage(metadata.get("metric_duration_coverage"))
+    if coverage is None:
+        coverage = _extract_metric_duration_coverage(data.get("metric_duration_coverage"))
+    if coverage is not None:
+        extra["metric_duration_coverage"] = coverage
+
+    error_fraction = _as_float(metadata.get("error_fraction"))
+    if error_fraction is None:
+        error_fraction = _as_float(data.get("error_fraction"))
+    if error_fraction is not None:
+        extra["error_fraction"] = error_fraction
 
     return HarnessResult(
         x_value=x_val,

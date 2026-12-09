@@ -103,6 +103,7 @@ FORBIDDEN_CLIENT_KEYS = set({forb_client_keys})
 INVARIANT_KEY_ALIASES = {inv_aliases}
 ALLOWED_HOOKS = set({allowed_hooks})
 FORBIDDEN_METACHARS = tuple({forb_meta})
+SEED_METADATA_KEYS = frozenset({{"name", "role"}})
 
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -258,7 +259,9 @@ base_cfg: dict[str, Any] = {{}}
 if base_path and Path(base_path).is_file():
     loaded_base = yaml.safe_load(Path(base_path).read_text(encoding="utf-8"))
     if isinstance(loaded_base, Mapping):
-        base_cfg = dict(loaded_base)
+        base_cfg = {{
+            k: v for k, v in loaded_base.items() if str(k) not in SEED_METADATA_KEYS
+        }}
 
 raw_overlay: dict[str, Any] = {{}}
 if overlay_path and Path(overlay_path).is_file():
@@ -980,13 +983,18 @@ def render_launch_server_sh(ctx: RunnerTemplateContext) -> str:
         )
     cache_block = "\n".join(cache_exports) if cache_exports else "# No static cache defaults baked"
     health_py = "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=3)"
+    default_gpn = max(1, int(ctx.gpus_per_node))
     rank_cache_shim = (
         '_RANK="${OMPI_COMM_WORLD_RANK:-${PMIX_RANK:-${SLURM_PROCID:-0}}}"; '
         '_WS="${OMPI_COMM_WORLD_SIZE:-${PMIX_SIZE:-${PERFOPT_WORLD_SIZE:-1}}}"; '
+        f'_GPN="${{PERFOPT_GPUS_PER_NODE:-${{GPUS_PER_NODE:-{default_gpn}}}}}"; '
+        'if ! [[ "$_GPN" =~ ^[1-9][0-9]*$ ]]; then _GPN=1; fi; '
+        '_LOCAL_RANK="${OMPI_COMM_WORLD_LOCAL_RANK:-${SLURM_LOCALID:-${PMI_LOCAL_RANK:-}}}"; '
+        'if [[ -z "$_LOCAL_RANK" ]]; then _LOCAL_RANK=$(( _RANK % _GPN )); fi; '
         'export MASTER_ADDR="${PERFOPT_MASTER_ADDR:-127.0.0.1}"; '
         'export MASTER_PORT="${PERFOPT_MASTER_PORT:-29500}"; '
         'export RANK="$_RANK"; '
-        'export LOCAL_RANK="$_RANK"; '
+        'export LOCAL_RANK="$_LOCAL_RANK"; '
         'export WORLD_SIZE="$_WS"; '
         'if [[ -n "${TLLM_AUTOTUNER_CACHE_DIR:-}" ]]; then '
         '  _at_dir="${TLLM_AUTOTUNER_CACHE_DIR%/}"; '
@@ -1034,12 +1042,14 @@ PORT={int(ctx.default_port)}
 TP_SIZE="${{TP_SIZE:-{int(ctx.gpus_per_node)}}}"
 EP_SIZE="${{EP_SIZE:-1}}"
 PP_SIZE="${{PP_SIZE:-1}}"
+GPUS_PER_NODE="${{GPUS_PER_NODE:-{int(ctx.gpus_per_node)}}}"
 WORLD_SIZE=""
 BASE_CONFIG=""
 OVERLAY_YAML=""
 OUT_DIR="./server_out"
 READY_TIMEOUT=900
 NO_WAIT=0
+UNSET_FORCED_AL=0
 WAIT_CMD=""
 EXTRA_SERVE_ARGS=()
 LOCKED_INVARIANTS_JSON={shlex.quote(invariants_json)}
@@ -1054,12 +1064,14 @@ while [[ $# -gt 0 ]]; do
     --tp|--tp-size) TP_SIZE="$2"; shift 2 ;;
     --ep|--ep-size) EP_SIZE="$2"; shift 2 ;;
     --pp|--pp-size) PP_SIZE="$2"; shift 2 ;;
+    --gpus-per-node) GPUS_PER_NODE="$2"; shift 2 ;;
     --world-size) WORLD_SIZE="$2"; shift 2 ;;
     --base-config) BASE_CONFIG="$2"; shift 2 ;;
     --overlay) OVERLAY_YAML="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --ready-timeout) READY_TIMEOUT="$2"; shift 2 ;;
     --no-wait) NO_WAIT=1; shift ;;
+    --unset-forced-al) UNSET_FORCED_AL=1; shift ;;
     --wait-cmd) WAIT_CMD="$2"; shift 2 ;;
     --) shift; EXTRA_SERVE_ARGS+=("$@"); break ;;
     *) EXTRA_SERVE_ARGS+=("$1"); shift ;;
@@ -1087,6 +1099,9 @@ PERFOPT_OVERLAY_PY
 source "$OVERLAY_ENV_SH"
 if [[ -s "$OVERLAY_HOOKS_SH" ]]; then
   bash "$OVERLAY_HOOKS_SH"
+fi
+if [[ "$UNSET_FORCED_AL" -eq 1 ]]; then
+  unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true
 fi
 
 SERVER_PID=""
@@ -1145,6 +1160,7 @@ else
     -u SLURM_PROCID -u SLURM_LOCALID -u SLURM_NTASKS -u SLURM_STEP_ID -u SLURM_STEP_NUM_TASKS
     -u MASTER_ADDR -u MASTER_PORT -u RANK -u LOCAL_RANK -u WORLD_SIZE
     PERFOPT_WORLD_SIZE="$WORLD_SIZE"
+    PERFOPT_GPUS_PER_NODE="$GPUS_PER_NODE"
     "${{MPIRUN_CMD[@]}}" -n "$WORLD_SIZE"
     bash -c {shlex.quote(rank_cache_shim)} _
     trtllm-llmapi-launch "${{SERVE_CMD[@]}}"
@@ -1210,6 +1226,17 @@ def render_run_bench_sh(ctx: RunnerTemplateContext) -> str:
     default_config_file = str(hcfg.get("config_file") or "")
     default_custom_cmd = str(hcfg.get("command") or "")
     default_extra = " ".join(shlex.quote(str(a)) for a in (hcfg.get("extra_args") or ()))
+    raw_max_seq_len = ctx.locked_invariants.get("max_seq_len")
+    if (
+        isinstance(raw_max_seq_len, (int, float))
+        and not isinstance(raw_max_seq_len, bool)
+        and int(raw_max_seq_len) > 0
+    ):
+        default_max_seq_len = str(int(raw_max_seq_len))
+    elif isinstance(raw_max_seq_len, str) and raw_max_seq_len.strip().isdigit():
+        default_max_seq_len = raw_max_seq_len.strip()
+    else:
+        default_max_seq_len = ""
     settle_check_py = "import sys; sys.exit(0 if float(sys.argv[1]) > 0 else 1)"
     bench_meta_py = (
         "import json, sys, time; from pathlib import Path; "
@@ -1237,6 +1264,9 @@ OSL={int(default_osl)}
 NUM_PROMPTS={int(default_num_prompts)}
 DURATION_S={shlex.quote(str(default_duration))}
 CONFIG_FILE={shlex.quote(default_config_file)}
+AIPERF_CONFIG_FILE="${{AIPERF_CONFIG_FILE:-}}"
+AIPERF_CONFIG_EXPLICIT=0
+MAX_SEQ_LEN={shlex.quote(default_max_seq_len)}
 CUSTOM_CMD={shlex.quote(default_custom_cmd)}
 IDLE_SETTLE_S="${{IDLE_SETTLE_S:-{ctx.idle_settle_s:g}}}"
 TRTLLM_CONTAINER_REPO="${{TRTLLM_CONTAINER_REPO:-{ctx.container_repo_path}}}"
@@ -1254,6 +1284,7 @@ while [[ $# -gt 0 ]]; do
     --num-prompts) NUM_PROMPTS="$2"; shift 2 ;;
     --duration|--duration-s) DURATION_S="$2"; shift 2 ;;
     --config-file) CONFIG_FILE="$2"; shift 2 ;;
+    --aiperf-config) AIPERF_CONFIG_FILE="$2"; AIPERF_CONFIG_EXPLICIT=1; shift 2 ;;
     --idle-settle-s) IDLE_SETTLE_S="$2"; shift 2 ;;
     --) shift; EXTRA_ARGS+=("$@"); break ;;
     *) EXTRA_ARGS+=("$1"); shift ;;
@@ -1326,18 +1357,55 @@ case "$HARNESS" in
 
   aiperf_agentx)
     AIPERF_BIN="${{AIPERF_BIN:-aiperf}}"
+    HAS_UI=0
+    HAS_SKIP_SPECIAL=0
+    HAS_MAX_CTX=0
+    HAS_AIPERF_CONFIG=0
+    _idx=0
+    _n_extra=${{#EXTRA_ARGS[@]}}
+    while (( _idx < _n_extra )); do
+      _arg="${{EXTRA_ARGS[$_idx]}}"
+      if [[ "$_arg" == "--ui" || "$_arg" == --ui=* || "$_arg" == "--ui-type" || "$_arg" == --ui-type=* ]]; then
+        HAS_UI=1
+      fi
+      if [[ "$_arg" == "--max-context-length" || "$_arg" == --max-context-length=* ]]; then
+        HAS_MAX_CTX=1
+      fi
+      if [[ "$_arg" == "--config" || "$_arg" == --config=* || "$_arg" == "-f" || "$_arg" == -f=* ]]; then
+        HAS_AIPERF_CONFIG=1
+      fi
+      if [[ "$_arg" == "--extra-inputs" && $(( _idx + 1 )) -lt _n_extra ]]; then
+        if [[ "${{EXTRA_ARGS[$(( _idx + 1 ))]}}" == *skip_special_tokens* ]]; then
+          HAS_SKIP_SPECIAL=1
+        fi
+      elif [[ "$_arg" == --extra-inputs=* && "$_arg" == *skip_special_tokens* ]]; then
+        HAS_SKIP_SPECIAL=1
+      fi
+      _idx=$(( _idx + 1 ))
+    done
     CMD=(
       "$AIPERF_BIN" profile
       --url "$BASE_URL"
       --model "$MODEL_PATH"
-      --artifact-dir "$OUT_DIR"
+      --output-artifact-dir "$OUT_DIR"
       --benchmark-duration "$DURATION_S"
     )
-    if [[ -n "$CONFIG_FILE" ]]; then
-      CMD+=(--config-file "$CONFIG_FILE")
+    if [[ "$HAS_AIPERF_CONFIG" -eq 0 && -n "$AIPERF_CONFIG_FILE" ]]; then
+      if [[ "$AIPERF_CONFIG_EXPLICIT" -eq 1 || -f "$AIPERF_CONFIG_FILE" ]]; then
+        CMD+=(--config "$AIPERF_CONFIG_FILE")
+      fi
     fi
     if [[ -n "$CONCURRENCY" ]]; then
       CMD+=(--concurrency "$CONCURRENCY")
+    fi
+    if [[ "$HAS_UI" -eq 0 ]]; then
+      CMD+=(--ui simple)
+    fi
+    if [[ "$HAS_SKIP_SPECIAL" -eq 0 ]]; then
+      CMD+=(--extra-inputs skip_special_tokens:false)
+    fi
+    if [[ "$HAS_MAX_CTX" -eq 0 && -n "$MAX_SEQ_LEN" ]]; then
+      CMD+=(--max-context-length "$MAX_SEQ_LEN")
     fi
     if [[ ${{#EXTRA_ARGS[@]}} -gt 0 ]]; then
       CMD+=("${{EXTRA_ARGS[@]}}")

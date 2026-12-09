@@ -1239,3 +1239,73 @@ def test_waiting_approval_runs_independent_tasks_and_enters_natural_paused_witho
     tr.join(timeout=5.0)
     assert any("REJECTED" in txt for txt in rej_planner_events[-1])
     assert PerfGraph.load(ws_rej / GRAPH_FILENAME).by_id()["land-rej"].status == "failed"
+
+
+def test_on_heartbeat_refreshes_during_waiting_job_and_paused(tmp_path: Path) -> None:
+    """on_heartbeat fires periodically during 0-token WAITING_JOB and manual PAUSED states."""
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import request_pause, request_resume
+
+    ws = tmp_path / "ws_hb"
+    spool = tmp_path / "spool_hb"
+    (spool / "done").mkdir(parents=True)
+
+    hb_times: list[float] = []
+    waiting_entered = threading.Event()
+    opt_calls = 0
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "single waiting_job task",
+                PerfGraph(tasks=[PerfTask(id="opt-hb", kind="optimize", goal="long gpu job")]),
+            )
+        return PlannerAnswer("DONE", "done")
+
+    def run_task(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        nonlocal opt_calls
+        opt_calls += 1
+        if opt_calls == 1:
+            waiting_entered.set()
+            return WorkerOutcome(
+                "WAITING_JOB",
+                summary="waiting on spool job",
+                job_id="job-hb",
+                spool=str(spool),
+            )
+        assert resume_context is not None
+        return WorkerOutcome("CANDIDATE_READY", summary="done after wait")
+
+    def _driver() -> None:
+        assert waiting_entered.wait(timeout=5.0)
+        # Let WAITING_JOB sit idle across several heartbeat intervals without any turn transitions.
+        time.sleep(0.12)
+        beats_during_wait = len(hb_times)
+        assert beats_during_wait >= 3, f"expected >=3 beats in WAITING_JOB, got {beats_during_wait}"
+
+        # Enter manual PAUSED while still waiting, confirm heartbeats keep refreshing in PAUSED.
+        request_pause(ws, reason="testing heartbeat in pause")
+        time.sleep(0.10)
+        beats_during_pause = len(hb_times)
+        assert beats_during_pause > beats_during_wait, (
+            f"heartbeat stalled while PAUSED ({beats_during_wait} -> {beats_during_pause})"
+        )
+        request_resume(ws)
+        (spool / "done" / "job-hb.rc").write_text("0\n", encoding="utf-8")
+
+    t = threading.Thread(target=_driver, daemon=True)
+    t.start()
+    orch = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan, run_task_fn=run_task),
+        ws,
+        poll_s=0.01,
+        event_window_s=0.0,
+        on_heartbeat=lambda: hb_times.append(time.monotonic()),
+        heartbeat_interval_s=0.025,
+    )
+    assert orch.run() == "done"
+    t.join(timeout=5.0)
+    assert len(hb_times) >= 5
+    # Verify throttling: intervals between consecutive beats respect heartbeat_interval_s.
+    gaps = [b - a for a, b in zip(hb_times, hb_times[1:])]
+    assert all(gap >= 0.015 for gap in gaps[:-1]), f"heartbeats were not throttled: {gaps}"

@@ -36,6 +36,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.runner_bootstrap import (
     plan_runner_upgrade,
     validate_runner_dir,
 )
+from agent_flow.workflows.perf_optimize_v2.gates.stats import NoisePolicy, judge_single_arm_vs_cache
 
 # ---------------------------------------------------------------------------
 # overlay.py tests
@@ -551,3 +552,95 @@ def test_parse_benchmark_serving_missing_num_gpus_and_errors_list(tmp_path: Path
     assert res_keep.x_value == pytest.approx(95.0)
     assert res_keep.y_value == pytest.approx(4000.0 / 20.0 / 2.0)
     assert res_keep.failed_requests == 1
+
+
+def test_parse_aiperf_agentx_x50_metadata_and_submission_valid_gate(tmp_path: Path) -> None:
+    """Verify official AgentX x50 formula, metadata extraction, and submission_valid=False gating."""
+    p_valid = tmp_path / "profile_export_aiperf_valid.json"
+    p_valid.write_text(
+        json.dumps(
+            {
+                "benchmark_duration": {"unit": "sec", "avg": 3600.0},
+                "total_token_throughput": {"unit": "tokens/sec", "avg": 400000.0},
+                "output_token_throughput_per_user": {"unit": "tokens/sec/user", "avg": 105.0},
+                "inter_token_latency": {"unit": "ms", "avg": 9.5, "p50": 8.0, "p90": 12.5},
+                "time_to_first_token": {"unit": "ms", "p99": 2500.0},
+                "error_summary": [],
+                "metadata": {
+                    "submission_valid": True,
+                    "metric_duration_coverage": [
+                        {
+                            "phase_name": "profiling",
+                            "ttft_ratio": 0.99,
+                            "inter_token_latency_ratio": 0.96,
+                            "required_ratio": 0.95,
+                        }
+                    ],
+                    "error_fraction": 0.002,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_valid = parse_aiperf_agentx_json(p_valid, num_gpus=4)
+    # Official AgentX x50 = 1000.0 / inter_token_latency.p50 takes precedence over output_token_throughput_per_user.avg
+    assert res_valid.x_value == pytest.approx(125.0)
+    assert res_valid.y_value == pytest.approx(100000.0)
+    assert res_valid.failed_requests == 0
+    assert res_valid.extra_metrics["inverse_itl_p50"] == pytest.approx(125.0)
+    assert res_valid.extra_metrics["inverse_itl_p90"] == pytest.approx(80.0)
+    assert res_valid.extra_metrics["submission_valid"] is True
+    assert res_valid.extra_metrics["metric_duration_coverage"] == pytest.approx(0.96)
+    assert res_valid.extra_metrics["error_fraction"] == pytest.approx(0.002)
+    valid_sample = res_valid.to_bench_sample("c16", "mid_knee", concurrency=16)
+    assert valid_sample.is_stable is True
+
+    # Invalid run: metadata.submission_valid is explicitly False -> must fail stability gate!
+    p_invalid = tmp_path / "profile_export_aiperf_invalid.json"
+    p_invalid.write_text(
+        json.dumps(
+            {
+                "num_gpus": 4,
+                "benchmark_duration": {"unit": "sec", "avg": 900.0},
+                "total_token_throughput": {"unit": "tokens/sec", "avg": 500000.0},
+                "inter_token_latency": {"unit": "ms", "p50": 5.0, "p90": 10.0},
+                "failed_requests": 0,
+                "metadata": {
+                    "submission_valid": False,
+                    "metric_duration_coverage": 0.42,
+                    "error_fraction": 0.05,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_invalid = parse_aiperf_agentx_json(p_invalid)
+    assert res_invalid.x_value == pytest.approx(200.0)
+    assert res_invalid.extra_metrics["submission_valid"] is False
+    assert res_invalid.extra_metrics["metric_duration_coverage"] == pytest.approx(0.42)
+    assert res_invalid.extra_metrics["error_fraction"] == pytest.approx(0.05)
+    assert res_invalid.failed_requests >= 1
+    bad_sample = res_invalid.to_bench_sample("c16", "mid_knee", concurrency=16)
+    assert bad_sample.is_stable is False
+    verdict = judge_single_arm_vs_cache(bad_sample, valid_sample, NoisePolicy())
+    assert verdict.verdict == "FAIL_UNSTABLE"
+
+    # Direct active_decode_throughput_per_user override still preserves inverse_itl_p50 in extra_metrics,
+    # and list-form error_summary counts failed requests.
+    p_override = tmp_path / "profile_export_override.json"
+    p_override.write_text(
+        json.dumps(
+            {
+                "num_gpus": 4,
+                "active_decode_throughput_per_user": 140.0,
+                "total_token_throughput": {"avg": 320000.0},
+                "inter_token_latency": {"p50": 8.0},
+                "error_summary": [{"error_details": {"type": "HTTPError"}, "count": 3}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_ovr = parse_aiperf_agentx_json(p_override)
+    assert res_ovr.x_value == pytest.approx(140.0)
+    assert res_ovr.extra_metrics["inverse_itl_p50"] == pytest.approx(125.0)
+    assert res_ovr.failed_requests == 3

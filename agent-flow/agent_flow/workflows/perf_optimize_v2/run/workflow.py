@@ -482,11 +482,102 @@ def _normalize_sweep_points(sweep_plan: Any, workspace: Path) -> list[dict[str, 
     if isinstance(raw, Mapping):
         pts = raw.get("points") or raw.get("sweep_points")
         if isinstance(pts, list):
-            return [dict(item) for item in pts if isinstance(item, Mapping)]
+            top_defaults = {
+                k: raw[k]
+                for k in ("gpus", "num_gpus", "total_gpus", "regime", "deployment", "topology")
+                if k in raw and raw[k] is not None
+            }
+            return [{**top_defaults, **dict(item)} for item in pts if isinstance(item, Mapping)]
         return [dict(raw)]
     if isinstance(raw, list):
         return [dict(item) for item in raw if isinstance(item, Mapping)]
     return []
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        ival = int(value)
+        return ival if ival > 0 else None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned.isdigit():
+            ival = int(cleaned)
+            return ival if ival > 0 else None
+    return None
+
+
+def _extract_gpus_from_mapping(data: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(data, Mapping):
+        return None
+    for key in ("gpus", "num_gpus", "total_gpus", "world_size"):
+        val = _positive_int(data.get(key))
+        if val is not None:
+            return val
+    ctx = _positive_int(data.get("num_ctx_gpus") or data.get("ctx_gpus")) or 0
+    gen = _positive_int(data.get("num_gen_gpus") or data.get("gen_gpus")) or 0
+    if ctx + gen > 0:
+        return ctx + gen
+    tp = _positive_int(data.get("tensor_parallel_size") or data.get("tp_size") or data.get("tp"))
+    if tp is not None:
+        pp = (
+            _positive_int(
+                data.get("pipeline_parallel_size") or data.get("pp_size") or data.get("pp")
+            )
+            or 1
+        )
+        cp = (
+            _positive_int(
+                data.get("context_parallel_size") or data.get("cp_size") or data.get("cp")
+            )
+            or 1
+        )
+        return tp * pp * cp
+    for nested_key in ("seed_config", "config", "resources"):
+        nested = data.get(nested_key)
+        if isinstance(nested, Mapping):
+            val = _extract_gpus_from_mapping(nested)
+            if val is not None:
+                return val
+    return None
+
+
+def _is_submission_invalid(extra_metrics: Mapping[str, Any] | None) -> bool:
+    """Return True when ``extra_metrics`` explicitly reports ``submission_valid`` as false."""
+    if not isinstance(extra_metrics, Mapping) or "submission_valid" not in extra_metrics:
+        return False
+    val = extra_metrics.get("submission_valid")
+    if val is None:
+        return False
+    if isinstance(val, bool):
+        return not val
+    if isinstance(val, (int, float)):
+        return float(val) == 0.0
+    if isinstance(val, str):
+        return val.strip().lower() in ("false", "0", "no")
+    return False
+
+
+def _format_submission_invalid_reason(
+    extra_metrics: Mapping[str, Any] | None,
+    *,
+    label: str = "",
+) -> str:
+    details: list[str] = ["submission_valid=False"]
+    if isinstance(extra_metrics, Mapping):
+        for key in (
+            "submission_invalid_reason",
+            "submission_invalid_reasons",
+            "metric_duration_coverage",
+            "error_fraction",
+            "ttft_p90_ms",
+        ):
+            val = extra_metrics.get(key)
+            if val is not None and val != "" and val != []:
+                details.append(f"{key}={val}")
+    prefix = f"{label}: " if label else ""
+    return f"{prefix}rejected benchmark result ({', '.join(details)})"
 
 
 def _access_attr(access: Any, name: str, default: Any = None) -> Any:
@@ -876,7 +967,34 @@ class PerfOptimizeV2Workflow:
                 site_env_vars=site_env_vars,
                 approved_paths=approved,
             )
-            return gate_fn(task_id, tree, head, branch)  # type: ignore[return-value]
+            gate_res = gate_fn(task_id, tree, head, branch)
+            receipt_path = self._locate_bench_receipt(task_id, tree)
+            if receipt_path is not None and receipt_path.is_file():
+                try:
+                    loaded_receipt = _read_any_receipt(receipt_path)
+                except Exception:
+                    loaded_receipt = None
+                if isinstance(loaded_receipt, BenchReceipt) and _is_submission_invalid(
+                    loaded_receipt.metrics
+                ):
+                    sub_reason = str(
+                        loaded_receipt.metrics.get("submission_invalid_reason")
+                        or _format_submission_invalid_reason(loaded_receipt.metrics, label=task_id)
+                    )
+                    detail = (
+                        sub_reason
+                        if "submission_valid=False" in sub_reason
+                        else f"submission_valid=False: {sub_reason}"
+                    )
+                    if gate_res.detail and detail not in gate_res.detail:
+                        detail = f"{detail}; {gate_res.detail}"
+                    return PreIntegrateGateResult(
+                        passed=False,
+                        detail=detail,
+                        repairable=False,
+                        approval_required_paths=gate_res.approval_required_paths,
+                    )
+            return gate_res  # type: ignore[return-value]
 
         self.integrator = PerfIntegration(
             repo_path,
@@ -1010,6 +1128,72 @@ class PerfOptimizeV2Workflow:
             handle.write(line)
             handle.flush()
 
+    def _seed_config_gpus(self, seed_entry: Any) -> int | None:
+        if isinstance(seed_entry, Mapping):
+            return _extract_gpus_from_mapping(seed_entry)
+        if isinstance(seed_entry, (str, Path)) and str(seed_entry).strip():
+            p = Path(seed_entry)
+            if not p.is_absolute():
+                p = Path(self.task_spec.identity.trtllm_repo_path) / p
+            if p.is_file():
+                try:
+                    loaded = yaml.safe_load(p.read_text(encoding="utf-8"))
+                except (OSError, yaml.YAMLError):
+                    return None
+                if isinstance(loaded, Mapping):
+                    return _extract_gpus_from_mapping(loaded)
+        return None
+
+    def _resolve_num_gpus(
+        self,
+        *,
+        point_meta: Mapping[str, Any] | None = None,
+        raw_res: Mapping[str, Any] | None = None,
+        task: PerfTask | None = None,
+    ) -> int | None:
+        """Resolve authoritative GPU count for harness throughput normalization."""
+        for source in (point_meta, raw_res):
+            val = _extract_gpus_from_mapping(source)
+            if val is not None:
+                return val
+
+        if task is not None:
+            task_gpus = _positive_int(getattr(task, "gpus", None))
+            if task_gpus is not None:
+                return task_gpus
+
+        seeds = self.task_spec.search_space.seed_configs
+        if seeds:
+            target_topo = ""
+            for source in (point_meta, raw_res):
+                if isinstance(source, Mapping):
+                    topo = str(source.get("topology") or source.get("seed_name") or "").strip()
+                    if topo and topo != "default":
+                        target_topo = topo
+                        break
+            if target_topo:
+                for seed in seeds:
+                    if (
+                        isinstance(seed, Mapping)
+                        and str(seed.get("name") or "").strip() == target_topo
+                    ):
+                        val = self._seed_config_gpus(seed)
+                        if val is not None:
+                            return val
+            val = self._seed_config_gpus(seeds[0])
+            if val is not None:
+                return val
+
+        if self.task_spec.device is not None:
+            dev_gpus = _positive_int(self.task_spec.device.gpus_per_node)
+            if dev_gpus is not None:
+                return dev_gpus
+        if self.task_spec.environment is not None:
+            env_gpus = _positive_int(self.task_spec.environment.gpus_per_node)
+            if env_gpus is not None:
+                return env_gpus
+        return None
+
     def _cached_baseline_sample(
         self,
         point_id: str,
@@ -1040,10 +1224,15 @@ class PerfOptimizeV2Workflow:
             if not bp.is_absolute():
                 bp = self.workspace / bp
             if bp.is_file():
+                resolved_gpus = (
+                    num_gpus
+                    if (num_gpus is not None and num_gpus > 0)
+                    else self._resolve_num_gpus(raw_res=raw_res)
+                )
                 parsed = parse_harness_result(
                     self.task_spec.scenario.harness,  # type: ignore[arg-type]
                     bp,
-                    num_gpus=num_gpus,
+                    num_gpus=resolved_gpus,
                     count_cached_tokens=self.task_spec.scenario.metric_policy.count_cached_tokens,
                 )
                 return parsed.to_bench_sample(point_id, regime)
@@ -1111,12 +1300,17 @@ class PerfOptimizeV2Workflow:
                     raw_paths.append(Path(val))
                     break
 
+        resolved_gpus = (
+            num_gpus
+            if (num_gpus is not None and num_gpus > 0)
+            else self._resolve_num_gpus(raw_res=raw_res)
+        )
         for p in raw_paths:
             resolved = p if p.is_absolute() else (self.workspace / p)
             parsed = parse_harness_result(
                 self.task_spec.scenario.harness,  # type: ignore[arg-type]
                 resolved,
-                num_gpus=num_gpus,
+                num_gpus=resolved_gpus,
                 count_cached_tokens=self.task_spec.scenario.metric_policy.count_cached_tokens,
             )
             samples.append(
@@ -1227,8 +1421,7 @@ class PerfOptimizeV2Workflow:
         regime = str(raw_res.get("regime") or "default")
         deployment = str(raw_res.get("deployment") or "agg")
         topology = str(raw_res.get("topology") or "default")
-        raw_gpus = raw_res.get("gpus") or raw_res.get("num_gpus")
-        num_gpus = int(raw_gpus) if isinstance(raw_gpus, (int, float)) and raw_gpus > 0 else None
+        num_gpus = self._resolve_num_gpus(raw_res=raw_res, task=task)
         raw_conc = raw_res.get("concurrency")
         concurrency = (
             int(raw_conc) if isinstance(raw_conc, int) and not isinstance(raw_conc, bool) else None
@@ -1295,6 +1488,32 @@ class PerfOptimizeV2Workflow:
         if raw_res.get("ok") is False:
             cand_fatal = max(cand_fatal, 1)
 
+        submission_invalid_reasons: list[str] = []
+        for sample in cand_samples:
+            if _is_submission_invalid(sample.extra_metrics):
+                submission_invalid_reasons.append(
+                    _format_submission_invalid_reason(
+                        sample.extra_metrics, label=f"candidate {point_id}"
+                    )
+                )
+        for sample in ctrl_samples:
+            if _is_submission_invalid(sample.extra_metrics):
+                submission_invalid_reasons.append(
+                    _format_submission_invalid_reason(
+                        sample.extra_metrics, label=f"control {point_id}"
+                    )
+                )
+        if _is_submission_invalid(raw_res):
+            submission_invalid_reasons.append(
+                _format_submission_invalid_reason(raw_res, label=f"candidate {point_id}")
+            )
+        elif _is_submission_invalid(raw_res.get("extra_metrics")):
+            submission_invalid_reasons.append(
+                _format_submission_invalid_reason(
+                    raw_res.get("extra_metrics"), label=f"candidate {point_id}"
+                )
+            )
+
         noise_cfg = self.task_spec.gates.noise
         noise_policy = NoisePolicy(
             min_rel_pct=noise_cfg.min_rel_pct,
@@ -1311,8 +1530,10 @@ class PerfOptimizeV2Workflow:
                 cached_base,
                 policy=noise_policy,
             )
-            if stat_verdict.verdict == "NEED_PAIRED_AB" and _fn_accepts_param(
-                runner_fn, "paired_ab"
+            if (
+                not submission_invalid_reasons
+                and stat_verdict.verdict == "NEED_PAIRED_AB"
+                and _fn_accepts_param(runner_fn, "paired_ab")
             ):
                 ab_out = _invoke_flexible(
                     runner_fn,
@@ -1320,6 +1541,7 @@ class PerfOptimizeV2Workflow:
                 )
                 ab_res = _as_result_mapping(ab_out)
                 if ab_res:
+                    ab_num_gpus = _extract_gpus_from_mapping(ab_res) or num_gpus
                     ab_cand, ab_cand_arts, ab_cf, ab_cft = self._parse_samples_from_result(
                         ab_res,
                         paths_keys=("candidate_output_paths", "raw_result_paths"),
@@ -1328,7 +1550,7 @@ class PerfOptimizeV2Workflow:
                         regime=regime,
                         topology=topology,
                         concurrency=concurrency,
-                        num_gpus=num_gpus,
+                        num_gpus=ab_num_gpus,
                     )
                     ab_ctrl, ab_ctrl_arts, ab_bf, ab_bft = self._parse_samples_from_result(
                         ab_res,
@@ -1338,7 +1560,7 @@ class PerfOptimizeV2Workflow:
                         regime=regime,
                         topology=topology,
                         concurrency=concurrency,
-                        num_gpus=num_gpus,
+                        num_gpus=ab_num_gpus,
                     )
                     for p in (*ab_cand_arts, *ab_ctrl_arts):
                         if p not in artifact_paths:
@@ -1349,8 +1571,32 @@ class PerfOptimizeV2Workflow:
                         ctrl_samples = ab_ctrl
                         cand_failed, cand_fatal = ab_cf, ab_cft
                         ctrl_failed, ctrl_fatal = ab_bf, ab_bft
+                        for sample in cand_samples:
+                            if _is_submission_invalid(sample.extra_metrics):
+                                submission_invalid_reasons.append(
+                                    _format_submission_invalid_reason(
+                                        sample.extra_metrics, label=f"candidate {point_id}"
+                                    )
+                                )
+                        for sample in ctrl_samples:
+                            if _is_submission_invalid(sample.extra_metrics):
+                                submission_invalid_reasons.append(
+                                    _format_submission_invalid_reason(
+                                        sample.extra_metrics, label=f"control {point_id}"
+                                    )
+                                )
                         stat_verdict = judge_paired_ab_3se(
                             ctrl_samples, cand_samples, policy=noise_policy
+                        )
+                    if _is_submission_invalid(ab_res):
+                        submission_invalid_reasons.append(
+                            _format_submission_invalid_reason(ab_res, label=f"candidate {point_id}")
+                        )
+                    elif _is_submission_invalid(ab_res.get("extra_metrics")):
+                        submission_invalid_reasons.append(
+                            _format_submission_invalid_reason(
+                                ab_res.get("extra_metrics"), label=f"candidate {point_id}"
+                            )
                         )
                     for k in (
                         "logits_control_path",
@@ -1416,8 +1662,15 @@ class PerfOptimizeV2Workflow:
             and bool(raw_res.get("is_baseline_anchor"))
             and failed_requests == 0
             and fatal_errors == 0
+            and not submission_invalid_reasons
         ):
             verdict_str = "PASS"
+
+        combined_sub_reason = ""
+        if submission_invalid_reasons:
+            verdict_str = "FAIL_SUBMISSION_INVALID"
+            combined_sub_reason = "; ".join(dict.fromkeys(submission_invalid_reasons))
+            self.log(f"[check-runner] rejecting {target_task_id}: {combined_sub_reason}")
 
         tier_raw = str(raw_res.get("tier") or "tier1_fast")
         tier = tier_raw if tier_raw in ("tier1_fast", "tier2_authoritative") else "tier1_fast"
@@ -1438,9 +1691,14 @@ class PerfOptimizeV2Workflow:
             "y_value": stat_verdict.y_value
             if stat_verdict.y_value is not None
             else cand_samples[0].y_value,
-            "stat_verdict": stat_verdict.verdict,
-            "stat_reason": stat_verdict.reason,
+            "stat_verdict": verdict_str if combined_sub_reason else stat_verdict.verdict,
+            "stat_reason": combined_sub_reason or stat_verdict.reason,
         }
+        if combined_sub_reason:
+            metrics_payload["submission_valid"] = False
+            metrics_payload["submission_invalid_reason"] = combined_sub_reason
+        elif "submission_valid" in cand_samples[0].extra_metrics:
+            metrics_payload["submission_valid"] = True
         if stat_verdict.rel_delta_pct is not None:
             metrics_payload["claimed_gain_pct"] = round(stat_verdict.rel_delta_pct, 4)
             metrics_payload["rel_delta_pct"] = round(stat_verdict.rel_delta_pct, 4)
@@ -1534,6 +1792,12 @@ class PerfOptimizeV2Workflow:
             ver = verify_receipt_for_integration(loaded, **verify_kwargs)
         if not ver.accepted:
             return False, loaded, "; ".join(ver.reasons)
+        if _is_submission_invalid(loaded.metrics):
+            sub_reason = str(
+                loaded.metrics.get("submission_invalid_reason")
+                or _format_submission_invalid_reason(loaded.metrics, label=target_task_id)
+            )
+            return False, loaded, sub_reason
         return True, loaded, "accepted"
 
     def _record_integrated_in_ledger_and_frontier(
@@ -1592,7 +1856,11 @@ class PerfOptimizeV2Workflow:
                 )
                 self._save_ledger_with_audit(ledger)
 
-            if bench_receipt is not None and isinstance(bench_receipt.metrics, Mapping):
+            if (
+                bench_receipt is not None
+                and isinstance(bench_receipt.metrics, Mapping)
+                and not _is_submission_invalid(bench_receipt.metrics)
+            ):
                 metrics = bench_receipt.metrics
                 x_val = metrics.get("x_value")
                 y_val = metrics.get("y_value")
@@ -2343,12 +2611,35 @@ class PerfOptimizeV2Workflow:
                     payload={**dict(payload), "sweep_result": sweep_res},
                 )
             head_sha = self._current_head()
-            recorded_points = False
-            for raw_pt in sweep_res.get("points") or ():
-                recorded_points = True
+            recorded_points = 0
+            rejected_submission_reasons: list[str] = []
+            raw_points = list(sweep_res.get("points") or ())
+            for raw_pt in raw_points:
                 if isinstance(raw_pt, OperatingPoint):
+                    if _is_submission_invalid(raw_pt.metrics):
+                        reason = _format_submission_invalid_reason(
+                            raw_pt.metrics, label=f"point {raw_pt.id}"
+                        )
+                        rejected_submission_reasons.append(reason)
+                        self.log(f"[frontier-scout] {reason}")
+                        continue
                     self.blackboard.upsert_point(raw_pt, commit_sha=head_sha, bump_version=True)
+                    recorded_points += 1
                 elif isinstance(raw_pt, Mapping):
+                    pt_metrics = (
+                        raw_pt.get("metrics")
+                        if isinstance(raw_pt.get("metrics"), Mapping)
+                        else raw_pt.get("extra_metrics")
+                    )
+                    if _is_submission_invalid(raw_pt) or _is_submission_invalid(pt_metrics):
+                        pid = str(
+                            raw_pt.get("id") or raw_pt.get("point_id") or raw_pt.get("name") or "?"
+                        )
+                        src = raw_pt if _is_submission_invalid(raw_pt) else pt_metrics
+                        reason = _format_submission_invalid_reason(src, label=f"point {pid}")
+                        rejected_submission_reasons.append(reason)
+                        self.log(f"[frontier-scout] {reason}")
+                        continue
                     pt = OperatingPoint.from_dict(
                         {
                             "status": "baseline",
@@ -2357,20 +2648,13 @@ class PerfOptimizeV2Workflow:
                         }
                     )
                     self.blackboard.upsert_point(pt, commit_sha=head_sha, bump_version=True)
-            if not recorded_points:
+                    recorded_points += 1
+            if not raw_points:
                 for idx, raw_path in enumerate(sweep_res.get("raw_result_paths") or ()):
                     p = Path(raw_path)
                     if not p.is_absolute():
                         p = self.workspace / p
                     if not p.is_file():
-                        continue
-                    try:
-                        parsed = parse_harness_result(
-                            self.task_spec.scenario.harness,  # type: ignore[arg-type]
-                            p,
-                            count_cached_tokens=self.task_spec.scenario.metric_policy.count_cached_tokens,
-                        )
-                    except HarnessParseError:
                         continue
                     pt_meta = sweep_points[idx] if idx < len(sweep_points) else {}
                     pid = str(
@@ -2380,13 +2664,34 @@ class PerfOptimizeV2Workflow:
                         or p.parent.name
                         or f"sweep_{idx}"
                     )
+                    resolved_gpus = self._resolve_num_gpus(
+                        point_meta=pt_meta,
+                        raw_res=sweep_res,
+                        task=task,
+                    )
+                    try:
+                        parsed = parse_harness_result(
+                            self.task_spec.scenario.harness,  # type: ignore[arg-type]
+                            p,
+                            num_gpus=resolved_gpus,
+                            count_cached_tokens=self.task_spec.scenario.metric_policy.count_cached_tokens,
+                        )
+                    except HarnessParseError:
+                        continue
+                    if _is_submission_invalid(parsed.extra_metrics):
+                        reason = _format_submission_invalid_reason(
+                            parsed.extra_metrics, label=f"point {pid}"
+                        )
+                        rejected_submission_reasons.append(reason)
+                        self.log(f"[frontier-scout] {reason}")
+                        continue
                     self.blackboard.upsert_point(
                         OperatingPoint(
                             id=pid,
                             regime=str(pt_meta.get("regime") or "default"),
                             deployment=str(pt_meta.get("deployment") or "agg"),
                             topology=str(pt_meta.get("topology") or "default"),
-                            gpus=int(pt_meta.get("gpus") or parsed.num_gpus),
+                            gpus=int(resolved_gpus or parsed.num_gpus),
                             concurrency=pt_meta.get("concurrency", 1),
                             config_hash=head_sha[:10] if head_sha else "baseline",
                             status="baseline",
@@ -2394,18 +2699,44 @@ class PerfOptimizeV2Workflow:
                             y_value=parsed.y_value,
                             commit_sha=head_sha,
                             receipt_path=str(p),
+                            metrics=dict(parsed.extra_metrics),
                         ),
                         commit_sha=head_sha,
                         bump_version=True,
                     )
+                    recorded_points += 1
             extra_arts = _extract_artifact_paths(sweep_res.get("artifacts"))
             for rp in sweep_res.get("raw_result_paths") or ():
                 s = str(rp).strip()
                 if s and s not in extra_arts:
                     extra_arts.append(s)
+            if rejected_submission_reasons:
+                payload = {
+                    **dict(payload),
+                    "rejected_submission_reasons": rejected_submission_reasons,
+                }
             if extra_arts:
                 merged_arts = list(dict.fromkeys([*(payload.get("artifacts") or ()), *extra_arts]))
                 payload = {**dict(payload), "artifacts": merged_arts}
+            if rejected_submission_reasons and recorded_points == 0:
+                rej_summary = "; ".join(rejected_submission_reasons)
+                self._write_task_receipt(
+                    task,
+                    decision="GATE_REJECTED",
+                    summary=rej_summary,
+                    payload=payload,
+                    decision_file=decision_path,
+                    turn_dir=turn_dir,
+                )
+                return WorkerOutcome(
+                    decision="GATE_REJECTED",
+                    summary=rej_summary,
+                    note=rej_summary,
+                    payload={**dict(payload), "sweep_result": sweep_res},
+                )
+            if rejected_submission_reasons:
+                summary = f"{summary} (rejected invalid point(s): {'; '.join(rejected_submission_reasons)})"
+            if extra_arts or rejected_submission_reasons:
                 self._write_task_receipt(
                     task,
                     decision=decision,
@@ -3136,6 +3467,7 @@ class PerfOptimizeV2Workflow:
             denied_paths=self.task_spec.search_space.code_policy.denied_paths,
             default_spool=default_spool,
             planner_retry_s=self.planner_retry_s,
+            on_heartbeat=self._write_heartbeat,
         )
 
         verdict = "interrupted"

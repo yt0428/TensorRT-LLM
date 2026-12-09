@@ -25,6 +25,7 @@ import hashlib
 import inspect
 import io
 import json
+import logging
 import os
 import posixpath
 import re
@@ -60,7 +61,9 @@ from .lease_bridge import (
     normalize_enroot_image,
     split_helper_cmd,
 )
-from .spool_adapter import poll_spool_job
+from .spool_adapter import check_session_ending, poll_spool_job
+
+logger = logging.getLogger(__name__)
 
 ENV_REMOTE_ROOT = "PERFOPT_REMOTE_ROOT"
 ENV_MOUNT_MAP = "PERFOPT_MOUNT_MAP"
@@ -95,6 +98,17 @@ DEFAULT_TRANSIENT_RETRIES: int = DEFAULT_ACCESS_TRANSIENT_RETRIES
 DEFAULT_RETRY_BASE_DELAY_S: float = 2.0
 DEFAULT_SERVER_READY_TIMEOUT_S: int = 900
 DEFAULT_STANDARD_JOB_WALL_S: int = 1500
+DEFAULT_MAX_JOB_WALL_S: int = 13500
+MAX_EXPLICIT_JOB_WALL_S: int = 21600
+DEFAULT_HANDOVER_LEAD_S: int = 900
+DEFAULT_JOB_TIMEOUT_S: float = 14400.0
+DEFAULT_JOB_TIMEOUT_BUFFER_S: float = 900.0
+LONG_BENCH_DURATION_THRESHOLD_S: int = 600
+LONG_BENCH_POINT_BUFFER_S: int = 1200
+LONG_BENCH_STARTUP_BUFFER_S: int = 1800
+_SEED_METADATA_KEYS: frozenset[str] = frozenset({"name", "role"})
+_DURATION_UNIT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([smhd])$", re.IGNORECASE)
+_DURATION_HMS_RE = re.compile(r"^(?:(\d+)-)?(\d+):(\d{1,2})(?::(\d{1,2}))?$")
 DEFAULT_REQUIRED_BUILD_ARTIFACTS: tuple[str, ...] = (
     "tensorrt_llm/libs/libtensorrt_llm.so",
     "tensorrt_llm/libs/libth_common.so",
@@ -375,13 +389,61 @@ def _serialize_seed_config_yaml(seed: Any) -> str:
             except (OSError, yaml.YAMLError):
                 return ""
             if isinstance(raw, Mapping):
-                cleaned = {k: v for k, v in raw.items() if k != "name"}
+                cleaned = {k: v for k, v in raw.items() if str(k) not in _SEED_METADATA_KEYS}
                 return yaml.safe_dump(cleaned, sort_keys=True)
         return ""
     if isinstance(seed, Mapping):
-        cleaned = {k: v for k, v in seed.items() if k != "name"}
+        cleaned = {k: v for k, v in seed.items() if str(k) not in _SEED_METADATA_KEYS}
         return yaml.safe_dump(cleaned, sort_keys=True)
     return ""
+
+
+def _parse_nonneg_duration_seconds(value: int | float | str | None) -> int | None:
+    """Parse a non-negative duration (seconds, ``90m``, ``4h``, ``HH:MM:SS``, ``D-HH:MM:SS``)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        val = int(round(float(value)))
+        return val if val >= 0 else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+    except ValueError:
+        pass
+    else:
+        val = int(round(num))
+        return val if val >= 0 else None
+    unit_m = _DURATION_UNIT_RE.match(text)
+    if unit_m:
+        qty = float(unit_m.group(1))
+        unit = unit_m.group(2).lower()
+        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+        val = int(round(qty * mult))
+        return val if val >= 0 else None
+    hms_m = _DURATION_HMS_RE.match(text)
+    if hms_m:
+        days = int(hms_m.group(1) or 0)
+        first = int(hms_m.group(2))
+        second = int(hms_m.group(3))
+        third = hms_m.group(4)
+        if third is not None:
+            total = days * 86400 + first * 3600 + second * 60 + int(third)
+        elif days > 0:
+            total = days * 86400 + first * 3600 + second * 60
+        else:
+            total = first * 60 + second
+        return total if total >= 0 else None
+    return None
+
+
+def _parse_duration_seconds(value: int | float | str | None) -> int | None:
+    """Parse a positive duration into integer seconds, returning ``None`` if absent or invalid."""
+    parsed = _parse_nonneg_duration_seconds(value)
+    if parsed is None or parsed <= 0:
+        return None
+    return parsed
 
 
 def _normalize_wall_s(wall_s: int | float | str) -> int | str:
@@ -404,15 +466,222 @@ def _normalize_wall_s(wall_s: int | float | str) -> int | str:
     return text
 
 
+def _extract_scenario_wall_context(
+    task: Any,
+    config: RemoteSpoolConfig | None,
+    scenario: Any,
+) -> tuple[str, int]:
+    """Extract ``(harness, duration_s)`` from scenario, task, or config."""
+    harness = ""
+    duration_s = 0
+
+    def _inspect_scenario_obj(obj: Any) -> None:
+        nonlocal harness, duration_s
+        if obj is None:
+            return
+        if isinstance(obj, Mapping):
+            if not harness:
+                harness = str(obj.get("harness") or "").strip()
+            hcfg = obj.get("harness_config")
+            if duration_s <= 0:
+                if isinstance(hcfg, Mapping):
+                    duration_s = _parse_duration_seconds(hcfg.get("duration_s")) or 0
+                if duration_s <= 0:
+                    duration_s = _parse_duration_seconds(obj.get("duration_s")) or 0
+            return
+        if not harness:
+            harness = str(getattr(obj, "harness", "") or "").strip()
+        hcfg = getattr(obj, "harness_config", None)
+        if duration_s <= 0 and hcfg is not None:
+            if isinstance(hcfg, Mapping):
+                duration_s = _parse_duration_seconds(hcfg.get("duration_s")) or 0
+            else:
+                duration_s = _parse_duration_seconds(getattr(hcfg, "duration_s", None)) or 0
+        if duration_s <= 0:
+            duration_s = _parse_duration_seconds(getattr(obj, "duration_s", None)) or 0
+
+    _inspect_scenario_obj(scenario)
+    if isinstance(task, Mapping):
+        _inspect_scenario_obj(task.get("scenario"))
+        _inspect_scenario_obj(task)
+    elif task is not None:
+        _inspect_scenario_obj(getattr(task, "scenario", None))
+        _inspect_scenario_obj(task)
+    if config is not None:
+        if not harness and config.scenario_harness.strip():
+            harness = config.scenario_harness.strip()
+        if duration_s <= 0 and config.scenario_duration_s > 0:
+            duration_s = int(config.scenario_duration_s)
+    return harness.lower(), max(0, int(duration_s))
+
+
+def _extract_session_wall_cap_s(
+    task: Any,
+    config: RemoteSpoolConfig | None,
+    session_time_limit_s: int | float | str | None,
+    handover_lead_s: int | float | str | None,
+) -> int | None:
+    """Resolve maximum automatic wall time from ``session.time_limit - handover_lead``."""
+    tl_s = _parse_duration_seconds(session_time_limit_s)
+    hl_s = _parse_nonneg_duration_seconds(handover_lead_s)
+
+    def _inspect_block(block: Any) -> None:
+        nonlocal tl_s, hl_s
+        if not isinstance(block, Mapping):
+            return
+        if tl_s is None:
+            tl_s = _parse_duration_seconds(block.get("time_limit"))
+        if hl_s is None:
+            hl_s = _parse_nonneg_duration_seconds(block.get("handover_lead"))
+
+    if isinstance(task, Mapping):
+        _inspect_block(task.get("session"))
+        env_block = task.get("environment")
+        if isinstance(env_block, Mapping):
+            sessions = [s for s in (env_block.get("sessions") or ()) if isinstance(s, Mapping)]
+            bench_sess = next(
+                (
+                    s
+                    for s in sessions
+                    if str(s.get("pool") or s.get("role") or "").strip().lower()
+                    in ("bench", "gates")
+                ),
+                None,
+            )
+            chosen_sess = bench_sess or (sessions[0] if sessions else None)
+            _inspect_block(chosen_sess)
+            _inspect_block(env_block.get("lease"))
+    elif task is not None:
+        _inspect_block(getattr(task, "session", None))
+        env_obj = getattr(task, "environment", None)
+        if env_obj is not None:
+            env_dict = env_obj.to_dict() if hasattr(env_obj, "to_dict") else None
+            if isinstance(env_dict, Mapping):
+                sessions = [s for s in (env_dict.get("sessions") or ()) if isinstance(s, Mapping)]
+                chosen_sess = sessions[0] if sessions else None
+                _inspect_block(chosen_sess)
+                _inspect_block(env_dict.get("lease"))
+
+    if config is not None:
+        if tl_s is None and config.session_time_limit_s is not None:
+            tl_s = _parse_duration_seconds(config.session_time_limit_s)
+        if hl_s is None and config.session_handover_lead_s is not None:
+            hl_s = _parse_nonneg_duration_seconds(config.session_handover_lead_s)
+
+    if tl_s is None:
+        return None
+    lead = DEFAULT_HANDOVER_LEAD_S if hl_s is None else hl_s
+    return max(600, tl_s - lead) if tl_s > lead else max(600, tl_s)
+
+
+def assess_wall_time_budget(
+    wall_s: int,
+    lease_remaining_s: float | None,
+    *,
+    num_points: int = 1,
+    single_point_wall_s: int | None = None,
+    wall_for_points: Callable[[int], int] | None = None,
+) -> dict[str, Any]:
+    """Assess whether ``wall_s`` fits inside ``lease_remaining_s`` without truncating."""
+    pts = max(1, int(num_points))
+    if lease_remaining_s is None:
+        return {
+            "fits": True,
+            "wall_s": int(wall_s),
+            "lease_remaining_s": None,
+            "recommended_points_per_job": pts,
+            "should_split": False,
+            "warning": "",
+        }
+    rem = float(lease_remaining_s)
+    if wall_s <= rem:
+        return {
+            "fits": True,
+            "wall_s": int(wall_s),
+            "lease_remaining_s": rem,
+            "recommended_points_per_job": pts,
+            "should_split": False,
+            "warning": "",
+        }
+
+    if pts > 1:
+        best_fit = 0
+        if wall_for_points is not None:
+            for k in range(pts - 1, 0, -1):
+                if wall_for_points(k) <= rem:
+                    best_fit = k
+                    break
+        elif single_point_wall_s is not None and single_point_wall_s <= rem:
+            best_fit = 1
+        if best_fit >= 1:
+            return {
+                "fits": False,
+                "wall_s": int(wall_s),
+                "lease_remaining_s": rem,
+                "recommended_points_per_job": best_fit,
+                "should_split": True,
+                "warning": (
+                    f"requested wall_s={int(wall_s)}s for {pts} points exceeds "
+                    f"lease_remaining_s={int(rem)}s; splitting into batches of "
+                    f"{best_fit} point(s) per job instead of truncating"
+                ),
+            }
+
+    return {
+        "fits": False,
+        "wall_s": int(wall_s),
+        "lease_remaining_s": rem,
+        "recommended_points_per_job": 1,
+        "should_split": False,
+        "warning": (
+            f"requested wall_s={int(wall_s)}s exceeds lease_remaining_s={int(rem)}s; "
+            f"preserving full wall_s={int(wall_s)}s (renew or hand over lease before running)"
+        ),
+    }
+
+
 def _resolve_job_wall_s(
     task: Any,
     explicit_wall_s: int | float | str | None,
     *,
     default_wall_s: int = DEFAULT_STANDARD_JOB_WALL_S,
+    config: RemoteSpoolConfig | None = None,
+    scenario: Any = None,
+    num_points: int | None = None,
+    session_time_limit_s: int | float | str | None = None,
+    handover_lead_s: int | float | str | None = None,
+    lease_remaining_s: int | float | None = None,
+    apply_bench_duration_floor: bool = True,
+    est_minutes_scale: float = 1.0,
 ) -> int | str:
-    """Resolve an explicit ``wall_s`` so spool jobs never fall back to a 3600s default."""
-    if explicit_wall_s is not None:
-        return _normalize_wall_s(explicit_wall_s)
+    """Resolve an explicit ``wall_s`` supporting long AgentX runs and session limits."""
+    session_cap_s = _extract_session_wall_cap_s(task, config, session_time_limit_s, handover_lead_s)
+
+    raw_explicit = explicit_wall_s
+    if raw_explicit is None:
+        if isinstance(task, Mapping):
+            res_block = task.get("resources")
+            if isinstance(res_block, Mapping) and res_block.get("wall_s") is not None:
+                raw_explicit = res_block.get("wall_s")
+            elif task.get("wall_s") is not None:
+                raw_explicit = task.get("wall_s")
+        elif hasattr(task, "wall_s") and getattr(task, "wall_s", None) is not None:
+            raw_explicit = getattr(task, "wall_s")
+
+    if raw_explicit is not None:
+        normalized = _normalize_wall_s(raw_explicit)
+        if isinstance(normalized, int):
+            explicit_cap = max(MAX_EXPLICIT_JOB_WALL_S, session_cap_s or 0)
+            resolved_explicit = min(normalized, explicit_cap)
+            if lease_remaining_s is not None and resolved_explicit > float(lease_remaining_s):
+                logger.warning(
+                    "explicit wall_s=%ss exceeds lease_remaining_s=%ss; preserving full wall_s",
+                    resolved_explicit,
+                    int(lease_remaining_s),
+                )
+            return resolved_explicit
+        return normalized
+
     est_min: Any = None
     if isinstance(task, Mapping):
         res_block = task.get("resources")
@@ -422,9 +691,45 @@ def _resolve_job_wall_s(
             est_min = task.get("est_minutes")
     elif hasattr(task, "est_minutes"):
         est_min = getattr(task, "est_minutes", None)
+
+    est_s: int | None = None
     if isinstance(est_min, (int, float)) and not isinstance(est_min, bool) and est_min > 0:
-        return max(600, min(int(round(float(est_min) * 60.0)), 2700))
-    return int(default_wall_s)
+        scale = max(0.05, float(est_minutes_scale))
+        est_s = max(600, int(round(float(est_min) * 60.0 * scale)))
+
+    points = num_points
+    if points is None and isinstance(task, Mapping):
+        raw_pts = task.get("num_points")
+        if isinstance(raw_pts, int) and not isinstance(raw_pts, bool) and raw_pts > 0:
+            points = raw_pts
+        elif isinstance(task.get("sweep_points"), (list, tuple)) and task["sweep_points"]:
+            points = len(task["sweep_points"])
+    eff_points = max(1, int(points or 1))
+
+    harness, duration_s = _extract_scenario_wall_context(task, config, scenario)
+    is_long_bench = apply_bench_duration_floor and (
+        harness == "aiperf_agentx" or duration_s >= LONG_BENCH_DURATION_THRESHOLD_S
+    )
+    bench_floor_s = 0
+    if is_long_bench:
+        eff_duration_s = duration_s if duration_s > 0 else 180
+        bench_floor_s = int(
+            eff_points * (eff_duration_s + LONG_BENCH_POINT_BUFFER_S) + LONG_BENCH_STARTUP_BUFFER_S
+        )
+
+    base_wall_s = est_s if est_s is not None else int(default_wall_s)
+    candidate_wall_s = max(base_wall_s, bench_floor_s)
+    auto_cap_s = session_cap_s if session_cap_s is not None else DEFAULT_MAX_JOB_WALL_S
+    resolved = min(candidate_wall_s, auto_cap_s)
+    if lease_remaining_s is not None and resolved > float(lease_remaining_s):
+        logger.warning(
+            "resolved wall_s=%ss for %d point(s) exceeds lease_remaining_s=%ss; "
+            "not truncating below required duration",
+            resolved,
+            eff_points,
+            int(lease_remaining_s),
+        )
+    return resolved
 
 
 def _derive_src_remote_dir(mounts: Sequence[str], container_repo_path: str) -> str:
@@ -770,6 +1075,10 @@ class RemoteSpoolConfig:
     transient_retries: int = DEFAULT_TRANSIENT_RETRIES
     active_src_remote_dir: str = ""
     base_serving_config_yaml: str = ""
+    scenario_harness: str = ""
+    scenario_duration_s: int = 0
+    session_time_limit_s: int | None = None
+    session_handover_lead_s: int | None = None
 
     def __post_init__(self) -> None:
         if not str(self.lease_job_id).strip():
@@ -1158,6 +1467,24 @@ class RemoteSpoolConfig:
         base_serving_config_yaml = (
             _serialize_seed_config_yaml(seed_configs[0]) if seed_configs else ""
         )
+        scenario = raw.get("scenario") if isinstance(raw.get("scenario"), Mapping) else {}
+        scenario_harness = str(scenario.get("harness") or "").strip()
+        hcfg = (
+            scenario.get("harness_config")
+            if isinstance(scenario.get("harness_config"), Mapping)
+            else {}
+        )
+        scenario_duration_s = _parse_duration_seconds(hcfg.get("duration_s")) or 0
+        raw_time_limit = (
+            chosen_sess.get("time_limit") if chosen_sess is not None else None
+        ) or lease_cfg.get("time_limit")
+        raw_handover_lead = (
+            chosen_sess.get("handover_lead")
+            if chosen_sess is not None and chosen_sess.get("handover_lead") is not None
+            else lease_cfg.get("handover_lead")
+        )
+        session_time_limit_s = _parse_duration_seconds(raw_time_limit)
+        session_handover_lead_s = _parse_nonneg_duration_seconds(raw_handover_lead)
 
         return cls(
             lease_job_id=str(lease_job_id),
@@ -1229,6 +1556,10 @@ class RemoteSpoolConfig:
             transient_retries=resolved_transient_retries,
             active_src_remote_dir=derived_src_dir,
             base_serving_config_yaml=base_serving_config_yaml,
+            scenario_harness=scenario_harness,
+            scenario_duration_s=scenario_duration_s,
+            session_time_limit_s=session_time_limit_s,
+            session_handover_lead_s=session_handover_lead_s,
         )
 
 
@@ -1829,6 +2160,22 @@ class _BaseRemoteSpoolExecutor:
             return self.config.base_serving_config_yaml.encode("utf-8")
         return b"{}\n"
 
+    def _probe_lease_remaining_s(self, spool: str | None = None) -> float | None:
+        del spool
+        return None
+
+    def _resolve_lease_remaining_s(self, task: Any, spool: str | None = None) -> float | None:
+        raw: Any = None
+        if isinstance(task, Mapping):
+            raw = task.get("lease_remaining_s")
+            if raw is None and isinstance(task.get("resources"), Mapping):
+                raw = task["resources"].get("lease_remaining_s")
+        elif task is not None:
+            raw = getattr(task, "lease_remaining_s", None)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+        return self._probe_lease_remaining_s(spool)
+
     def _execute_standard_remote_job(
         self,
         task: Any,
@@ -1845,6 +2192,9 @@ class _BaseRemoteSpoolExecutor:
         commit_sha: str = "",
         gpus: int | None = None,
         wall_s: int | float | str | None = None,
+        num_points: int = 1,
+        apply_bench_duration_floor: bool = True,
+        est_minutes_scale: float = 1.0,
     ) -> dict[str, Any]:
         safe_id = self._task_slug(task, job_prefix)
         local_out = Path(out_dir)
@@ -1890,7 +2240,27 @@ class _BaseRemoteSpoolExecutor:
                 ),
             ]
         )
-        resolved_wall_s = _resolve_job_wall_s(task, wall_s)
+        lease_rem = self._resolve_lease_remaining_s(task)
+        resolved_wall_s = _resolve_job_wall_s(
+            task,
+            wall_s,
+            config=self.config,
+            num_points=num_points,
+            lease_remaining_s=lease_rem,
+            apply_bench_duration_floor=apply_bench_duration_floor,
+            est_minutes_scale=est_minutes_scale,
+        )
+        wall_seconds = _parse_duration_seconds(resolved_wall_s)
+        wall_advisory = ""
+        if wall_seconds is not None and lease_rem is not None and wall_seconds > lease_rem:
+            budget = assess_wall_time_budget(
+                wall_seconds,
+                lease_rem,
+                num_points=num_points,
+            )
+            wall_advisory = str(budget["warning"])
+            if wall_advisory:
+                logger.warning("%s", wall_advisory)
         handle = self.submit_job(
             safe_id,
             full_command,
@@ -1900,7 +2270,12 @@ class _BaseRemoteSpoolExecutor:
             src_remote_dir=src_remote_dir,
             wall_s=resolved_wall_s,
         )
-        polled = self._wait_for_handle(task, handle)
+        wait_timeout_s = (
+            max(self.job_timeout_s, float(wall_seconds) + DEFAULT_JOB_TIMEOUT_BUFFER_S)
+            if wall_seconds is not None
+            else self.job_timeout_s
+        )
+        polled = self._wait_for_handle(task, handle, timeout_s=wait_timeout_s)
         rc = 124 if polled.rc is None else int(polled.rc)
 
         fetch_error = ""
@@ -1924,9 +2299,13 @@ class _BaseRemoteSpoolExecutor:
         artifacts.setdefault("log_path", handle.log_path)
         artifacts.setdefault("out_dir", str(local_out))
         artifacts.setdefault("remote_out_dir", remote_out_dir)
+        if wall_advisory:
+            artifacts["wall_time_advisory"] = wall_advisory
 
         ok = polled.done and rc == 0 and not fetch_error
         detail = polled.detail
+        if wall_advisory:
+            detail = f"{detail}; {wall_advisory}" if detail else wall_advisory
         if fetch_error:
             detail = f"{detail}; artifact fetch failed: {fetch_error}" if detail else fetch_error
 
@@ -1975,7 +2354,7 @@ class _BaseRemoteSpoolExecutor:
             wall_s=wall_s,
         )
 
-    def run_sweep_plan(
+    def _run_sweep_batch(
         self,
         task: Any,
         *,
@@ -1985,10 +2364,9 @@ class _BaseRemoteSpoolExecutor:
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
+        job_prefix: str = "sweep",
+        est_minutes_scale: float = 1.0,
     ) -> dict[str, Any]:
-        """Execute a frontier sweep plan remotely across ``sweep_points`` and collect results."""
-        if not sweep_points:
-            raise ValueError("sweep_points must be non-empty")
         serialized_plan = json.dumps([dict(pt) for pt in sweep_points], indent=2, sort_keys=True)
         base_cfg_bytes = self._resolve_base_config_bytes(
             base_config_path=base_config_path,
@@ -2014,13 +2392,132 @@ class _BaseRemoteSpoolExecutor:
         )
         return self._execute_standard_remote_job(
             task,
-            job_prefix="sweep",
+            job_prefix=job_prefix,
             command=sweep_cmd,
             runner_dir=runner_dir,
             out_dir=out_dir,
             base_config_bytes=base_cfg_bytes,
             extra_files={"sweep_plan.json": (serialized_plan + "\n").encode("utf-8")},
             wall_s=wall_s,
+            num_points=len(sweep_points),
+            est_minutes_scale=est_minutes_scale,
+        )
+
+    def run_sweep_plan(
+        self,
+        task: Any,
+        *,
+        sweep_points: Sequence[Mapping[str, Any]],
+        runner_dir: Path,
+        out_dir: Path,
+        base_config_path: Path | str | None = None,
+        ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
+        wall_s: int | float | str | None = None,
+    ) -> dict[str, Any]:
+        """Execute a frontier sweep plan remotely across ``sweep_points`` and collect results."""
+        if not sweep_points:
+            raise ValueError("sweep_points must be non-empty")
+
+        lease_rem = self._resolve_lease_remaining_s(task)
+        total_pts = len(sweep_points)
+        if total_pts > 1 and lease_rem is not None:
+            full_wall = _resolve_job_wall_s(
+                task,
+                wall_s,
+                config=self.config,
+                num_points=total_pts,
+            )
+            single_wall = _resolve_job_wall_s(
+                task,
+                wall_s,
+                config=self.config,
+                num_points=1,
+                est_minutes_scale=1.0 / total_pts,
+            )
+            full_s = _parse_duration_seconds(full_wall)
+            single_s = _parse_duration_seconds(single_wall)
+            if full_s is not None:
+                budget = assess_wall_time_budget(
+                    full_s,
+                    lease_rem,
+                    num_points=total_pts,
+                    single_point_wall_s=single_s,
+                    wall_for_points=lambda k: (
+                        _parse_duration_seconds(
+                            _resolve_job_wall_s(
+                                task,
+                                wall_s,
+                                config=self.config,
+                                num_points=k,
+                                est_minutes_scale=k / total_pts,
+                            )
+                        )
+                        or full_s
+                    ),
+                )
+                if budget["should_split"]:
+                    batch_size = max(1, int(budget["recommended_points_per_job"]))
+                    warning = str(budget["warning"])
+                    logger.warning("%s", warning)
+                    chunks = [
+                        list(sweep_points[i : i + batch_size])
+                        for i in range(0, total_pts, batch_size)
+                    ]
+                    merged_raw: list[str] = []
+                    merged_artifacts: dict[str, str] = {
+                        "wall_time_advisory": warning,
+                        "split_batches": str(len(chunks)),
+                        "out_dir": str(Path(out_dir)),
+                    }
+                    details: list[str] = [warning]
+                    all_ok = True
+                    all_prov = True
+                    first_rc = 0
+                    logits_path: str | None = None
+                    for b_idx, chunk in enumerate(chunks):
+                        res = self._run_sweep_batch(
+                            task,
+                            sweep_points=chunk,
+                            runner_dir=runner_dir,
+                            out_dir=Path(out_dir) / f"batch_{b_idx}",
+                            base_config_path=base_config_path,
+                            ready_timeout_s=ready_timeout_s,
+                            wall_s=wall_s,
+                            job_prefix=f"sweep-b{b_idx}",
+                            est_minutes_scale=len(chunk) / total_pts,
+                        )
+                        merged_raw.extend(res.get("raw_result_paths") or ())
+                        if logits_path is None and res.get("logits_result_path"):
+                            logits_path = str(res["logits_result_path"])
+                        for k, v in (res.get("artifacts") or {}).items():
+                            merged_artifacts[f"batch_{b_idx}/{k}"] = str(v)
+                        if res.get("detail"):
+                            details.append(str(res["detail"]))
+                        all_prov = all_prov and bool(res.get("provenance_ok", False))
+                        if not res.get("ok", False):
+                            all_ok = False
+                            if first_rc == 0:
+                                first_rc = int(res.get("rc", 1))
+                            break
+                    return {
+                        "ok": all_ok,
+                        "rc": first_rc,
+                        "provenance_ok": all_prov,
+                        "raw_result_paths": merged_raw,
+                        "logits_result_path": logits_path,
+                        "artifacts": merged_artifacts,
+                        "detail": "; ".join(d for d in details if d),
+                    }
+
+        return self._run_sweep_batch(
+            task,
+            sweep_points=sweep_points,
+            runner_dir=runner_dir,
+            out_dir=out_dir,
+            base_config_path=base_config_path,
+            ready_timeout_s=ready_timeout_s,
+            wall_s=wall_s,
+            job_prefix="sweep",
         )
 
     def run_bench_candidate(
@@ -2090,6 +2587,7 @@ class _BaseRemoteSpoolExecutor:
         reconcile_cmd = (
             "env -u TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS "
             'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh" '
+            "--unset-forced-al "
             '--base-config "__REMOTE_RUN_DIR__/config/base_serving_config.yaml" '
             f"--ready-timeout {int(ready_timeout_s)} "
             '--out-dir "__REMOTE_OUT_DIR__/server" '
@@ -2104,6 +2602,7 @@ class _BaseRemoteSpoolExecutor:
             base_config_path=base_config_path,
             commit_sha=commit_sha,
             wall_s=wall_s,
+            apply_bench_duration_floor=False,
         )
 
 
@@ -2116,7 +2615,7 @@ class SlurmRemoteSpoolExecutor(_BaseRemoteSpoolExecutor):
         *,
         command_runner: RemoteCommandRunner | None = None,
         poll_interval_s: float | None = None,
-        job_timeout_s: float = 3600.0,
+        job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S,
         transient_retries: int | None = None,
         retry_base_delay_s: float = DEFAULT_RETRY_BASE_DELAY_S,
     ) -> None:
@@ -3482,7 +3981,7 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         mount_map: MountPathMapper | str | Mapping[str, str] | None = None,
         spool_dir: str | None = None,
         poll_interval_s: float | None = None,
-        job_timeout_s: float = 3600.0,
+        job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S,
     ) -> None:
         self.config = config
         if isinstance(mount_map, MountPathMapper):
@@ -3533,6 +4032,22 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
 
     def _to_local(self, remote_path: str) -> Path:
         return self.mount_map.to_local(remote_path, strict=bool(self.mount_map))
+
+    def _probe_lease_remaining_s(self, spool: str | None = None) -> float | None:
+        spool_dir = (spool.strip() if spool and spool.strip() else self.default_spool_dir).rstrip(
+            "/"
+        )
+        try:
+            local_spool = self._to_local(spool_dir)
+        except Exception:
+            return None
+        if not local_spool.is_dir():
+            return None
+        try:
+            health = check_session_ending(local_spool)
+        except Exception:
+            return None
+        return health.remaining_s
 
     def _resolve_container_path(self, remote_path: str) -> str:
         norm_target = _norm_posix(remote_path)
@@ -4149,6 +4664,10 @@ __all__ = [
     "DEFAULT_GOLDEN_SQSH_NFS",
     "DEFAULT_GOLDEN_SQSH_SHA256",
     "DEFAULT_GPUS_PER_NODE",
+    "DEFAULT_HANDOVER_LEAD_S",
+    "DEFAULT_JOB_TIMEOUT_BUFFER_S",
+    "DEFAULT_JOB_TIMEOUT_S",
+    "DEFAULT_MAX_JOB_WALL_S",
     "DEFAULT_MODELS_DIR_REMOTE",
     "DEFAULT_NCCL_LD_PRELOAD",
     "DEFAULT_OFFICIAL_METADATA_NFS",
@@ -4176,6 +4695,10 @@ __all__ = [
     "ENV_REMOTE_ROOT",
     "ENV_WARM_CACHE_NFS",
     "FORBIDDEN_COMPUTE_MOUNT_PREFIXES",
+    "LONG_BENCH_DURATION_THRESHOLD_S",
+    "LONG_BENCH_POINT_BUFFER_S",
+    "LONG_BENCH_STARTUP_BUFFER_S",
+    "MAX_EXPLICIT_JOB_WALL_S",
     "PROTECTED_REMOTE_PATHS",
     "MountPathMapper",
     "MountedSharedSpoolExecutor",
@@ -4185,6 +4708,7 @@ __all__ = [
     "RemoteJobHandle",
     "RemoteSpoolConfig",
     "SlurmRemoteSpoolExecutor",
+    "assess_wall_time_budget",
     "default_remote_env",
     "make_slurm_remote_runner",
 ]

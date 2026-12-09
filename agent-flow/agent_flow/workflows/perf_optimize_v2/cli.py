@@ -1179,6 +1179,27 @@ def _build_access_command_runner(
     return _run_direct
 
 
+def _resolve_spool_job_timeout_s(task_spec: TaskSpec) -> float:
+    """Derive spool poll ``job_timeout_s`` accommodating long runs (e.g. 3600s AgentX)."""
+    hcfg = task_spec.scenario.harness_config
+    raw_dur = getattr(hcfg, "duration_s", None)
+    if raw_dur is None:
+        raw_dur = getattr(hcfg, "timeout_s", None)
+    duration_s = (
+        float(raw_dur)
+        if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and raw_dur > 0
+        else 0.0
+    )
+    timeout_s = max(3600.0, duration_s * 2.0 + 3600.0)
+    if task_spec.scenario.harness == "aiperf_agentx" and (
+        duration_s >= 3600.0 or duration_s == 0.0
+    ):
+        timeout_s = max(timeout_s, 14400.0)
+    elif duration_s >= 3600.0:
+        timeout_s = max(timeout_s, duration_s * 3.0 + 3600.0)
+    return timeout_s
+
+
 def _build_spool_executor(
     task_spec: TaskSpec,
     *,
@@ -1214,6 +1235,7 @@ def _build_spool_executor(
     )
     resolved_job_id = str(lease_job_id or os.environ.get(ENV_LEASE_JOB_ID, "")).strip()
     spool_dir = _resolve_primary_spool_dir(task_spec.environment)
+    job_timeout_s = _resolve_spool_job_timeout_s(task_spec)
 
     if bool(mapper) or lease_provider == "slurm_broker":
         remote_cfg = RemoteSpoolConfig.from_task_spec(
@@ -1224,6 +1246,7 @@ def _build_spool_executor(
         mounted_kwargs: dict[str, Any] = {
             "mount_map": mapper,
             "spool_dir": spool_dir,
+            "job_timeout_s": job_timeout_s,
         }
         if isinstance(access_poll_s, (int, float)) and not isinstance(access_poll_s, bool):
             mounted_kwargs["poll_interval_s"] = float(access_poll_s)
@@ -1234,7 +1257,9 @@ def _build_spool_executor(
             task_spec,
             lease_job_id=resolved_job_id,
         )
-        remote_kwargs: dict[str, Any] = {}
+        remote_kwargs: dict[str, Any] = {
+            "job_timeout_s": job_timeout_s,
+        }
         env_helper = os.environ.get(ENV_SLURM_HELPER, "").strip()
         if not env_helper and access_helper_cmd:
             runner = _build_access_command_runner(
@@ -1259,18 +1284,53 @@ def _build_spool_executor(
 
 def _render_monitor_companion_prompt(workspace: Path) -> str:
     ws_str = str(workspace.resolve())
+    ws_quoted = shlex.quote(ws_str)
+    ws_py_escaped = json.dumps(ws_str).replace("\\", "\\\\").replace('"', '\\"')
     return (
         f"You are the read-only Monitor Companion for the perf-opt-v2 campaign in `{ws_str}`.\n\n"
         "Operating rules:\n"
-        f"1. Run `perf-opt-v2 monitor status --workspace {ws_str}` once, then attach a detached "
+        f"1. Run `perf-opt-v2 monitor status --workspace {ws_quoted}` once, then extract your own "
+        "session_id from the JSON returned by `devin-orch whoami` (NEVER pass raw "
+        "`$(devin-orch whoami)` JSON directly to `--to`!) and attach a single detached 0-token "
         "`devin-orch watch` polling `milestones.jsonl`, `approvals/pending/`, and "
-        "`dispatch/orchestrator.exit` at 0 LLM tokens.\n"
+        "`dispatch/orchestrator.exit`:\n"
+        "```bash\n"
+        'MY_SID="$(devin-orch whoami | python3 -c '
+        '\'import json,sys; print(json.load(sys.stdin)["session_id"])\')"\n'
+        "devin-orch watch \\\n"
+        '  --to "$MY_SID" \\\n'
+        '  --label "perfopt-monitor" \\\n'
+        "  --interval 15 \\\n"
+        "  --max-seconds 86400 \\\n"
+        '  --until-regex "ORCHESTRATOR_EXITED" \\\n'
+        "  --poll-cmd 'python3 -c \"\n"
+        "import hashlib, json, pathlib\n"
+        f"ws = pathlib.Path({ws_py_escaped})\n"
+        'ex = ws / \\"dispatch\\" / \\"orchestrator.exit\\"\n'
+        'ms = ws / \\"milestones.jsonl\\"\n'
+        'pend_dir = ws / \\"approvals\\" / \\"pending\\"\n'
+        'pending = sorted(p.name for p in pend_dir.glob(\\"*.json\\")) if pend_dir.is_dir() else []\n'
+        'ms_lines = ms.read_text(encoding=\\"utf-8\\").splitlines() if ms.is_file() else []\n'
+        'ms_tail = ms_lines[-1] if ms_lines else \\"\\"\n'
+        "ms_hash = hashlib.sha1(chr(10).join(ms_lines).encode()).hexdigest()[:12]\n"
+        'state = \\"ORCHESTRATOR_EXITED\\" if ex.is_file() else \\"RUNNING\\"\n'
+        "print(json.dumps({\n"
+        '    \\"state\\": state,\n'
+        '    \\"milestones_count\\": len(ms_lines),\n'
+        '    \\"milestones_sha\\": ms_hash,\n'
+        '    \\"last_milestone\\": ms_tail[:240],\n'
+        '    \\"pending_approvals\\": pending,\n'
+        "}, sort_keys=True))\n"
+        "\"'\n"
+        "```\n"
+        "Give a brief 3-5 line confirmation and end your turn immediately so this session idles "
+        "at 0 LLM tokens.\n"
         "2. Stay strictly read-only: NEVER edit repository files or workspace state files directly.\n"
         "3. On wakeups or user questions, read disk state under the workspace (`blackboard/`, "
         "`graph.yaml`, `milestones.jsonl`, `approvals/pending/`, `tasks/*/turns/`, "
         "`optimization_report.md`) and summarize concisely.\n"
         "4. Only forward operator control commands (`perf-opt-v2 approve|pause|resume|stop|feedback`) "
-        "after explicit user confirmation.\n"
+        "after explicit two-stage user confirmation.\n"
     )
 
 
@@ -1292,6 +1352,8 @@ def _spawn_monitor_companion(workspace: Path) -> bool:
         f"Monitor: {ws.name}",
         "--cwd",
         str(ws),
+        "--mode",
+        "bypass",
         "--no-reply",
         "--prompt",
         _render_monitor_companion_prompt(ws),
