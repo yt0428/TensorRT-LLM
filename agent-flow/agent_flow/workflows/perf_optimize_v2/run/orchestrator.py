@@ -77,6 +77,7 @@ DEFAULT_REVISION_CAP = 5
 DEFAULT_EVENT_WINDOW_S = 900.0
 DEFAULT_POLL_S = 2.0
 DEFAULT_HEARTBEAT_INTERVAL_S = 15.0
+DEFAULT_LEASE_TICK_INTERVAL_S = 60.0
 MAX_REFUSALS = 3
 MAX_PLANNER_FAILURES = 5
 PLANNER_RETRY_S = 30.0
@@ -686,6 +687,8 @@ class PerfGraphOrchestrator:
         inbox_now_immediate: bool = True,
         on_heartbeat: Callable[[], None] | None = None,
         heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
+        on_lease_tick: Callable[[], Mapping[str, Any] | None] | None = None,
+        lease_tick_interval_s: float = DEFAULT_LEASE_TICK_INTERVAL_S,
     ) -> None:
         self.s = services
         self.workspace = Path(workspace)
@@ -714,6 +717,9 @@ class PerfGraphOrchestrator:
         self._on_heartbeat = on_heartbeat
         self.heartbeat_interval_s = max(0.0, float(heartbeat_interval_s))
         self._last_heartbeat_at: float | None = None
+        self._on_lease_tick = on_lease_tick
+        self.lease_tick_interval_s = max(0.0, float(lease_tick_interval_s))
+        self._last_lease_tick_at: float | None = None
 
         self._graph_lock = threading.RLock()
         self._downstream_verify_ids: frozenset[str] = frozenset()
@@ -900,6 +906,118 @@ class PerfGraphOrchestrator:
             self._log(f"[heartbeat] write skipped ({exc})")
             return
         self._last_heartbeat_at = now_mono
+
+    def _has_in_flight_demand(self) -> bool:
+        return bool(self._running) or self._has_waiting_jobs()
+
+    @staticmethod
+    def _normalize_lease_tick_result(raw: Any) -> dict[str, Any] | None:
+        if raw is None:
+            return None
+        if isinstance(raw, Mapping):
+            return dict(raw)
+        to_dict = getattr(raw, "to_dict", None)
+        if callable(to_dict):
+            converted = to_dict()
+            if isinstance(converted, Mapping):
+                return dict(converted)
+        if hasattr(raw, "action"):
+            return {
+                "action": getattr(raw, "action", ""),
+                "job_id": getattr(raw, "job_id", ""),
+                "nodes": getattr(raw, "nodes", None),
+                "wall_time": getattr(raw, "wall_time", ""),
+                "reason": getattr(raw, "reason", ""),
+            }
+        return None
+
+    def _maybe_lease_tick(self) -> None:
+        """Invoke ``on_lease_tick`` throttled by ``lease_tick_interval_s``."""
+        if self._on_lease_tick is None:
+            return
+        now_mono = time.monotonic()
+        if (
+            self._last_lease_tick_at is not None
+            and (now_mono - self._last_lease_tick_at) < self.lease_tick_interval_s
+        ):
+            return
+        self._last_lease_tick_at = now_mono
+        try:
+            raw = self._on_lease_tick()
+        except Exception as exc:
+            self._log(f"[lease] on_lease_tick failed (ignored): {exc}")
+            return
+
+        result = self._normalize_lease_tick_result(raw)
+        if not result:
+            return
+        action = str(result.get("action") or "").strip().upper()
+        if action not in ("PROVISIONED", "EXCEEDS_MAX_WALL"):
+            return
+
+        reason = str(result.get("reason") or "").strip()
+        job_id = str(result.get("job_id") or "").strip()
+        nodes = result.get("nodes")
+        wall_time = str(result.get("wall_time") or "").strip()
+        extra: dict[str, Any] = {"action": action}
+        for key, val in result.items():
+            key_str = str(key)
+            if key_str in ("event", "at", "reason"):
+                continue
+            if val is not None and val != "":
+                extra[key_str] = val
+
+        milestone_event = (
+            "LEASE_PROVISIONED" if action == "PROVISIONED" else "LEASE_CAPACITY_WARNING"
+        )
+        default_reason = (
+            f"provisioned lease job {job_id or 'unknown'}"
+            if action == "PROVISIONED"
+            else "pending job wall time exceeds maximum lease wall time"
+        )
+        milestone_reason = reason or default_reason
+        self._log(
+            f"[lease] {milestone_event} (job_id={job_id or '-'}, nodes={nodes}, "
+            f"wall_time={wall_time or '-'}): {milestone_reason}"
+        )
+        try:
+            append_campaign_milestone(
+                self.workspace,
+                milestone_event,
+                reason=milestone_reason,
+                extra=extra,
+            )
+        except OSError as exc:
+            if exc.errno not in STORAGE_FULL:
+                self._log(f"[lease] failed appending {milestone_event} milestone: {exc}")
+            else:
+                self._log(f"[lease] milestone write skipped ({exc})")
+
+        if action == "EXCEEDS_MAX_WALL":
+            specs_bits = [
+                part
+                for part in (
+                    f"nodes={nodes}" if nodes is not None else "",
+                    f"wall_time={wall_time}" if wall_time else "",
+                    f"job_id={job_id}" if job_id else "",
+                )
+                if part
+            ]
+            meta_suffix = f" ({', '.join(specs_bits)})" if specs_bits else ""
+            warning_text = (
+                f"lease capacity warning (EXCEEDS_MAX_WALL){meta_suffix}: {milestone_reason}. "
+                "Split sweep/benchmark points into smaller jobs or switch to a longer-wall-time QoS."
+            )
+            if not any(
+                ev.kind == "lease_capacity" and ev.text == warning_text for ev in self.events
+            ):
+                self._note(
+                    warning_text,
+                    urgent=True,
+                    kind="lease_capacity",
+                    report=True,
+                )
+                self._save_events()
 
     def _stage_notes(self) -> list[str]:
         fn = getattr(self.s, "stage_notes", None)
@@ -1712,6 +1830,16 @@ class PerfGraphOrchestrator:
             else:
                 hb_left = self._last_heartbeat_at + self.heartbeat_interval_s - time.monotonic()
                 timeout = min(timeout, max(hb_left, 0.0))
+        if (
+            self._on_lease_tick is not None
+            and self.lease_tick_interval_s > 0
+            and (self._paused_state is None or self._has_in_flight_demand())
+        ):
+            if self._last_lease_tick_at is None:
+                timeout = 0.0
+            else:
+                lt_left = self._last_lease_tick_at + self.lease_tick_interval_s - time.monotonic()
+                timeout = min(timeout, max(lt_left, 0.0))
         return max(timeout, 0.0)
 
     def _wait_step(self) -> None:
@@ -1770,6 +1898,7 @@ class PerfGraphOrchestrator:
         self._stop_logged = False
         self._force_stopped = False
         self._last_heartbeat_at = None
+        self._last_lease_tick_at = None
         self._refresh_downstream_verify_snapshot()
         self._maybe_heartbeat(force=True)
 
@@ -1906,6 +2035,8 @@ class PerfGraphOrchestrator:
                         reason=reason_text,
                         extra={"source": "control.pause"},
                     )
+                if self._has_in_flight_demand():
+                    self._maybe_lease_tick()
                 self._wait_step()
                 continue
             if self._paused_state == "manual":
@@ -2003,6 +2134,10 @@ class PerfGraphOrchestrator:
                         reason="approval_resolved",
                     )
 
+            # 5a. Periodic background lease supervision (skipped when paused-idle or closing).
+            if not (spent and self._done_said):
+                self._maybe_lease_tick()
+
             if spent:
                 if self._done_said:
                     veto_reasons = self._done_veto_reasons()
@@ -2059,6 +2194,7 @@ __all__ = [
     "DEFAULT_EVENT_WINDOW_S",
     "DEFAULT_HEARTBEAT_INTERVAL_S",
     "DEFAULT_INFRA_RETRIES",
+    "DEFAULT_LEASE_TICK_INTERVAL_S",
     "DEFAULT_MAX_PARALLEL_TASKS",
     "DEFAULT_POLL_S",
     "DEFAULT_REVISION_CAP",

@@ -36,9 +36,11 @@ from agent_flow.workflows.perf_optimize_v2.execution import (
     RemoteSpoolConfig,
     SlurmRemoteSpoolExecutor,
     make_slurm_remote_runner,
+    reconcile_orphaned_pending_jobs,
 )
 from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
     DEFAULT_JOB_TIMEOUT_S,
+    _resolve_job_wall_bounds,
     _resolve_job_wall_s,
     assess_wall_time_budget,
 )
@@ -2546,3 +2548,448 @@ def test_mount_path_mapper_avoids_double_mapping_local_mount_under_remote_home(
     res = executor.poll_job(None, "job-1", spool=str(local_spool))
     assert res.done is True
     assert res.rc == 2
+
+
+def test_resolve_job_wall_bounds_adaptive_fit_successor_preserve_and_max_lease(
+    tmp_path: Path,
+) -> None:
+    """Verify adaptive wall_s fitting at remaining_s=6660s, preservation at 4500s, and max_lease advisory."""
+    # 1. remaining_s=6660s with preferred=6600s / min_safe=5100s / margin=180s -> adapts to 6480s!
+    chosen, preferred, min_safe, advisory = _resolve_job_wall_bounds(
+        {"id": "agentx-1pt"},
+        duration_s=3600,
+        num_points=1,
+        remaining_s=6660,
+        max_lease_wall_s=7200,
+        handover_margin_s=180,
+    )
+    assert preferred == 6600
+    assert min_safe == 5100
+    assert chosen == 6480
+    assert "6480" in advisory and "6600" in advisory
+
+    # Exact lower and upper adaptation boundaries.
+    chosen_lo, _, _, _ = _resolve_job_wall_bounds(
+        {"id": "edge-lo"},
+        duration_s=3600,
+        num_points=1,
+        remaining_s=5280,
+        max_lease_wall_s=7200,
+        handover_margin_s=180,
+    )
+    assert chosen_lo == 5100
+
+    chosen_hi, _, _, advisory_hi = _resolve_job_wall_bounds(
+        {"id": "edge-hi"},
+        duration_s=3600,
+        num_points=1,
+        remaining_s=6780,
+        max_lease_wall_s=7200,
+        handover_margin_s=180,
+    )
+    assert chosen_hi == 6600
+    assert advisory_hi == ""
+
+    # 2. remaining_s=4500s (< 5100 + 180 = 5280) -> keeps preferred 6600s for successor lease.
+    chosen_succ, pref_succ, safe_succ, adv_succ = _resolve_job_wall_bounds(
+        {"id": "agentx-wait-succ"},
+        duration_s=3600,
+        num_points=1,
+        remaining_s=4500,
+        max_lease_wall_s=7200,
+        handover_margin_s=180,
+    )
+    assert (chosen_succ, pref_succ, safe_succ) == (6600, 6600, 5100)
+    assert "preserving full wall_s=6600s" in adv_succ
+    assert "successor" in adv_succ
+
+    # 3. 2 points on a 2h max_lease_wall_s=7200 -> min_safe(9600)+180 > 7200 advises QoS/split.
+    chosen_2pt, pref_2pt, safe_2pt, adv_2pt = _resolve_job_wall_bounds(
+        {"id": "agentx-2pt"},
+        duration_s=3600,
+        num_points=2,
+        remaining_s=7000,
+        max_lease_wall_s=7200,
+        handover_margin_s=180,
+    )
+    assert (chosen_2pt, pref_2pt, safe_2pt) == (11400, 11400, 9600)
+    assert "max_lease_wall_s" in adv_2pt
+    assert "QoS" in adv_2pt or "split" in adv_2pt
+
+    # 4. Short benchmark (duration_s < 600) uses max(300, int(preferred * 0.7)).
+    chosen_short, pref_short, safe_short, _ = _resolve_job_wall_bounds(
+        {"id": "short-1"},
+        duration_s=120,
+        num_points=1,
+        remaining_s=1400,
+        max_lease_wall_s=7200,
+        handover_margin_s=180,
+    )
+    assert pref_short == 1500
+    assert safe_short == 1050
+    assert chosen_short == 1220
+
+    # 5. MountedSharedSpoolExecutor.submit_sweep_plan honors live watcher remaining_s=6660 vs 4500
+    #    and ignores stale watchers!
+    local_mount = tmp_path / "mnt"
+    local_mount.mkdir()
+    remote_prefix = "/cluster/shared/acct"
+    remote_root = f"{remote_prefix}/perf-opt-v2"
+    remote_spool = f"{remote_root}/spools/bench"
+    cfg = RemoteSpoolConfig(
+        lease_job_id="770001",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        storage_mode="shared_fs",
+        gpus_per_node=4,
+        scenario_harness="aiperf_agentx",
+        scenario_duration_s=3600,
+        session_time_limit_s=7200,
+        session_handover_lead_s=900,
+    )
+    executor = MountedSharedSpoolExecutor(
+        cfg,
+        mount_map={remote_prefix: str(local_mount)},
+        poll_interval_s=0.01,
+    )
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    for name in ("launch_server.sh", "run_bench.sh", "run_profile.sh", "run_accuracy.sh"):
+        p = runner_dir / name
+        p.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    local_spool = executor.mount_map.to_local(remote_spool)
+    wdir = local_spool / "watchers"
+    wdir.mkdir(parents=True, exist_ok=True)
+    (wdir / "w0.json").write_text(
+        json.dumps(
+            {
+                "watcher": "w0",
+                "alive_epoch": time.time(),
+                "remaining_s": 6660.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": ["0", "1", "2", "3"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    meta_fit = executor.submit_sweep_plan(
+        {"id": "fit-6660"},
+        sweep_points=[{"point_id": "c4", "concurrency": 4}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out_fit",
+    )
+    assert meta_fit["wall_s"] == 6480
+    assert meta_fit["preferred_wall_s"] == 6600
+    assert meta_fit["min_safe_wall_s"] == 5100
+    pending_fit = (local_spool / "pending" / f"{meta_fit['job_id']}.sh").read_text(encoding="utf-8")
+    assert "wall=6480" in pending_fit
+
+    # remaining_s=4500 -> preserves wall=6600 for successor lease.
+    (wdir / "w0.json").write_text(
+        json.dumps(
+            {
+                "watcher": "w0",
+                "alive_epoch": time.time(),
+                "remaining_s": 4500.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": ["0", "1", "2", "3"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    meta_succ = executor.submit_sweep_plan(
+        {"id": "wait-4500"},
+        sweep_points=[{"point_id": "c4", "concurrency": 4}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out_succ",
+    )
+    assert meta_succ["wall_s"] == 6600
+    pending_succ = (local_spool / "pending" / f"{meta_succ['job_id']}.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "wall=6600" in pending_succ
+
+    # Stale watcher with remaining_s=6660 must be ignored -> keeps preferred wall=6600.
+    (wdir / "w0.json").write_text(
+        json.dumps(
+            {
+                "watcher": "w0",
+                "alive_epoch": time.time() - 600.0,
+                "remaining_s": 6660.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": ["0", "1", "2", "3"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    meta_stale = executor.submit_sweep_plan(
+        {"id": "stale-watcher"},
+        sweep_points=[{"point_id": "c4", "concurrency": 4}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out_stale",
+    )
+    assert meta_stale["wall_s"] == 6600
+
+
+def test_nonblocking_submit_and_collect_four_methods_with_json_restart(tmp_path: Path) -> None:
+    """Verify submit_* returns immediately with JSON meta and collect_* harvests cleanly across restarts."""
+    local_mount = tmp_path / "mnt"
+    local_mount.mkdir()
+    remote_prefix = "/cluster/shared/acct"
+    remote_root = f"{remote_prefix}/perf-opt-v2"
+    remote_spool = f"{remote_root}/spools/bench"
+
+    cfg = RemoteSpoolConfig(
+        lease_job_id="770002",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        storage_mode="shared_fs",
+        gpus_per_node=4,
+    )
+    executor = MountedSharedSpoolExecutor(
+        cfg,
+        mount_map={remote_prefix: str(local_mount)},
+        poll_interval_s=0.01,
+    )
+    local_spool = executor.mount_map.to_local(remote_spool)
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    for name in ("launch_server.sh", "run_bench.sh", "run_profile.sh", "run_accuracy.sh"):
+        p = runner_dir / name
+        p.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+        p.chmod(0o755)
+    overlay_path = tmp_path / "overlay.yaml"
+    overlay_path.write_text("env:\n  TRTLLM_SAMPLE: '1'\n", encoding="utf-8")
+
+    # Helper simulating compute-node watcher completion of a queued pending script.
+    def _complete_pending_job(
+        meta: dict[str, Any],
+        *,
+        rc: int = 0,
+        result_files: dict[str, str],
+        commit_sha: str = "",
+    ) -> None:
+        jid = meta["job_id"]
+        pending_sh = local_spool / "pending" / f"{jid}.sh"
+        assert pending_sh.is_file()
+        txt = pending_sh.read_text(encoding="utf-8")
+        tok_m = re.search(r"token=([0-9a-f]+)", txt)
+        tok = tok_m.group(1) if tok_m else ""
+        pending_sh.unlink()
+        remote_out_local = executor.mount_map.to_local(meta["remote_out_dir"])
+        remote_out_local.mkdir(parents=True, exist_ok=True)
+        (remote_out_local / "provenance.json").write_text(
+            json.dumps({"ok": True, "staged_commit_sha": commit_sha}),
+            encoding="utf-8",
+        )
+        for rel, content in result_files.items():
+            fp = remote_out_local / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+        (local_spool / "logs").mkdir(parents=True, exist_ok=True)
+        (local_spool / "done").mkdir(parents=True, exist_ok=True)
+        (local_spool / "logs" / f"{jid}.log").write_text("completed\n", encoding="utf-8")
+        (local_spool / "done" / f"{jid}.json").write_text(
+            json.dumps({"rc": rc, "token": tok, "reason": "exit"}),
+            encoding="utf-8",
+        )
+        (local_spool / "done" / f"{jid}.rc").write_text(f"{rc}\n", encoding="utf-8")
+
+    # 1. submit_sweep_plan returns immediately (no watcher running!) with JSON-serializable meta.
+    sweep_meta = executor.submit_sweep_plan(
+        {"id": "async-sweep"},
+        sweep_points=[{"point_id": "c4", "concurrency": 4}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "sweep_out",
+    )
+    assert sweep_meta["phase"] == "sweep_plan"
+    assert sweep_meta["spool"] == remote_spool
+    assert sweep_meta["out_dir"] == str(tmp_path / "sweep_out")
+    assert isinstance(sweep_meta["wall_s"], int)
+    assert (local_spool / "pending" / f"{sweep_meta['job_id']}.sh").is_file()
+    reloaded_sweep_meta = json.loads(json.dumps(sweep_meta))
+    assert reloaded_sweep_meta == sweep_meta
+
+    _complete_pending_job(
+        sweep_meta,
+        rc=0,
+        result_files={"points/c4/bench_result.json": '{"x": 100.0, "y": 40000.0}\n'},
+    )
+    # Collect from a brand-new executor instance (simulating orchestrator restart).
+    fresh_executor = MountedSharedSpoolExecutor(
+        cfg,
+        mount_map={remote_prefix: str(local_mount)},
+        poll_interval_s=0.01,
+    )
+    sweep_res = fresh_executor.collect_sweep_plan(reloaded_sweep_meta, rc=0)
+    assert sweep_res["ok"] is True
+    assert sweep_res["rc"] == 0
+    assert sweep_res["provenance_ok"] is True
+    assert any(p.endswith("bench_result.json") for p in sweep_res["raw_result_paths"])
+    assert sweep_res["artifacts"]["job_id"] == sweep_meta["job_id"]
+
+    # 2. submit_bench_candidate + collect_bench_candidate with rc=None (auto-polls spool).
+    bench_meta = executor.submit_bench_candidate(
+        {"id": "async-bench"},
+        commit_sha="abc1234567",
+        runner_dir=runner_dir,
+        overlay_path=overlay_path,
+        out_dir=tmp_path / "bench_out",
+        run_l1_logits=True,
+    )
+    assert bench_meta["phase"] == "bench_candidate"
+    reloaded_bench_meta = json.loads(json.dumps(bench_meta))
+    _complete_pending_job(
+        bench_meta,
+        rc=0,
+        commit_sha="abc1234567",
+        result_files={
+            "bench/bench_result.json": '{"x": 115.0, "y": 45000.0}\n',
+            "l1/l1_logits_check.json": '{"kl_max": 0.01}\n',
+        },
+    )
+    bench_res = fresh_executor.collect_bench_candidate(reloaded_bench_meta)
+    assert bench_res["ok"] is True
+    assert bench_res["rc"] == 0
+    assert bench_res["provenance_ok"] is True
+    assert bench_res["logits_result_path"] is not None
+    assert bench_res["logits_result_path"].endswith("l1_logits_check.json")
+
+    # 3. submit_profile_capture + collect_profile_capture (also check nonzero rc propagation).
+    prof_meta = executor.submit_profile_capture(
+        {"id": "async-prof"},
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "prof_out",
+        extra_env={"NSYS_CAPTURE": "1"},
+    )
+    assert prof_meta["phase"] == "profile_capture"
+    _complete_pending_job(
+        prof_meta,
+        rc=1,
+        result_files={"profile/profile_export.nsys-rep": "trace-bytes"},
+    )
+    prof_res = fresh_executor.collect_profile_capture(json.loads(json.dumps(prof_meta)), rc=1)
+    assert prof_res["ok"] is False
+    assert prof_res["rc"] == 1
+    assert any(p.endswith(".nsys-rep") for p in prof_res["raw_result_paths"])
+
+    # 4. submit_milestone_reconcile + collect_milestone_reconcile.
+    ms_meta = executor.submit_milestone_reconcile(
+        {"id": "async-ms"},
+        commit_sha="def7890123",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "ms_out",
+    )
+    assert ms_meta["phase"] == "milestone_reconcile"
+    _complete_pending_job(
+        ms_meta,
+        rc=0,
+        commit_sha="def7890123",
+        result_files={"l2/l2_accuracy_results.json": '{"gsm8k": 92.5}\n'},
+    )
+    ms_res = fresh_executor.collect_milestone_reconcile(json.loads(json.dumps(ms_meta)), rc=0)
+    assert ms_res["ok"] is True
+    assert ms_res["provenance_ok"] is True
+    assert any(p.endswith("l2_accuracy_results.json") for p in ms_res["raw_result_paths"])
+
+    # 5. SlurmRemoteSpoolExecutor also supports non-blocking submit_sweep_plan + collect_sweep_plan.
+    slurm_calls: list[tuple[str, ...]] = []
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        for fname, body in (
+            ("provenance.json", b'{"ok": true}\n'),
+            ("points/c4/bench_result.json", b'{"x": 99.0, "y": 42000.0}\n'),
+        ):
+            info = tarfile.TarInfo(name=fname)
+            info.size = len(body)
+            tf.addfile(info, io.BytesIO(body))
+    tar_b64 = base64.b64encode(tar_buf.getvalue()).decode("ascii")
+
+    def _slurm_runner(argv: Sequence[str], *, timeout_s: int | None = None) -> CommandOutput:
+        del timeout_s
+        cmd = tuple(argv)
+        slurm_calls.append(cmd)
+        script = cmd[-1] if cmd else ""
+        if "DISPATCH=PENDING" in script:
+            return CommandOutput(0, stdout="DISPATCH=PENDING\n")
+        if "tar -C" in script and "base64" in script:
+            return CommandOutput(0, stdout=tar_b64 + "\n")
+        return CommandOutput(0, stdout="ok\n")
+
+    slurm_exec = SlurmRemoteSpoolExecutor(cfg, command_runner=_slurm_runner)
+    slurm_meta = slurm_exec.submit_sweep_plan(
+        {"id": "slurm-async"},
+        sweep_points=[{"point_id": "c4", "concurrency": 4}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "slurm_sweep_out",
+    )
+    assert slurm_meta["phase"] == "sweep_plan"
+    assert slurm_meta["job_id"].startswith("sweep-slurm-async-")
+    # Non-blocking submit must NOT poll or wait.
+    assert all("STATE=DONE" not in c[-1] for c in slurm_calls)
+    slurm_res = slurm_exec.collect_sweep_plan(json.loads(json.dumps(slurm_meta)), rc=0)
+    assert slurm_res["ok"] is True
+    assert slurm_res["provenance_ok"] is True
+    assert any(p.endswith("bench_result.json") for p in slurm_res["raw_result_paths"])
+
+
+def test_reconcile_orphaned_pending_jobs_moves_orphans_and_preserves_active(
+    tmp_path: Path,
+) -> None:
+    """Orphaned pending/*.sh scripts move atomically to cancel/ without touching active waiting_jobs."""
+    local_mount = tmp_path / "mnt"
+    remote_prefix = "/cluster/shared/acct"
+    remote_root = f"{remote_prefix}/perf-opt-v2"
+    remote_spool = f"{remote_root}/spools/bench"
+    local_spool = local_mount / "perf-opt-v2" / "spools" / "bench"
+    pending_dir = local_spool / "pending"
+    pending_dir.mkdir(parents=True)
+
+    (pending_dir / "sweep-active-1.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=6480\necho active\n", encoding="utf-8"
+    )
+    (pending_dir / "bench-orphan-a.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=6600\necho orphan-a\n", encoding="utf-8"
+    )
+    (pending_dir / "profile-orphan-b.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1500\necho orphan-b\n", encoding="utf-8"
+    )
+
+    cleaned = reconcile_orphaned_pending_jobs(local_spool, active_job_ids={"sweep-active-1"})
+    assert cleaned == ["bench-orphan-a", "profile-orphan-b"]
+
+    # Active waiting_job script MUST remain untouched in pending/.
+    assert (pending_dir / "sweep-active-1.sh").is_file()
+    assert not (pending_dir / "bench-orphan-a.sh").exists()
+    assert not (pending_dir / "profile-orphan-b.sh").exists()
+
+    # Orphaned scripts moved atomically to cancel/ with audit reason files.
+    cancel_dir = local_spool / "cancel"
+    assert (cancel_dir / "bench-orphan-a.sh").is_file()
+    assert (cancel_dir / "profile-orphan-b.sh").is_file()
+    reason_a = json.loads((cancel_dir / "bench-orphan-a.reason.json").read_text(encoding="utf-8"))
+    assert reason_a["job_id"] == "bench-orphan-a"
+    assert "orphan" in reason_a["reason"]
+
+    # Idempotent second pass cleans nothing.
+    assert reconcile_orphaned_pending_jobs(local_spool, active_job_ids={"sweep-active-1"}) == []
+
+    # MountedSharedSpoolExecutor.reconcile_orphaned_pending delegates cleanly via mount_map.
+    (pending_dir / "stale-via-exec.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1500\necho stale\n", encoding="utf-8"
+    )
+    cfg = RemoteSpoolConfig(
+        lease_job_id="770003",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        storage_mode="shared_fs",
+    )
+    executor = MountedSharedSpoolExecutor(cfg, mount_map={remote_prefix: str(local_mount)})
+    assert executor.reconcile_orphaned_pending(["sweep-active-1"]) == ["stale-via-exec"]
+    assert (pending_dir / "sweep-active-1.sh").is_file()
+    assert (cancel_dir / "stale-via-exec.sh").is_file()
+
+    # Missing spool dir returns empty list without raising.
+    assert reconcile_orphaned_pending_jobs(tmp_path / "does-not-exist", []) == []

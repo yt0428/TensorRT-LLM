@@ -999,6 +999,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip environment.access connectivity/authentication preflight check.",
     )
     parser.add_argument(
+        "--no-auto-lease",
+        action="store_true",
+        help=(
+            "Disable automatic background Slurm lease capacity provisioning during "
+            "slurm_lease_spool execution."
+        ),
+    )
+    parser.add_argument(
         "--spawn-monitor",
         action="store_true",
         help=(
@@ -1502,6 +1510,11 @@ def run_cli(argv: list[str] | None = None) -> int:
     if args.spawn_monitor:
         _spawn_monitor_companion(args.workspace)
 
+    has_slurm_lease = (
+        effective_task_spec.environment is not None
+        and effective_task_spec.environment.kind == "slurm_lease_spool"
+        and effective_task_spec.environment.lease is not None
+    )
     try:
         workflow = PerfOptimizeV2Workflow(
             effective_task_spec,
@@ -1509,6 +1522,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             role_agents=role_agents,
             spool_executor=spool_executor,
             enable_primers=args.enable_primers,
+            enable_auto_lease=bool(has_slurm_lease and not args.no_auto_lease),
             autonomy_override=effective_autonomy,
             skip_access_check=args.skip_access_check,
             max_parallel=args.max_parallel_tasks,
