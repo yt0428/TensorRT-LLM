@@ -1402,3 +1402,32 @@ def test_sm103_tp_dual_fp8_scale_views_preserve_deepgemm_and_r128c4():
         recovered = r128c4_to_deepgemm_weight_scale(r128c4, n_blk * 128, k_blk * 128)
         assert recovered.stride() == dg_view.stride()
         assert torch.equal(recovered, dg_view)
+
+
+def test_sm103_tp_shared_expert_r128c4_scale_roundtrip():
+    """Shared-expert packed MN-major int32 scales convert losslessly to R128c4 uint8."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_mx_gemv import (  # noqa: E501
+        prepare_r128c4_weight_scale,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tp.ops.moe.ml4_moe_kernel import (  # noqa: E501
+        expand_fp8_128x128_scale_to_ue8m0_r128c4,
+        packed_ue8m0_to_r128c4,
+        r128c4_to_packed_ue8m0,
+    )
+
+    gen = torch.Generator().manual_seed(103)
+    for inter in (384, 768, 1536):
+        for n, k in ((2 * inter, 6144), (6144, inter)):
+            n_blk, k_blk = n // 128, k // 128
+            exps = torch.randint(-12, 8, (n_blk, k_blk), generator=gen)
+            grid = torch.ldexp(torch.ones((n_blk, k_blk), dtype=torch.float32), exps)
+            storage = _packed(grid)
+            dg_view = storage.t()
+            r128c4 = packed_ue8m0_to_r128c4(dg_view, k)
+            expected_r128c4, ok = expand_fp8_128x128_scale_to_ue8m0_r128c4(grid, n, k, strict=True)
+            assert ok and torch.equal(r128c4, expected_r128c4)
+            assert torch.equal(prepare_r128c4_weight_scale(dg_view, k).reshape(-1), r128c4)
+            recovered = r128c4_to_packed_ue8m0(r128c4, n, k)
+            assert recovered.stride() == (1, n)
+            assert torch.equal(recovered, dg_view)
+            assert torch.equal(packed_ue8m0_to_r128c4(recovered, k), r128c4)

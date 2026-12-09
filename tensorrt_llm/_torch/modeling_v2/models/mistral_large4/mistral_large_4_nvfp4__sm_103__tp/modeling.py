@@ -220,6 +220,9 @@ from .ops.gemm.ml4_mx_gemv import MAX_TOKENS as _ML4_GEMV_MAX_TOKENS
 from .ops.gemm.ml4_mx_gemv import MMA_WIDTHS as _ML4_GEMV_MMA_WIDTHS
 from .ops.gemm.ml4_mx_gemv import ml4_mx_gemv, ml4_mx_gemv_swiglu, prepare_r128c4_weight_scale
 from .ops.gemm.ml4_mx_gemv import precompile as precompile_ml4_gemv
+from .ops.moe.ml4_moe_kernel import HIDDEN as _ML4_MOE_HIDDEN
+from .ops.moe.ml4_moe_kernel import SUPPORTED_INTER as _ML4_MOE_SUPPORTED_INTER
+from .ops.moe.ml4_moe_kernel import Ml4MoeHandle, Ml4MoeState, ml4_moe_engine
 
 # fp8_mqa_logits allocates a `[q_rows, kv_rows]` fp32 score matrix per call; the context
 # queries are tiled to keep it under the engine's budget (`_prefill_logits_budget`). Context
@@ -234,6 +237,60 @@ _TOPK_VERIFY_ROWS = tuple(range(4, 65, 4))
 _LOGITS_GATHER_ROWS = 64
 _TARGET_LOGITS_SLOT = 0
 _DRAFT_LOGITS_SLOT = 1
+# Maximum decode tokens per step served by the persistent CuTe DSL MoE engine.
+_ML4_MOE_ENGINE_MAX_TOKENS = 8
+
+
+def _build_moe_engines(
+    core: "MistralLarge4TpModelingV2",
+    layers: list[SimpleNamespace],
+    dev: torch.device,
+) -> tuple[dict[int, Ml4MoeState], dict[int, dict[int, Ml4MoeHandle]]]:
+    """Prebuild frozen :class:`Ml4MoeHandle` tables for decode token counts 1..8 at load."""
+    states: dict[int, Ml4MoeState] = {}
+    bound_by_rows: dict[int, dict[int, Ml4MoeHandle]] = {}
+    if (
+        dev.type != "cuda"
+        or core.hidden != _ML4_MOE_HIDDEN
+        or core.moe_inter not in _ML4_MOE_SUPPORTED_INTER
+        or core.local_experts != core.num_experts
+        or core.expert_offset != 0
+    ):
+        return states, bound_by_rows
+    shared_pretiled: dict[tuple, torch.Tensor] = {}
+    max_rows = min(_ML4_MOE_ENGINE_MAX_TOKENS, core.max_num_tokens or _ML4_MOE_ENGINE_MAX_TOKENS)
+    for rows in range(1, max_rows + 1):
+        state = Ml4MoeState(
+            dev,
+            num_tokens=rows,
+            inter=core.moe_inter,
+            shared_inter=core.moe_inter,
+            shared=True,
+            locality_mode="none",
+            pretiled=shared_pretiled,
+        )
+        bound: dict[int, Ml4MoeHandle] = {}
+        for L in layers:
+            if L.moe is None:
+                continue
+            m = L.moe
+            bound[L.index] = state.layer(
+                m.fc1_w,
+                m.fc1_s,
+                m.fc2_w,
+                m.fc2_s,
+                m.out1_gate,
+                m.out1,
+                m.out2,
+                m.router_raw,
+                m.gscale,
+                shared_weights=(L.mlp_gu, L.mlp_gu_s_r128c4, L.mlp_dn, L.mlp_dn_s_r128c4),
+            )
+        states[rows] = state
+        bound_by_rows[rows] = bound
+        if bound:
+            state.precompile(next(iter(bound.values())))
+    return states, bound_by_rows
 
 
 def _cublas_linear(
@@ -337,6 +394,7 @@ def _layer_views(
         if i >= core.dense_layers:
             moe = SimpleNamespace(
                 router=w[p + "router"].t(),
+                router_raw=w[p + "router"],
                 fc1_w=w[p + "fc1_w"],
                 fc1_s=w[p + "fc1_s"],
                 fc2_w=w[p + "fc2_w"],
@@ -482,7 +540,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
         # The decode top-k selector and prefill scorer handles.
         self._ix_topk_selector = None
         self._ix_logits = None
-        self._prefill = self._decode = None
+        self._prefill = self._decode = self._decode_low_m = None
 
     def initialize_dummy_state(self, low: float, high: float, seed: int) -> None:
         """Fill packed UE8M0 FP8 weight scales (`int32`) skipped by `initialize_dummy_weights`."""
@@ -515,6 +573,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
         self.tp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
+        self._decode_low_m = LowMDecodeTarget(self, self._decode)
 
     def build_kernels(self, dev: int) -> None:
         """The rank-local derivations: the rope tables, the generation rows' sparse decode
@@ -598,11 +657,15 @@ class MistralLarge4TpModelingV2(DecoderModel):
             }
         self._derived_for = md.kv_cache_manager
 
-    def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
+    def _select_target(self, attn_metadata) -> "PrefillTarget | LowMDecodeTarget | DecodeTarget":
         """Which target runs this step: one host-side integer read. A mixed batch goes to
         prefill, so prefill is the general case and decode the specialization that may assume
-        it has no context rows."""
-        return self._decode if attn_metadata.num_contexts == 0 else self._prefill
+        it has no context rows. Low-row decode steps (1..8 tokens) run on `LowMDecodeTarget`."""
+        if attn_metadata.num_contexts != 0:
+            return self._prefill
+        if attn_metadata.num_tokens in self._decode._moe_layers:
+            return self._decode_low_m
+        return self._decode
 
     def forward(
         self,
@@ -1277,6 +1340,9 @@ class DecodeTarget:
         self._keys_ready = torch.cuda.Event()
         self._latent_ready = torch.cuda.Event()
         _precompile_target_gemv(core, self._layers)
+        self._moe_states, self._moe_layers = _build_moe_engines(
+            core, self._layers, self._norm0.device
+        )
 
     def _check_step_contract(self, md) -> None:
         """Opt-in first-forward fail-fast: calling `step_args` reads every metadata field this
@@ -1824,6 +1890,97 @@ class DraftModel(_BaseDraftModel):
             refined.append(logits)
             previous = logits.argmax(dim=-1) if argmax_fn is None else argmax_fn(logits)
         return torch.stack(refined, dim=1)
+
+
+class LowMDecodeTarget:
+    """Dedicated low-row (1..8 tokens) decode Target using persistent ``ml4_moe_engine``."""
+
+    def __init__(self, core: MistralLarge4TpModelingV2, decode: DecodeTarget) -> None:
+        self.core = core
+        self._decode = decode
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: torch.IntTensor | None = None,
+        position_ids: torch.IntTensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        lora_params: dict | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        del lora_params
+        core = self.core
+        decode = self._decode
+        decode._check_step_contract(attn_metadata)
+        step = decode.step_args(attn_metadata)
+        h = (
+            nn.functional.embedding(input_ids, decode._embed)
+            if inputs_embeds is None
+            else inputs_embeds
+        )
+        rows = h.shape[0]
+        dev = h.device
+        assert rows == step["num_tokens"] and rows % step["num_seqs"] == 0, (
+            rows,
+            step["num_tokens"],
+            step["num_seqs"],
+        )
+        skip_gen = step["skip_gen"]
+        pos = torch.reshape(position_ids, [-1])
+        req_idx = step["req_idx_per_token"][:rows]
+        if skip_gen:
+            topk_buf = step["topk_indices_buffer"][:rows]
+        else:
+            topk_buf = torch.empty([rows, core.idx_topk], dtype=torch.int32, device=dev)
+        scratch = decode._scratch(rows, h.dtype, dev)
+        moe_handles = decode._moe_layers[rows]
+
+        x = flashinfer_rmsnorm(h, decode._norm0, core.eps)
+        residual = h
+        spec_metadata = kwargs.get("spec_metadata")
+        for layer_idx, L in enumerate(decode._layers):
+            attn_out = decode._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen)
+            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s)
+            o = cute_dsl_allreduce_add_rmsnorm(
+                partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
+            )
+            mlp = (
+                decode._shared_mlp(o, L)
+                if L.moe is None
+                else ml4_moe_engine(o, moe_handles[L.index])
+            )
+            x = cute_dsl_allreduce_add_rmsnorm(
+                mlp, residual, L.next_norm, torch.empty_like(mlp), core._lamport
+            )
+            if spec_metadata is not None:
+                spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
+        return x
+
+    def dspark_forward(
+        self,
+        draft,
+        noise_embedding,
+        query_positions,
+        num_ctx_per_req,
+        ctx_k_cache,
+        ctx_v_cache,
+        ctx_cache_batch_idx,
+        ctx_kv_cache=None,
+        ctx_page_table=None,
+        block_placement=None,
+    ):
+        return self._decode.dspark_forward(
+            draft,
+            noise_embedding,
+            query_positions,
+            num_ctx_per_req,
+            ctx_k_cache,
+            ctx_v_cache,
+            ctx_cache_batch_idx,
+            ctx_kv_cache=ctx_kv_cache,
+            ctx_page_table=ctx_page_table,
+            block_placement=block_placement,
+        )
 
 
 class ModelingV2MistralLarge4Nvfp4Sm103Tp(
