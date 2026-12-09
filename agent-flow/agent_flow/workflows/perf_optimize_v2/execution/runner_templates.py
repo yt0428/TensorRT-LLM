@@ -1042,6 +1042,9 @@ PORT={int(ctx.default_port)}
 TP_SIZE="${{TP_SIZE:-{int(ctx.gpus_per_node)}}}"
 EP_SIZE="${{EP_SIZE:-1}}"
 PP_SIZE="${{PP_SIZE:-1}}"
+TP_EXPLICIT=0
+EP_EXPLICIT=0
+PP_EXPLICIT=0
 GPUS_PER_NODE="${{GPUS_PER_NODE:-{int(ctx.gpus_per_node)}}}"
 WORLD_SIZE=""
 BASE_CONFIG=""
@@ -1061,9 +1064,9 @@ while [[ $# -gt 0 ]]; do
     --model) MODEL_PATH="$2"; shift 2 ;;
     --host) HOST="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
-    --tp|--tp-size) TP_SIZE="$2"; shift 2 ;;
-    --ep|--ep-size) EP_SIZE="$2"; shift 2 ;;
-    --pp|--pp-size) PP_SIZE="$2"; shift 2 ;;
+    --tp|--tp-size) TP_SIZE="$2"; TP_EXPLICIT=1; shift 2 ;;
+    --ep|--ep-size) EP_SIZE="$2"; EP_EXPLICIT=1; shift 2 ;;
+    --pp|--pp-size) PP_SIZE="$2"; PP_EXPLICIT=1; shift 2 ;;
     --gpus-per-node) GPUS_PER_NODE="$2"; shift 2 ;;
     --world-size) WORLD_SIZE="$2"; shift 2 ;;
     --base-config) BASE_CONFIG="$2"; shift 2 ;;
@@ -1078,10 +1081,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$WORLD_SIZE" ]]; then
-  WORLD_SIZE=$(( TP_SIZE * PP_SIZE ))
-fi
-
 mkdir -p "$OUT_DIR"
 MERGED_CFG="$OUT_DIR/merged_serving_config.yaml"
 OVERLAY_ENV_SH="$OUT_DIR/overlay_env.sh"
@@ -1094,6 +1093,39 @@ SERVER_PID_FILE="$OUT_DIR/server.pid"
   "$MERGED_CFG" "$OVERLAY_ENV_SH" "$OVERLAY_HOOKS_SH" <<'PERFOPT_OVERLAY_PY'
 {inline_overlay_py}
 PERFOPT_OVERLAY_PY
+
+# Derive tp/ep/pp from merged_serving_config.yaml when not explicitly passed on CLI,
+# so trtllm-serve CLI flags never clobber YAML moe_expert_parallel_size / TP / PP.
+if [[ -s "$MERGED_CFG" ]]; then
+  read -r _CFG_TP _CFG_EP _CFG_PP < <(
+    "$PYTHON_BIN" - "$MERGED_CFG" <<'PERFOPT_PARALLEL_PY'
+import sys, yaml
+cfg = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {{}}
+if not isinstance(cfg, dict):
+    cfg = {{}}
+def _pos_int(val):
+    return str(int(val)) if isinstance(val, int) and not isinstance(val, bool) and val > 0 else "0"
+print(
+    _pos_int(cfg.get("tensor_parallel_size")),
+    _pos_int(cfg.get("moe_expert_parallel_size")),
+    _pos_int(cfg.get("pipeline_parallel_size")),
+)
+PERFOPT_PARALLEL_PY
+  )
+  if [[ "$TP_EXPLICIT" -eq 0 && "${{_CFG_TP:-0}}" -gt 0 ]]; then
+    TP_SIZE="$_CFG_TP"
+  fi
+  if [[ "$EP_EXPLICIT" -eq 0 && "${{_CFG_EP:-0}}" -gt 0 ]]; then
+    EP_SIZE="$_CFG_EP"
+  fi
+  if [[ "$PP_EXPLICIT" -eq 0 && "${{_CFG_PP:-0}}" -gt 0 ]]; then
+    PP_SIZE="$_CFG_PP"
+  fi
+fi
+
+if [[ -z "$WORLD_SIZE" ]]; then
+  WORLD_SIZE=$(( TP_SIZE * PP_SIZE ))
+fi
 
 # shellcheck disable=SC1090
 source "$OVERLAY_ENV_SH"

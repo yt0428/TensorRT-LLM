@@ -1470,3 +1470,96 @@ def test_launch_server_multinode_local_rank_seed_metadata_strip_and_unset_forced
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_launch_server_derives_tp_ep_pp_from_merged_serving_config(tmp_path: Path) -> None:
+    """launch_server.sh derives --tp_size/--ep_size/--pp_size from YAML unless explicitly overridden."""
+    task, site = _sample_task_and_site(tmp_path)
+    site["environment"]["python"] = sys.executable
+    site["device"]["gpus_per_node"] = 4
+    scripts = render_all_runner_scripts(task, site)
+    script_path = tmp_path / "launch_server.sh"
+    script_path.write_text(scripts["launch_server.sh"], encoding="utf-8")
+    script_path.chmod(0o755)
+    syntax = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    capture_file = tmp_path / "captured_args.txt"
+    fake_mpirun = fake_bin / "mpirun"
+    fake_mpirun.write_text(
+        f"#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > {str(capture_file)!r}\nexit 0\n",
+        encoding="utf-8",
+    )
+    fake_mpirun.chmod(0o755)
+
+    base_dep4 = tmp_path / "base_dep4.yaml"
+    base_dep4.write_text(
+        yaml.safe_dump(
+            {
+                "name": "agg_dep4_dspark3",
+                "tensor_parallel_size": 4,
+                "moe_expert_parallel_size": 4,
+                "moe_tensor_parallel_size": 1,
+                "pipeline_parallel_size": 1,
+                "enable_attention_dp": True,
+                "max_seq_len": 1048576,
+                "kv_cache_config": {"dtype": "fp8_ds_mla"},
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env.pop("TP_SIZE", None)
+    env.pop("EP_SIZE", None)
+    env.pop("PP_SIZE", None)
+
+    # 1. Without explicit --ep, launch_server.sh must forward --ep_size 4 from YAML (never 1).
+    out_auto = tmp_path / "out_auto"
+    res = subprocess.run(
+        [
+            "bash",
+            str(script_path),
+            "--base-config",
+            str(base_dep4),
+            "--out-dir",
+            str(out_auto),
+            "--no-wait",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    args_auto = capture_file.read_text(encoding="utf-8").splitlines()
+    assert args_auto[args_auto.index("--ep_size") + 1] == "4"
+    assert args_auto[args_auto.index("--tp_size") + 1] == "4"
+    assert args_auto[args_auto.index("--pp_size") + 1] == "1"
+
+    # 2. Explicit --ep 2 still takes precedence over YAML moe_expert_parallel_size: 4.
+    out_explicit = tmp_path / "out_explicit"
+    res_exp = subprocess.run(
+        [
+            "bash",
+            str(script_path),
+            "--base-config",
+            str(base_dep4),
+            "--ep",
+            "2",
+            "--out-dir",
+            str(out_explicit),
+            "--no-wait",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_exp.returncode == 0, res_exp.stderr
+    args_exp = capture_file.read_text(encoding="utf-8").splitlines()
+    assert args_exp[args_exp.index("--ep_size") + 1] == "2"
