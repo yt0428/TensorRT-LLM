@@ -2621,3 +2621,542 @@ def test_workflow_passes_num_gpus_and_rejects_submission_invalid(
     assert wf_hb.orchestrator is not None
     assert wf_hb.orchestrator._on_heartbeat == wf_hb._write_heartbeat
     assert (ws_hb / "dispatch" / "orchestrator.heartbeat").is_file()
+
+
+def test_workflow_async_waiting_job_phases_zero_token_collect_and_hmac(
+    tmp_path: Path,
+) -> None:
+    """Async submit_*/collect_* yields WAITING_JOB immediately and finishes at 0 extra LLM tokens."""
+    import threading
+    import time
+
+    from agent_flow.workflows.perf_optimize_v2.gates.receipt import read_receipt_json
+    from agent_flow.workflows.perf_optimize_v2.run.graph import GRAPH_FILENAME, PerfGraph
+    from agent_flow.workflows.perf_optimize_v2.run.workflow import ASYNC_JOB_FILENAME
+
+    repo = _make_signed_repo(tmp_path)
+    spool = tmp_path / "async_spool"
+    (spool / "done").mkdir(parents=True)
+    ws = tmp_path / "ws_async"
+    site_yaml, task_yaml = _write_site_and_task(
+        tmp_path, repo, spool_dir=spool, env_kind="slurm_lease_spool"
+    )
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    scout_json = _write_agentx_json(tmp_path / "scout_c64.json", x_value=110.0, y_value=100000.0)
+    cand_json = _write_agentx_json(tmp_path / "cand_c64.json", x_value=125.0, y_value=118000.0)
+    trace_file = tmp_path / "trace.nsys-rep"
+    trace_file.write_bytes(b"nsys-data")
+
+    events_seen: list[str] = []
+    async_file_observed: dict[str, bool] = {}
+    side_ran_while_scout_waited = False
+
+    class _AsyncSpoolExecutor:
+        def __init__(self, spool_dir: Path) -> None:
+            self.spool_dir = spool_dir
+            self.default_spool_dir = str(spool_dir)
+            self.submitted: list[tuple[str, str]] = []
+            self.collected: list[tuple[str, int | None]] = []
+
+        def _complete_async(self, job_id: str, task_id: str) -> None:
+            def _writer() -> None:
+                time.sleep(0.03)
+                async_path = ws / "tasks" / task_id / ASYNC_JOB_FILENAME
+                async_file_observed[task_id] = async_path.is_file()
+                (self.spool_dir / "done" / f"{job_id}.rc").write_text("0\n", encoding="utf-8")
+
+            threading.Thread(target=_writer, daemon=True).start()
+
+        def poll_job(self, _task: Any, job_id: str, _spool: str) -> JobPollResult:
+            rc_file = self.spool_dir / "done" / f"{job_id}.rc"
+            if not rc_file.is_file():
+                return JobPollResult(done=False)
+            return JobPollResult(done=True, rc=int(rc_file.read_text(encoding="utf-8").strip()))
+
+        def submit_sweep_plan(
+            self, task: PerfTask, *, sweep_points: list[dict[str, Any]], out_dir: Path, **_kw: Any
+        ) -> dict[str, Any]:
+            jid = f"sweep-{task.id}"
+            self.submitted.append(("sweep", jid))
+            events_seen.append(f"submit:{task.id}")
+            # Do NOT auto-complete sweep here: sibling side-1 can ONLY run and write .rc
+            # after scout-1 releases the single worker slot (max_parallel=2) via WAITING_JOB!
+            return {
+                "job_id": jid,
+                "spool": str(self.spool_dir),
+                "out_dir": str(out_dir),
+                "num_points": len(sweep_points),
+            }
+
+        def collect_sweep_plan(
+            self, meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            self.collected.append(("sweep", rc))
+            events_seen.append(f"collect:{meta['job_id']}:rc={rc}")
+            return {
+                "ok": rc == 0,
+                "rc": rc,
+                "raw_result_paths": [str(scout_json)],
+                "artifacts": {"out_dir": meta["out_dir"]},
+            }
+
+        def submit_profile_capture(
+            self, task: PerfTask, *, out_dir: Path, **_kw: Any
+        ) -> dict[str, Any]:
+            jid = f"profile-{task.id}"
+            self.submitted.append(("profile", jid))
+            events_seen.append(f"submit:{task.id}")
+            self._complete_async(jid, task.id)
+            return {"job_id": jid, "spool": str(self.spool_dir), "out_dir": str(out_dir)}
+
+        def collect_profile_capture(
+            self, meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            self.collected.append(("profile", rc))
+            events_seen.append(f"collect:{meta['job_id']}:rc={rc}")
+            return {
+                "ok": rc == 0,
+                "rc": rc,
+                "summary": "nsys profile collected asynchronously",
+                "artifacts": {"trace_path": str(trace_file)},
+            }
+
+        def submit_bench_candidate(
+            self, task: PerfTask, *, commit_sha: str, out_dir: Path, **_kw: Any
+        ) -> dict[str, Any]:
+            jid = f"bench-{task.id}"
+            self.submitted.append(("bench", jid))
+            events_seen.append(f"submit:{task.id}")
+            self._complete_async(jid, task.id)
+            return {
+                "job_id": jid,
+                "spool": str(self.spool_dir),
+                "commit_sha": commit_sha,
+                "out_dir": str(out_dir),
+            }
+
+        def collect_bench_candidate(
+            self, meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            self.collected.append(("bench", rc))
+            events_seen.append(f"collect:{meta['job_id']}:rc={rc}")
+            return {
+                "ok": rc == 0,
+                "rc": rc,
+                "point_id": "c64",
+                "regime": "mid",
+                "deployment": "agg",
+                "topology": "tp8",
+                "gpus": 8,
+                "concurrency": 64,
+                "raw_result_paths": [str(cand_json)],
+                "logits_check_ok": True,
+                "artifacts": {"out_dir": meta["out_dir"]},
+            }
+
+        def submit_milestone_reconcile(
+            self, task: PerfTask, *, commit_sha: str, out_dir: Path, **_kw: Any
+        ) -> dict[str, Any]:
+            jid = f"ms-{task.id}"
+            self.submitted.append(("milestone", jid))
+            events_seen.append(f"submit:{task.id}")
+            self._complete_async(jid, task.id)
+            return {
+                "job_id": jid,
+                "spool": str(self.spool_dir),
+                "commit_sha": commit_sha,
+                "out_dir": str(out_dir),
+            }
+
+        def collect_milestone_reconcile(
+            self, meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            self.collected.append(("milestone", rc))
+            events_seen.append(f"collect:{meta['job_id']}:rc={rc}")
+            return {
+                "ok": rc == 0,
+                "bench_passed": True,
+                "accuracy_passed": True,
+                "accuracy_scores": {"mmlu_pro": 0.78},
+                "commit_sha": meta["commit_sha"],
+                "artifacts": {"out_dir": meta["out_dir"]},
+            }
+
+    role_counts: dict[str, int] = {"planner": 0, "analyst": 0, "optimizer": 0}
+
+    def _agent(meta: dict[str, Any], prompt: str) -> str:
+        nonlocal side_ran_while_scout_waited
+        role = meta["role"]
+        role_counts[role] = role_counts.get(role, 0) + 1
+        dec_path = _extract_decision_path(prompt)
+        if role == "planner":
+            if role_counts["planner"] == 1:
+                gpath = _extract_proposed_graph_path(prompt)
+                gpath.write_text(
+                    yaml.safe_dump(
+                        {
+                            "tasks": [
+                                {
+                                    "id": "scout-1",
+                                    "kind": "frontier_scout",
+                                    "goal": "scout baseline",
+                                    "resources": {"gpus": 8, "pool": "bench", "est_minutes": 60},
+                                },
+                                {
+                                    "id": "side-1",
+                                    "kind": "prescreen",
+                                    "goal": "sibling prescreen verifying slot release",
+                                    "depends_on_soft": ["scout-1"],
+                                    "resources": {"gpus": 0, "pool": "dev", "est_minutes": 5},
+                                },
+                                {
+                                    "id": "prof-1",
+                                    "kind": "profile_capture",
+                                    "goal": "capture trace",
+                                    "depends_on": ["scout-1"],
+                                    "resources": {"gpus": 8, "pool": "bench"},
+                                },
+                                {
+                                    "id": "opt-1",
+                                    "kind": "optimize",
+                                    "goal": "speed up fast_op",
+                                    "depends_on": ["prof-1"],
+                                    "resources": {"gpus": 0, "pool": "dev"},
+                                },
+                                {
+                                    "id": "land-1",
+                                    "kind": "verify_and_land",
+                                    "goal": "bench and land opt-1",
+                                    "ref": "opt-1",
+                                    "depends_on": ["opt-1"],
+                                    "resources": {"gpus": 0, "pool": "bench"},
+                                },
+                                {
+                                    "id": "ms-1",
+                                    "kind": "milestone_reconcile",
+                                    "goal": "reconcile milestone",
+                                    "depends_on": ["land-1"],
+                                    "resources": {"gpus": 8, "pool": "bench"},
+                                },
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "GRAPH_UPDATED",
+                            "summary": "created async campaign graph with sibling slot-release task",
+                            "graph_path": str(gpath),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            else:
+                dec_path.write_text(
+                    yaml.safe_dump({"decision": "DONE", "summary": "campaign reconciled"}),
+                    encoding="utf-8",
+                )
+            return "planner ok"
+
+        if role == "analyst":
+            if "side-1" in str(dec_path):
+                # Runs ONLY after scout-1 freed the single worker slot via WAITING_JOB!
+                saved_graph = PerfGraph.load(ws / GRAPH_FILENAME)
+                assert saved_graph.by_id()["scout-1"].status == "waiting_job"
+                async_file_observed["scout-1"] = (
+                    ws / "tasks" / "scout-1" / ASYNC_JOB_FILENAME
+                ).is_file()
+                side_ran_while_scout_waited = True
+                (spool / "done" / "sweep-scout-1.rc").write_text("0\n", encoding="utf-8")
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "ANALYSIS_READY",
+                            "summary": "sibling prescreen completed while scout waited",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "side analyst ok"
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "ANALYSIS_READY",
+                        "summary": "baseline sweep plan ready",
+                        "sweep_plan": {
+                            "points": [
+                                {
+                                    "point_id": "c64",
+                                    "regime": "mid",
+                                    "deployment": "agg",
+                                    "topology": "tp8",
+                                    "gpus": 8,
+                                    "concurrency": 64,
+                                }
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "analyst ok"
+
+        if role == "optimizer":
+            cwd = Path(meta["cwd"])
+            (cwd / "models" / "fast_op.py").write_text(
+                "def run_op(x):\n    return x * 2 + 1\n", encoding="utf-8"
+            )
+            _git(cwd, "add", "models/fast_op.py")
+            _git(cwd, "commit", "-s", "-m", "async bench candidate optimization")
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "CANDIDATE_READY",
+                        "summary": "implemented fast_op optimization",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "optimizer ok"
+
+        raise AssertionError(f"unexpected role {role}")
+
+    async_exec = _AsyncSpoolExecutor(spool)
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_agent),
+        spool_executor=async_exec,
+        enable_challenger=False,
+        max_parallel=2,  # Single worker slot proves WAITING_JOB releases slot for side-1!
+        poll_s=0.01,
+        event_window_s=0.0,
+        planner_retry_s=0.01,
+    )
+    result = wf.run()
+
+    assert result.verdict == "done"
+    assert result.e2e_reconcile_owed == 0
+    assert side_ran_while_scout_waited is True
+    # Analyst ran once for scout-1 + once for side-1: async collect_sweep_plan spent 0 LLM tokens!
+    assert role_counts["analyst"] == 2
+    assert role_counts["optimizer"] == 1
+    assert async_exec.submitted == [
+        ("sweep", "sweep-scout-1"),
+        ("profile", "profile-prof-1"),
+        ("bench", "bench-land-1"),
+        ("milestone", "ms-ms-1"),
+    ]
+    assert async_exec.collected == [
+        ("sweep", 0),
+        ("profile", 0),
+        ("bench", 0),
+        ("milestone", 0),
+    ]
+    # Every async phase persisted async_job.json during WAITING_JOB and cleaned it up after collect.
+    for tid in ("scout-1", "prof-1", "land-1", "ms-1"):
+        assert async_file_observed.get(tid) is True, f"async_job.json missing while waiting: {tid}"
+        assert not (ws / "tasks" / tid / ASYNC_JOB_FILENAME).exists()
+
+    # Verify HMAC BenchReceipt issued, candidate landed, and frontier promoted to verified!
+    rcpt_path = ws / "receipts" / "opt-1.json"
+    assert rcpt_path.is_file()
+    rcpt = read_receipt_json(rcpt_path)
+    assert isinstance(rcpt, BenchReceipt)
+    assert rcpt.verdict == "WIN_FAST"
+    assert "x * 2 + 1" in (repo / "models" / "fast_op.py").read_text(encoding="utf-8")
+
+    frontier = wf.blackboard.load_frontier()
+    pt = frontier.by_id()["c64"]
+    assert pt.status == "verified"
+    assert pt.y_value == pytest.approx(118000.0)
+
+
+def test_workflow_startup_reconcile_orphaned_pending_and_auto_lease_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Startup recovery cancels orphaned pending scripts and wires auto-lease ticks."""
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from agent_flow.workflows.perf_optimize_v2.execution import lease_bridge as lb_mod
+    from agent_flow.workflows.perf_optimize_v2.run.graph import GRAPH_FILENAME, PerfGraph
+
+    repo = _make_signed_repo(tmp_path)
+    spool = tmp_path / "spool_recovery"
+    for sub in ("pending", "done", "cancel"):
+        (spool / sub).mkdir(parents=True)
+    ws = tmp_path / "ws_recovery"
+    ws.mkdir(parents=True)
+
+    # Seed pending/ with one active waiting_job script and two historical orphans.
+    (spool / "pending" / "job-active-1.sh").write_text(
+        "#!/bin/bash\necho active\n", encoding="utf-8"
+    )
+    (spool / "pending" / "job-orphan-a.sh").write_text(
+        "#!/bin/bash\necho old-a\n", encoding="utf-8"
+    )
+    (spool / "pending" / "job-orphan-b.sh").write_text(
+        "#!/bin/bash\necho old-b\n", encoding="utf-8"
+    )
+
+    # Seed persisted graph.yaml: one waiting_job, one running (interrupted), one done.
+    PerfGraph(
+        tasks=[
+            PerfTask(
+                id="prof-wait",
+                kind="profile_capture",
+                goal="active waiting profile",
+                status="waiting_job",
+                waiting_job_id="job-active-1",
+                waiting_spool=str(spool),
+            ),
+            PerfTask(
+                id="prof-done",
+                kind="profile_capture",
+                goal="already done",
+                status="done",
+            ),
+        ]
+    ).save(ws / GRAPH_FILENAME)
+
+    # Also persist async_job.json for prof-wait so it resumes cleanly at 0 tokens once done.
+    async_meta_path = ws / "tasks" / "prof-wait" / "async_job.json"
+    async_meta_path.parent.mkdir(parents=True, exist_ok=True)
+    async_meta_path.write_text(
+        json.dumps(
+            {
+                "phase": "profile_capture",
+                "task_id": "prof-wait",
+                "job_id": "job-active-1",
+                "spool": str(spool),
+                "meta": {"job_id": "job-active-1", "spool": str(spool)},
+                "context": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reconcile_calls: list[set[str]] = []
+
+    class _RecoveryExecutor:
+        def __init__(self, spool_dir: Path) -> None:
+            self.spool_dir = spool_dir
+            self.default_spool_dir = str(spool_dir)
+
+        def reconcile_orphaned_pending(self, active_job_ids: set[str]) -> list[str]:
+            reconcile_calls.append(set(active_job_ids))
+            cancelled: list[str] = []
+            for script in sorted((self.spool_dir / "pending").glob("*.sh")):
+                jid = script.stem
+                if jid not in active_job_ids:
+                    script.rename(self.spool_dir / "cancel" / script.name)
+                    cancelled.append(jid)
+            return cancelled
+
+        def poll_job(self, _task: Any, job_id: str, _spool: str) -> JobPollResult:
+            rc_file = self.spool_dir / "done" / f"{job_id}.rc"
+            if not rc_file.is_file():
+                return JobPollResult(done=False)
+            return JobPollResult(done=True, rc=int(rc_file.read_text(encoding="utf-8").strip()))
+
+        def submit_profile_capture(self, **_kw: Any) -> dict[str, Any]:
+            raise AssertionError("should resume existing waiting_job without re-submitting")
+
+        def collect_profile_capture(
+            self, _meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            return {"ok": rc == 0, "summary": "collected recovered profile"}
+
+    lease_calls: list[tuple[Any, Path, str]] = []
+
+    def _fake_ensure_capacity(
+        spec: Any,
+        spool_local_dir: Path,
+        *,
+        broker_backend: Any = None,
+        active_jobs_fn: Any = None,
+        session_entry_script: str = "",
+        max_wall_s: Any = None,
+    ) -> Any:
+        del broker_backend, active_jobs_fn, max_wall_s
+        lease_calls.append((spec, Path(spool_local_dir), session_entry_script))
+        if len(lease_calls) == 1:
+            return SimpleNamespace(
+                action="PROVISIONED",
+                job_id="778899",
+                nodes=2,
+                wall_time="04:00:00",
+                reason="auto-provisioned 2-node lease",
+            )
+        return SimpleNamespace(action="NOOP", job_id="", nodes=0, wall_time="", reason="ok")
+
+    monkeypatch.setattr(lb_mod, "ensure_capacity_for_pending", _fake_ensure_capacity, raising=False)
+
+    site_yaml, task_yaml = _write_site_and_task(
+        tmp_path, repo, spool_dir=spool, env_kind="slurm_lease_spool"
+    )
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    def _finish_active_job() -> None:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not lease_calls:
+            time.sleep(0.01)
+        (spool / "done" / "job-active-1.rc").write_text("0\n", encoding="utf-8")
+
+    finisher = threading.Thread(target=_finish_active_job, daemon=True)
+    finisher.start()
+
+    def _done_planner(_meta: dict[str, Any], prompt: str) -> str:
+        dec_path = _extract_decision_path(prompt)
+        dec_path.write_text(
+            yaml.safe_dump({"decision": "DONE", "summary": "recovered campaign done"}),
+            encoding="utf-8",
+        )
+        return "done"
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_done_planner),
+        spool_executor=_RecoveryExecutor(spool),
+        enable_challenger=False,
+        enable_auto_lease=True,
+        lease_tick_interval_s=0.02,
+        poll_s=0.01,
+        event_window_s=0.0,
+    )
+    res = wf.run()
+    finisher.join(timeout=5.0)
+
+    assert res.verdict == "done"
+    assert reconcile_calls == [{"job-active-1"}]
+    # Active job stays in pending/; orphans were moved to cancel/!
+    assert (spool / "pending" / "job-active-1.sh").is_file()
+    assert not (spool / "pending" / "job-orphan-a.sh").exists()
+    assert not (spool / "pending" / "job-orphan-b.sh").exists()
+    assert (spool / "cancel" / "job-orphan-a.sh").is_file()
+    assert (spool / "cancel" / "job-orphan-b.sh").is_file()
+
+    # Auto-lease invoked ensure_capacity_for_pending and emitted LEASE_PROVISIONED milestone!
+    assert len(lease_calls) >= 1
+    assert lease_calls[0][1] == spool
+    assert lease_calls[0][2] == f"{spool}/session_entry.sh"
+    ms_records = [
+        json.loads(line)
+        for line in (ws / "milestones.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any(
+        r.get("event") == "LEASE_PROVISIONED" and r.get("job_id") == "778899" for r in ms_records
+    )
+
+    # Default enable_auto_lease=False never wires ensure_capacity_for_pending!
+    wf_default = PerfOptimizeV2Workflow(spec, tmp_path / "ws_default_off")
+    assert wf_default.enable_auto_lease is False
+    assert wf_default._build_lease_tick_fn(default_spool=str(spool)) is None

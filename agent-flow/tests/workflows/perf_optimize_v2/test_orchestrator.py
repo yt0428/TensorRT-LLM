@@ -1309,3 +1309,144 @@ def test_on_heartbeat_refreshes_during_waiting_job_and_paused(tmp_path: Path) ->
     # Verify throttling: intervals between consecutive beats respect heartbeat_interval_s.
     gaps = [b - a for a, b in zip(hb_times, hb_times[1:])]
     assert all(gap >= 0.015 for gap in gaps[:-1]), f"heartbeats were not throttled: {gaps}"
+
+
+def test_on_lease_tick_during_waiting_job_milestones_planner_wakeup_and_paused_skip(
+    tmp_path: Path,
+) -> None:
+    """on_lease_tick ticks in WAITING_JOB, logs milestones, wakes Planner on EXCEEDS_MAX_WALL, and skips paused-idle."""
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import (
+        MILESTONES_FILENAME,
+        request_pause,
+        request_resume,
+    )
+
+    ws = tmp_path / "ws_lease_tick"
+    spool = tmp_path / "spool_lease_tick"
+    (spool / "done").mkdir(parents=True)
+
+    waiting_entered = threading.Event()
+    planner_saw_wall_warning = threading.Event()
+    tick_lock = threading.Lock()
+    tick_times: list[float] = []
+    tick_script: list[Any] = [
+        RuntimeError("transient lease query timeout"),
+        {"action": "NOOP", "reason": "active lease healthy"},
+        {
+            "action": "PROVISIONED",
+            "job_id": "9001",
+            "nodes": 2,
+            "wall_time": "04:00:00",
+            "reason": "submitted 2-node lease for pending sweep",
+        },
+        {
+            "action": "EXCEEDS_MAX_WALL",
+            "nodes": 1,
+            "wall_time": "08:00:00",
+            "reason": "pending job wall 8h exceeds partition max 4h",
+        },
+    ]
+    tick_idx = 0
+    opt_calls = 0
+    turns: list[PlannerTurn] = []
+
+    def on_lease_tick() -> Mapping[str, Any] | None:
+        nonlocal tick_idx
+        if not waiting_entered.is_set():
+            return {"action": "NOOP", "reason": "no pending jobs yet"}
+        with tick_lock:
+            tick_times.append(time.monotonic())
+            if tick_idx < len(tick_script):
+                item = tick_script[tick_idx]
+                tick_idx += 1
+            else:
+                item = {"action": "ALREADY_PENDING", "job_id": "9001", "reason": "queued"}
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        turns.append(turn)
+        if len(turns) == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "launch async gpu job",
+                PerfGraph(tasks=[PerfTask(id="opt-lease", kind="optimize", goal="long gpu job")]),
+            )
+        if any("EXCEEDS_MAX_WALL" in txt for txt in turn.event_texts):
+            assert turn.graph.by_id()["opt-lease"].status == "waiting_job"
+            planner_saw_wall_warning.set()
+            (spool / "done" / "job-lease.rc").write_text("0\n", encoding="utf-8")
+            return PlannerAnswer("GRAPH_UPDATED", "will split sweep points", turn.graph)
+        return PlannerAnswer("DONE", "all tasks completed")
+
+    def run_task(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        nonlocal opt_calls
+        opt_calls += 1
+        if opt_calls == 1:
+            waiting_entered.set()
+            return WorkerOutcome(
+                "WAITING_JOB",
+                summary="waiting on spool job",
+                job_id="job-lease",
+                spool=str(spool),
+            )
+        assert resume_context is not None
+        assert resume_context["rc"] == 0
+        return WorkerOutcome("CANDIDATE_READY", summary="finished after wakeup")
+
+    orch = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan, run_task_fn=run_task),
+        ws,
+        poll_s=0.01,
+        event_window_s=900.0,
+        on_lease_tick=on_lease_tick,
+        lease_tick_interval_s=0.025,
+    )
+    assert orch.run() == "done"
+    assert planner_saw_wall_warning.is_set()
+    assert len(tick_times) >= 4
+    gaps = [b - a for a, b in zip(tick_times, tick_times[1:])]
+    assert all(gap >= 0.015 for gap in gaps), f"on_lease_tick was not throttled: {gaps}"
+
+    ms_path = ws / MILESTONES_FILENAME
+    assert ms_path.is_file()
+    records = [
+        json.loads(line)
+        for line in ms_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    provisioned = [r for r in records if r.get("event") == "LEASE_PROVISIONED"]
+    warnings = [r for r in records if r.get("event") == "LEASE_CAPACITY_WARNING"]
+    assert len(provisioned) == 1
+    assert provisioned[0]["job_id"] == "9001"
+    assert provisioned[0]["nodes"] == 2
+    assert provisioned[0]["wall_time"] == "04:00:00"
+    assert len(warnings) == 1
+    assert warnings[0]["wall_time"] == "08:00:00"
+
+    # Also verify PAUSED with no in-flight demand skips on_lease_tick.
+    ws_pause = tmp_path / "ws_lease_pause"
+    request_pause(ws_pause, reason="operator idle pause")
+    paused_ticks: list[float] = []
+
+    def _unpause_later() -> None:
+        time.sleep(0.08)
+        assert len(paused_ticks) == 0, f"on_lease_tick fired while paused-idle: {paused_ticks}"
+        request_resume(ws_pause)
+
+    t = threading.Thread(target=_unpause_later, daemon=True)
+    t.start()
+    orch_pause = PerfGraphOrchestrator(
+        CallbackPerfServices(
+            plan_fn=lambda _turn: PlannerAnswer("DONE", "done after resume"),
+            run_task_fn=lambda _task, _ctx: WorkerOutcome("DONE"),
+        ),
+        ws_pause,
+        poll_s=0.01,
+        event_window_s=0.0,
+        on_lease_tick=lambda: (paused_ticks.append(time.monotonic()), None)[1],
+        lease_tick_interval_s=0.02,
+    )
+    assert orch_pause.run() == "done"
+    t.join(timeout=5.0)

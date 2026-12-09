@@ -116,6 +116,7 @@ from .integration import (
 )
 from .orchestrator import (
     DEFAULT_EVENT_WINDOW_S,
+    DEFAULT_LEASE_TICK_INTERVAL_S,
     DEFAULT_MAX_PARALLEL_TASKS,
     DEFAULT_POLL_S,
     DEFAULT_REVISION_CAP,
@@ -137,6 +138,7 @@ MANIFEST_FILENAME = "run_manifest.json"
 RUNNER_MANIFEST_FILENAME = "runner_manifest.json"
 RECEIPT_HMAC_KEY_FILENAME = ".receipt_hmac.key"
 REPORT_FILENAME = "optimization_report.md"
+ASYNC_JOB_FILENAME = "async_job.json"
 RUNNER_DIRNAME = "runner"
 RECEIPTS_DIRNAME = "receipts"
 MILESTONES_DIRNAME = "milestones"
@@ -441,6 +443,51 @@ def _as_result_mapping(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def _json_safe(obj: Any) -> Any:
+    """Recursively convert values into JSON-serializable primitives."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, Mapping):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_json_safe(v) for v in obj]
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        return _json_safe(obj.to_dict())
+    return str(obj)
+
+
+def _extract_resume_job_rc(resume_context: Mapping[str, Any] | None) -> tuple[bool, int | None]:
+    """Return ``(is_job_resume, rc)`` when ``resume_context`` came from a completed async job."""
+    if not isinstance(resume_context, Mapping):
+        return False, None
+    for key in ("job_rc", "rc"):
+        if key in resume_context:
+            raw = resume_context.get(key)
+            if raw is None:
+                return True, None
+            try:
+                return True, int(raw)
+            except (TypeError, ValueError):
+                return True, None
+    if str(resume_context.get("resume_hint") or "").startswith("async_collect:"):
+        return True, None
+    return False, None
+
+
+def _call_collect_method(
+    collect_fn: Callable[..., Any],
+    meta: Mapping[str, Any],
+    *,
+    rc: int | None,
+) -> Any:
+    """Invoke a spool executor ``collect_*(meta, *, rc=...)`` method safely."""
+    if _fn_accepts_param(collect_fn, "rc"):
+        return collect_fn(dict(meta), rc=rc)
+    return collect_fn(dict(meta))
+
+
 def _extract_artifact_paths(raw_artifacts: Any) -> list[str]:
     """Normalize ``artifacts`` whether returned as a list of paths or a metadata dict."""
     paths: list[str] = []
@@ -670,6 +717,9 @@ class PerfOptimizeV2Workflow:
         final_check_fn: FinalCheckFn | None = None,
         enable_primers: bool = False,
         enable_challenger: bool = True,
+        enable_auto_lease: bool = False,
+        lease_tick_fn: Callable[[], Mapping[str, Any] | None] | None = None,
+        lease_tick_interval_s: float = DEFAULT_LEASE_TICK_INTERVAL_S,
         autonomy_override: AutonomyMode | None = None,
         skip_access_check: bool = False,
         access_command_runner: Callable[..., Any] | None = None,
@@ -699,6 +749,9 @@ class PerfOptimizeV2Workflow:
         self._final_check_fn = final_check_fn
         self.enable_primers = enable_primers
         self.enable_challenger = enable_challenger
+        self.enable_auto_lease = bool(enable_auto_lease)
+        self._lease_tick_fn = lease_tick_fn
+        self.lease_tick_interval_s = max(0.0, float(lease_tick_interval_s))
         self.autonomy: AutonomyMode = (
             autonomy_override if autonomy_override is not None else task_spec.autonomy
         )
@@ -1128,6 +1181,116 @@ class PerfOptimizeV2Workflow:
             handle.write(line)
             handle.flush()
 
+    # --------------------------------------------------- async GPU job helpers
+    def _async_job_path(self, task_id: str) -> Path:
+        return self.workspace / TASKS_DIRNAME / task_id / ASYNC_JOB_FILENAME
+
+    def _read_async_job(self, task_id: str) -> dict[str, Any] | None:
+        data = read_json(self._async_job_path(task_id))
+        return data if isinstance(data, dict) else None
+
+    def _write_async_job(
+        self,
+        task_id: str,
+        *,
+        phase: str,
+        job_id: str,
+        spool: str,
+        meta: Mapping[str, Any],
+        context: Mapping[str, Any] | None = None,
+    ) -> Path:
+        record: dict[str, Any] = {
+            "phase": phase,
+            "task_id": task_id,
+            "job_id": job_id,
+            "spool": spool,
+            "meta": _json_safe(dict(meta)),
+            "context": _json_safe(dict(context or {})),
+            "submitted_at": utc_now(),
+        }
+        path = self._async_job_path(task_id)
+        write_json_atomic(path, record)
+        return path
+
+    def _clear_async_job(self, task_id: str) -> None:
+        self._async_job_path(task_id).unlink(missing_ok=True)
+
+    def _async_spool_pair(
+        self,
+        submit_name: str,
+        collect_name: str,
+    ) -> tuple[Callable[..., Any], Callable[..., Any]] | None:
+        if self.spool_executor is None:
+            return None
+        submit_fn = getattr(self.spool_executor, submit_name, None)
+        collect_fn = getattr(self.spool_executor, collect_name, None)
+        if callable(submit_fn) and callable(collect_fn):
+            return submit_fn, collect_fn
+        return None
+
+    def _suspend_async_job(
+        self,
+        task: PerfTask,
+        *,
+        phase: str,
+        meta: Mapping[str, Any],
+        raw_submit: Any = None,
+        context: Mapping[str, Any] | None = None,
+        summary_prefix: str = "",
+    ) -> WorkerOutcome:
+        if isinstance(raw_submit, WorkerOutcome) and raw_submit.decision != "WAITING_JOB":
+            return raw_submit
+        if str(meta.get("decision", "")).upper() == "BLOCKED" or (
+            meta.get("ok") is False and not str(meta.get("job_id") or "").strip()
+        ):
+            return WorkerOutcome(
+                decision="BLOCKED",
+                blocked_reason=str(meta.get("blocked_reason") or "environment"),
+                summary=str(
+                    meta.get("summary")
+                    or meta.get("detail")
+                    or meta.get("error")
+                    or f"async {phase} submit failed for {task.id}"
+                ),
+                payload=dict(meta),
+            )
+        job_id = str(meta.get("job_id") or "").strip()
+        if not job_id:
+            return WorkerOutcome(
+                decision="BLOCKED",
+                blocked_reason="environment",
+                summary=f"async {phase} submit for {task.id} returned no job_id",
+                payload=dict(meta),
+            )
+        spool = str(meta.get("spool") or meta.get("spool_dir") or "").strip()
+        resume_hint = f"async_collect:{phase}"
+        self._write_async_job(
+            task.id,
+            phase=phase,
+            job_id=job_id,
+            spool=spool,
+            meta=meta,
+            context=context,
+        )
+        summary = (
+            f"{summary_prefix} (job_id={job_id})"
+            if summary_prefix
+            else f"submitted async {phase} job {job_id}"
+        )
+        return WorkerOutcome(
+            decision="WAITING_JOB",
+            summary=summary,
+            job_id=job_id,
+            spool=spool,
+            resume_hint=resume_hint,
+            payload={
+                "job_id": job_id,
+                "spool": spool,
+                "resume_hint": resume_hint,
+                "phase": phase,
+            },
+        )
+
     def _seed_config_gpus(self, seed_entry: Any) -> int | None:
         if isinstance(seed_entry, Mapping):
             return _extract_gpus_from_mapping(seed_entry)
@@ -1326,44 +1489,38 @@ class PerfOptimizeV2Workflow:
             fatal_total += parsed.fatal_errors
         return samples, artifacts, failed_total, fatal_total
 
-    def _ensure_python_bench_receipt(
+    def _existing_valid_bench_receipt(
         self,
-        task: PerfTask | None,
+        target_task_id: str,
+        tree: Path,
+        tip_sha: str,
+    ) -> BenchReceipt | None:
+        if self.preflight_result is None or self._receipt_hmac_key is None or not tip_sha:
+            return None
+        existing_path = self._locate_bench_receipt(target_task_id, tree)
+        if existing_path is None:
+            return None
+        try:
+            loaded = _read_any_receipt(existing_path)
+            if (
+                isinstance(loaded, BenchReceipt)
+                and _verify_receipt_digest_compat(loaded, hmac_key=self._receipt_hmac_key)
+                and loaded.commit_sha == tip_sha
+                and loaded.scenario_sha1 == self.task_spec.scenario.scenario_sha1
+                and loaded.adapter_sha1 == self.preflight_result.runner_manifest.adapter_sha1
+            ):
+                return loaded
+        except Exception:
+            pass
+        return None
+
+    def _run_fast_hygiene_precheck(
+        self,
         target_task_id: str,
         tree: Path,
         branch: str,
-    ) -> BenchReceipt | None:
-        """Run Python's independent CheckRunner when no valid HMAC BenchReceipt exists yet."""
-        if self.preflight_result is None or self._receipt_hmac_key is None:
-            return None
-        tip_sha = _git_stdout(tree, "rev-parse", branch)
-        if not tip_sha:
-            return None
-
-        existing_path = self._locate_bench_receipt(target_task_id, tree)
-        if existing_path is not None:
-            try:
-                loaded = _read_any_receipt(existing_path)
-                if (
-                    isinstance(loaded, BenchReceipt)
-                    and _verify_receipt_digest_compat(loaded, hmac_key=self._receipt_hmac_key)
-                    and loaded.commit_sha == tip_sha
-                    and loaded.scenario_sha1 == self.task_spec.scenario.scenario_sha1
-                    and loaded.adapter_sha1 == self.preflight_result.runner_manifest.adapter_sha1
-                ):
-                    return loaded
-            except Exception:
-                pass
-
-        runner_fn: Callable[..., Any] | None = self._bench_candidate_fn
-        if runner_fn is None and self.spool_executor is not None:
-            cand_fn = getattr(self.spool_executor, "run_bench_candidate", None)
-            if callable(cand_fn):
-                runner_fn = cand_fn
-        if runner_fn is None:
-            return None
-
-        # Fast 30s CPU hygiene pre-check before spending GPU time on benchmarking.
+    ) -> bool:
+        """Fast 30s CPU hygiene pre-check before spending GPU time on benchmarking."""
         head_sha = self._current_head()
         overlay_path = tree / "candidate_overlay.yaml"
         site_env_vars = (
@@ -1393,10 +1550,27 @@ class PerfOptimizeV2Workflow:
                 f"[check-runner] skipping GPU benchmark for {target_task_id}: "
                 "30s static hygiene gate failed"
             )
-            return None
+            return False
+        return True
 
-        bench_out_dir = self.workspace / TASKS_DIRNAME / target_task_id / "bench"
-        invoke_ctx: dict[str, Any] = {
+    def _bench_invoke_ctx(
+        self,
+        task: PerfTask | None,
+        target_task_id: str,
+        tree: Path,
+        branch: str,
+        tip_sha: str,
+        *,
+        paired_ab: bool = False,
+        out_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        overlay_path = tree / "candidate_overlay.yaml"
+        bench_out_dir = (
+            out_dir
+            if out_dir is not None
+            else (self.workspace / TASKS_DIRNAME / target_task_id / "bench")
+        )
+        return {
             "task": task
             or PerfTask(id=target_task_id, kind="verify_and_land", goal=target_task_id),
             "wf": self,
@@ -1407,15 +1581,30 @@ class PerfOptimizeV2Workflow:
             "branch": branch,
             "commit_sha": tip_sha,
             "overlay_path": overlay_path if overlay_path.is_file() else None,
-            "paired_ab": False,
+            "paired_ab": paired_ab,
             "workspace": self.workspace,
             "runner_dir": self.workspace / RUNNER_DIRNAME,
             "out_dir": bench_out_dir,
         }
-        raw_out = _invoke_flexible(runner_fn, **invoke_ctx)
-        raw_res = _as_result_mapping(raw_out)
-        if not raw_res:
-            return None
+
+    def _build_and_sign_bench_receipt(
+        self,
+        task: PerfTask | None,
+        target_task_id: str,
+        tip_sha: str,
+        raw_res: dict[str, Any],
+        *,
+        ab_runner_fn: Callable[..., Any] | None = None,
+        invoke_ctx: Mapping[str, Any] | None = None,
+        bench_out_dir: Path | None = None,
+        allow_async_paired_ab: bool = False,
+    ) -> tuple[BenchReceipt | None, bool]:
+        """Parse harness metrics, evaluate stats/logits, and sign HMAC ``BenchReceipt``.
+
+        Returns ``(receipt, needs_async_paired_ab)``.
+        """
+        if self.preflight_result is None or self._receipt_hmac_key is None or not raw_res:
+            return None, False
 
         point_id = str(raw_res.get("point_id") or target_task_id)
         regime = str(raw_res.get("regime") or "default")
@@ -1458,7 +1647,7 @@ class PerfOptimizeV2Workflow:
             )
         except HarnessParseError as exc:
             self.log(f"[check-runner] failed parsing harness output for {target_task_id}: {exc}")
-            return None
+            return None, False
 
         for p in (*cand_arts, *ctrl_arts):
             if p not in artifact_paths:
@@ -1483,7 +1672,7 @@ class PerfOptimizeV2Workflow:
                     )
                 ]
         if not cand_samples:
-            return None
+            return None, False
 
         if raw_res.get("ok") is False:
             cand_fatal = max(cand_fatal, 1)
@@ -1530,82 +1719,88 @@ class PerfOptimizeV2Workflow:
                 cached_base,
                 policy=noise_policy,
             )
-            if (
-                not submission_invalid_reasons
-                and stat_verdict.verdict == "NEED_PAIRED_AB"
-                and _fn_accepts_param(runner_fn, "paired_ab")
-            ):
-                ab_out = _invoke_flexible(
-                    runner_fn,
-                    **{**invoke_ctx, "paired_ab": True, "out_dir": bench_out_dir / "paired_ab"},
-                )
-                ab_res = _as_result_mapping(ab_out)
-                if ab_res:
-                    ab_num_gpus = _extract_gpus_from_mapping(ab_res) or num_gpus
-                    ab_cand, ab_cand_arts, ab_cf, ab_cft = self._parse_samples_from_result(
-                        ab_res,
-                        paths_keys=("candidate_output_paths", "raw_result_paths"),
-                        single_path_keys=("harness_output_path", "candidate_output_path"),
-                        point_id=point_id,
-                        regime=regime,
-                        topology=topology,
-                        concurrency=concurrency,
-                        num_gpus=ab_num_gpus,
+            if not submission_invalid_reasons and stat_verdict.verdict == "NEED_PAIRED_AB":
+                if allow_async_paired_ab:
+                    return None, True
+                if (
+                    ab_runner_fn is not None
+                    and invoke_ctx is not None
+                    and bench_out_dir is not None
+                    and _fn_accepts_param(ab_runner_fn, "paired_ab")
+                ):
+                    ab_out = _invoke_flexible(
+                        ab_runner_fn,
+                        **{**invoke_ctx, "paired_ab": True, "out_dir": bench_out_dir / "paired_ab"},
                     )
-                    ab_ctrl, ab_ctrl_arts, ab_bf, ab_bft = self._parse_samples_from_result(
-                        ab_res,
-                        paths_keys=("control_output_paths",),
-                        single_path_keys=("control_output_path", "baseline_output_path"),
-                        point_id=point_id,
-                        regime=regime,
-                        topology=topology,
-                        concurrency=concurrency,
-                        num_gpus=ab_num_gpus,
-                    )
-                    for p in (*ab_cand_arts, *ab_ctrl_arts):
-                        if p not in artifact_paths:
-                            artifact_paths.append(p)
-                    if ab_ctrl and ab_cand:
-                        used_paired_ab = True
-                        cand_samples = ab_cand
-                        ctrl_samples = ab_ctrl
-                        cand_failed, cand_fatal = ab_cf, ab_cft
-                        ctrl_failed, ctrl_fatal = ab_bf, ab_bft
-                        for sample in cand_samples:
-                            if _is_submission_invalid(sample.extra_metrics):
-                                submission_invalid_reasons.append(
-                                    _format_submission_invalid_reason(
-                                        sample.extra_metrics, label=f"candidate {point_id}"
-                                    )
-                                )
-                        for sample in ctrl_samples:
-                            if _is_submission_invalid(sample.extra_metrics):
-                                submission_invalid_reasons.append(
-                                    _format_submission_invalid_reason(
-                                        sample.extra_metrics, label=f"control {point_id}"
-                                    )
-                                )
-                        stat_verdict = judge_paired_ab_3se(
-                            ctrl_samples, cand_samples, policy=noise_policy
+                    ab_res = _as_result_mapping(ab_out)
+                    if ab_res:
+                        ab_num_gpus = _extract_gpus_from_mapping(ab_res) or num_gpus
+                        ab_cand, ab_cand_arts, ab_cf, ab_cft = self._parse_samples_from_result(
+                            ab_res,
+                            paths_keys=("candidate_output_paths", "raw_result_paths"),
+                            single_path_keys=("harness_output_path", "candidate_output_path"),
+                            point_id=point_id,
+                            regime=regime,
+                            topology=topology,
+                            concurrency=concurrency,
+                            num_gpus=ab_num_gpus,
                         )
-                    if _is_submission_invalid(ab_res):
-                        submission_invalid_reasons.append(
-                            _format_submission_invalid_reason(ab_res, label=f"candidate {point_id}")
+                        ab_ctrl, ab_ctrl_arts, ab_bf, ab_bft = self._parse_samples_from_result(
+                            ab_res,
+                            paths_keys=("control_output_paths",),
+                            single_path_keys=("control_output_path", "baseline_output_path"),
+                            point_id=point_id,
+                            regime=regime,
+                            topology=topology,
+                            concurrency=concurrency,
+                            num_gpus=ab_num_gpus,
                         )
-                    elif _is_submission_invalid(ab_res.get("extra_metrics")):
-                        submission_invalid_reasons.append(
-                            _format_submission_invalid_reason(
-                                ab_res.get("extra_metrics"), label=f"candidate {point_id}"
+                        for p in (*ab_cand_arts, *ab_ctrl_arts):
+                            if p not in artifact_paths:
+                                artifact_paths.append(p)
+                        if ab_ctrl and ab_cand:
+                            used_paired_ab = True
+                            cand_samples = ab_cand
+                            ctrl_samples = ab_ctrl
+                            cand_failed, cand_fatal = ab_cf, ab_cft
+                            ctrl_failed, ctrl_fatal = ab_bf, ab_bft
+                            for sample in cand_samples:
+                                if _is_submission_invalid(sample.extra_metrics):
+                                    submission_invalid_reasons.append(
+                                        _format_submission_invalid_reason(
+                                            sample.extra_metrics, label=f"candidate {point_id}"
+                                        )
+                                    )
+                            for sample in ctrl_samples:
+                                if _is_submission_invalid(sample.extra_metrics):
+                                    submission_invalid_reasons.append(
+                                        _format_submission_invalid_reason(
+                                            sample.extra_metrics, label=f"control {point_id}"
+                                        )
+                                    )
+                            stat_verdict = judge_paired_ab_3se(
+                                ctrl_samples, cand_samples, policy=noise_policy
                             )
-                        )
-                    for k in (
-                        "logits_control_path",
-                        "logits_candidate_path",
-                        "logits_result_path",
-                        "logits_check_ok",
-                    ):
-                        if k in ab_res and k not in raw_res:
-                            raw_res[k] = ab_res[k]
+                        if _is_submission_invalid(ab_res):
+                            submission_invalid_reasons.append(
+                                _format_submission_invalid_reason(
+                                    ab_res, label=f"candidate {point_id}"
+                                )
+                            )
+                        elif _is_submission_invalid(ab_res.get("extra_metrics")):
+                            submission_invalid_reasons.append(
+                                _format_submission_invalid_reason(
+                                    ab_res.get("extra_metrics"), label=f"candidate {point_id}"
+                                )
+                            )
+                        for k in (
+                            "logits_control_path",
+                            "logits_candidate_path",
+                            "logits_result_path",
+                            "logits_check_ok",
+                        ):
+                            if k in ab_res and k not in raw_res:
+                                raw_res[k] = ab_res[k]
 
         # Optional L1 logits_check verification (supports raw sample pairs or pre-evaluated JSON).
         logits_check_ok: bool | None = None
@@ -1731,6 +1926,187 @@ class PerfOptimizeV2Workflow:
         self.log(
             f"[check-runner] issued HMAC BenchReceipt for {target_task_id}@{tip_sha[:8]}: "
             f"verdict={receipt.verdict}, logits_ok={receipt.logits_check_ok}, path={out_path}"
+        )
+        return receipt, False
+
+    def _maybe_submit_async_bench_candidate(
+        self,
+        task: PerfTask,
+        target_task_id: str,
+        tree: Path,
+        branch: str,
+        *,
+        approved_paths: Sequence[str] = (),
+        approval_note: str = "",
+        owner_role: str = "verify_and_land",
+        base_payload: Mapping[str, Any] | None = None,
+    ) -> WorkerOutcome | None:
+        """Submit non-blocking async CheckRunner bench job if supported and no receipt exists."""
+        if self._bench_candidate_fn is not None:
+            return None
+        async_pair = self._async_spool_pair("submit_bench_candidate", "collect_bench_candidate")
+        if async_pair is None or self.preflight_result is None or self._receipt_hmac_key is None:
+            return None
+        tip_sha = _git_stdout(tree, "rev-parse", branch)
+        if not tip_sha:
+            return None
+        if self._existing_valid_bench_receipt(target_task_id, tree, tip_sha) is not None:
+            return None
+        if not self._run_fast_hygiene_precheck(target_task_id, tree, branch):
+            return None
+
+        submit_fn, _ = async_pair
+        invoke_ctx = self._bench_invoke_ctx(task, target_task_id, tree, branch, tip_sha)
+        meta_raw = _invoke_flexible(submit_fn, **invoke_ctx)
+        meta = _as_result_mapping(meta_raw)
+        return self._suspend_async_job(
+            task,
+            phase="verify_and_land",
+            meta=meta,
+            raw_submit=meta_raw,
+            context={
+                "target_task_id": target_task_id,
+                "branch": branch,
+                "commit_sha": tip_sha,
+                "stage": "single_arm",
+                "approved_paths": [str(p) for p in approved_paths if str(p).strip()],
+                "approval_note": approval_note,
+                "owner_role": owner_role,
+                "base_payload": dict(base_payload or {}),
+            },
+            summary_prefix=f"submitted async bench candidate job for {target_task_id}",
+        )
+
+    def _collect_async_bench_candidate(
+        self,
+        task: PerfTask,
+        async_rec: Mapping[str, Any],
+        *,
+        job_rc: int | None,
+    ) -> tuple[WorkerOutcome | None, BenchReceipt | None, dict[str, Any]]:
+        """Collect async CheckRunner bench job and issue HMAC BenchReceipt (or submit paired A/B)."""
+        ctx = dict(async_rec.get("context") or {})
+        target_id = str(ctx.get("target_task_id") or task.ref or task.id).strip() or task.id
+        pair = self._async_spool_pair("submit_bench_candidate", "collect_bench_candidate")
+        collect_fn = (
+            pair[1]
+            if pair is not None
+            else getattr(self.spool_executor, "collect_bench_candidate", None)
+        )
+        if not callable(collect_fn):
+            self._clear_async_job(task.id)
+            return (
+                WorkerOutcome(
+                    decision="BLOCKED",
+                    blocked_reason="environment",
+                    summary=(
+                        f"cannot collect async bench job for {target_id}: "
+                        "spool_executor missing collect_bench_candidate"
+                    ),
+                ),
+                None,
+                ctx,
+            )
+
+        raw_out = _call_collect_method(collect_fn, async_rec.get("meta") or {}, rc=job_rc)
+        if isinstance(raw_out, WorkerOutcome) and raw_out.decision not in ("DONE", ""):
+            self._clear_async_job(task.id)
+            return raw_out, None, ctx
+        raw_res = _as_result_mapping(raw_out)
+        if str(raw_res.get("decision", "")).upper() == "BLOCKED":
+            self._clear_async_job(task.id)
+            return WorkerOutcome.from_raw(raw_res), None, ctx
+
+        assert self.integrator is not None
+        tree = self.integrator.tree(target_id)
+        branch = str(ctx.get("branch") or self.integrator.branch(target_id))
+        bench_commit_sha = str(ctx.get("commit_sha") or _git_stdout(tree, "rev-parse", branch))
+        stage = str(ctx.get("stage") or "single_arm")
+        submit_fn = pair[0] if pair is not None else None
+        can_async_ab = (
+            stage == "single_arm"
+            and callable(submit_fn)
+            and _fn_accepts_param(submit_fn, "paired_ab")
+        )
+        receipt, needs_async_ab = self._build_and_sign_bench_receipt(
+            task,
+            target_id,
+            bench_commit_sha,
+            raw_res,
+            allow_async_paired_ab=can_async_ab,
+        )
+        if needs_async_ab and callable(submit_fn):
+            bench_out_dir = self.workspace / TASKS_DIRNAME / target_id / "bench" / "paired_ab"
+            ab_ctx = self._bench_invoke_ctx(
+                task,
+                target_id,
+                tree,
+                branch,
+                bench_commit_sha,
+                paired_ab=True,
+                out_dir=bench_out_dir,
+            )
+            ab_meta_raw = _invoke_flexible(submit_fn, **ab_ctx)
+            ab_meta = _as_result_mapping(ab_meta_raw)
+            waiting = self._suspend_async_job(
+                task,
+                phase="verify_and_land",
+                meta=ab_meta,
+                raw_submit=ab_meta_raw,
+                context={**ctx, "stage": "paired_ab"},
+                summary_prefix=f"submitted async paired-AB bench job for {target_id}",
+            )
+            return waiting, None, ctx
+
+        self._clear_async_job(task.id)
+        return None, receipt, ctx
+
+    def _ensure_python_bench_receipt(
+        self,
+        task: PerfTask | None,
+        target_task_id: str,
+        tree: Path,
+        branch: str,
+    ) -> BenchReceipt | None:
+        """Run Python's independent CheckRunner when no valid HMAC BenchReceipt exists yet."""
+        if self.preflight_result is None or self._receipt_hmac_key is None:
+            return None
+        tip_sha = _git_stdout(tree, "rev-parse", branch)
+        if not tip_sha:
+            return None
+
+        existing = self._existing_valid_bench_receipt(target_task_id, tree, tip_sha)
+        if existing is not None:
+            return existing
+
+        runner_fn: Callable[..., Any] | None = self._bench_candidate_fn
+        if runner_fn is None and self.spool_executor is not None:
+            cand_fn = getattr(self.spool_executor, "run_bench_candidate", None)
+            if callable(cand_fn):
+                runner_fn = cand_fn
+        if runner_fn is None:
+            return None
+
+        if not self._run_fast_hygiene_precheck(target_task_id, tree, branch):
+            return None
+
+        bench_out_dir = self.workspace / TASKS_DIRNAME / target_task_id / "bench"
+        invoke_ctx = self._bench_invoke_ctx(
+            task, target_task_id, tree, branch, tip_sha, out_dir=bench_out_dir
+        )
+        raw_out = _invoke_flexible(runner_fn, **invoke_ctx)
+        raw_res = _as_result_mapping(raw_out)
+        if not raw_res:
+            return None
+
+        receipt, _ = self._build_and_sign_bench_receipt(
+            task,
+            target_task_id,
+            tip_sha,
+            raw_res,
+            ab_runner_fn=runner_fn,
+            invoke_ctx=invoke_ctx,
+            bench_out_dir=bench_out_dir,
         )
         return receipt
 
@@ -1905,13 +2281,17 @@ class PerfOptimizeV2Workflow:
         approved_paths: Sequence[str] = (),
         auto_approved_unattended: bool = False,
         approval_note: str = "",
+        precomputed_bench_receipt: BenchReceipt | None = None,
+        skip_bench_runner: bool = False,
     ) -> IntegrationOutcome:
         assert self.integrator is not None
         tree = self.integrator.tree(target_task_id)
         branch = self.integrator.branch(target_task_id)
 
         # Ensure Python's CheckRunner measures & issues HMAC BenchReceipt when configured.
-        bench_receipt = self._ensure_python_bench_receipt(task, target_task_id, tree, branch)
+        bench_receipt: BenchReceipt | None = precomputed_bench_receipt
+        if bench_receipt is None and not skip_bench_runner:
+            bench_receipt = self._ensure_python_bench_receipt(task, target_task_id, tree, branch)
         if bench_receipt is None:
             receipt_path = self._locate_bench_receipt(target_task_id, tree)
             if receipt_path is not None and receipt_path.is_file():
@@ -2299,6 +2679,40 @@ class PerfOptimizeV2Workflow:
         worktree = self.integrator.open(task.id)
         branch = self.integrator.branch(task.id)
 
+        is_job_resume, job_rc = _extract_resume_job_rc(resume_context)
+        if is_job_resume:
+            async_rec = self._read_async_job(task.id)
+            if async_rec is not None and async_rec.get("phase") == "verify_and_land":
+                early_out, receipt, ctx = self._collect_async_bench_candidate(
+                    task, async_rec, job_rc=job_rc
+                )
+                if early_out is not None:
+                    return early_out
+                base_payload = dict(ctx.get("base_payload") or {})
+                int_outcome = self._integrate_candidate(
+                    task.id,
+                    task=task,
+                    task_title=task.goal[:120],
+                    precomputed_bench_receipt=receipt,
+                    skip_bench_runner=True,
+                )
+                if not int_outcome.merged:
+                    return self._outcome_for_failed_integration(
+                        task.id,
+                        int_outcome,
+                        task=task,
+                        task_title=task.goal[:120],
+                        success_decision="CANDIDATE_READY",
+                        base_payload=base_payload,
+                    )
+                summary = str(base_payload.get("summary") or task.goal[:120])
+                return WorkerOutcome(
+                    decision="CANDIDATE_READY",
+                    summary=f"{summary} ({int_outcome.detail})",
+                    payload=base_payload,
+                    landed=True,
+                )
+
         if (
             isinstance(resume_context, Mapping)
             and bool(resume_context.get("approval_granted"))
@@ -2433,6 +2847,16 @@ class PerfOptimizeV2Workflow:
             )
 
         if decision == "CANDIDATE_READY" and not self._has_downstream_verify_task(task.id):
+            waiting_out = self._maybe_submit_async_bench_candidate(
+                task,
+                task.id,
+                worktree,
+                branch,
+                owner_role="optimizer",
+                base_payload=payload,
+            )
+            if waiting_out is not None:
+                return waiting_out
             int_outcome = self._integrate_candidate(task.id, task=task, task_title=task.goal[:120])
             if not int_outcome.merged:
                 return self._outcome_for_failed_integration(
@@ -2458,11 +2882,224 @@ class PerfOptimizeV2Workflow:
             blocked_reason=str(payload.get("blocked_reason", "")),
         )
 
+    def _finalize_frontier_scout_sweep(
+        self,
+        task: PerfTask,
+        *,
+        decision: str,
+        summary: str,
+        payload: Mapping[str, Any],
+        sweep_points: list[dict[str, Any]],
+        sweep_raw: Any,
+        decision_path: Path | None = None,
+        turn_dir: Path | None = None,
+    ) -> WorkerOutcome:
+        sweep_res = _as_result_mapping(sweep_raw)
+        if isinstance(sweep_raw, WorkerOutcome) and sweep_raw.decision not in (
+            "DONE",
+            "ANALYSIS_READY",
+            "",
+        ):
+            return sweep_raw
+        if sweep_res.get("ok") is False or str(sweep_res.get("decision", "")).upper() == "BLOCKED":
+            return WorkerOutcome(
+                decision="BLOCKED",
+                blocked_reason=str(sweep_res.get("blocked_reason") or "environment"),
+                summary=str(
+                    sweep_res.get("summary")
+                    or sweep_res.get("detail")
+                    or sweep_res.get("error")
+                    or f"frontier_scout sweep_plan failed for {task.id}"
+                ),
+                payload={**dict(payload), "sweep_result": sweep_res},
+            )
+        head_sha = self._current_head()
+        recorded_points = 0
+        rejected_submission_reasons: list[str] = []
+        raw_points = list(sweep_res.get("points") or ())
+        for raw_pt in raw_points:
+            if isinstance(raw_pt, OperatingPoint):
+                if _is_submission_invalid(raw_pt.metrics):
+                    reason = _format_submission_invalid_reason(
+                        raw_pt.metrics, label=f"point {raw_pt.id}"
+                    )
+                    rejected_submission_reasons.append(reason)
+                    self.log(f"[frontier-scout] {reason}")
+                    continue
+                self.blackboard.upsert_point(raw_pt, commit_sha=head_sha, bump_version=True)
+                recorded_points += 1
+            elif isinstance(raw_pt, Mapping):
+                pt_metrics = (
+                    raw_pt.get("metrics")
+                    if isinstance(raw_pt.get("metrics"), Mapping)
+                    else raw_pt.get("extra_metrics")
+                )
+                if _is_submission_invalid(raw_pt) or _is_submission_invalid(pt_metrics):
+                    pid = str(
+                        raw_pt.get("id") or raw_pt.get("point_id") or raw_pt.get("name") or "?"
+                    )
+                    src = raw_pt if _is_submission_invalid(raw_pt) else pt_metrics
+                    reason = _format_submission_invalid_reason(src, label=f"point {pid}")
+                    rejected_submission_reasons.append(reason)
+                    self.log(f"[frontier-scout] {reason}")
+                    continue
+                pt = OperatingPoint.from_dict(
+                    {
+                        "status": "baseline",
+                        "commit_sha": head_sha,
+                        **dict(raw_pt),
+                    }
+                )
+                self.blackboard.upsert_point(pt, commit_sha=head_sha, bump_version=True)
+                recorded_points += 1
+        if not raw_points:
+            for idx, raw_path in enumerate(sweep_res.get("raw_result_paths") or ()):
+                p = Path(raw_path)
+                if not p.is_absolute():
+                    p = self.workspace / p
+                if not p.is_file():
+                    continue
+                pt_meta = sweep_points[idx] if idx < len(sweep_points) else {}
+                pid = str(
+                    pt_meta.get("point_id")
+                    or pt_meta.get("id")
+                    or pt_meta.get("name")
+                    or p.parent.name
+                    or f"sweep_{idx}"
+                )
+                resolved_gpus = self._resolve_num_gpus(
+                    point_meta=pt_meta,
+                    raw_res=sweep_res,
+                    task=task,
+                )
+                try:
+                    parsed = parse_harness_result(
+                        self.task_spec.scenario.harness,  # type: ignore[arg-type]
+                        p,
+                        num_gpus=resolved_gpus,
+                        count_cached_tokens=self.task_spec.scenario.metric_policy.count_cached_tokens,
+                    )
+                except HarnessParseError:
+                    continue
+                if _is_submission_invalid(parsed.extra_metrics):
+                    reason = _format_submission_invalid_reason(
+                        parsed.extra_metrics, label=f"point {pid}"
+                    )
+                    rejected_submission_reasons.append(reason)
+                    self.log(f"[frontier-scout] {reason}")
+                    continue
+                self.blackboard.upsert_point(
+                    OperatingPoint(
+                        id=pid,
+                        regime=str(pt_meta.get("regime") or "default"),
+                        deployment=str(pt_meta.get("deployment") or "agg"),
+                        topology=str(pt_meta.get("topology") or "default"),
+                        gpus=int(resolved_gpus or parsed.num_gpus),
+                        concurrency=pt_meta.get("concurrency", 1),
+                        config_hash=head_sha[:10] if head_sha else "baseline",
+                        status="baseline",
+                        x_value=parsed.x_value,
+                        y_value=parsed.y_value,
+                        commit_sha=head_sha,
+                        receipt_path=str(p),
+                        metrics=dict(parsed.extra_metrics),
+                    ),
+                    commit_sha=head_sha,
+                    bump_version=True,
+                )
+                recorded_points += 1
+        updated_payload = dict(payload)
+        extra_arts = _extract_artifact_paths(sweep_res.get("artifacts"))
+        for rp in sweep_res.get("raw_result_paths") or ():
+            s = str(rp).strip()
+            if s and s not in extra_arts:
+                extra_arts.append(s)
+        if rejected_submission_reasons:
+            updated_payload["rejected_submission_reasons"] = rejected_submission_reasons
+        if extra_arts:
+            merged_arts = list(
+                dict.fromkeys([*(updated_payload.get("artifacts") or ()), *extra_arts])
+            )
+            updated_payload["artifacts"] = merged_arts
+        if rejected_submission_reasons and recorded_points == 0:
+            rej_summary = "; ".join(rejected_submission_reasons)
+            self._write_task_receipt(
+                task,
+                decision="GATE_REJECTED",
+                summary=rej_summary,
+                payload=updated_payload,
+                decision_file=decision_path,
+                turn_dir=turn_dir,
+            )
+            return WorkerOutcome(
+                decision="GATE_REJECTED",
+                summary=rej_summary,
+                note=rej_summary,
+                payload={**updated_payload, "sweep_result": sweep_res},
+            )
+        final_summary = summary
+        if rejected_submission_reasons:
+            final_summary = (
+                f"{summary} (rejected invalid point(s): {'; '.join(rejected_submission_reasons)})"
+            )
+        if extra_arts or rejected_submission_reasons:
+            self._write_task_receipt(
+                task,
+                decision=decision,
+                summary=final_summary,
+                payload=updated_payload,
+                decision_file=decision_path,
+                turn_dir=turn_dir,
+            )
+        return WorkerOutcome(
+            decision=decision,
+            summary=final_summary,
+            note=str(updated_payload.get("note", "")),
+            payload=updated_payload,
+            blocked_reason=str(updated_payload.get("blocked_reason", "")),
+        )
+
     def _run_analyst_task(
         self,
         task: PerfTask,
         resume_context: Mapping[str, Any] | None,
     ) -> WorkerOutcome:
+        is_job_resume, job_rc = _extract_resume_job_rc(resume_context)
+        if task.kind == "frontier_scout" and is_job_resume:
+            async_rec = self._read_async_job(task.id)
+            if async_rec is not None and async_rec.get("phase") == "frontier_scout":
+                pair = self._async_spool_pair("submit_sweep_plan", "collect_sweep_plan")
+                collect_fn = (
+                    pair[1]
+                    if pair is not None
+                    else getattr(self.spool_executor, "collect_sweep_plan", None)
+                )
+                if not callable(collect_fn):
+                    self._clear_async_job(task.id)
+                    return WorkerOutcome(
+                        decision="BLOCKED",
+                        blocked_reason="environment",
+                        summary=(
+                            f"cannot collect async frontier_scout job for {task.id}: "
+                            "spool_executor missing collect_sweep_plan"
+                        ),
+                    )
+                sweep_raw = _call_collect_method(collect_fn, async_rec.get("meta") or {}, rc=job_rc)
+                self._clear_async_job(task.id)
+                ctx = dict(async_rec.get("context") or {})
+                dec_path_str = str(ctx.get("decision_path") or "").strip()
+                turn_dir_str = str(ctx.get("turn_dir") or "").strip()
+                return self._finalize_frontier_scout_sweep(
+                    task,
+                    decision=str(ctx.get("decision") or "ANALYSIS_READY"),
+                    summary=str(ctx.get("summary") or f"frontier_scout {task.id} complete"),
+                    payload=dict(ctx.get("payload") or {}),
+                    sweep_points=list(ctx.get("sweep_points") or ()),
+                    sweep_raw=sweep_raw,
+                    decision_path=Path(dec_path_str) if dec_path_str else None,
+                    turn_dir=Path(turn_dir_str) if turn_dir_str else None,
+                )
+
         adopted = find_adoptable_decision(self.workspace, task.id, "analyst", attempt=task.attempts)
         turn_dir: Path | None = None
         if adopted is not None:
@@ -2564,185 +3201,75 @@ class PerfOptimizeV2Workflow:
             turn_dir=turn_dir,
         )
 
-        sweep_fn: Callable[..., Any] | None = self._sweep_plan_fn
-        if sweep_fn is None and self.spool_executor is not None:
-            cand_sweep = getattr(self.spool_executor, "run_sweep_plan", None)
-            if callable(cand_sweep):
-                sweep_fn = cand_sweep
         if (
             task.kind == "frontier_scout"
             and decision == "ANALYSIS_READY"
-            and sweep_fn is not None
             and payload.get("sweep_plan")
         ):
             sweep_points = _normalize_sweep_points(payload["sweep_plan"], self.workspace)
             sweep_out_dir = self.workspace / TASKS_DIRNAME / task.id / "sweep"
-            sweep_raw = _invoke_flexible(
-                sweep_fn,
-                task=task,
-                sweep_plan=payload["sweep_plan"],
-                sweep_points=sweep_points,
-                wf=self,
-                workflow=self,
-                workspace=self.workspace,
-                runner_dir=self.workspace / RUNNER_DIRNAME,
-                out_dir=sweep_out_dir,
+            async_pair = (
+                self._async_spool_pair("submit_sweep_plan", "collect_sweep_plan")
+                if self._sweep_plan_fn is None
+                else None
             )
-            sweep_res = _as_result_mapping(sweep_raw)
-            if isinstance(sweep_raw, WorkerOutcome) and sweep_raw.decision not in (
-                "DONE",
-                "ANALYSIS_READY",
-                "",
-            ):
-                return sweep_raw
-            if (
-                sweep_res.get("ok") is False
-                or str(sweep_res.get("decision", "")).upper() == "BLOCKED"
-            ):
-                return WorkerOutcome(
-                    decision="BLOCKED",
-                    blocked_reason=str(sweep_res.get("blocked_reason") or "environment"),
-                    summary=str(
-                        sweep_res.get("summary")
-                        or sweep_res.get("detail")
-                        or sweep_res.get("error")
-                        or f"frontier_scout sweep_plan failed for {task.id}"
-                    ),
-                    payload={**dict(payload), "sweep_result": sweep_res},
+            if async_pair is not None:
+                submit_fn, _ = async_pair
+                meta_raw = _invoke_flexible(
+                    submit_fn,
+                    task=task,
+                    sweep_plan=payload["sweep_plan"],
+                    sweep_points=sweep_points,
+                    wf=self,
+                    workflow=self,
+                    workspace=self.workspace,
+                    runner_dir=self.workspace / RUNNER_DIRNAME,
+                    out_dir=sweep_out_dir,
                 )
-            head_sha = self._current_head()
-            recorded_points = 0
-            rejected_submission_reasons: list[str] = []
-            raw_points = list(sweep_res.get("points") or ())
-            for raw_pt in raw_points:
-                if isinstance(raw_pt, OperatingPoint):
-                    if _is_submission_invalid(raw_pt.metrics):
-                        reason = _format_submission_invalid_reason(
-                            raw_pt.metrics, label=f"point {raw_pt.id}"
-                        )
-                        rejected_submission_reasons.append(reason)
-                        self.log(f"[frontier-scout] {reason}")
-                        continue
-                    self.blackboard.upsert_point(raw_pt, commit_sha=head_sha, bump_version=True)
-                    recorded_points += 1
-                elif isinstance(raw_pt, Mapping):
-                    pt_metrics = (
-                        raw_pt.get("metrics")
-                        if isinstance(raw_pt.get("metrics"), Mapping)
-                        else raw_pt.get("extra_metrics")
-                    )
-                    if _is_submission_invalid(raw_pt) or _is_submission_invalid(pt_metrics):
-                        pid = str(
-                            raw_pt.get("id") or raw_pt.get("point_id") or raw_pt.get("name") or "?"
-                        )
-                        src = raw_pt if _is_submission_invalid(raw_pt) else pt_metrics
-                        reason = _format_submission_invalid_reason(src, label=f"point {pid}")
-                        rejected_submission_reasons.append(reason)
-                        self.log(f"[frontier-scout] {reason}")
-                        continue
-                    pt = OperatingPoint.from_dict(
-                        {
-                            "status": "baseline",
-                            "commit_sha": head_sha,
-                            **dict(raw_pt),
-                        }
-                    )
-                    self.blackboard.upsert_point(pt, commit_sha=head_sha, bump_version=True)
-                    recorded_points += 1
-            if not raw_points:
-                for idx, raw_path in enumerate(sweep_res.get("raw_result_paths") or ()):
-                    p = Path(raw_path)
-                    if not p.is_absolute():
-                        p = self.workspace / p
-                    if not p.is_file():
-                        continue
-                    pt_meta = sweep_points[idx] if idx < len(sweep_points) else {}
-                    pid = str(
-                        pt_meta.get("point_id")
-                        or pt_meta.get("id")
-                        or pt_meta.get("name")
-                        or p.parent.name
-                        or f"sweep_{idx}"
-                    )
-                    resolved_gpus = self._resolve_num_gpus(
-                        point_meta=pt_meta,
-                        raw_res=sweep_res,
-                        task=task,
-                    )
-                    try:
-                        parsed = parse_harness_result(
-                            self.task_spec.scenario.harness,  # type: ignore[arg-type]
-                            p,
-                            num_gpus=resolved_gpus,
-                            count_cached_tokens=self.task_spec.scenario.metric_policy.count_cached_tokens,
-                        )
-                    except HarnessParseError:
-                        continue
-                    if _is_submission_invalid(parsed.extra_metrics):
-                        reason = _format_submission_invalid_reason(
-                            parsed.extra_metrics, label=f"point {pid}"
-                        )
-                        rejected_submission_reasons.append(reason)
-                        self.log(f"[frontier-scout] {reason}")
-                        continue
-                    self.blackboard.upsert_point(
-                        OperatingPoint(
-                            id=pid,
-                            regime=str(pt_meta.get("regime") or "default"),
-                            deployment=str(pt_meta.get("deployment") or "agg"),
-                            topology=str(pt_meta.get("topology") or "default"),
-                            gpus=int(resolved_gpus or parsed.num_gpus),
-                            concurrency=pt_meta.get("concurrency", 1),
-                            config_hash=head_sha[:10] if head_sha else "baseline",
-                            status="baseline",
-                            x_value=parsed.x_value,
-                            y_value=parsed.y_value,
-                            commit_sha=head_sha,
-                            receipt_path=str(p),
-                            metrics=dict(parsed.extra_metrics),
-                        ),
-                        commit_sha=head_sha,
-                        bump_version=True,
-                    )
-                    recorded_points += 1
-            extra_arts = _extract_artifact_paths(sweep_res.get("artifacts"))
-            for rp in sweep_res.get("raw_result_paths") or ():
-                s = str(rp).strip()
-                if s and s not in extra_arts:
-                    extra_arts.append(s)
-            if rejected_submission_reasons:
-                payload = {
-                    **dict(payload),
-                    "rejected_submission_reasons": rejected_submission_reasons,
-                }
-            if extra_arts:
-                merged_arts = list(dict.fromkeys([*(payload.get("artifacts") or ()), *extra_arts]))
-                payload = {**dict(payload), "artifacts": merged_arts}
-            if rejected_submission_reasons and recorded_points == 0:
-                rej_summary = "; ".join(rejected_submission_reasons)
-                self._write_task_receipt(
+                meta = _as_result_mapping(meta_raw)
+                return self._suspend_async_job(
                     task,
-                    decision="GATE_REJECTED",
-                    summary=rej_summary,
-                    payload=payload,
-                    decision_file=decision_path,
-                    turn_dir=turn_dir,
+                    phase="frontier_scout",
+                    meta=meta,
+                    raw_submit=meta_raw,
+                    context={
+                        "decision": decision,
+                        "summary": summary,
+                        "payload": dict(payload),
+                        "sweep_points": sweep_points,
+                        "decision_path": str(decision_path) if decision_path is not None else "",
+                        "turn_dir": str(turn_dir) if turn_dir is not None else "",
+                    },
+                    summary_prefix=(
+                        f"submitted async frontier_scout sweep ({len(sweep_points)} point(s))"
+                    ),
                 )
-                return WorkerOutcome(
-                    decision="GATE_REJECTED",
-                    summary=rej_summary,
-                    note=rej_summary,
-                    payload={**dict(payload), "sweep_result": sweep_res},
+
+            sweep_fn: Callable[..., Any] | None = self._sweep_plan_fn
+            if sweep_fn is None and self.spool_executor is not None:
+                cand_sweep = getattr(self.spool_executor, "run_sweep_plan", None)
+                if callable(cand_sweep):
+                    sweep_fn = cand_sweep
+            if sweep_fn is not None:
+                sweep_raw = _invoke_flexible(
+                    sweep_fn,
+                    task=task,
+                    sweep_plan=payload["sweep_plan"],
+                    sweep_points=sweep_points,
+                    wf=self,
+                    workflow=self,
+                    workspace=self.workspace,
+                    runner_dir=self.workspace / RUNNER_DIRNAME,
+                    out_dir=sweep_out_dir,
                 )
-            if rejected_submission_reasons:
-                summary = f"{summary} (rejected invalid point(s): {'; '.join(rejected_submission_reasons)})"
-            if extra_arts or rejected_submission_reasons:
-                self._write_task_receipt(
+                return self._finalize_frontier_scout_sweep(
                     task,
                     decision=decision,
                     summary=summary,
                     payload=payload,
-                    decision_file=decision_path,
+                    sweep_points=sweep_points,
+                    sweep_raw=sweep_raw,
+                    decision_path=decision_path,
                     turn_dir=turn_dir,
                 )
 
@@ -2833,6 +3360,25 @@ class PerfOptimizeV2Workflow:
         target_id = task.ref.strip() or (task.depends_on[0] if task.depends_on else task.id)
         approved_paths: tuple[str, ...] = ()
         approval_note = ""
+        precomputed_receipt: BenchReceipt | None = None
+        skip_bench_runner = False
+
+        is_job_resume, job_rc = _extract_resume_job_rc(resume_context)
+        if is_job_resume:
+            async_rec = self._read_async_job(task.id)
+            if async_rec is not None and async_rec.get("phase") == "verify_and_land":
+                early_out, precomputed_receipt, ctx = self._collect_async_bench_candidate(
+                    task, async_rec, job_rc=job_rc
+                )
+                if early_out is not None:
+                    return early_out
+                target_id = str(ctx.get("target_task_id") or target_id).strip() or target_id
+                approved_paths = tuple(
+                    str(p) for p in (ctx.get("approved_paths") or ()) if str(p).strip()
+                )
+                approval_note = str(ctx.get("approval_note") or "").strip()
+                skip_bench_runner = True
+
         if isinstance(resume_context, Mapping) and bool(resume_context.get("approval_granted")):
             approved_paths = tuple(
                 str(p) for p in (resume_context.get("approved_paths") or ()) if str(p).strip()
@@ -2841,12 +3387,30 @@ class PerfOptimizeV2Workflow:
                 str(resume_context.get("approval_note") or "").strip()
                 or "approved via operator grant"
             )
+
+        if not skip_bench_runner and self.integrator is not None:
+            tree = self.integrator.tree(target_id)
+            branch = self.integrator.branch(target_id)
+            waiting_out = self._maybe_submit_async_bench_candidate(
+                task,
+                target_id,
+                tree,
+                branch,
+                approved_paths=approved_paths,
+                approval_note=approval_note,
+                owner_role="verify_and_land",
+            )
+            if waiting_out is not None:
+                return waiting_out
+
         outcome = self._integrate_candidate(
             target_id,
             task=task,
             task_title=task.goal[:120],
             approved_paths=approved_paths,
             approval_note=approval_note,
+            precomputed_bench_receipt=precomputed_receipt,
+            skip_bench_runner=skip_bench_runner,
         )
         if not outcome.merged:
             return self._outcome_for_failed_integration(
@@ -2876,76 +3440,142 @@ class PerfOptimizeV2Workflow:
             landed=True,
         )
 
-    def _run_milestone_reconcile(self, task: PerfTask) -> WorkerOutcome:
+    def _materialize_milestone_receipt_from_raw(
+        self,
+        task: PerfTask,
+        raw: Any,
+    ) -> WorkerOutcome | None:
+        assert self.preflight_result is not None
+        if isinstance(raw, WorkerOutcome) and raw.decision not in ("DONE", ""):
+            return raw
+        raw_map = _as_result_mapping(raw)
+        if str(raw_map.get("decision", "")).upper() == "BLOCKED":
+            return WorkerOutcome.from_raw(raw_map)
+
+        if isinstance(raw, MilestoneReceipt):
+            signed_ms = _sign_receipt_compat(raw, hmac_key=self._receipt_hmac_key)
+            out_ms = self.workspace / MILESTONES_DIRNAME / f"{task.id}.json"
+            write_receipt_json(out_ms, signed_ms)
+        elif "bench_passed" in raw_map or "accuracy_passed" in raw_map or "ok" in raw_map:
+            head_sha = str(raw_map.get("commit_sha") or self._current_head())
+            with self._ledger_lock, self.blackboard.locked():
+                cur_ledger = AttributionLedger.load_or_empty(self.blackboard.ledger_path)
+                default_commits = tuple(it.commit_sha for it in cur_ledger.owed_items())
+            reconciled_commits = tuple(
+                str(c) for c in (raw_map.get("reconciled_commits") or default_commits)
+            )
+            ok_default = bool(raw_map.get("ok", False))
+            ms_arts = _extract_artifact_paths(
+                raw_map.get("artifact_paths") or raw_map.get("artifacts")
+            )
+            signed_ms = _sign_receipt_compat(
+                MilestoneReceipt(
+                    milestone_id=str(raw_map.get("milestone_id") or task.id),
+                    commit_sha=head_sha,
+                    scenario_sha1=self.task_spec.scenario.scenario_sha1,
+                    adapter_sha1=self.preflight_result.runner_manifest.adapter_sha1,
+                    hygiene_ok=bool(raw_map.get("hygiene_ok", True)),
+                    provenance_ok=bool(raw_map.get("provenance_ok", True)),
+                    bench_passed=bool(raw_map.get("bench_passed", ok_default)),
+                    accuracy_passed=bool(raw_map.get("accuracy_passed", ok_default)),
+                    challenger_passed=bool(raw_map.get("challenger_passed", True)),
+                    failed_requests=int(raw_map.get("failed_requests", 0) or 0),
+                    fatal_errors=int(raw_map.get("fatal_errors", 0) or 0),
+                    reconciled_commits=reconciled_commits,
+                    accuracy_scores={
+                        str(k): float(v) for k, v in (raw_map.get("accuracy_scores") or {}).items()
+                    },
+                    frontier_metrics=dict(raw_map.get("frontier_metrics") or {}),
+                    artifact_paths=tuple(ms_arts),
+                ),
+                hmac_key=self._receipt_hmac_key,
+            )
+            out_ms = self.workspace / MILESTONES_DIRNAME / f"{task.id}.json"
+            write_receipt_json(out_ms, signed_ms)
+        return None
+
+    def _run_milestone_reconcile(
+        self,
+        task: PerfTask,
+        resume_context: Mapping[str, Any] | None = None,
+    ) -> WorkerOutcome:
         assert self.preflight_result is not None
         if self._milestone_reconcile_fn is not None:
             return WorkerOutcome.from_raw(self._milestone_reconcile_fn(task, self))
 
-        ms_path = self._locate_milestone_receipt(task.id)
-        if (
-            ms_path is None
-            and self.spool_executor is not None
-            and callable(getattr(self.spool_executor, "run_milestone_reconcile", None))
-        ):
-            ms_out_dir = self.workspace / MILESTONES_DIRNAME / task.id
-            raw = _invoke_flexible(
-                self.spool_executor.run_milestone_reconcile,
-                task=task,
-                wf=self,
-                workflow=self,
-                workspace=self.workspace,
-                commit_sha=self._current_head(),
-                runner_dir=self.workspace / RUNNER_DIRNAME,
-                out_dir=ms_out_dir,
-            )
-            if isinstance(raw, WorkerOutcome) and raw.decision not in ("DONE", ""):
-                return raw
-            raw_map = _as_result_mapping(raw)
-            if str(raw_map.get("decision", "")).upper() == "BLOCKED":
-                return WorkerOutcome.from_raw(raw_map)
+        is_job_resume, job_rc = _extract_resume_job_rc(resume_context)
+        if is_job_resume:
+            async_rec = self._read_async_job(task.id)
+            if async_rec is not None and async_rec.get("phase") == "milestone_reconcile":
+                pair = self._async_spool_pair(
+                    "submit_milestone_reconcile", "collect_milestone_reconcile"
+                )
+                collect_fn = (
+                    pair[1]
+                    if pair is not None
+                    else getattr(self.spool_executor, "collect_milestone_reconcile", None)
+                )
+                if not callable(collect_fn):
+                    self._clear_async_job(task.id)
+                    return WorkerOutcome(
+                        decision="BLOCKED",
+                        blocked_reason="environment",
+                        summary=(
+                            f"cannot collect async milestone_reconcile job for {task.id}: "
+                            "spool_executor missing collect_milestone_reconcile"
+                        ),
+                    )
+                raw = _call_collect_method(collect_fn, async_rec.get("meta") or {}, rc=job_rc)
+                self._clear_async_job(task.id)
+                early = self._materialize_milestone_receipt_from_raw(task, raw)
+                if early is not None:
+                    return early
 
-            if isinstance(raw, MilestoneReceipt):
-                signed_ms = _sign_receipt_compat(raw, hmac_key=self._receipt_hmac_key)
-                out_ms = self.workspace / MILESTONES_DIRNAME / f"{task.id}.json"
-                write_receipt_json(out_ms, signed_ms)
-            elif "bench_passed" in raw_map or "accuracy_passed" in raw_map or "ok" in raw_map:
-                head_sha = str(raw_map.get("commit_sha") or self._current_head())
-                with self._ledger_lock, self.blackboard.locked():
-                    cur_ledger = AttributionLedger.load_or_empty(self.blackboard.ledger_path)
-                    default_commits = tuple(it.commit_sha for it in cur_ledger.owed_items())
-                reconciled_commits = tuple(
-                    str(c) for c in (raw_map.get("reconciled_commits") or default_commits)
+        ms_path = self._locate_milestone_receipt(task.id)
+        if ms_path is None:
+            async_pair = self._async_spool_pair(
+                "submit_milestone_reconcile", "collect_milestone_reconcile"
+            )
+            if async_pair is not None and not is_job_resume:
+                submit_fn, _ = async_pair
+                ms_out_dir = self.workspace / MILESTONES_DIRNAME / task.id
+                meta_raw = _invoke_flexible(
+                    submit_fn,
+                    task=task,
+                    wf=self,
+                    workflow=self,
+                    workspace=self.workspace,
+                    commit_sha=self._current_head(),
+                    runner_dir=self.workspace / RUNNER_DIRNAME,
+                    out_dir=ms_out_dir,
                 )
-                ok_default = bool(raw_map.get("ok", False))
-                ms_arts = _extract_artifact_paths(
-                    raw_map.get("artifact_paths") or raw_map.get("artifacts")
+                meta = _as_result_mapping(meta_raw)
+                return self._suspend_async_job(
+                    task,
+                    phase="milestone_reconcile",
+                    meta=meta,
+                    raw_submit=meta_raw,
+                    summary_prefix=f"submitted async milestone_reconcile job for {task.id}",
                 )
-                signed_ms = _sign_receipt_compat(
-                    MilestoneReceipt(
-                        milestone_id=str(raw_map.get("milestone_id") or task.id),
-                        commit_sha=head_sha,
-                        scenario_sha1=self.task_spec.scenario.scenario_sha1,
-                        adapter_sha1=self.preflight_result.runner_manifest.adapter_sha1,
-                        hygiene_ok=bool(raw_map.get("hygiene_ok", True)),
-                        provenance_ok=bool(raw_map.get("provenance_ok", True)),
-                        bench_passed=bool(raw_map.get("bench_passed", ok_default)),
-                        accuracy_passed=bool(raw_map.get("accuracy_passed", ok_default)),
-                        challenger_passed=bool(raw_map.get("challenger_passed", True)),
-                        failed_requests=int(raw_map.get("failed_requests", 0) or 0),
-                        fatal_errors=int(raw_map.get("fatal_errors", 0) or 0),
-                        reconciled_commits=reconciled_commits,
-                        accuracy_scores={
-                            str(k): float(v)
-                            for k, v in (raw_map.get("accuracy_scores") or {}).items()
-                        },
-                        frontier_metrics=dict(raw_map.get("frontier_metrics") or {}),
-                        artifact_paths=tuple(ms_arts),
-                    ),
-                    hmac_key=self._receipt_hmac_key,
+
+            if self.spool_executor is not None and callable(
+                getattr(self.spool_executor, "run_milestone_reconcile", None)
+            ):
+                ms_out_dir = self.workspace / MILESTONES_DIRNAME / task.id
+                raw = _invoke_flexible(
+                    self.spool_executor.run_milestone_reconcile,
+                    task=task,
+                    wf=self,
+                    workflow=self,
+                    workspace=self.workspace,
+                    commit_sha=self._current_head(),
+                    runner_dir=self.workspace / RUNNER_DIRNAME,
+                    out_dir=ms_out_dir,
                 )
-                out_ms = self.workspace / MILESTONES_DIRNAME / f"{task.id}.json"
-                write_receipt_json(out_ms, signed_ms)
-            ms_path = self._locate_milestone_receipt(task.id)
+                early = self._materialize_milestone_receipt_from_raw(task, raw)
+                if early is not None:
+                    return early
+                ms_path = self._locate_milestone_receipt(task.id)
 
         if ms_path is None:
             return WorkerOutcome(
@@ -3129,9 +3759,101 @@ class PerfOptimizeV2Workflow:
             },
         )
 
-    def _run_profile_capture(self, task: PerfTask) -> WorkerOutcome:
+    def _finalize_profile_capture_result(self, task: PerfTask, raw: Any) -> WorkerOutcome:
+        if isinstance(raw, WorkerOutcome):
+            outcome = raw
+        elif isinstance(raw, Mapping) and "decision" in raw:
+            outcome = WorkerOutcome.from_raw(raw)
+        else:
+            raw_map = _as_result_mapping(raw)
+            ok = bool(raw_map.get("ok", True))
+            arts = _extract_artifact_paths(raw_map.get("artifacts"))
+            detail = str(
+                raw_map.get("summary")
+                or raw_map.get("detail")
+                or (
+                    f"profile_capture {task.id} succeeded"
+                    if ok
+                    else f"profile_capture {task.id} failed"
+                )
+            )
+            if ok:
+                outcome = WorkerOutcome(
+                    decision="DONE",
+                    summary=detail,
+                    payload={"artifacts": arts, **raw_map},
+                )
+            else:
+                outcome = WorkerOutcome(
+                    decision="BLOCKED",
+                    blocked_reason=str(raw_map.get("blocked_reason") or "environment"),
+                    summary=detail,
+                    payload={"artifacts": arts, **raw_map},
+                )
+        if outcome.decision in ("DONE", "ANALYSIS_READY"):
+            self._write_task_receipt(
+                task,
+                decision=outcome.decision,
+                summary=outcome.summary or f"profile_capture {task.id} succeeded",
+                payload=outcome.payload,
+            )
+        return outcome
+
+    def _run_profile_capture(
+        self,
+        task: PerfTask,
+        resume_context: Mapping[str, Any] | None = None,
+    ) -> WorkerOutcome:
         if self._profile_capture_fn is not None:
             return WorkerOutcome.from_raw(self._profile_capture_fn(task, self))
+
+        is_job_resume, job_rc = _extract_resume_job_rc(resume_context)
+        if is_job_resume:
+            async_rec = self._read_async_job(task.id)
+            if async_rec is not None and async_rec.get("phase") == "profile_capture":
+                pair = self._async_spool_pair("submit_profile_capture", "collect_profile_capture")
+                collect_fn = (
+                    pair[1]
+                    if pair is not None
+                    else getattr(self.spool_executor, "collect_profile_capture", None)
+                )
+                if not callable(collect_fn):
+                    self._clear_async_job(task.id)
+                    return WorkerOutcome(
+                        decision="BLOCKED",
+                        blocked_reason="environment",
+                        summary=(
+                            f"cannot collect async profile_capture job for {task.id}: "
+                            "spool_executor missing collect_profile_capture"
+                        ),
+                    )
+                raw = _call_collect_method(collect_fn, async_rec.get("meta") or {}, rc=job_rc)
+                self._clear_async_job(task.id)
+                return self._finalize_profile_capture_result(task, raw)
+
+        async_pair = self._async_spool_pair("submit_profile_capture", "collect_profile_capture")
+        if async_pair is not None:
+            submit_fn, _ = async_pair
+            profile_out_dir = self.workspace / TASKS_DIRNAME / task.id / "profile"
+            meta_raw = _invoke_flexible(
+                submit_fn,
+                task=task,
+                wf=self,
+                workflow=self,
+                workspace=self.workspace,
+                commit_sha=self._current_head(),
+                runner_dir=self.workspace / RUNNER_DIRNAME,
+                out_dir=profile_out_dir,
+            )
+            meta = _as_result_mapping(meta_raw)
+            return self._suspend_async_job(
+                task,
+                phase="profile_capture",
+                meta=meta,
+                raw_submit=meta_raw,
+                summary_prefix=f"submitted async profile_capture job for {task.id}",
+            )
+
         if self.spool_executor is not None and callable(
             getattr(self.spool_executor, "run_profile_capture", None)
         ):
@@ -3146,44 +3868,7 @@ class PerfOptimizeV2Workflow:
                 runner_dir=self.workspace / RUNNER_DIRNAME,
                 out_dir=profile_out_dir,
             )
-            if isinstance(raw, WorkerOutcome):
-                outcome = raw
-            elif isinstance(raw, Mapping) and "decision" in raw:
-                outcome = WorkerOutcome.from_raw(raw)
-            else:
-                raw_map = _as_result_mapping(raw)
-                ok = bool(raw_map.get("ok", True))
-                arts = _extract_artifact_paths(raw_map.get("artifacts"))
-                detail = str(
-                    raw_map.get("summary")
-                    or raw_map.get("detail")
-                    or (
-                        f"profile_capture {task.id} succeeded"
-                        if ok
-                        else f"profile_capture {task.id} failed"
-                    )
-                )
-                if ok:
-                    outcome = WorkerOutcome(
-                        decision="DONE",
-                        summary=detail,
-                        payload={"artifacts": arts, **raw_map},
-                    )
-                else:
-                    outcome = WorkerOutcome(
-                        decision="BLOCKED",
-                        blocked_reason=str(raw_map.get("blocked_reason") or "environment"),
-                        summary=detail,
-                        payload={"artifacts": arts, **raw_map},
-                    )
-            if outcome.decision in ("DONE", "ANALYSIS_READY"):
-                self._write_task_receipt(
-                    task,
-                    decision=outcome.decision,
-                    summary=outcome.summary or f"profile_capture {task.id} succeeded",
-                    payload=outcome.payload,
-                )
-            return outcome
+            return self._finalize_profile_capture_result(task, raw)
         script = self.workspace / RUNNER_DIRNAME / "run_profile.sh"
         if (
             self.task_spec.environment is not None
@@ -3222,9 +3907,9 @@ class PerfOptimizeV2Workflow:
         if task.kind == "verify_and_land":
             return self._run_verify_and_land(task, resume_context)
         if task.kind == "milestone_reconcile":
-            return self._run_milestone_reconcile(task)
+            return self._run_milestone_reconcile(task, resume_context)
         if task.kind == "profile_capture":
-            return self._run_profile_capture(task)
+            return self._run_profile_capture(task, resume_context)
         if task.kind == "optimize":
             return self._run_optimizer_task(task, resume_context)
         return self._run_analyst_task(task, resume_context)
@@ -3425,6 +4110,187 @@ class PerfOptimizeV2Workflow:
         write_text_atomic(report_path, "\n".join(lines).strip() + "\n")
         return report_path
 
+    # ---------------------------------------------- startup & lease supervision
+    def _resolve_local_spool_dir(self, remote_spool: str) -> Path:
+        cleaned = remote_spool.strip().rstrip("/")
+        if self.spool_executor is not None:
+            mapper = getattr(self.spool_executor, "mount_map", None)
+            if mapper is not None and callable(getattr(mapper, "to_local", None)):
+                try:
+                    return Path(mapper.to_local(cleaned, strict=False))
+                except Exception:
+                    pass
+            to_local = getattr(self.spool_executor, "_to_local", None)
+            if callable(to_local):
+                try:
+                    return Path(to_local(cleaned))
+                except Exception:
+                    pass
+        try:
+            from ..execution.remote_spool import MountPathMapper
+
+            env_mapper = MountPathMapper.from_env()
+            if env_mapper:
+                return Path(env_mapper.to_local(cleaned, strict=False))
+            env_spec = self.task_spec.environment
+            access = getattr(env_spec, "access", None) if env_spec is not None else None
+            raw_map = _access_attr(access, "mount_map", None) if access is not None else None
+            if isinstance(raw_map, str) and raw_map.strip():
+                acc_mapper = MountPathMapper.parse(raw_map)
+                if acc_mapper:
+                    return Path(acc_mapper.to_local(cleaned, strict=False))
+            elif isinstance(raw_map, Mapping) and raw_map:
+                acc_mapper = MountPathMapper.from_mapping(raw_map)
+                if acc_mapper:
+                    return Path(acc_mapper.to_local(cleaned, strict=False))
+        except Exception:
+            pass
+        return Path(cleaned)
+
+    def _reconcile_orphaned_pending_jobs(self, *, default_spool: str | None = None) -> None:
+        """Cancel orphaned ``pending/`` spool scripts not referenced by any ``waiting_job`` task."""
+        graph_path = self.workspace / GRAPH_FILENAME
+        if not graph_path.is_file():
+            return
+        try:
+            graph = PerfGraph.load(graph_path)
+        except Exception as exc:
+            self.log(
+                f"[recovery] skipped orphan pending cleanup (failed loading {graph_path}): {exc}"
+            )
+            return
+
+        active_ids: set[str] = {
+            t.waiting_job_id.strip()
+            for t in graph.tasks
+            if t.status == "waiting_job" and t.waiting_job_id.strip()
+        }
+
+        reconcile_fn = (
+            getattr(self.spool_executor, "reconcile_orphaned_pending", None)
+            if self.spool_executor is not None
+            else None
+        )
+        if callable(reconcile_fn):
+            try:
+                result = reconcile_fn(active_ids)
+                self.log(
+                    f"[recovery] reconciled orphaned pending spool jobs "
+                    f"(active={sorted(active_ids)}): {result}"
+                )
+            except Exception as exc:
+                self.log(f"[recovery] reconcile_orphaned_pending failed (ignored): {exc}")
+            return
+
+        if not default_spool:
+            return
+        try:
+            from ..execution import remote_spool as remote_spool_mod
+        except Exception:
+            return
+        standalone_fn = getattr(remote_spool_mod, "reconcile_orphaned_pending_jobs", None)
+        if not callable(standalone_fn):
+            return
+        local_spool = self._resolve_local_spool_dir(default_spool)
+        if not (local_spool / "pending").is_dir():
+            return
+        try:
+            result = standalone_fn(local_spool, active_ids)
+            self.log(
+                f"[recovery] reconciled orphaned pending spool jobs under {local_spool} "
+                f"(active={sorted(active_ids)}): {result}"
+            )
+        except Exception as exc:
+            self.log(f"[recovery] reconcile_orphaned_pending_jobs failed (ignored): {exc}")
+
+    def _build_lease_tick_fn(
+        self,
+        *,
+        default_spool: str | None = None,
+    ) -> Callable[[], Mapping[str, Any] | None] | None:
+        """Build the periodic background lease supervision callback for ``PerfGraphOrchestrator``."""
+        if self._lease_tick_fn is not None:
+            return self._lease_tick_fn
+        if not self.enable_auto_lease:
+            return None
+        env_spec = self.task_spec.environment
+        if env_spec is None or env_spec.kind != "slurm_lease_spool" or env_spec.lease is None:
+            return None
+
+        from ..execution import lease_bridge as lease_bridge_mod
+
+        ensure_fn = getattr(lease_bridge_mod, "ensure_capacity_for_pending", None)
+        if not callable(ensure_fn):
+            self.log(
+                "[lease] auto-lease disabled: execution.lease_bridge.ensure_capacity_for_pending "
+                "is unavailable"
+            )
+            return None
+
+        bench_sessions = env_spec.bench_sessions()
+        session_name = (
+            bench_sessions[0].name
+            if bench_sessions
+            else (env_spec.sessions[0].name if env_spec.sessions else None)
+        )
+        try:
+            lease_spec = lease_bridge_mod.LeaseSpec.from_task_spec(
+                self.task_spec,
+                session_name=session_name,
+            )
+        except Exception as exc:
+            self.log(f"[lease] auto-lease disabled (failed building LeaseSpec): {exc}")
+            return None
+
+        remote_spool = (lease_spec.spool or default_spool or "").strip().rstrip("/")
+        if not remote_spool:
+            self.log("[lease] auto-lease disabled: no spool directory resolved")
+            return None
+        spool_local_dir = self._resolve_local_spool_dir(remote_spool)
+        session_entry_script = f"{remote_spool}/session_entry.sh"
+
+        broker_backend: Any | None = None
+        if lease_spec.cluster == "slurm_broker":
+            try:
+                broker_backend = lease_bridge_mod.BrokerLeaseBackend(spec=lease_spec)
+            except Exception as exc:
+                self.log(
+                    f"[lease] auto-lease disabled (failed constructing BrokerLeaseBackend): {exc}"
+                )
+                return None
+
+        def _lease_tick() -> dict[str, Any] | None:
+            call_kwargs: dict[str, Any] = {}
+            if _fn_accepts_param(ensure_fn, "broker_backend"):
+                call_kwargs["broker_backend"] = broker_backend
+            if _fn_accepts_param(ensure_fn, "session_entry_script"):
+                call_kwargs["session_entry_script"] = session_entry_script
+            if (
+                env_spec.lease is not None
+                and env_spec.lease.max_nodes is not None
+                and _fn_accepts_param(ensure_fn, "max_nodes")
+            ):
+                call_kwargs["max_nodes"] = env_spec.lease.max_nodes
+            decision = ensure_fn(lease_spec, spool_local_dir, **call_kwargs)
+            if decision is None:
+                return None
+            if isinstance(decision, Mapping):
+                return dict(decision)
+            to_dict = getattr(decision, "to_dict", None)
+            if callable(to_dict):
+                converted = to_dict()
+                if isinstance(converted, Mapping):
+                    return dict(converted)
+            return {
+                "action": str(getattr(decision, "action", "NOOP") or "NOOP"),
+                "job_id": str(getattr(decision, "job_id", "") or ""),
+                "nodes": getattr(decision, "nodes", None),
+                "wall_time": str(getattr(decision, "wall_time", "") or ""),
+                "reason": str(getattr(decision, "reason", "") or ""),
+            }
+
+        return _lease_tick
+
     # ------------------------------------------------------------------- run
     def run(self) -> WorkflowResult:
         """Execute ``preflight -> execution -> deliver`` and return :class:`WorkflowResult`."""
@@ -3434,10 +4300,19 @@ class PerfOptimizeV2Workflow:
 
         default_spool: str | None = None
         if self.task_spec.environment is not None:
-            if self.task_spec.environment.spool:
+            bench_sessions = self.task_spec.environment.bench_sessions()
+            if bench_sessions:
+                default_spool = bench_sessions[0].spool
+            elif self.task_spec.environment.spool:
                 default_spool = self.task_spec.environment.spool
             elif self.task_spec.environment.sessions:
                 default_spool = self.task_spec.environment.sessions[0].spool
+        if default_spool is None and self.spool_executor is not None:
+            exec_spool = str(getattr(self.spool_executor, "default_spool_dir", "") or "").strip()
+            default_spool = exec_spool or None
+
+        self._reconcile_orphaned_pending_jobs(default_spool=default_spool)
+        lease_tick_fn = self._build_lease_tick_fn(default_spool=default_spool)
 
         services = CallbackPerfServices(
             plan_fn=self._plan,
@@ -3468,6 +4343,8 @@ class PerfOptimizeV2Workflow:
             default_spool=default_spool,
             planner_retry_s=self.planner_retry_s,
             on_heartbeat=self._write_heartbeat,
+            on_lease_tick=lease_tick_fn,
+            lease_tick_interval_s=self.lease_tick_interval_s,
         )
 
         verdict = "interrupted"
@@ -3492,6 +4369,7 @@ class PerfOptimizeV2Workflow:
 
 
 __all__ = [
+    "ASYNC_JOB_FILENAME",
     "DISPATCH_DIRNAME",
     "EXIT_FILENAME",
     "FinalCheckFn",

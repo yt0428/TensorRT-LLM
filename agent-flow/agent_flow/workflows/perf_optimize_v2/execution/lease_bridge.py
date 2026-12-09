@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import shlex
@@ -38,6 +39,7 @@ from .spool_adapter import DEFAULT_WATCHER_STALE_S, SessionHealthStatus, check_s
 
 LeaseRole = Literal["bench", "dev", "any"]
 LeaseAction = Literal["NOOP", "SUBMIT_SUCCESSOR", "RECOVER_STALE", "RELEASE_EXPIRED"]
+LeaseDemandAction = Literal["NOOP", "PROVISIONED", "ALREADY_PENDING", "EXCEEDS_MAX_WALL"]
 
 VALID_LEASE_ROLES: frozenset[str] = frozenset({"bench", "dev", "any"})
 ACTIVE_SLURM_STATES: frozenset[str] = frozenset({"PENDING", "CONFIGURING", "RUNNING", "COMPLETING"})
@@ -68,7 +70,11 @@ DEFAULT_BROKER_CLI = "slurm-broker"
 BROKER_INDETERMINATE_RC = 7
 DEFAULT_SCRATCH_MOUNT = ""
 DEFAULT_SLURM_TIMEOUT_S = 60
+DEFAULT_DEMAND_HANDOVER_MARGIN_S = 120
 LEASE_STATE_FILENAME = "lease_state.json"
+_SPOOL_HEADER_SCAN_LINES = 64
+_LEASE_DURATION_UNIT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([smhd])$", re.IGNORECASE)
+_LEASE_DURATION_HMS_RE = re.compile(r"^(?:(\d+)-)?(\d+):(\d{1,2})(?::(\d{1,2}))?$")
 
 _TRANSPORT_ERROR_PATTERNS: tuple[str, ...] = (
     "connection reset",
@@ -1222,6 +1228,695 @@ class LeaseDecision:
         }
 
 
+@dataclass(frozen=True)
+class LeaseDemandDecision:
+    """Structured decision emitted by demand-driven pending-job lease provisioning."""
+
+    action: LeaseDemandAction
+    job_id: str = ""
+    nodes: int = 0
+    wall_time: str = ""
+    reason: str = ""
+    pending_jobs: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this demand decision to a JSON-compatible dictionary."""
+        return {
+            "action": self.action,
+            "job_id": self.job_id,
+            "nodes": self.nodes,
+            "wall_time": self.wall_time,
+            "reason": self.reason,
+            "pending_jobs": list(self.pending_jobs),
+        }
+
+
+def _parse_nonneg_duration_seconds_lease(value: int | float | str | None) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        val = int(round(float(value)))
+        return val if val >= 0 else None
+    text = str(value).strip()
+    if not text:
+        return None
+    lower = text.lower()
+    if lower in ("not_set", "unlimited", "infinite", "none", "n/a"):
+        return None
+    try:
+        num = float(text)
+    except ValueError:
+        pass
+    else:
+        val = int(round(num))
+        return val if val >= 0 else None
+    unit_m = _LEASE_DURATION_UNIT_RE.match(text)
+    if unit_m:
+        qty = float(unit_m.group(1))
+        unit = unit_m.group(2).lower()
+        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+        val = int(round(qty * mult))
+        return val if val >= 0 else None
+    hms_m = _LEASE_DURATION_HMS_RE.match(text)
+    if hms_m:
+        days = int(hms_m.group(1) or 0)
+        first = int(hms_m.group(2))
+        second = int(hms_m.group(3))
+        third = hms_m.group(4)
+        if third is not None:
+            total = days * 86400 + first * 3600 + second * 60 + int(third)
+        elif days > 0:
+            total = days * 86400 + first * 3600 + second * 60
+        else:
+            total = first * 60 + second
+        return total if total >= 0 else None
+    return None
+
+
+def _parse_positive_duration_seconds_lease(value: int | float | str | None) -> int | None:
+    parsed = _parse_nonneg_duration_seconds_lease(value)
+    if parsed is None or parsed <= 0:
+        return None
+    return parsed
+
+
+def _format_slurm_wall_time(seconds: int) -> str:
+    total = max(60, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def parse_pending_spool_demands(
+    spool_local_dir: str | Path,
+    *,
+    default_gpus_per_node: int | None = None,
+) -> list[dict[str, Any]]:
+    """Parse ``#spool:`` headers from ``<spool>/pending/*.sh`` into pending demand records.
+
+    Returns a list of dicts containing ``job_id``, ``gpus`` (``int`` or ``None`` for
+    ``gpus=all`` when ``default_gpus_per_node`` is unset), ``wall_s`` (integer seconds,
+    ``0`` if unspecified), and ``nodes`` (integer >= 1).
+    """
+    root = Path(spool_local_dir)
+    pending_dir = root / "pending"
+    if not pending_dir.is_dir():
+        return []
+    cancel_dir = root / "cancel"
+
+    demands: list[dict[str, Any]] = []
+    for script_path in sorted(pending_dir.glob("*.sh")):
+        if script_path.name.startswith(".") or not script_path.is_file():
+            continue
+        job_id = script_path.stem
+        if (cancel_dir / job_id).exists():
+            continue
+        try:
+            text = script_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        header_kv: dict[str, str] = {}
+        for line in text.splitlines()[:_SPOOL_HEADER_SCAN_LINES]:
+            stripped = line.strip()
+            if not stripped.startswith("#spool:"):
+                continue
+            for token in stripped[len("#spool:") :].split():
+                key, sep, val = token.partition("=")
+                if sep and key:
+                    header_kv[key.strip().lower()] = val.strip()
+
+        nodes = 1
+        if "nodes" in header_kv:
+            try:
+                parsed_nodes = int(header_kv["nodes"])
+                if parsed_nodes >= 1:
+                    nodes = parsed_nodes
+            except ValueError:
+                nodes = 1
+
+        gpus: int | None
+        raw_gpus = header_kv.get("gpus")
+        if raw_gpus is None:
+            if job_id.startswith("free-"):
+                gpus = 0
+            elif default_gpus_per_node is not None:
+                gpus = int(default_gpus_per_node) * nodes
+            else:
+                gpus = None
+        elif raw_gpus.lower() == "all":
+            gpus = int(default_gpus_per_node) * nodes if default_gpus_per_node is not None else None
+        else:
+            try:
+                gpus = max(0, int(raw_gpus))
+            except ValueError:
+                gpus = (
+                    int(default_gpus_per_node) * nodes
+                    if default_gpus_per_node is not None
+                    else None
+                )
+
+        wall_s = _parse_nonneg_duration_seconds_lease(header_kv.get("wall")) or 0
+        demands.append(
+            {
+                "job_id": job_id,
+                "gpus": gpus,
+                "wall_s": int(wall_s),
+                "nodes": nodes,
+            }
+        )
+    return demands
+
+
+def _inspect_alive_watcher_allocations(
+    spool_local_dir: Path,
+    *,
+    now: float,
+    stale_s: float,
+) -> tuple[list[dict[str, Any]], set[str], set[str], float, int]:
+    """Inspect ``<spool>/watchers/*.json`` and return alive allocation capacity."""
+    records_by_key: dict[str, dict[str, Any]] = {}
+    watchers_dir = spool_local_dir / "watchers"
+    candidates: list[Path] = []
+    if watchers_dir.is_dir():
+        candidates.extend(sorted(watchers_dir.glob("*.json")))
+    snapshot = spool_local_dir / "status.json"
+    if snapshot.is_file():
+        candidates.append(snapshot)
+
+    for path in candidates:
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(loaded, dict) or "alive_epoch" not in loaded:
+            continue
+        if loaded.get("lead"):
+            continue
+        wkey = str(loaded.get("watcher") or path.stem)
+        held = records_by_key.get(wkey)
+        try:
+            ts = float(loaded["alive_epoch"])
+        except (TypeError, ValueError):
+            continue
+        if held is None or ts > float(held["alive_epoch"]):
+            records_by_key[wkey] = loaded
+
+    alive_job_ids: set[str] = set()
+    stale_job_ids: set[str] = set()
+    grouped: dict[str, dict[str, Any]] = {}
+
+    for wkey, rec in records_by_key.items():
+        slurm_job = str(rec.get("slurm_job") or "").strip()
+        try:
+            age = max(0.0, now - float(rec["alive_epoch"]))
+        except (TypeError, ValueError):
+            continue
+        if age > stale_s:
+            if slurm_job:
+                stale_job_ids.add(slurm_job)
+            continue
+
+        if slurm_job:
+            alive_job_ids.add(slurm_job)
+
+        rem_s: float | None = None
+        if rec.get("ends_at_epoch") is not None:
+            try:
+                rem_s = max(0.0, float(rec["ends_at_epoch"]) - now)
+            except (TypeError, ValueError):
+                rem_s = None
+        elif rec.get("remaining_s") is not None:
+            try:
+                rem_s = max(0.0, float(rec["remaining_s"]))
+            except (TypeError, ValueError):
+                rem_s = None
+
+        quarantined = {str(d) for d in (rec.get("quarantined") or ())}
+        devices = rec.get("devices")
+        if isinstance(devices, list):
+            w_gpus = sum(1 for d in devices if str(d) not in quarantined)
+        elif isinstance(rec.get("gpus"), int) and not isinstance(rec.get("gpus"), bool):
+            w_gpus = max(0, int(rec["gpus"]))
+        else:
+            w_gpus = 0
+
+        group_key = slurm_job or wkey
+        entry = grouped.get(group_key)
+        if entry is None:
+            grouped[group_key] = {
+                "key": group_key,
+                "slurm_job": slurm_job,
+                "gpus": w_gpus,
+                "remaining_s": rem_s,
+            }
+        else:
+            entry["gpus"] = int(entry["gpus"]) + w_gpus
+            if rem_s is not None:
+                prev_rem = entry["remaining_s"]
+                entry["remaining_s"] = rem_s if prev_rem is None else min(float(prev_rem), rem_s)
+
+    allocations = list(grouped.values())
+    max_alive_gpus = max((int(a["gpus"]) for a in allocations), default=0)
+    known_rems = [float(a["remaining_s"]) for a in allocations if a["remaining_s"] is not None]
+    if any(a["remaining_s"] is None for a in allocations):
+        max_alive_rem = float("inf")
+    else:
+        max_alive_rem = max(known_rems, default=0.0)
+    return allocations, alive_job_ids, stale_job_ids, max_alive_rem, max_alive_gpus
+
+
+def _parse_squeue_active_jobs(stdout: str) -> list[dict[str, Any]]:
+    jobs: list[dict[str, Any]] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line or "|" not in line:
+            continue
+        parts = line.split("|")
+        if len(parts) < 5:
+            continue
+        job_id = parts[0].strip()
+        if not job_id:
+            continue
+        jobs.append(
+            {
+                "job_id": job_id,
+                "state": parts[1].strip(),
+                "nodes": parts[2].strip(),
+                "time_limit": parts[3].strip(),
+                "time_left": parts[4].strip(),
+                "job_name": parts[5].strip() if len(parts) > 5 else "",
+            }
+        )
+    return jobs
+
+
+def _extract_entry_int(entry: Mapping[str, Any], keys: Sequence[str]) -> int | None:
+    for key in keys:
+        val = entry.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)):
+            ival = int(val)
+            if ival > 0:
+                return ival
+        elif isinstance(val, str) and val.strip().isdigit():
+            ival = int(val.strip())
+            if ival > 0:
+                return ival
+    return None
+
+
+def _extract_entry_duration_s(entry: Mapping[str, Any], keys: Sequence[str]) -> int | None:
+    for key in keys:
+        if key not in entry:
+            continue
+        parsed = _parse_nonneg_duration_seconds_lease(entry.get(key))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _active_job_covers_demand(
+    entry: Mapping[str, Any],
+    *,
+    spec: LeaseSpec,
+    spool_local_dir: Path,
+    needed_nodes: int,
+    needed_wall_s: int,
+    spec_wall_s: int,
+    known_watcher_job_ids: set[str],
+    enforce_name_prefix: bool = False,
+) -> str:
+    """Return ``job_id`` if ``entry`` is an active successor covering ``(needed_nodes, needed_wall_s)``."""
+    jid = _extract_broker_job_id(entry)
+    if not jid or jid in known_watcher_job_ids:
+        return ""
+
+    raw_state = ""
+    for state_key in ("state", "job_state", "JobState", "status"):
+        val = entry.get(state_key)
+        if isinstance(val, str) and val.strip():
+            raw_state = val
+            break
+    state = _normalize_slurm_state(raw_state)
+    if state not in ("PENDING", "CONFIGURING", "RUNNING"):
+        return ""
+
+    entry_spool = str(entry.get("spool") or "").strip()
+    if entry_spool:
+        norm_entry = os.path.normpath(entry_spool)
+        allowed_spools = {os.path.normpath(str(spool_local_dir))}
+        if spec.spool.strip():
+            allowed_spools.add(os.path.normpath(spec.spool.strip()))
+        if norm_entry not in allowed_spools:
+            return ""
+
+    entry_role = str(entry.get("role") or "").strip().lower()
+    if entry_role and spec.role != "any" and entry_role != spec.role:
+        return ""
+
+    entry_name = _extract_broker_job_name(entry)
+    if enforce_name_prefix and entry_name:
+        base_prefix = _sanitize_broker_name(spec.resolved_job_name(), max_len=40)
+        if not (
+            entry_name.startswith(spec.resolved_job_name()) or entry_name.startswith(base_prefix)
+        ):
+            return ""
+
+    gpn = max(1, int(spec.gpus_per_node or 1))
+    entry_nodes = _extract_entry_int(
+        entry, ("nodes", "num_nodes", "NumNodes", "nnodes", "NNodes", "node_count")
+    )
+    if entry_nodes is None:
+        entry_gpus = _extract_entry_int(entry, ("gpus", "num_gpus", "total_gpus"))
+        entry_nodes = math.ceil(entry_gpus / gpn) if entry_gpus is not None else spec.nodes
+    if entry_nodes < needed_nodes:
+        return ""
+
+    limit_keys = ("wall_s", "wall_time", "time_limit", "TimeLimit", "timelimit", "time")
+    rem_keys = ("remaining_s", "time_left", "TimeLeft", "remaining")
+    if state == "RUNNING":
+        entry_wall_s = _extract_entry_duration_s(entry, rem_keys)
+        if entry_wall_s is None:
+            entry_wall_s = _extract_entry_duration_s(entry, limit_keys)
+    else:
+        entry_wall_s = _extract_entry_duration_s(entry, limit_keys)
+    if entry_wall_s is None:
+        entry_wall_s = spec_wall_s
+    if entry_wall_s < needed_wall_s:
+        return ""
+
+    return jid
+
+
+def _submit_slurm_sbatch_script(
+    spec: LeaseSpec,
+    session_entry_script: str | Path,
+    *,
+    runner: LeaseCommandRunner,
+    sbatch_dir: Path,
+    attempt_id: str,
+    lead_script: str | Path | None = None,
+) -> tuple[str, Path]:
+    script_text = render_slurm_lease_sbatch(
+        spec,
+        session_entry_script,
+        lead_script=lead_script,
+    )
+    sbatch_path = sbatch_dir / f"lease-{attempt_id}.sbatch"
+    log_dir = f"{spec.spool.strip().rstrip('/')}/lease-logs"
+    wrote_local = False
+    try:
+        Path(log_dir).mkdir(parents=True, exist_ok=True)
+        _write_text_atomic(sbatch_path, script_text, mode=0o755)
+        wrote_local = True
+    except OSError:
+        if spec.storage_mode != "shared_fs":
+            raise
+
+    if spec.storage_mode == "shared_fs" and not wrote_local:
+        encoded = base64.b64encode(script_text.encode("utf-8")).decode("ascii")
+        submit_shell = (
+            "set -euo pipefail; "
+            f"mkdir -p {shlex.quote(log_dir)} {shlex.quote(str(sbatch_path.parent))}; "
+            f"printf '%s' {shlex.quote(encoded)} | base64 -d > {shlex.quote(str(sbatch_path))}.tmp.$$; "
+            f"chmod 0755 {shlex.quote(str(sbatch_path))}.tmp.$$; "
+            f"mv -f {shlex.quote(str(sbatch_path))}.tmp.$$ {shlex.quote(str(sbatch_path))}; "
+            f"sbatch --parsable {shlex.quote(str(sbatch_path))}"
+        )
+        res = runner(["bash", "-c", submit_shell])
+    else:
+        submit_shell = (
+            f"mkdir -p {shlex.quote(log_dir)} && sbatch --parsable {shlex.quote(str(sbatch_path))}"
+        )
+        res = runner(["sh", "-c", submit_shell])
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"sbatch failed (rc={res.returncode}) for {sbatch_path}: "
+            f"{res.stderr.strip() or res.stdout.strip()}"
+        )
+    new_job_id = _parse_sbatch_job_id(res.stdout)
+    if not new_job_id:
+        raise RuntimeError(f"sbatch succeeded but returned no parsable job id: {res.stdout!r}")
+    return new_job_id, sbatch_path
+
+
+def ensure_capacity_for_pending(
+    spec: LeaseSpec,
+    spool_local_dir: str | Path,
+    *,
+    broker_backend: BrokerLeaseBackend | None = None,
+    active_jobs_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
+    session_entry_script: str | Path = "",
+    max_wall_s: int | float | str | None = None,
+    max_nodes: int | None = None,
+    runner: LeaseCommandRunner | None = None,
+    lead_script: str | Path | None = None,
+    sbatch_dir: str | Path | None = None,
+    now: float | None = None,
+    stale_s: float = DEFAULT_WATCHER_STALE_S,
+    handover_margin_s: int = DEFAULT_DEMAND_HANDOVER_MARGIN_S,
+) -> LeaseDemandDecision:
+    """Ensure active or queued Slurm capacity can serve all pending spool jobs.
+
+    Inspects ``<spool_local_dir>/pending/*.sh`` and ``<spool_local_dir>/watchers/*.json``:
+    1. Returns ``NOOP`` if ``pending/`` is empty or every pending job fits on an alive watcher.
+    2. Computes ``needed_nodes`` and ``needed_wall_s`` for unservable pending jobs; returns
+       ``EXCEEDS_MAX_WALL`` (never submitting in a loop) if ``needed_wall_s > max_wall_s``.
+    3. Queries active ``PENDING``/``RUNNING`` cluster jobs via ``active_jobs_fn``,
+       ``broker_backend.list_jobs()``, or ``squeue``; returns ``ALREADY_PENDING`` when a
+       matching successor lease already exists.
+    4. Otherwise submits exactly one matching successor lease (via ``broker_backend.submit``
+       with ``rc == 7`` idempotent recovery, or Slurm ``sbatch``) and returns ``PROVISIONED``.
+    """
+    spool_root = Path(spool_local_dir)
+    demands = parse_pending_spool_demands(spool_root)
+    if not demands:
+        return LeaseDemandDecision(action="NOOP", reason="no pending spool jobs")
+
+    all_pending_ids = tuple(str(d["job_id"]) for d in demands)
+    now_ts = time.time() if now is None else float(now)
+    margin = max(0, int(handover_margin_s))
+    gpn = max(1, int(spec.gpus_per_node or 1))
+
+    allocations, alive_job_ids, stale_job_ids, _max_rem, _max_gpus = (
+        _inspect_alive_watcher_allocations(spool_root, now=now_ts, stale_s=float(stale_s))
+    )
+
+    unfit: list[dict[str, Any]] = []
+    for item in demands:
+        req_nodes = max(1, int(item.get("nodes", 1)))
+        req_gpus = gpn * req_nodes if item["gpus"] is None else max(0, int(item["gpus"]))
+        req_wall_s = max(0, int(item.get("wall_s", 0)))
+        fits_any = False
+        for alloc in allocations:
+            alloc_gpus = int(alloc["gpus"])
+            alloc_rem = alloc["remaining_s"]
+            if req_gpus > alloc_gpus:
+                continue
+            if req_wall_s > 0:
+                if alloc_rem is not None and req_wall_s + margin > float(alloc_rem):
+                    continue
+            elif alloc_rem is not None and float(alloc_rem) <= 0.0:
+                continue
+            fits_any = True
+            break
+        if not fits_any:
+            unfit.append(
+                {
+                    "job_id": str(item["job_id"]),
+                    "gpus": req_gpus,
+                    "wall_s": req_wall_s,
+                    "nodes": req_nodes,
+                }
+            )
+
+    if not unfit:
+        return LeaseDemandDecision(
+            action="NOOP",
+            reason="all pending spool jobs fit on active watcher(s)",
+            pending_jobs=all_pending_ids,
+        )
+
+    unfit_ids = tuple(str(d["job_id"]) for d in unfit)
+    max_req_gpus = max(int(d["gpus"]) for d in unfit)
+    max_req_nodes = max(int(d["nodes"]) for d in unfit)
+    max_req_wall_s = max(int(d["wall_s"]) for d in unfit)
+
+    needed_nodes = max(1, max_req_nodes, math.ceil(max_req_gpus / gpn))
+    cap_nodes = max_nodes if max_nodes is not None else getattr(spec, "max_nodes", None)
+    if cap_nodes is not None and int(cap_nodes) >= 1:
+        needed_nodes = min(int(cap_nodes), needed_nodes)
+
+    spec_wall_s = _parse_positive_duration_seconds_lease(spec.wall_time) or 7200
+    parsed_max_wall = _parse_positive_duration_seconds_lease(max_wall_s)
+    eff_max_wall_s = parsed_max_wall if parsed_max_wall is not None else spec_wall_s
+    needed_wall_s = (
+        (max_req_wall_s + margin) if max_req_wall_s > 0 else min(spec_wall_s, eff_max_wall_s)
+    )
+    if needed_wall_s > eff_max_wall_s:
+        return LeaseDemandDecision(
+            action="EXCEEDS_MAX_WALL",
+            nodes=needed_nodes,
+            wall_time=_format_slurm_wall_time(needed_wall_s),
+            reason=(
+                f"pending job(s) {list(unfit_ids)} require wall_s={max_req_wall_s}s "
+                f"(+{margin}s margin = {needed_wall_s}s) exceeding max_wall_s={eff_max_wall_s}s; "
+                "switch to a longer QoS/time_limit or split sweep points"
+            ),
+            pending_jobs=unfit_ids,
+        )
+
+    target_wall_s = min(
+        eff_max_wall_s,
+        max(
+            min(spec_wall_s, eff_max_wall_s),
+            (max_req_wall_s + max(margin, 600)) if max_req_wall_s > 0 else 0,
+        ),
+    )
+    target_wall_str = _format_slurm_wall_time(target_wall_s)
+
+    eff_broker = broker_backend
+    if eff_broker is None and spec.cluster == "slurm_broker":
+        eff_broker = BrokerLeaseBackend(spec=spec, command_runner=runner)
+
+    eff_runner = runner
+    if eff_runner is None and eff_broker is None:
+        fallback_helper_cmd: tuple[str, ...] = spec.helper_cmd
+        if not fallback_helper_cmd and spec.helper_script:
+            fallback_helper_cmd = (
+                (spec.helper_python, spec.helper_script)
+                if spec.helper_python
+                else (spec.helper_script,)
+            )
+        eff_runner = make_slurm_runner(
+            helper_extra_args=spec.helper_extra_args or None,
+            helper_cmd=fallback_helper_cmd or None,
+        )
+
+    enforce_name_prefix = False
+    active_entries: Sequence[Mapping[str, Any]]
+    if active_jobs_fn is not None:
+        try:
+            active_entries = list(active_jobs_fn())
+        except Exception as exc:
+            return LeaseDemandDecision(
+                action="NOOP",
+                reason=f"unable to query active jobs (holding to avoid duplicate lease): {exc}",
+                pending_jobs=unfit_ids,
+            )
+    elif eff_broker is not None:
+        try:
+            active_entries = eff_broker.list_jobs(spec=spec)
+        except RuntimeError as exc:
+            return LeaseDemandDecision(
+                action="NOOP",
+                reason=f"unable to list broker jobs (holding to avoid duplicate lease): {exc}",
+                pending_jobs=unfit_ids,
+            )
+    else:
+        assert eff_runner is not None
+        sq_res = eff_runner(["squeue", "-h", "--me", "-o", "%i|%T|%D|%l|%L|%j"])
+        if _is_transport_or_auth_error(sq_res):
+            return LeaseDemandDecision(
+                action="NOOP",
+                reason=(
+                    "squeue query failed with transport/auth error "
+                    f"(rc={sq_res.returncode}); holding to avoid duplicate lease"
+                ),
+                pending_jobs=unfit_ids,
+            )
+        active_entries = _parse_squeue_active_jobs(sq_res.stdout) if sq_res.returncode == 0 else []
+        enforce_name_prefix = True
+
+    known_watcher_job_ids = alive_job_ids | stale_job_ids
+    for entry in active_entries:
+        matched_id = _active_job_covers_demand(
+            entry,
+            spec=spec,
+            spool_local_dir=spool_root,
+            needed_nodes=needed_nodes,
+            needed_wall_s=needed_wall_s,
+            spec_wall_s=spec_wall_s,
+            known_watcher_job_ids=known_watcher_job_ids,
+            enforce_name_prefix=enforce_name_prefix,
+        )
+        if matched_id:
+            return LeaseDemandDecision(
+                action="ALREADY_PENDING",
+                job_id=matched_id,
+                nodes=needed_nodes,
+                wall_time=target_wall_str,
+                reason=(
+                    f"active cluster job {matched_id} already covers demand "
+                    f"(nodes>={needed_nodes}, wall>={needed_wall_s}s) for {list(unfit_ids)}"
+                ),
+                pending_jobs=unfit_ids,
+            )
+
+    attempt_id = _new_attempt_id()
+    base_name = _sanitize_broker_name(spec.resolved_job_name(), max_len=40)
+    unique_job_name = _sanitize_broker_name(f"{base_name}-{needed_nodes}n-{attempt_id[-8:]}")
+    provision_spec = replace(
+        spec,
+        nodes=needed_nodes,
+        wall_time=target_wall_str,
+        job_name=unique_job_name,
+    )
+    entry_str = str(session_entry_script).strip()
+    if not entry_str:
+        entry_str = (
+            f"{spec.spool.strip().rstrip('/')}/session_entry.sh"
+            if spec.spool.strip()
+            else str(spool_root / "session_entry.sh")
+        )
+
+    if eff_broker is not None:
+        sub = eff_broker.submit(
+            provision_spec,
+            entry_str,
+            attempt_id=attempt_id,
+            job_name=unique_job_name,
+        )
+        recovered_note = ", recovered from rc=7" if sub.recovered else ""
+        return LeaseDemandDecision(
+            action="PROVISIONED",
+            job_id=sub.job_id,
+            nodes=needed_nodes,
+            wall_time=target_wall_str,
+            reason=(
+                f"provisioned {needed_nodes}-node lease {sub.job_id} "
+                f"(wall={target_wall_str}, job_name={sub.job_name}{recovered_note}) "
+                f"for {len(unfit_ids)} pending job(s)"
+            ),
+            pending_jobs=unfit_ids,
+        )
+
+    assert eff_runner is not None
+    eff_sbatch_dir = Path(sbatch_dir) if sbatch_dir is not None else spool_root / "lease-scripts"
+    new_job_id, _sbatch_path = _submit_slurm_sbatch_script(
+        provision_spec,
+        entry_str,
+        runner=eff_runner,
+        sbatch_dir=eff_sbatch_dir,
+        attempt_id=attempt_id,
+        lead_script=lead_script,
+    )
+    return LeaseDemandDecision(
+        action="PROVISIONED",
+        job_id=new_job_id,
+        nodes=needed_nodes,
+        wall_time=target_wall_str,
+        reason=(
+            f"provisioned {needed_nodes}-node Slurm lease {new_job_id} "
+            f"(wall={target_wall_str}, job_name={unique_job_name}) "
+            f"for {len(unfit_ids)} pending job(s)"
+        ),
+        pending_jobs=unfit_ids,
+    )
+
+
 def _parse_sbatch_job_id(stdout: str) -> str:
     first_line = stdout.strip().splitlines()[0].strip() if stdout.strip() else ""
     if not first_line:
@@ -1924,46 +2619,14 @@ class LeaseSupervisor:
         return job_id, str(sbatch_path), self.spec.container_name
 
     def _submit_sbatch_for_attempt(self, attempt_id: str) -> tuple[str, Path]:
-        script_text = render_slurm_lease_sbatch(
+        return _submit_slurm_sbatch_script(
             self.spec,
             self.session_entry_script,
+            runner=self.runner,
+            sbatch_dir=self.sbatch_dir,
+            attempt_id=attempt_id,
             lead_script=self.lead_script,
         )
-        # Attempt-scoped path so running scripts on shared FS are never overwritten in place.
-        sbatch_path = self.sbatch_dir / f"lease-{attempt_id}.sbatch"
-        log_dir = f"{self.spec.spool.strip().rstrip('/')}/lease-logs"
-        wrote_local = False
-        try:
-            Path(log_dir).mkdir(parents=True, exist_ok=True)
-            _write_text_atomic(sbatch_path, script_text, mode=0o755)
-            wrote_local = True
-        except OSError:
-            if self.spec.storage_mode != "shared_fs":
-                raise
-
-        if self.spec.storage_mode == "shared_fs" and not wrote_local:
-            encoded = base64.b64encode(script_text.encode("utf-8")).decode("ascii")
-            submit_shell = (
-                "set -euo pipefail; "
-                f"mkdir -p {shlex.quote(log_dir)} {shlex.quote(str(sbatch_path.parent))}; "
-                f"printf '%s' {shlex.quote(encoded)} | base64 -d > {shlex.quote(str(sbatch_path))}.tmp.$$; "
-                f"chmod 0755 {shlex.quote(str(sbatch_path))}.tmp.$$; "
-                f"mv -f {shlex.quote(str(sbatch_path))}.tmp.$$ {shlex.quote(str(sbatch_path))}; "
-                f"sbatch --parsable {shlex.quote(str(sbatch_path))}"
-            )
-            res = self.runner(["bash", "-c", submit_shell])
-        else:
-            submit_shell = f"mkdir -p {shlex.quote(log_dir)} && sbatch --parsable {shlex.quote(str(sbatch_path))}"
-            res = self.runner(["sh", "-c", submit_shell])
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"sbatch failed (rc={res.returncode}) for {sbatch_path}: "
-                f"{res.stderr.strip() or res.stdout.strip()}"
-            )
-        new_job_id = _parse_sbatch_job_id(res.stdout)
-        if not new_job_id:
-            raise RuntimeError(f"sbatch succeeded but returned no parsable job id: {res.stdout!r}")
-        return new_job_id, sbatch_path
 
     def _cancel_job(self, job_id: str) -> None:
         if not job_id:
@@ -2245,6 +2908,57 @@ class LeaseSupervisor:
         """Inspect and execute the decided lease transition atomically."""
         return self.inspect_lease_and_spool(now=now, execute=True)
 
+    def ensure_capacity_for_pending(
+        self,
+        *,
+        active_jobs_fn: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
+        max_wall_s: int | float | str | None = None,
+        max_nodes: int | None = None,
+        now: float | None = None,
+        handover_margin_s: int = DEFAULT_DEMAND_HANDOVER_MARGIN_S,
+    ) -> LeaseDemandDecision:
+        """Provision a matching successor lease when pending spool jobs cannot fit active watchers."""
+        decision = ensure_capacity_for_pending(
+            self.spec,
+            self.local_spool,
+            broker_backend=self.backend,
+            active_jobs_fn=active_jobs_fn,
+            session_entry_script=self.session_entry_script,
+            max_wall_s=max_wall_s,
+            max_nodes=max_nodes,
+            runner=self.runner,
+            lead_script=self.lead_script,
+            sbatch_dir=self.sbatch_dir,
+            now=now,
+            stale_s=self.stale_s,
+            handover_margin_s=handover_margin_s,
+        )
+        if decision.action == "PROVISIONED" and decision.job_id:
+            state = self.load_state()
+            if not state.job_id:
+                self.save_state(
+                    replace(
+                        state,
+                        job_id=decision.job_id,
+                        nodes=decision.nodes or state.nodes,
+                        wall_time=decision.wall_time or state.wall_time,
+                        status="PENDING",
+                        last_decision="PROVISIONED",
+                        last_reason=decision.reason,
+                    )
+                )
+            elif not state.successor_job_id and state.job_id != decision.job_id:
+                self.save_state(
+                    replace(
+                        state,
+                        successor_job_id=decision.job_id,
+                        last_decision="PROVISIONED",
+                        last_reason=decision.reason,
+                    )
+                )
+                self._write_handover_ack(state.job_id, decision.job_id, _new_attempt_id())
+        return decision
+
     def release_lease(
         self,
         job_id: str | None = None,
@@ -2278,6 +2992,7 @@ __all__ = [
     "ACTIVE_SLURM_STATES",
     "BROKER_INDETERMINATE_RC",
     "DEFAULT_BROKER_CLI",
+    "DEFAULT_DEMAND_HANDOVER_MARGIN_S",
     "DEFAULT_SCRATCH_MOUNT",
     "DEFAULT_SLURM_TIMEOUT_S",
     "ENV_BROKER_ARGS",
@@ -2298,6 +3013,8 @@ __all__ = [
     "LeaseAction",
     "LeaseCommandRunner",
     "LeaseDecision",
+    "LeaseDemandAction",
+    "LeaseDemandDecision",
     "LeaseRole",
     "LeaseSpec",
     "LeaseState",
@@ -2308,9 +3025,11 @@ __all__ = [
     "default_slurm_helper",
     "default_slurm_helper_args",
     "default_slurm_python",
+    "ensure_capacity_for_pending",
     "is_enroot_registry_uri",
     "make_slurm_runner",
     "normalize_enroot_image",
+    "parse_pending_spool_demands",
     "render_slurm_lease_sbatch",
     "run_access_preflight",
     "split_helper_cmd",

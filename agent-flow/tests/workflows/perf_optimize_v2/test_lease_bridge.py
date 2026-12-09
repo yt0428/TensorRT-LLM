@@ -13,6 +13,18 @@ from typing import Any, Sequence
 
 import pytest
 
+from agent_flow.workflows.perf_optimize_v2.execution import (
+    LeaseDemandDecision as ExportedLeaseDemandDecision,
+)
+from agent_flow.workflows.perf_optimize_v2.execution import (
+    ensure_capacity_for_pending as exported_ensure_capacity_for_pending,
+)
+from agent_flow.workflows.perf_optimize_v2.execution import (
+    parse_pending_spool_demands as exported_parse_pending_spool_demands,
+)
+from agent_flow.workflows.perf_optimize_v2.execution import (
+    reconcile_orphaned_pending_jobs as exported_reconcile_orphaned_pending_jobs,
+)
 from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     BROKER_INDETERMINATE_RC,
     DEFAULT_SLURM_TIMEOUT_S,
@@ -24,14 +36,17 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     AccessPreflightResult,
     BrokerLeaseBackend,
     CommandOutput,
+    LeaseDemandDecision,
     LeaseSpec,
     LeaseState,
     LeaseSupervisor,
     default_broker_cli,
     default_scratch_mount,
+    ensure_capacity_for_pending,
     is_enroot_registry_uri,
     make_slurm_runner,
     normalize_enroot_image,
+    parse_pending_spool_demands,
     render_slurm_lease_sbatch,
     run_access_preflight,
 )
@@ -1110,3 +1125,317 @@ def test_lease_spec_from_task_spec_reads_access_helper_cmd_fallback(
         container_name="ctr-1",
     )
     assert argv[:6] == ["/opt/bin/custom-broker", "--agent", "worker", "job", "submit", "cluster-b"]
+
+
+def test_parse_pending_spool_demands_and_package_exports(tmp_path: Path) -> None:
+    """Verify #spool header parsing (gpus/wall/nodes/units) and execution/__init__.py exports."""
+    assert ExportedLeaseDemandDecision is LeaseDemandDecision
+    assert exported_parse_pending_spool_demands is parse_pending_spool_demands
+    assert exported_ensure_capacity_for_pending is ensure_capacity_for_pending
+    assert callable(exported_reconcile_orphaned_pending_jobs)
+
+    spool = tmp_path / "spool"
+    pdir = spool / "pending"
+    cdir = spool / "cancel"
+    pdir.mkdir(parents=True)
+    cdir.mkdir(parents=True)
+
+    (pdir / "a-sweep.sh").write_text(
+        "#!/bin/bash\nset -u\n#spool: gpus=4 wall=6600 token=abc\necho sweep\n",
+        encoding="utf-8",
+    )
+    (pdir / "b-wide.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=8 wall=2h\necho wide\n",
+        encoding="utf-8",
+    )
+    (pdir / "c-gang.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=2 wall=01:30:00\necho gang\n",
+        encoding="utf-8",
+    )
+    (pdir / "free-stage.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=0 wall=3m\necho stage\n",
+        encoding="utf-8",
+    )
+    (pdir / "z-cancelled.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=6600\necho cancelled\n",
+        encoding="utf-8",
+    )
+    (cdir / "z-cancelled").write_text("cancel\n", encoding="utf-8")
+
+    demands = parse_pending_spool_demands(spool)
+    assert demands == [
+        {"job_id": "a-sweep", "gpus": 4, "wall_s": 6600, "nodes": 1},
+        {"job_id": "b-wide", "gpus": 8, "wall_s": 7200, "nodes": 1},
+        {"job_id": "c-gang", "gpus": None, "wall_s": 5400, "nodes": 2},
+        {"job_id": "free-stage", "gpus": 0, "wall_s": 180, "nodes": 1},
+    ]
+
+
+def test_ensure_capacity_for_pending_all_four_branches_and_rc7_idempotency(
+    tmp_path: Path,
+) -> None:
+    """Verify NOOP, EXCEEDS_MAX_WALL, ALREADY_PENDING, PROVISIONED (incl. rc=7 & multi-node)."""
+    spool = tmp_path / "spool-bench"
+    pdir = spool / "pending"
+    pdir.mkdir(parents=True)
+
+    spec = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=str(spool),
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="02:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        use_gres=False,
+        storage_mode="shared_fs",
+        helper_extra_args=("--cluster", "cluster-a"),
+    )
+    now = time.time()
+
+    # 1. NOOP when pending/ is empty.
+    calls: list[tuple[str, ...]] = []
+    broker_jobs: list[dict[str, Any]] = []
+    next_id = [8001]
+    inject_rc7 = [False]
+
+    def _broker_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        calls.append(cmd)
+        if "list" in cmd:
+            return CommandOutput(0, stdout=json.dumps(broker_jobs))
+        if "submit" in cmd:
+            jname = cmd[cmd.index("--job-name") + 1]
+            nodes_v = int(cmd[cmd.index("--nodes") + 1])
+            tl_v = cmd[cmd.index("--time-limit") + 1]
+            jid = str(next_id[0])
+            next_id[0] += 1
+            broker_jobs.append(
+                {
+                    "job_id": jid,
+                    "job_name": jname,
+                    "state": "PENDING",
+                    "nodes": nodes_v,
+                    "time_limit": tl_v,
+                }
+            )
+            if inject_rc7[0]:
+                inject_rc7[0] = False
+                return CommandOutput(BROKER_INDETERMINATE_RC, stderr="slurm_timeout")
+            return CommandOutput(0, stdout=json.dumps({"job_id": jid}))
+        return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+    backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_broker_runner,
+    )
+
+    d_empty = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=7200,
+        now=now,
+    )
+    assert d_empty.action == "NOOP"
+    assert calls == []
+
+    # 2. NOOP when pending job fits on active watcher (6480 + 120 <= 6660 and 4 <= 4).
+    (pdir / "sweep-fit.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=6480\necho ok\n", encoding="utf-8"
+    )
+    _write_watcher(
+        spool,
+        watcher="w-1001",
+        slurm_job="1001",
+        alive_epoch=now - 5.0,
+        ends_at_epoch=now + 6660.0,
+    )
+    d_fits = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=7200,
+        now=now,
+    )
+    assert d_fits.action == "NOOP"
+    assert d_fits.pending_jobs == ("sweep-fit",)
+    assert calls == []
+
+    # 3. EXCEEDS_MAX_WALL when pending job wall + 120 > max_wall_s (never submits in a loop!).
+    (pdir / "sweep-fit.sh").unlink()
+    (pdir / "sweep-too-long.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=11400\necho long\n", encoding="utf-8"
+    )
+    d_exceeds = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=7200,
+        now=now,
+    )
+    assert d_exceeds.action == "EXCEEDS_MAX_WALL"
+    assert d_exceeds.nodes == 1
+    assert d_exceeds.pending_jobs == ("sweep-too-long",)
+    assert "QoS" in d_exceeds.reason or "split" in d_exceeds.reason
+    assert calls == []
+
+    # 4. ALREADY_PENDING when matching PENDING successor exists on cluster.
+    (pdir / "sweep-too-long.sh").unlink()
+    (pdir / "sweep-6600.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=6600\necho need-successor\n", encoding="utf-8"
+    )
+    # Active watcher 1001 only has 4500s left (< 6600 + 120 = 6720s).
+    _write_watcher(
+        spool,
+        watcher="w-1001",
+        slurm_job="1001",
+        alive_epoch=now - 5.0,
+        ends_at_epoch=now + 4500.0,
+    )
+    broker_jobs[:] = [
+        {
+            "job_id": "1001",
+            "job_name": "old-lease",
+            "state": "RUNNING",
+            "nodes": 1,
+            "time_limit": "02:00:00",
+        },
+        {
+            "job_id": "1002",
+            "job_name": "next-lease",
+            "state": "PENDING",
+            "nodes": 1,
+            "time_limit": "02:00:00",
+        },
+    ]
+    d_already = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=7200,
+        now=now,
+    )
+    assert d_already.action == "ALREADY_PENDING"
+    assert d_already.job_id == "1002"
+    assert d_already.nodes == 1
+    assert d_already.pending_jobs == ("sweep-6600",)
+    assert sum(1 for c in calls if "submit" in c) == 0
+
+    # Also verify active_jobs_fn override works cleanly.
+    d_already_fn = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        active_jobs_fn=lambda: [
+            {"job_id": "1001", "state": "RUNNING", "nodes": 1, "time_limit": "02:00:00"},
+            {"job_id": "2002", "state": "PENDING", "nodes": 1, "wall_time": "02:00:00"},
+        ],
+        max_wall_s=7200,
+        now=now,
+    )
+    assert d_already_fn.action == "ALREADY_PENDING"
+    assert d_already_fn.job_id == "2002"
+
+    # 5. PROVISIONED when only the inadequate RUNNING watcher 1001 exists (MUST NOT match 1001!).
+    calls.clear()
+    broker_jobs[:] = [
+        {
+            "job_id": "1001",
+            "job_name": "old-lease",
+            "state": "RUNNING",
+            "nodes": 1,
+            "time_limit": "02:00:00",
+        },
+    ]
+    d_prov = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        session_entry_script=f"{spool}/session_entry.sh",
+        max_wall_s=7200,
+        now=now,
+    )
+    assert d_prov.action == "PROVISIONED"
+    assert d_prov.job_id == "8001"
+    assert d_prov.nodes == 1
+    assert d_prov.wall_time == "02:00:00"
+    assert d_prov.pending_jobs == ("sweep-6600",)
+    assert sum(1 for c in calls if "submit" in c) == 1
+
+    # Immediate second call sees newly queued 8001 -> ALREADY_PENDING (zero duplicate submits!).
+    d_dedup = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        session_entry_script=f"{spool}/session_entry.sh",
+        max_wall_s=7200,
+        now=now,
+    )
+    assert d_dedup.action == "ALREADY_PENDING"
+    assert d_dedup.job_id == "8001"
+    assert sum(1 for c in calls if "submit" in c) == 1
+
+    # 6. PROVISIONED with rc == 7 recovery + multi-node GPU gap (gpus=8 on 4-GPU watcher -> nodes=2).
+    calls.clear()
+    (pdir / "sweep-2n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=8 wall=3600\necho two-nodes\n", encoding="utf-8"
+    )
+    inject_rc7[0] = True
+    # Existing 1-node PENDING job 8001 cannot cover 8-GPU (2-node) demand!
+    d_rc7_2n = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        session_entry_script=f"{spool}/session_entry.sh",
+        max_wall_s=7200,
+        max_nodes=2,
+        now=now,
+    )
+    assert d_rc7_2n.action == "PROVISIONED"
+    assert d_rc7_2n.job_id == "8002"
+    assert d_rc7_2n.nodes == 2
+    assert "rc=7" in d_rc7_2n.reason
+    assert sum(1 for c in calls if "submit" in c) == 1
+
+    # 7. LeaseSupervisor.ensure_capacity_for_pending persists successor_job_id & handover ack
+    #    on Slurm sbatch path so reconcile() won't double-submit.
+    slurm_case_dir = tmp_path / "slurm-case"
+    slurm_case_dir.mkdir()
+    slurm_spec = _sample_lease_spec(slurm_case_dir, nodes=1, role="bench")
+    slurm_spool = Path(slurm_spec.spool)
+    (slurm_spool / "pending").mkdir(parents=True)
+    entry = slurm_spool / "session_entry.sh"
+    entry.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+    (slurm_spool / "pending" / "bench-1.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=6600\necho bench\n", encoding="utf-8"
+    )
+    fake = _FakeSlurmCluster(start_job_id=9501)
+    fake.jobs["9500"] = "RUNNING"
+    sup = LeaseSupervisor(slurm_spec, entry, runner=fake.runner)
+    LeaseState.from_spec(slurm_spec, job_id="9500", status="RUNNING", attempt_id="att-9500").save(
+        sup.state_path
+    )
+    _write_watcher(
+        slurm_spool,
+        watcher="node0-9500",
+        slurm_job="9500",
+        alive_epoch=now - 5.0,
+        ends_at_epoch=now + 4000.0,
+    )
+    d_sup = sup.ensure_capacity_for_pending(
+        active_jobs_fn=lambda: [
+            {"job_id": "9500", "state": "RUNNING", "nodes": 1, "time_limit": "04:00:00"}
+        ],
+        max_wall_s=14400,
+        now=now,
+    )
+    assert d_sup.action == "PROVISIONED"
+    assert d_sup.job_id == "9501"
+    assert fake.sbatch_count() == 1
+    persisted = LeaseState.load(sup.state_path)
+    assert persisted.successor_job_id == "9501"
+    assert (slurm_spool / "handover" / "acks" / "9500.json").is_file()

@@ -818,3 +818,80 @@ def test_cli_spawn_monitor_and_build_spool_executor_x_f1(
     assert isinstance(ssh_exec, SlurmRemoteSpoolExecutor)
     assert ssh_exec.poll_interval_s == 18.0
     assert ssh_exec.job_timeout_s >= 14400.0
+
+
+def test_cli_no_auto_lease_flag_and_live_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_flow.workflows.perf_optimize_v2.cli import build_parser
+    from agent_flow.workflows.perf_optimize_v2.run.workflow import (
+        PerfOptimizeV2Workflow,
+        WorkflowResult,
+    )
+
+    parser = build_parser()
+    parsed_default = parser.parse_args(["--task", "task.yaml"])
+    assert parsed_default.no_auto_lease is False
+
+    parsed_disabled = parser.parse_args(["--task", "task.yaml", "--no-auto-lease"])
+    assert parsed_disabled.no_auto_lease is True
+
+    site_file = tmp_path / "site.yaml"
+    site_file.write_text(yaml.safe_dump(_site_dict()), encoding="utf-8")
+    task_raw = _base_task_dict()
+    del task_raw["identity"]["trtllm_repo_path"]
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(yaml.safe_dump(task_raw), encoding="utf-8")
+
+    observed: list[bool] = []
+
+    def _capture_run(self: PerfOptimizeV2Workflow) -> WorkflowResult:
+        observed.append(self.enable_auto_lease)
+        pf = self.preflight()
+        report = self.deliver("done")
+        return WorkflowResult(
+            verdict="done",
+            workspace=self.workspace,
+            report_path=report,
+            preflight=pf,
+            frontier_version=0,
+            e2e_reconcile_owed=0,
+        )
+
+    monkeypatch.setattr(PerfOptimizeV2Workflow, "run", _capture_run)
+    monkeypatch.setenv("PERFOPT_LEASE_JOB_ID", "424242")
+
+    # Live slurm_lease_spool mode enables enable_auto_lease=True by default.
+    rc_on = run_cli(
+        [
+            "--task",
+            str(task_file),
+            "--site",
+            str(site_file),
+            "--workspace",
+            str(tmp_path / "ws_auto_on"),
+            "--skip-commit-check",
+        ]
+    )
+    assert rc_on == 0
+    capsys.readouterr()
+
+    # --no-auto-lease explicitly disables enable_auto_lease.
+    rc_off = run_cli(
+        [
+            "--task",
+            str(task_file),
+            "--site",
+            str(site_file),
+            "--workspace",
+            str(tmp_path / "ws_auto_off"),
+            "--skip-commit-check",
+            "--no-auto-lease",
+        ]
+    )
+    assert rc_off == 0
+    capsys.readouterr()
+
+    assert observed == [True, False]
