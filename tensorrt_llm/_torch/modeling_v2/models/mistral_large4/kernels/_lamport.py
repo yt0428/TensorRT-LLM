@@ -228,13 +228,17 @@ def build_workspace(
 
     use_pdl = get_env_enable_pdl()
     common = dict(use_ready_flags=False, use_pdl=use_pdl)
-    # Parallel-wave peer polling + 8-CTA geometry is enabled on SM103 and SM107.
-    parallel_poll_kw = (
-        {}
-        if parallel_poll_peers is None
-        and torch.cuda.get_device_capability(dev) in ((10, 3), (10, 7))
-        else {"parallel_poll_peers": bool(parallel_poll_peers)}
-    )
+    # Parallel-wave peer polling + L2::evict_first sentinel clearing is enabled across
+    # all TP sizes on SM103; SM107 defers to the kernel's world_size >= 8 default.
+    cap = torch.cuda.get_device_capability(dev)
+    if parallel_poll_peers is not None:
+        parallel_poll_kw = {"parallel_poll_peers": bool(parallel_poll_peers)}
+    elif cap == (10, 3):
+        parallel_poll_kw = {"parallel_poll_peers": True}
+    elif cap == (10, 7):
+        parallel_poll_kw = {}
+    else:
+        parallel_poll_kw = {"parallel_poll_peers": False}
     pure = _ar.compile_pure_for_rank(
         rank, world, dev.index, hidden, pdl_release_policy=_PDL_POLICY, **common
     )
