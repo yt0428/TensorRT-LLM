@@ -1784,3 +1784,145 @@ def test_multi_site_submit_bench_candidate_forwards_repo_path_and_point_metadata
     assert call_kwargs["point_id"] == "agg_tp4_c8"
     assert call_kwargs["topology"] == "tp4"
     assert call_kwargs["regime"] == "throughput"
+
+
+def _make_shared_remote_mounted_executor(
+    tmp_path: Path,
+    mount_dir_name: str,
+    *,
+    remote_root: str = "/cluster/shared/perf-opt-v2",
+    remote_spool: str = "/cluster/shared/perf-opt-v2/spools/main",
+    gpus_per_node: int = 4,
+) -> tuple[MountedSharedSpoolExecutor, Path]:
+    local_root = tmp_path / mount_dir_name
+    rel_spool = os.path.relpath(remote_spool, remote_root)
+    local_spool = local_root / rel_spool
+    for sub in ("pending", "running", "done", "logs", "cancel", "watchers"):
+        (local_spool / sub).mkdir(parents=True, exist_ok=True)
+    (local_root / "runs").mkdir(parents=True, exist_ok=True)
+    (local_root / "stage").mkdir(parents=True, exist_ok=True)
+
+    mapper = MountPathMapper(((remote_root, str(local_root)),))
+    cfg = RemoteSpoolConfig(
+        lease_job_id="30001",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        gpus_per_node=gpus_per_node,
+        storage_mode="shared_fs",
+        mount_map={remote_root: str(local_root)},
+    )
+    executor = MountedSharedSpoolExecutor(cfg, mount_map=mapper, spool_dir=remote_spool)
+    return executor, local_spool
+
+
+def test_shared_remote_spool_restart_poll_and_no_negative_cache(tmp_path: Path) -> None:
+    shared_remote_spool = "/cluster/shared/perf-opt-v2/spools/main"
+    exec_a, spool_a = _make_shared_remote_mounted_executor(tmp_path, "mnt_a")
+    exec_b, spool_b = _make_shared_remote_mounted_executor(tmp_path, "mnt_b")
+
+    (spool_b / "done" / "job-site-b-1.rc").write_text("0\n", encoding="utf-8")
+    (spool_b / "done" / "job-site-b-1.json").write_text(json.dumps({"rc": 0}), encoding="utf-8")
+    (spool_b / "running" / "job-site-b-2.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+
+    # Simulate stale log on site-a while site-b has completed done/<id>.rc.
+    (spool_a / "logs" / "job-site-b-3.log").write_text("stale\n", encoding="utf-8")
+    (spool_b / "done" / "job-site-b-3.rc").write_text("0\n", encoding="utf-8")
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint("site-a", exec_a, gpus_per_node=4, interconnect_class="ib"),
+            SiteEndpoint("site-b", exec_b, gpus_per_node=4, interconnect_class="roce"),
+        ]
+    )
+    multi = MultiSiteSpoolExecutor(router)
+    assert multi._job_site_map == {}
+
+    assert multi._resolve_sites_for_spool(shared_remote_spool) == ["site-a", "site-b"]
+    assert multi._resolve_site_for_spool(shared_remote_spool) is None
+    assert multi._resolve_site_for_spool(str(spool_a)) == "site-a"
+    assert multi._resolve_site_for_spool(str(spool_b)) == "site-b"
+
+    polled = multi.poll_job(None, "job-site-b-1", spool=shared_remote_spool)
+    assert polled.done is True
+    assert polled.rc == 0
+    assert (
+        multi.resolve_site_for_job(job_id="job-site-b-1", spool=shared_remote_spool).site_id
+        == "site-b"
+    )
+    assert multi._resolve_site_for_spool(shared_remote_spool) is None
+
+    assert (
+        multi.resolve_site_for_job(job_id="job-site-b-2", spool=shared_remote_spool).site_id
+        == "site-b"
+    )
+    polled_running = multi.poll_job(None, "job-site-b-2", spool=shared_remote_spool)
+    assert polled_running.done is False
+
+    polled_done_priority = multi.poll_job(None, "job-site-b-3", spool=shared_remote_spool)
+    assert polled_done_priority.done is True
+    assert polled_done_priority.rc == 0
+    assert (
+        multi.resolve_site_for_job(job_id="job-site-b-3", spool=shared_remote_spool).site_id
+        == "site-b"
+    )
+
+    # Polling an unseen job falls back without caching a wrong site mapping.
+    polled_early = multi.poll_job(None, "job-later", spool=shared_remote_spool)
+    assert polled_early.done is False
+    assert "job-later" not in multi._job_site_map
+
+    (spool_b / "done" / "job-later.rc").write_text("0\n", encoding="utf-8")
+    polled_later = multi.poll_job(None, "job-later", spool=shared_remote_spool)
+    assert polled_later.done is True
+    assert polled_later.rc == 0
+    assert (
+        multi.resolve_site_for_job(job_id="job-later", spool=shared_remote_spool).site_id
+        == "site-b"
+    )
+
+
+def test_shared_remote_spool_reconcile_orphaned_pending_covers_all_matching_sites(
+    tmp_path: Path,
+) -> None:
+    shared_remote_spool = "/cluster/shared/perf-opt-v2/spools/main"
+    exec_a, spool_a = _make_shared_remote_mounted_executor(tmp_path, "mnt_a")
+    exec_b, spool_b = _make_shared_remote_mounted_executor(tmp_path, "mnt_b")
+    exec_c, spool_c = _make_shared_remote_mounted_executor(
+        tmp_path,
+        "mnt_c",
+        remote_root="/cluster/other/perf-opt-v2",
+        remote_spool="/cluster/other/perf-opt-v2/spools/main",
+    )
+
+    (spool_a / "pending" / "orphan-a.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    (spool_a / "pending" / "active-a.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    (spool_b / "pending" / "orphan-b.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    (spool_b / "pending" / "active-b.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    (spool_c / "pending" / "orphan-c.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint("site-a", exec_a, gpus_per_node=4),
+            SiteEndpoint("site-b", exec_b, gpus_per_node=4),
+            SiteEndpoint("site-c", exec_c, gpus_per_node=4),
+        ]
+    )
+    multi = MultiSiteSpoolExecutor(router)
+
+    cancelled = multi.reconcile_orphaned_pending(
+        ["active-a", "active-b"],
+        spool=shared_remote_spool,
+    )
+    assert cancelled == ["orphan-a", "orphan-b"]
+    assert not (spool_a / "pending" / "orphan-a.sh").exists()
+    assert (spool_a / "cancel" / "orphan-a.sh").is_file()
+    assert (spool_a / "pending" / "active-a.sh").is_file()
+    assert not (spool_b / "pending" / "orphan-b.sh").exists()
+    assert (spool_b / "cancel" / "orphan-b.sh").is_file()
+    assert (spool_b / "pending" / "active-b.sh").is_file()
+    assert (spool_c / "pending" / "orphan-c.sh").is_file()
+
+    cancelled_c = multi.reconcile_orphaned_pending([], spool=str(spool_c))
+    assert cancelled_c == ["orphan-c"]
+    assert not (spool_c / "pending" / "orphan-c.sh").exists()
+    assert (spool_c / "cancel" / "orphan-c.sh").is_file()

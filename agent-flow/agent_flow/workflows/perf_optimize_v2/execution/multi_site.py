@@ -1412,7 +1412,7 @@ class MultiSiteSpoolExecutor:
         self._lease_ensure_fn = lease_ensure_fn or lease_ensure_capacity_for_pending
         self._lock = threading.RLock()
         self._job_site_map: dict[str, str] = {}
-        self._spool_site_map: dict[str, str] = {}
+        self._spool_site_map: dict[str, set[str]] = {}
 
     @property
     def default_spool_dir(self) -> str:
@@ -1460,13 +1460,11 @@ class MultiSiteSpoolExecutor:
 
     def _to_local(self, remote_path: str) -> Path:
         """Resolve a remote path using the owning site's mount mapper when available."""
-        site_id = self._resolve_site_for_spool(remote_path)
-        ordered = (
-            [self.router.get_endpoint(site_id)]
-            + [ep for ep in self.router.endpoints if ep.site_id != site_id]
-            if site_id is not None
-            else list(self.router.endpoints)
-        )
+        matched_ids = self._resolve_sites_for_spool(remote_path)
+        matched_set = set(matched_ids)
+        ordered = [self.router.get_endpoint(sid) for sid in matched_ids] + [
+            ep for ep in self.router.endpoints if ep.site_id not in matched_set
+        ]
         for ep in ordered:
             to_local = getattr(ep.spool_executor, "_to_local", None)
             if callable(to_local):
@@ -1543,39 +1541,29 @@ class MultiSiteSpoolExecutor:
     def _register_job_site(self, job_id: str, site_id: str, spool: str = "") -> None:
         cleaned_job = str(job_id).strip()
         cleaned_spool = _norm_path(spool)
+        cache_spool = False
+        if cleaned_spool:
+            ep_matches = self._top_ranked_sites(self._match_endpoint_sites_for_spool(cleaned_spool))
+            cache_spool = len(ep_matches) <= 1
         with self._lock:
             if cleaned_job:
                 self._job_site_map[cleaned_job] = site_id
-            if cleaned_spool:
-                self._spool_site_map[cleaned_spool] = site_id
+            if cache_spool:
+                self._spool_site_map.setdefault(cleaned_spool, set()).add(site_id)
 
-    def _resolve_site_for_spool(self, spool: str) -> str | None:
-        norm_spool = _norm_path(spool)
-        if not norm_spool:
-            return None
-
-        with self._lock:
-            exact_cached = self._spool_site_map.get(norm_spool)
-            if exact_cached is not None and exact_cached in self.router.site_ids:
-                return exact_cached
-            cached_pairs = list(self._spool_site_map.items())
-
-        # Match against configured and observed spool/mount prefixes (longest prefix wins).
-        best_match: tuple[int, int, str] | None = None
+    def _match_endpoint_sites_for_spool(self, norm_spool: str) -> dict[str, tuple[int, int]]:
+        # Match against configured spool/mount prefixes (longest prefix wins).
+        best_rank_by_site: dict[str, tuple[int, int]] = {}
 
         def _consider(candidate_prefix: str, site_id: str, *, exact_bonus: int = 0) -> None:
-            nonlocal best_match
             norm_pref = _norm_path(candidate_prefix)
             if not norm_pref or not _is_same_or_under(norm_spool, norm_pref):
                 return
             is_exact = 1 if norm_spool == norm_pref else 0
-            rank = (is_exact + exact_bonus, len(norm_pref), site_id)
-            if best_match is None or rank[:2] > best_match[:2]:
-                best_match = rank
-
-        for prefix, sid in cached_pairs:
-            if sid in self.router.site_ids:
-                _consider(prefix, sid, exact_bonus=1)
+            rank = (is_exact + exact_bonus, len(norm_pref))
+            prev = best_rank_by_site.get(site_id)
+            if prev is None or rank > prev:
+                best_rank_by_site[site_id] = rank
 
         for ep in self.router.endpoints:
             ep_spool = ep.resolve_spool_dir()
@@ -1599,9 +1587,51 @@ class MultiSiteSpoolExecutor:
                         _consider(str(entry[0]), ep.site_id, exact_bonus=0)
                         _consider(str(entry[1]), ep.site_id, exact_bonus=0)
 
-        return best_match[2] if best_match is not None else None
+        return best_rank_by_site
 
-    def _scan_sites_for_job_id(self, job_id: str) -> str | None:
+    def _top_ranked_sites(self, best_rank_by_site: Mapping[str, tuple[int, int]]) -> list[str]:
+        if not best_rank_by_site:
+            return []
+        top_rank = max(best_rank_by_site.values())
+        return [
+            ep.site_id
+            for ep in self.router.endpoints
+            if best_rank_by_site.get(ep.site_id) == top_rank
+        ]
+
+    def _resolve_sites_for_spool(self, spool: str) -> list[str]:
+        norm_spool = _norm_path(spool)
+        if not norm_spool:
+            return []
+
+        best_rank_by_site = self._match_endpoint_sites_for_spool(norm_spool)
+        ep_top = self._top_ranked_sites(best_rank_by_site)
+        if len(ep_top) >= 2:
+            return ep_top
+
+        with self._lock:
+            cached_pairs = [(prefix, set(sids)) for prefix, sids in self._spool_site_map.items()]
+
+        for prefix, sids in cached_pairs:
+            norm_pref = _norm_path(prefix)
+            if not norm_pref or not _is_same_or_under(norm_spool, norm_pref):
+                continue
+            is_exact = 1 if norm_spool == norm_pref else 0
+            rank = (is_exact + 1, len(norm_pref))
+            for sid in sids:
+                if sid not in self.router.site_ids:
+                    continue
+                prev = best_rank_by_site.get(sid)
+                if prev is None or rank > prev:
+                    best_rank_by_site[sid] = rank
+
+        return self._top_ranked_sites(best_rank_by_site)
+
+    def _resolve_site_for_spool(self, spool: str) -> str | None:
+        matches = self._resolve_sites_for_spool(spool)
+        return matches[0] if len(matches) == 1 else None
+
+    def _scan_sites_for_job_id(self, job_id: str, *, spool: str = "") -> str | None:
         cleaned = str(job_id).strip()
         if not cleaned:
             return None
@@ -1609,19 +1639,63 @@ class MultiSiteSpoolExecutor:
             submitted = getattr(ep.spool_executor, "_submitted_jobs", None)
             if isinstance(submitted, Mapping) and cleaned in submitted:
                 return ep.site_id
+
+        norm_spool = _norm_path(spool)
+        site_spools: list[tuple[str, Path]] = []
         for ep in self.router.endpoints:
+            candidates: list[Path] = []
             local_spool = ep.resolve_local_spool_dir()
-            if local_spool is None or not local_spool.is_dir():
-                continue
-            markers = (
-                local_spool / "pending" / f"{cleaned}.sh",
-                local_spool / "running" / f"{cleaned}.sh",
-                local_spool / "done" / f"{cleaned}.rc",
-                local_spool / "done" / f"{cleaned}.json",
-                local_spool / "logs" / f"{cleaned}.log",
-            )
-            if any(path.exists() for path in markers):
-                return ep.site_id
+            if local_spool is not None:
+                candidates.append(local_spool)
+            if norm_spool:
+                mapper = getattr(ep.spool_executor, "mount_map", None)
+                if mapper is not None and callable(getattr(mapper, "to_local", None)):
+                    has_remote = getattr(mapper, "has_remote", None)
+                    has_local = getattr(mapper, "has_local", None)
+                    if (callable(has_remote) and has_remote(norm_spool)) or (
+                        callable(has_local) and has_local(norm_spool)
+                    ):
+                        try:
+                            mapped_local = Path(mapper.to_local(norm_spool, strict=True))
+                        except (OSError, ValueError):
+                            mapped_local = None
+                        if mapped_local is not None and mapped_local not in candidates:
+                            candidates.append(mapped_local)
+            for candidate in candidates:
+                try:
+                    if candidate.is_dir():
+                        site_spools.append((ep.site_id, candidate))
+                except OSError:
+                    continue
+
+        def _has_any(paths: Sequence[Path]) -> bool:
+            for path in paths:
+                try:
+                    if path.exists():
+                        return True
+                except OSError:
+                    continue
+            return False
+
+        for site_id, local_spool in site_spools:
+            if _has_any(
+                (
+                    local_spool / "done" / f"{cleaned}.rc",
+                    local_spool / "done" / f"{cleaned}.json",
+                )
+            ):
+                return site_id
+
+        for site_id, local_spool in site_spools:
+            if _has_any(
+                (
+                    local_spool / "running" / f"{cleaned}.sh",
+                    local_spool / "pending" / f"{cleaned}.sh",
+                    local_spool / "logs" / f"{cleaned}.log",
+                )
+            ):
+                return site_id
+
         return None
 
     def resolve_site_for_job(
@@ -1648,18 +1722,18 @@ class MultiSiteSpoolExecutor:
             if mapped is not None and mapped in self.router.site_ids:
                 return self.router.get_endpoint(mapped)
 
+        if cleaned_job:
+            scanned = self._scan_sites_for_job_id(cleaned_job, spool=spool)
+            if scanned is not None:
+                self._register_job_site(cleaned_job, scanned, spool)
+                return self.router.get_endpoint(scanned)
+
         if spool:
             spool_site = self._resolve_site_for_spool(spool)
             if spool_site is not None:
                 if cleaned_job:
                     self._register_job_site(cleaned_job, spool_site, spool)
                 return self.router.get_endpoint(spool_site)
-
-        if cleaned_job:
-            scanned = self._scan_sites_for_job_id(cleaned_job)
-            if scanned is not None:
-                self._register_job_site(cleaned_job, scanned, spool)
-                return self.router.get_endpoint(scanned)
 
         return self.router.endpoints[0]
 
@@ -2171,10 +2245,10 @@ class MultiSiteSpoolExecutor:
     ) -> list[str]:
         """Cancel orphaned ``pending/*.sh`` scripts across all registered sites."""
         if spool and spool.strip():
-            site_id = self._resolve_site_for_spool(spool)
+            matched_site_ids = self._resolve_sites_for_spool(spool)
             targets = (
-                [self.router.get_endpoint(site_id)]
-                if site_id is not None
+                [self.router.get_endpoint(sid) for sid in matched_site_ids]
+                if matched_site_ids
                 else [self.router.endpoints[0]]
             )
         else:
