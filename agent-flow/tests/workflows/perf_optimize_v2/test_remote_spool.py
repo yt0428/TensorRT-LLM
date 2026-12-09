@@ -7,7 +7,9 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -40,9 +42,11 @@ from agent_flow.workflows.perf_optimize_v2.execution import (
 )
 from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
     DEFAULT_JOB_TIMEOUT_S,
+    _render_env_exports_with_pythonpath,
     _resolve_job_wall_bounds,
     _resolve_job_wall_s,
     assess_wall_time_budget,
+    default_remote_env,
 )
 from agent_flow.workflows.perf_optimize_v2.run.orchestrator import JobPollResult
 from agent_flow.workflows.perf_optimize_v2.run.workflow import (
@@ -1335,10 +1339,10 @@ def test_mounted_shared_spool_executor_submit_poll_stage_fetch_and_bench(tmp_pat
     assert polled_done.done is True
     assert polled_done.rc == 0
 
-    # 2. stage_source_commit writes tarball locally and unpacks via lightweight gpus=0 spool job.
+    # 2. stage_source_commit unpacks into <stage_remote_dir>/<sha12> and also supports spool unpack.
     repo = tmp_path / "src_repo"
     full_sha = _init_git_repo(repo)
-    short_sha = full_sha[:10]
+    short_sha = full_sha[:12]
 
     stop_worker = threading.Event()
     executed_scripts: list[str] = []
@@ -1450,14 +1454,18 @@ def test_mounted_shared_spool_executor_submit_poll_stage_fetch_and_bench(tmp_pat
         assert pf.hostname == "gpu-node-01"
         assert pf.gpu_count == 4
 
-        # Stage source commit: writes tarball locally and unpacks via gpus=0 spool job.
+        # Stage source commit: unpacks cleanly into <stage_remote_dir>/<sha12>.
         staged_remote = executor.stage_source_commit(repo, full_sha)
-        assert staged_remote == f"{remote_root}/src/{short_sha}"
+        assert staged_remote == f"{remote_root}/stage/{short_sha}"
         local_unpacked = mapper.to_local(staged_remote)
         assert (local_unpacked / "README.md").read_text(encoding="utf-8") == "remote spool smoke\n"
         assert (local_unpacked / ".staged_commit_sha").read_text(
             encoding="utf-8"
         ).strip() == full_sha
+
+        # Explicit unpack_via_spool=True still supports lightweight gpus=0 spool job unpack.
+        staged_via_spool = executor.stage_source_commit(repo, full_sha, unpack_via_spool=True)
+        assert staged_via_spool == f"{remote_root}/stage/{short_sha}"
         assert any("#spool: gpus=0 " in s for s in executed_scripts)
 
         # fetch_artifacts copies directly from local mount.
@@ -2993,3 +3001,374 @@ def test_reconcile_orphaned_pending_jobs_moves_orphans_and_preserves_active(
 
     # Missing spool dir returns empty list without raising.
     assert reconcile_orphaned_pending_jobs(tmp_path / "does-not-exist", []) == []
+
+
+def test_inspect_fetched_outputs_strictly_filters_and_prioritizes_summary_json(
+    tmp_path: Path,
+) -> None:
+    """P0-2: raw_results strictly excludes jsonl/csv/txt/timeslices/bench_meta and prioritizes summary JSON."""
+    cfg = RemoteSpoolConfig(
+        lease_job_id="770010",
+        remote_root="/cluster/shared/acct/perf-opt-v2",
+        spool_dir="/cluster/shared/acct/perf-opt-v2/spools/bench",
+        storage_mode="shared_fs",
+    )
+    executor = MountedSharedSpoolExecutor(cfg)
+
+    out_dir = tmp_path / "agentx_out"
+    bench_dir = out_dir / "bench"
+    bench_dir.mkdir(parents=True)
+    (out_dir / "provenance.json").write_text(
+        json.dumps({"ok": True, "staged_commit_sha": "abcdef1234567890"}),
+        encoding="utf-8",
+    )
+    excluded_files = {
+        "profile_export.jsonl": '{"req": 1}\n{"req": 2}\n',
+        "profile_export_aiperf.csv": "metric,value\ntok_s,100\n",
+        "profile_export_aiperf_timeslices.json": '{"timeslices": []}\n',
+        "profile_export_TIMESLICE_0.json": '{"timeslice": 0}\n',
+        "profile_export_console.txt": "summary text\n",
+        "bench_meta.json": '{"concurrency": 4}\n',
+    }
+    for fname, body in excluded_files.items():
+        (bench_dir / fname).write_text(body, encoding="utf-8")
+    summary_json = bench_dir / "profile_export_aiperf.json"
+    summary_json.write_text('{"output_token_throughput": {"avg": 1234.5}}\n', encoding="utf-8")
+
+    prov_ok, raw_results, logits_path, artifacts = executor._inspect_fetched_outputs(
+        out_dir,
+        expected_commit="abcdef1234567890",
+    )
+    assert prov_ok is True
+    assert logits_path is None
+    assert raw_results == [str(summary_json)]
+    for fname in excluded_files:
+        assert f"bench/{fname}" in artifacts
+    assert "bench/profile_export_aiperf.json" in artifacts
+
+    # Verify ordering when multiple valid summary & profiler artifacts coexist.
+    (out_dir / "profile").mkdir(parents=True)
+    (out_dir / "l2").mkdir(parents=True)
+    bench_json = bench_dir / "bench_result.json"
+    bench_json.write_text('{"output_throughput": 900.0}\n', encoding="utf-8")
+    extra_prof_json = bench_dir / "profile_export_custom.json"
+    extra_prof_json.write_text('{"custom": 1}\n', encoding="utf-8")
+    l2_json = out_dir / "l2" / "l2_accuracy_results.json"
+    l2_json.write_text('{"gsm8k": 92.5}\n', encoding="utf-8")
+    nsys_rep = out_dir / "profile" / "a_trace.nsys-rep"
+    nsys_rep.write_bytes(b"NSYS")
+    sqlite_rep = out_dir / "profile" / "b_trace.sqlite"
+    sqlite_rep.write_bytes(b"SQLITE")
+    ncu_rep = out_dir / "profile" / "c_kernel.ncu-rep"
+    ncu_rep.write_bytes(b"NCU")
+
+    _, ordered_raw, _, _ = executor._inspect_fetched_outputs(out_dir)
+    assert ordered_raw == [
+        str(summary_json),
+        str(bench_json),
+        str(extra_prof_json),
+        str(l2_json),
+        str(nsys_rep),
+        str(sqlite_rep),
+        str(ncu_rep),
+    ]
+
+
+def test_mounted_stage_source_commit_links_compiled_artifacts_and_submit_bench_candidate(
+    tmp_path: Path,
+) -> None:
+    """P0-1 & P0-3: stage_source_commit links C++ artifacts and submit_bench_candidate stages + passes --concurrency."""
+    local_mount = tmp_path / "mnt"
+    remote_prefix = "/cluster/shared/acct"
+    remote_root = f"{remote_prefix}/perf-opt-v2"
+    remote_spool = f"{remote_root}/spools/bench"
+    remote_base_src = f"{remote_prefix}/TensorRT-LLM"
+    remote_stage = f"{remote_root}/stage"
+
+    # Build a fake compiled baseline tree on the mounted shared FS.
+    local_base_src = local_mount / "TensorRT-LLM"
+    (local_base_src / "tensorrt_llm" / "libs").mkdir(parents=True)
+    (local_base_src / "tensorrt_llm" / "__init__.py").write_text(
+        'SOURCE_TAG = "baseline"\n', encoding="utf-8"
+    )
+    (local_base_src / "tensorrt_llm" / "libs" / "libtensorrt_llm.so").write_bytes(b"ELF-LIB")
+    (local_base_src / "tensorrt_llm" / "bindings.cpython-312-x86_64-linux-gnu.so").write_bytes(
+        b"ELF-BIND"
+    )
+    (
+        local_base_src / "tensorrt_llm" / "deep_gemm_cpp_tllm.cpython-312-x86_64-linux-gnu.so"
+    ).write_bytes(b"ELF-DG")
+    (local_base_src / "tensorrt_llm" / "bindings").mkdir(parents=True)
+    (local_base_src / "tensorrt_llm" / "bindings" / "internal.so").write_bytes(b"ELF-INT")
+    (local_base_src / "tensorrt_llm" / "bindings" / "executor.pyi").write_text(
+        "class Executor: ...\n", encoding="utf-8"
+    )
+    (local_base_src / "tensorrt_llm" / "flash_mla").mkdir(parents=True)
+    (local_base_src / "tensorrt_llm" / "flash_mla" / "__init__.py").write_text(
+        "FLASH_MLA_READY = True\n", encoding="utf-8"
+    )
+    (local_base_src / "tensorrt_llm" / "flash_mla" / "flash_mla_cuda.so").write_bytes(b"ELF-FMLA")
+    (local_base_src / "tensorrt_llm" / "deep_gemm").mkdir(parents=True)
+    (local_base_src / "tensorrt_llm" / "deep_gemm" / "deep_gemm_ext.so").write_bytes(b"ELF-DGEXT")
+    (local_base_src / "tensorrt_llm" / "deep_ep").mkdir(parents=True)
+    (local_base_src / "tensorrt_llm" / "deep_ep" / "deep_ep_ext.so").write_bytes(b"ELF-DEPEXT")
+    (local_base_src / "tensorrt_llm" / "include").mkdir(parents=True)
+    (local_base_src / "tensorrt_llm" / "include" / "trtllm.h").write_text(
+        "// hdr\n", encoding="utf-8"
+    )
+    (local_base_src / "3rdparty" / "fmha_sm100").mkdir(parents=True)
+    (local_base_src / "3rdparty" / "fmha_sm100" / "kernel.cubin").write_bytes(b"CUBIN")
+    (local_base_src / "cpp" / "build").mkdir(parents=True)
+    (local_base_src / "cpp" / "build" / "CMakeCache.txt").write_text("OK=1\n", encoding="utf-8")
+
+    # Create a candidate git worktree with Python edits (including inside tensorrt_llm/flash_mla/).
+    cand_repo = tmp_path / "cand_worktree"
+    _init_git_repo(cand_repo)
+    (cand_repo / "tensorrt_llm" / "__init__.py").write_text(
+        'SOURCE_TAG = "candidate_v1"\n', encoding="utf-8"
+    )
+    (cand_repo / "tensorrt_llm" / "flash_mla").mkdir(parents=True, exist_ok=True)
+    (cand_repo / "tensorrt_llm" / "flash_mla" / "candidate_py.py").write_text(
+        "CANDIDATE_PATCH = True\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(cand_repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(cand_repo), "commit", "-q", "-m", "cand1"], check=True)
+    cand_sha_1 = subprocess.run(
+        ["git", "-C", str(cand_repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    (cand_repo / "tensorrt_llm" / "__init__.py").write_text(
+        'SOURCE_TAG = "candidate_v2"\n', encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(cand_repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(cand_repo), "commit", "-q", "-m", "cand2"], check=True)
+    cand_sha_2 = subprocess.run(
+        ["git", "-C", str(cand_repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    # 1. Container mount mapping: baseline -> /workspace/TensorRT-LLM, stage -> /mnt/stage.
+    cfg = RemoteSpoolConfig(
+        lease_job_id="770011",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        storage_mode="shared_fs",
+        mounts=(
+            f"{remote_base_src}:/workspace/TensorRT-LLM",
+            f"{remote_stage}:/mnt/stage",
+            f"{remote_spool}:{remote_spool}",
+            f"{remote_root}/runs:{remote_root}/runs",
+        ),
+        env={
+            **default_remote_env(remote_root),
+            "PYTHONPATH": "/workspace/TensorRT-LLM",
+        },
+        active_src_remote_dir=remote_base_src,
+        mount_map={remote_prefix: str(local_mount)},
+    )
+    executor = MountedSharedSpoolExecutor(cfg)
+
+    staged_1 = executor.stage_source_commit(cand_repo, cand_sha_1)
+    assert staged_1 == f"{remote_stage}/{cand_sha_1[:12]}"
+    # Staging a candidate must NOT clobber baseline active_src_remote_dir.
+    assert executor.active_src_remote_dir == remote_base_src
+
+    local_staged_1 = executor._to_local(staged_1)
+    assert (local_staged_1 / ".staged_commit_sha").read_text(encoding="utf-8").strip() == cand_sha_1
+    assert 'SOURCE_TAG = "candidate_v1"' in (
+        local_staged_1 / "tensorrt_llm" / "__init__.py"
+    ).read_text(encoding="utf-8")
+
+    # Symlinks point to container baseline paths (/workspace/TensorRT-LLM/...).
+    assert os.readlink(local_staged_1 / "tensorrt_llm" / "libs") == (
+        "/workspace/TensorRT-LLM/tensorrt_llm/libs"
+    )
+    assert (
+        os.readlink(local_staged_1 / "tensorrt_llm" / "bindings.cpython-312-x86_64-linux-gnu.so")
+        == "/workspace/TensorRT-LLM/tensorrt_llm/bindings.cpython-312-x86_64-linux-gnu.so"
+    )
+    assert (
+        os.readlink(
+            local_staged_1 / "tensorrt_llm" / "deep_gemm_cpp_tllm.cpython-312-x86_64-linux-gnu.so"
+        )
+        == "/workspace/TensorRT-LLM/tensorrt_llm/deep_gemm_cpp_tllm.cpython-312-x86_64-linux-gnu.so"
+    )
+    assert os.readlink(local_staged_1 / "tensorrt_llm" / "bindings") == (
+        "/workspace/TensorRT-LLM/tensorrt_llm/bindings"
+    )
+    assert os.readlink(local_staged_1 / "tensorrt_llm" / "deep_gemm") == (
+        "/workspace/TensorRT-LLM/tensorrt_llm/deep_gemm"
+    )
+    assert os.readlink(local_staged_1 / "tensorrt_llm" / "deep_ep") == (
+        "/workspace/TensorRT-LLM/tensorrt_llm/deep_ep"
+    )
+    assert os.readlink(local_staged_1 / "tensorrt_llm" / "include") == (
+        "/workspace/TensorRT-LLM/tensorrt_llm/include"
+    )
+    assert os.readlink(local_staged_1 / "3rdparty" / "fmha_sm100") == (
+        "/workspace/TensorRT-LLM/3rdparty/fmha_sm100"
+    )
+    assert os.readlink(local_staged_1 / "cpp" / "build") == "/workspace/TensorRT-LLM/cpp/build"
+    # Existing flash_mla dir preserves candidate Python file and links missing compiled artifacts.
+    assert not (local_staged_1 / "tensorrt_llm" / "flash_mla").is_symlink()
+    assert not (local_staged_1 / "tensorrt_llm" / "flash_mla" / "candidate_py.py").is_symlink()
+    assert os.readlink(local_staged_1 / "tensorrt_llm" / "flash_mla" / "__init__.py") == (
+        "/workspace/TensorRT-LLM/tensorrt_llm/flash_mla/__init__.py"
+    )
+    assert os.readlink(local_staged_1 / "tensorrt_llm" / "flash_mla" / "flash_mla_cuda.so") == (
+        "/workspace/TensorRT-LLM/tensorrt_llm/flash_mla/flash_mla_cuda.so"
+    )
+
+    # 2. submit_bench_candidate auto-stages candidate 2, sets PYTHONPATH/workdir/provenance, and passes --concurrency 4.
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    for name in ("launch_server.sh", "run_bench.sh", "run_accuracy.sh", "run_profile.sh"):
+        p = runner_dir / name
+        p.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    meta = executor.submit_bench_candidate(
+        {"id": "cand-v2"},
+        commit_sha=cand_sha_2,
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "bench_out_v2",
+        repo_path=cand_repo,
+        concurrency=4,
+        point_id="agg_tp4_c4",
+        topology="tp4",
+        regime="steady",
+    )
+    expected_container_staged_2 = f"/mnt/stage/{cand_sha_2[:12]}"
+    assert meta["workdir"] == expected_container_staged_2
+    assert meta["src_remote_dir"] == f"{remote_stage}/{cand_sha_2[:12]}"
+    assert meta["concurrency"] == 4
+    assert meta["point_id"] == "agg_tp4_c4"
+    assert meta["topology"] == "tp4"
+    assert meta["regime"] == "steady"
+
+    local_staged_2 = executor._to_local(meta["src_remote_dir"])
+    assert (local_staged_2 / ".staged_commit_sha").read_text(encoding="utf-8").strip() == cand_sha_2
+    assert os.readlink(local_staged_2 / "tensorrt_llm" / "libs") == (
+        "/workspace/TensorRT-LLM/tensorrt_llm/libs"
+    )
+
+    pending_script = (
+        executor._to_local(remote_spool) / "pending" / f"{meta['job_id']}.sh"
+    ).read_text(encoding="utf-8")
+    _check_shell_syntax(pending_script, tmp_path, "bench_cand_v2.sh")
+    assert f"tree={expected_container_staged_2}" in pending_script
+    assert f"cd {expected_container_staged_2} || exit 1" in pending_script
+    assert (
+        f"export PYTHONPATH={expected_container_staged_2}:/workspace/TensorRT-LLM"
+        '"${PYTHONPATH:+:$PYTHONPATH}"'
+    ) in pending_script
+    assert f"{expected_container_staged_2} {cand_sha_2}" in pending_script
+    assert "--concurrency 4" in pending_script
+
+    # Complete remote outputs with noisy AgentX siblings and verify collect propagates point metadata.
+    local_remote_out = executor._to_local(meta["remote_out_dir"])
+    (local_remote_out / "bench").mkdir(parents=True, exist_ok=True)
+    (local_remote_out / "provenance.json").write_text(
+        json.dumps({"ok": True, "staged_commit_sha": cand_sha_2}),
+        encoding="utf-8",
+    )
+    (local_remote_out / "bench" / "profile_export.jsonl").write_text("{}\n{}\n", encoding="utf-8")
+    (local_remote_out / "bench" / "profile_export_aiperf.json").write_text(
+        '{"output_token_throughput": {"avg": 2000.0}}\n', encoding="utf-8"
+    )
+    collected = executor.collect_bench_candidate(meta, rc=0)
+    assert collected["ok"] is True
+    assert collected["provenance_ok"] is True
+    assert collected["concurrency"] == 4
+    assert collected["point_id"] == "agg_tp4_c4"
+    assert collected["topology"] == "tp4"
+    assert collected["regime"] == "steady"
+    assert len(collected["raw_result_paths"]) == 1
+    assert collected["raw_result_paths"][0].endswith("profile_export_aiperf.json")
+
+    # 3. When mounts do not cover <remote_root>/stage, staging falls back to <default_spool_dir>/_stage.
+    cfg_spool_stage = RemoteSpoolConfig(
+        lease_job_id="770012",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        storage_mode="shared_fs",
+        mounts=(
+            f"{remote_base_src}:/workspace/TensorRT-LLM",
+            f"{remote_spool}:/mnt/spool",
+        ),
+        active_src_remote_dir=remote_base_src,
+        mount_map={remote_prefix: str(local_mount)},
+    )
+    exec_spool_stage = MountedSharedSpoolExecutor(cfg_spool_stage)
+    staged_in_spool = exec_spool_stage.stage_source_commit(cand_repo, cand_sha_1)
+    assert staged_in_spool == f"{remote_spool}/_stage/{cand_sha_1[:12]}"
+    assert (
+        exec_spool_stage._resolve_container_repo_workdir(staged_in_spool)
+        == f"/mnt/spool/_stage/{cand_sha_1[:12]}"
+    )
+
+    # 4. Without container mount remapping, symlinks fall back to host absolute paths and
+    #    real Python provenance + tensorrt_llm import succeeds with ok=True and live .so access.
+    host_root = tmp_path / "host_direct"
+    host_base_src = host_root / "baseline_trtllm"
+    (host_base_src / "tensorrt_llm" / "libs").mkdir(parents=True)
+    (host_base_src / "tensorrt_llm" / "__init__.py").write_text(
+        'SOURCE_TAG = "host_baseline"\n', encoding="utf-8"
+    )
+    (host_base_src / "tensorrt_llm" / "libs" / "libtensorrt_llm.so").write_bytes(b"ELF-HOST")
+
+    cfg_host = RemoteSpoolConfig(
+        lease_job_id="770013",
+        remote_root=str(host_root / "work"),
+        spool_dir=str(host_root / "work" / "spools"),
+        storage_mode="shared_fs",
+        python=sys.executable,
+        active_src_remote_dir=str(host_base_src),
+    )
+    exec_host = MountedSharedSpoolExecutor(cfg_host)
+    staged_host = exec_host.stage_source_commit(cand_repo, cand_sha_2)
+    assert os.readlink(Path(staged_host) / "tensorrt_llm" / "libs") == str(
+        host_base_src / "tensorrt_llm" / "libs"
+    )
+
+    probe_out = tmp_path / "real_probe_out"
+    probe_cmd = exec_host._provenance_probe_command(
+        str(probe_out),
+        commit_sha=cand_sha_2,
+        repo_dir=staged_host,
+    )
+    env_exports = "\n".join(
+        _render_env_exports_with_pythonpath(
+            {"PYTHONPATH": str(host_base_src)},
+            prepend_pythonpath=staged_host,
+        )
+    )
+    verify_py = (
+        "import os, pathlib, tensorrt_llm; "
+        "assert tensorrt_llm.SOURCE_TAG == 'candidate_v2'; "
+        f"assert os.path.realpath(tensorrt_llm.__file__).startswith(os.path.realpath({staged_host!r})); "
+        "so = pathlib.Path(tensorrt_llm.__file__).parent / 'libs' / 'libtensorrt_llm.so'; "
+        "assert so.read_bytes() == b'ELF-HOST'"
+    )
+    run_proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"set -euo pipefail\n{env_exports}\n{probe_cmd}\n"
+            f"{shlex.quote(sys.executable)} -c {shlex.quote(verify_py)}",
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run_proc.returncode == 0, f"stderr:\n{run_proc.stderr}\nstdout:\n{run_proc.stdout}"
+    prov_payload = json.loads((probe_out / "provenance.json").read_text(encoding="utf-8"))
+    assert prov_payload["ok"] is True
+    assert prov_payload["staged_commit_sha"] == cand_sha_2
+    assert prov_payload["origin"].startswith(os.path.realpath(staged_host))

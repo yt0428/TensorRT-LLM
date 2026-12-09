@@ -795,6 +795,7 @@ class PerfGraphOrchestrator:
         self._paused_state: str | None = None
         self._stop_logged: bool = False
         self._force_stopped: bool = False
+        self._stop_event = threading.Event()
 
         self._planner: Future[PlannerAnswer] | None = None
         self._turn_events: int = 0
@@ -844,6 +845,16 @@ class PerfGraphOrchestrator:
                     covered.add(dep.strip())
         with self._graph_lock:
             self._downstream_verify_ids = frozenset(covered)
+
+    @property
+    def is_force_stopped(self) -> bool:
+        """Whether a forced stop or crash teardown has been triggered."""
+        return self._force_stopped or self._stop_event.is_set()
+
+    @property
+    def stop_event(self) -> threading.Event:
+        """Thread-safe event set immediately on forced stop or crash teardown."""
+        return self._stop_event
 
     def has_downstream_verify_task(self, task_id: str) -> bool:
         """Thread-safe check whether ``task_id`` has an active downstream ``verify_and_land``."""
@@ -1379,6 +1390,11 @@ class PerfGraphOrchestrator:
         task_snapshot: graph_mod.PerfTask,
         resume_context: dict[str, Any] | None,
     ) -> WorkerOutcome:
+        if self._stop_event.is_set():
+            return WorkerOutcome(
+                decision="STOPPED",
+                summary=f"skipped task {task_snapshot.id}: orchestrator force-stopped",
+            )
         try:
             raw = self.s.run_task(task_snapshot, resume_context=resume_context)
         except Exception as exc:
@@ -1882,12 +1898,18 @@ class PerfGraphOrchestrator:
             return verdict
         except (Exception, KeyboardInterrupt):
             crashed = True
+            self._stop_event.set()
             self._record_finished()
             raise
         finally:
             cancel_now = crashed or self._force_stopped
-            planner_pool.shutdown(wait=not cancel_now, cancel_futures=cancel_now)
-            task_pool.shutdown(wait=not cancel_now, cancel_futures=cancel_now)
+            if cancel_now:
+                self._stop_event.set()
+                planner_pool.shutdown(wait=False, cancel_futures=True)
+                task_pool.shutdown(wait=False, cancel_futures=True)
+            else:
+                planner_pool.shutdown(wait=True, cancel_futures=False)
+                task_pool.shutdown(wait=True, cancel_futures=False)
 
     def _drive(self, task_pool: ThreadPoolExecutor, planner_pool: ThreadPoolExecutor) -> str:
         self._running = {}
@@ -1897,6 +1919,7 @@ class PerfGraphOrchestrator:
         self._paused_state = None
         self._stop_logged = False
         self._force_stopped = False
+        self._stop_event.clear()
         self._last_heartbeat_at = None
         self._last_lease_tick_at = None
         self._refresh_downstream_verify_snapshot()
@@ -1909,6 +1932,9 @@ class PerfGraphOrchestrator:
 
         stop_req, stop_force, stop_reason = is_stop_requested(self.workspace)
         if stop_req:
+            if stop_force:
+                self._force_stopped = True
+                self._stop_event.set()
             self.wall_hours_used = self.current_wall_hours()
             self._save_events()
             self._save_graph()
@@ -1988,6 +2014,11 @@ class PerfGraphOrchestrator:
                 if stop_force or (not self._running and self._planner is None):
                     if stop_force:
                         self._force_stopped = True
+                        self._stop_event.set()
+                        for future in list(self._running.values()):
+                            future.cancel()
+                        if self._planner is not None:
+                            self._planner.cancel()
                         by_id_stop = self.graph.by_id()
                         for running_tid in list(self._running):
                             running_task = by_id_stop.get(running_tid)
