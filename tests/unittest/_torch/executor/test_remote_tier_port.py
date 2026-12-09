@@ -213,7 +213,7 @@ class TestRemoteTierRuntimeHelpers(unittest.TestCase):
         with self.assertRaises(RemoteMemError):
             sched_lockstep._raise_if_lockstep_remote_level_failed()
 
-    def test_prefetch_skips_remote_only_requests_in_4tier(self):
+    def test_prefetch_fires_ungated_remote_warmup_hint_in_4tier(self):
         from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
         req_remote_only = types.SimpleNamespace(
@@ -231,7 +231,7 @@ class TestRemoteTierRuntimeHelpers(unittest.TestCase):
             py_kv_onboard_pending=False,
         )
 
-        started: list[int] = []
+        called: list[int] = []
         kv_mgr = mock.MagicMock()
         kv_mgr.enable_block_reuse = True
         kv_mgr.disk_prefetch_num_reqs = 4
@@ -249,7 +249,9 @@ class TestRemoteTierRuntimeHelpers(unittest.TestCase):
         kv_mgr.has_disk_prefix_to_onboard.side_effect = lambda req: req.py_request_id == 102
 
         def _fake_try_start(req):
-            started.append(req.py_request_id)
+            called.append(req.py_request_id)
+            if req.py_request_id == 101:
+                return ContextOnboardStatus.NO_DISK_WORK
             return ContextOnboardStatus.STARTED
 
         kv_mgr.try_start_context_onboard.side_effect = _fake_try_start
@@ -262,7 +264,7 @@ class TestRemoteTierRuntimeHelpers(unittest.TestCase):
 
         PyExecutor._prefetch_for_context_requests(executor)
 
-        self.assertEqual(started, [102])
+        self.assertEqual(called, [101, 102])
         self.assertFalse(req_remote_only.py_kv_onboard_pending)
         self.assertTrue(req_disk.py_kv_onboard_pending)
         self.assertIn(101, executor._host_verified_at)
