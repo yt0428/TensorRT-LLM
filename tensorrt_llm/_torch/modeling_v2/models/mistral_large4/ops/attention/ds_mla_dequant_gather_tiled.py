@@ -74,7 +74,7 @@ class DsMlaDequantGatherTiled(DsMlaDequantGather):
     int32 `[N]`; `out`: bf16 `[N, 576]` (row stride free). Returns `out`.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

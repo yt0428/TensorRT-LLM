@@ -776,7 +776,7 @@ def check_guards_refuse_a_row_count_above_the_budget() -> None:
 
 def check_nvfp4_and_add2_cells() -> None:
     """Drive `allreduce_add_rmsnorm_nvfp4.CELLS` and `allreduce_add2_rmsnorm.CELLS` at `WORLD`."""
-    if torch.cuda.get_device_capability() != (10, 7):
+    if torch.cuda.get_device_capability() not in ((10, 3), (10, 7)):
         return
     # allreduce_add_rmsnorm_nvfp4.CELLS
     for cell in nvfp4_op.CELLS:
@@ -966,7 +966,7 @@ def _run_one_rank(mpi: bool) -> int:
             max_rows,
             rank,
             world,
-            add_second_input=(torch.cuda.get_device_capability() == (10, 7)),
+            add_second_input=(torch.cuda.get_device_capability() in ((10, 3), (10, 7))),
         )
         WORKSPACES[max_rows] = (ws, _Mirror(ws))
         torch.cuda.synchronize()

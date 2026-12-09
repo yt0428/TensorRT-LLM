@@ -878,7 +878,7 @@ class ClusterRadixTopkDecode(OpWrapper):
     `{cluster_size: handle}` mapping from `build_cluster_variants`.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

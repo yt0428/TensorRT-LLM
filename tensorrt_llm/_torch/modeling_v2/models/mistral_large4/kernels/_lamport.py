@@ -181,6 +181,7 @@ def build_workspace(
     rank: int,
     world: int,
     add_second_input: bool = False,
+    parallel_poll_peers: bool | None = None,
 ) -> LamportWorkspace:
     """Bring up the group, pin the peer buffers, agree multicast, compile the kernels.
 
@@ -227,10 +228,12 @@ def build_workspace(
 
     use_pdl = get_env_enable_pdl()
     common = dict(use_ready_flags=False, use_pdl=use_pdl)
-    # Parallel-wave peer polling + 8-CTA geometry is validated on SM107; keep SM103 on its
-    # baseline fused all-reduce kernel unless SM107 is detected on this device.
+    # Parallel-wave peer polling + 8-CTA geometry is enabled on SM103 and SM107.
     parallel_poll_kw = (
-        {} if torch.cuda.get_device_capability(dev) == (10, 7) else {"parallel_poll_peers": False}
+        {}
+        if parallel_poll_peers is None
+        and torch.cuda.get_device_capability(dev) in ((10, 3), (10, 7))
+        else {"parallel_poll_peers": bool(parallel_poll_peers)}
     )
     pure = _ar.compile_pure_for_rank(
         rank, world, dev.index, hidden, pdl_release_policy=_PDL_POLICY, **common

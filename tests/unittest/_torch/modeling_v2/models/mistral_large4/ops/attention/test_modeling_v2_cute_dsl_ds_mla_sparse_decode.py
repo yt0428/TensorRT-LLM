@@ -646,8 +646,8 @@ def test_low_row_wrapper_padded_query_and_graph(heads: int, rows: int) -> None:
 
 @pytest.mark.parametrize("cell", vup_op.CELLS, ids=[c.why[:52] for c in vup_op.CELLS])
 def test_vup_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
-    if torch.cuda.get_device_capability() != (10, 7):
-        pytest.skip("cute_dsl_ds_mla_sparse_decode_vup requires SM107")
+    if torch.cuda.get_device_capability() not in ((10, 3), (10, 7)):
+        pytest.skip("cute_dsl_ds_mla_sparse_decode_vup requires SM103 or SM107")
     spec = cell.spec
     seed = zlib.crc32(cell.why.encode())
     rows, heads, page, owners = spec["rows"], spec["heads"], spec["page_size"], spec["owners"]

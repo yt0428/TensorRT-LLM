@@ -26,9 +26,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_ds
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
-_IS_SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
+_IS_SM10X = torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 3), (10, 7))
 _requires_sm107 = pytest.mark.skipif(
-    not _IS_SM107, reason="cluster_radix_topk_decode GPU tests require SM107"
+    not _IS_SM10X, reason="cluster_radix_topk_decode GPU tests require SM103 or SM107"
 )
 _PAD_KEY = 0xFF7FFFFF
 
