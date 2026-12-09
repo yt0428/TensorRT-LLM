@@ -88,27 +88,33 @@ def _write_watcher(
     watcher: str,
     slurm_job: str,
     alive_epoch: float,
-    ends_at_epoch: float,
+    ends_at_epoch: float | None,
     handover: dict | None = None,
+    devices: list[str] | None = None,
+    free: list[str] | None = None,
+    running: list[dict[str, Any]] | None = None,
+    remaining_s: float | None = None,
 ) -> Path:
     wdir = spool / "watchers"
     wdir.mkdir(parents=True, exist_ok=True)
     path = wdir / f"{watcher}.json"
-    path.write_text(
-        json.dumps(
-            {
-                "watcher": watcher,
-                "session": "bench-pool",
-                "slurm_job": slurm_job,
-                "alive_epoch": alive_epoch,
-                "ends_at_epoch": ends_at_epoch,
-                "devices": ["0", "1", "2", "3"],
-                "free": ["0", "1", "2", "3"],
-                "handover": handover,
-            }
-        ),
-        encoding="utf-8",
-    )
+    dev_list = ["0", "1", "2", "3"] if devices is None else list(devices)
+    free_list = list(dev_list) if free is None else list(free)
+    payload: dict[str, Any] = {
+        "watcher": watcher,
+        "session": "bench-pool",
+        "slurm_job": slurm_job,
+        "alive_epoch": alive_epoch,
+        "ends_at_epoch": ends_at_epoch,
+        "devices": dev_list,
+        "free": free_list,
+        "handover": handover,
+    }
+    if running is not None:
+        payload["running"] = list(running)
+    if remaining_s is not None:
+        payload["remaining_s"] = remaining_s
+    path.write_text(json.dumps(payload), encoding="utf-8")
     return path
 
 
@@ -1380,19 +1386,36 @@ def test_ensure_capacity_for_pending_all_four_branches_and_rc7_idempotency(
     assert sum(1 for c in calls if "submit" in c) == 1
 
     # 6. PROVISIONED with rc == 7 recovery + multi-node GPU gap (gpus=8 on 4-GPU watcher -> nodes=2).
+    # First confirm total-node guardrail: active_nodes=2 (1001+8001) + needed_nodes=2 > max_nodes=2
+    # must hold with ALREADY_PENDING rather than exceeding the pool's total max_nodes budget.
     calls.clear()
     (pdir / "sweep-2n.sh").write_text(
         "#!/bin/bash\n#spool: gpus=8 wall=3600\necho two-nodes\n", encoding="utf-8"
     )
-    inject_rc7[0] = True
-    # Existing 1-node PENDING job 8001 cannot cover 8-GPU (2-node) demand!
-    d_rc7_2n = ensure_capacity_for_pending(
+    d_capped_2n = ensure_capacity_for_pending(
         spec,
         spool,
         broker_backend=backend,
         session_entry_script=f"{spool}/session_entry.sh",
         max_wall_s=7200,
         max_nodes=2,
+        now=now,
+    )
+    assert d_capped_2n.action == "ALREADY_PENDING"
+    assert "max_nodes=2" in d_capped_2n.reason
+    assert sum(1 for c in calls if "submit" in c) == 0
+
+    calls.clear()
+    inject_rc7[0] = True
+    # With max_nodes=4 (room for 1n + 1n + 2n = 4), existing 1-node PENDING job 8001 cannot cover
+    # 8-GPU (2-node) demand -> provisions 2-node job 8002 with rc=7 recovery!
+    d_rc7_2n = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        session_entry_script=f"{spool}/session_entry.sh",
+        max_wall_s=7200,
+        max_nodes=4,
         now=now,
     )
     assert d_rc7_2n.action == "PROVISIONED"
@@ -1439,3 +1462,334 @@ def test_ensure_capacity_for_pending_all_four_branches_and_rc7_idempotency(
     persisted = LeaseState.load(sup.state_path)
     assert persisted.successor_job_id == "9501"
     assert (slurm_spool / "handover" / "acks" / "9500.json").is_file()
+
+
+def test_ensure_capacity_for_pending_running_aware_multi_lease_elastic_scaleout(
+    tmp_path: Path,
+) -> None:
+    """Verify running-aware deduction, multi-lease scaleout, guardrails, and idle NOOP."""
+    # 0. LeaseSpec max_concurrent_leases defaults, validation, and serialization round-trip.
+    base_spec = LeaseSpec(spool=str(tmp_path / "spool-check"))
+    assert base_spec.max_concurrent_leases == 4
+    assert LeaseSpec.from_dict(base_spec.to_dict()) == base_spec
+    legacy_dict = base_spec.to_dict()
+    legacy_dict.pop("max_concurrent_leases")
+    assert LeaseSpec.from_dict(legacy_dict).max_concurrent_leases == 4
+
+    with pytest.raises(ValueError, match="max_concurrent_leases"):
+        LeaseSpec(spool=str(tmp_path / "spool-bad"), max_concurrent_leases=0)
+    with pytest.raises(ValueError, match="max_concurrent_leases"):
+        LeaseSpec(spool=str(tmp_path / "spool-bad"), max_concurrent_leases=True)  # type: ignore[arg-type]
+
+    task_with_cap = {
+        "environment": {
+            "kind": "slurm_lease_spool",
+            "spool": str(tmp_path / "spool-from-task"),
+            "lease": {
+                "provider": "slurm_broker",
+                "partition": "gpu-part",
+                "max_nodes": 4,
+                "max_concurrent_leases": 3,
+                "job_name_prefix": "camp-demo",
+            },
+        }
+    }
+    parsed_spec = LeaseSpec.from_task_spec(task_with_cap)
+    assert parsed_spec.max_concurrent_leases == 3
+    assert parsed_spec.job_name == "camp-demo.bench"
+
+    # 1. Busy 4-GPU watcher (remaining_s=7166s, running wall=6600s, elapsed=1678s ->
+    #    effective_after_running_s=2244s) + 3 backlogged 4-GPU pending jobs -> scales out
+    #    1 lease per tick until pending_leases == blocked_pending (or cap reached).
+    spool = tmp_path / "spool-elastic"
+    pdir = spool / "pending"
+    pdir.mkdir(parents=True)
+    for idx in range(1, 4):
+        (pdir / f"job-{idx}.sh").write_text(
+            f"#!/bin/bash\n#spool: gpus=4 wall=6600\necho job-{idx}\n",
+            encoding="utf-8",
+        )
+
+    now = time.time()
+    _write_watcher(
+        spool,
+        watcher="node0-busy",
+        slurm_job="3001",
+        alive_epoch=now - 5.0,
+        ends_at_epoch=now + 7166.0,
+        devices=["0", "1", "2", "3"],
+        free=[],
+        running=[
+            {
+                "name": "active-agentx",
+                "devices": ["0", "1", "2", "3"],
+                "gpus": 4,
+                "wall_s": 6600,
+                "elapsed_s": 1678,
+            }
+        ],
+    )
+
+    spec = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=str(spool),
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="02:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        use_gres=False,
+        storage_mode="shared_fs",
+        job_name="camp-demo.bench",
+        helper_extra_args=("--cluster", "cluster-a"),
+        max_concurrent_leases=4,
+    )
+
+    broker_jobs: list[dict[str, Any]] = [
+        {
+            "job_id": "3001",
+            "job_name": "camp-demo.bench-initial",
+            "state": "RUNNING",
+            "nodes": 1,
+            "time_limit": "02:00:00",
+        },
+        # Unrelated job from another campaign must be ignored by prefix filter!
+        {
+            "job_id": "9999",
+            "job_name": "other-project-train",
+            "state": "PENDING",
+            "nodes": 4,
+            "time_limit": "04:00:00",
+        },
+    ]
+    submitted_meta: list[tuple[str, str]] = []
+    next_id = [8101]
+
+    def _broker_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "list" in cmd:
+            return CommandOutput(0, stdout=json.dumps(broker_jobs))
+        if "submit" in cmd:
+            jname = cmd[cmd.index("--job-name") + 1]
+            cname = cmd[cmd.index("--container-name") + 1]
+            nodes_v = int(cmd[cmd.index("--nodes") + 1])
+            tl_v = cmd[cmd.index("--time-limit") + 1]
+            jid = str(next_id[0])
+            next_id[0] += 1
+            submitted_meta.append((jname, cname))
+            broker_jobs.append(
+                {
+                    "job_id": jid,
+                    "job_name": jname,
+                    "state": "PENDING",
+                    "nodes": nodes_v,
+                    "time_limit": tl_v,
+                }
+            )
+            return CommandOutput(0, stdout=json.dumps({"job_id": jid}))
+        return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+    backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_broker_runner,
+    )
+
+    # Tick 1: 1 RUNNING + 0 PENDING -> PROVISIONED lease #2 (8101).
+    d1 = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        session_entry_script=f"{spool}/session_entry.sh",
+        max_wall_s=7200,
+        max_nodes=4,
+        max_concurrent_leases=4,
+        now=now,
+    )
+    assert d1.action == "PROVISIONED"
+    assert d1.job_id == "8101"
+    assert d1.nodes == 1
+    assert "effective_after_running_s=2244s" in d1.reason
+    assert "active_leases=1->2" in d1.reason
+    assert "blocked_pending=3" in d1.reason
+
+    # Tick 2: 1 RUNNING + 1 PENDING (< 3 blocked_pending) -> PROVISIONED lease #3 (8102).
+    d2 = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        session_entry_script=f"{spool}/session_entry.sh",
+        max_wall_s=7200,
+        max_nodes=4,
+        max_concurrent_leases=4,
+        now=now,
+    )
+    assert d2.action == "PROVISIONED"
+    assert d2.job_id == "8102"
+    assert "active_leases=2->3" in d2.reason
+
+    # Tick 3: 1 RUNNING + 2 PENDING (< 3 blocked_pending) -> PROVISIONED lease #4 (8103).
+    d3 = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        session_entry_script=f"{spool}/session_entry.sh",
+        max_wall_s=7200,
+        max_nodes=4,
+        max_concurrent_leases=4,
+        now=now,
+    )
+    assert d3.action == "PROVISIONED"
+    assert d3.job_id == "8103"
+    assert "active_leases=3->4" in d3.reason
+
+    # All submitted leases received unique job_name and container_name.
+    assert len(submitted_meta) == 3
+    assert len({m[0] for m in submitted_meta}) == 3
+    assert len({m[1] for m in submitted_meta}) == 3
+
+    # Tick 4: pending_leases=3 == blocked_pending=3 -> ALREADY_PENDING (no extra submit!).
+    d4 = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        session_entry_script=f"{spool}/session_entry.sh",
+        max_wall_s=7200,
+        max_nodes=4,
+        max_concurrent_leases=4,
+        now=now,
+    )
+    assert d4.action == "ALREADY_PENDING"
+    assert len(submitted_meta) == 3
+
+    # 2. Enforce max_concurrent_leases=2 cap even when max_nodes=8 allows more nodes.
+    broker_jobs[:] = [broker_jobs[0], broker_jobs[1]]  # 3001 RUNNING + unrelated 9999
+    submitted_meta.clear()
+    d_cap_l1 = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=7200,
+        max_nodes=8,
+        max_concurrent_leases=2,
+        now=now,
+    )
+    assert d_cap_l1.action == "PROVISIONED"
+    d_cap_l2 = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=7200,
+        max_nodes=8,
+        max_concurrent_leases=2,
+        now=now,
+    )
+    assert d_cap_l2.action == "ALREADY_PENDING"
+    assert "max_concurrent_leases=2" in d_cap_l2.reason
+    assert len(submitted_meta) == 1
+
+    # 3. Enforce max_nodes=2 cap even when max_concurrent_leases=4 allows more leases.
+    broker_jobs[:] = [broker_jobs[0]]  # 3001 RUNNING (1n)
+    submitted_meta.clear()
+    d_cap_n1 = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=7200,
+        max_nodes=2,
+        max_concurrent_leases=4,
+        now=now,
+    )
+    assert d_cap_n1.action == "PROVISIONED"
+    d_cap_n2 = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=7200,
+        max_nodes=2,
+        max_concurrent_leases=4,
+        now=now,
+    )
+    assert d_cap_n2.action == "ALREADY_PENDING"
+    assert "max_nodes=2" in d_cap_n2.reason
+    assert len(submitted_meta) == 1
+
+    # 4. Criterion B parallel speedup: even when 1 short pending job fits after current running
+    #    job finishes (1800+120=1920 <= effective_after_running_s=2244), scale out 1 parallel
+    #    lease rather than blocking behind the busy node; once that lease starts booting
+    #    (RUNNING without watcher yet), treat it as incoming and do NOT double-submit!
+    for f in pdir.glob("*.sh"):
+        f.unlink()
+    (pdir / "job-short.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho short\n",
+        encoding="utf-8",
+    )
+    broker_jobs[:] = [broker_jobs[0]]  # 3001 RUNNING (1n, busy)
+    submitted_meta.clear()
+    d_par = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=7200,
+        max_nodes=4,
+        max_concurrent_leases=4,
+        now=now,
+    )
+    assert d_par.action == "PROVISIONED"
+    assert "parallel_scaleout" in d_par.reason
+    assert "overflow(" not in d_par.reason
+    # Simulate newly provisioned lease entering RUNNING while its container is still booting
+    # (no watcher JSON yet) -> must be recognized as incoming -> ALREADY_PENDING!
+    broker_jobs[-1]["state"] = "RUNNING"
+    d_booting = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=7200,
+        max_nodes=4,
+        max_concurrent_leases=4,
+        now=now,
+    )
+    assert d_booting.action == "ALREADY_PENDING"
+    assert d_booting.job_id == d_par.job_id
+    assert len(submitted_meta) == 1
+
+    # 5. Idle watcher directly fits pending job (free_gpus=4, remaining_s=7000, wall=2400) ->
+    #    strict NOOP with zero broker calls!
+    (pdir / "job-short.sh").unlink()
+    (pdir / "job-idle-fit.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=2400\necho fit\n",
+        encoding="utf-8",
+    )
+    _write_watcher(
+        spool,
+        watcher="node0-busy",
+        slurm_job="3001",
+        alive_epoch=now - 5.0,
+        ends_at_epoch=now + 7000.0,
+        devices=["0", "1", "2", "3"],
+        free=["0", "1", "2", "3"],
+        running=[],
+    )
+    idle_calls: list[tuple[str, ...]] = []
+    idle_backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=lambda argv: (
+            idle_calls.append(tuple(str(a) for a in argv)) or CommandOutput(0, stdout="[]")
+        ),
+    )
+    d_idle_noop = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=idle_backend,
+        max_wall_s=7200,
+        max_nodes=4,
+        max_concurrent_leases=4,
+        now=now,
+    )
+    assert d_idle_noop.action == "NOOP"
+    assert d_idle_noop.pending_jobs == ("job-idle-fit",)
+    assert idle_calls == []

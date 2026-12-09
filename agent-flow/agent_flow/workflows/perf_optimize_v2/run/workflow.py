@@ -4265,29 +4265,48 @@ class PerfOptimizeV2Workflow:
                 call_kwargs["broker_backend"] = broker_backend
             if _fn_accepts_param(ensure_fn, "session_entry_script"):
                 call_kwargs["session_entry_script"] = session_entry_script
-            if (
-                env_spec.lease is not None
-                and env_spec.lease.max_nodes is not None
-                and _fn_accepts_param(ensure_fn, "max_nodes")
-            ):
-                call_kwargs["max_nodes"] = env_spec.lease.max_nodes
+            if env_spec.lease is not None:
+                if env_spec.lease.max_nodes is not None and _fn_accepts_param(
+                    ensure_fn, "max_nodes"
+                ):
+                    call_kwargs["max_nodes"] = env_spec.lease.max_nodes
+                if env_spec.lease.max_concurrent_leases is not None and _fn_accepts_param(
+                    ensure_fn, "max_concurrent_leases"
+                ):
+                    call_kwargs["max_concurrent_leases"] = env_spec.lease.max_concurrent_leases
             decision = ensure_fn(lease_spec, spool_local_dir, **call_kwargs)
             if decision is None:
                 return None
             if isinstance(decision, Mapping):
-                return dict(decision)
-            to_dict = getattr(decision, "to_dict", None)
-            if callable(to_dict):
-                converted = to_dict()
-                if isinstance(converted, Mapping):
-                    return dict(converted)
-            return {
-                "action": str(getattr(decision, "action", "NOOP") or "NOOP"),
-                "job_id": str(getattr(decision, "job_id", "") or ""),
-                "nodes": getattr(decision, "nodes", None),
-                "wall_time": str(getattr(decision, "wall_time", "") or ""),
-                "reason": str(getattr(decision, "reason", "") or ""),
-            }
+                payload = dict(decision)
+            else:
+                to_dict = getattr(decision, "to_dict", None)
+                if callable(to_dict):
+                    converted = to_dict()
+                    if isinstance(converted, Mapping):
+                        payload = dict(converted)
+                    else:
+                        payload = {}
+                else:
+                    payload = {}
+                if not payload:
+                    payload = {
+                        "action": str(getattr(decision, "action", "NOOP") or "NOOP"),
+                        "job_id": str(getattr(decision, "job_id", "") or ""),
+                        "nodes": getattr(decision, "nodes", None),
+                        "wall_time": str(getattr(decision, "wall_time", "") or ""),
+                        "reason": str(getattr(decision, "reason", "") or ""),
+                    }
+            if (
+                str(payload.get("action") or "").strip().upper() == "PROVISIONED"
+                and not str(payload.get("reason") or "").strip()
+            ):
+                payload["reason"] = (
+                    f"provisioned {payload.get('nodes') or lease_spec.nodes}-node lease "
+                    f"{payload.get('job_id') or 'unknown'} "
+                    f"(wall={payload.get('wall_time') or lease_spec.wall_time})"
+                )
+            return payload
 
         return _lease_tick
 

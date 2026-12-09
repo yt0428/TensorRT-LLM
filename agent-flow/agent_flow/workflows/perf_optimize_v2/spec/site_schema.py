@@ -30,6 +30,7 @@ StorageMode = Literal["node_local", "shared_fs"]
 DEFAULT_CONTAINER_REPO_PATH: str = "/workspace/TensorRT-LLM"
 DEFAULT_ACCESS_POLL_INTERVAL_S: float = 15.0
 DEFAULT_ACCESS_TRANSIENT_RETRIES: int = 3
+DEFAULT_MAX_CONCURRENT_LEASES: int = 4
 LEASE_PROVIDERS: tuple[str, ...] = ("native_slurm", "slurm_ssh", "custom")
 LEASE_PROVIDER_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 AGENT_BACKENDS: tuple[str, ...] = ("devin", "claude-code", "codex")
@@ -100,6 +101,7 @@ LEASE_KEYS: tuple[str, ...] = (
     "partition",
     "account",
     "max_nodes",
+    "max_concurrent_leases",
     "time_limit",
     "handover_lead",
     "extra_args",
@@ -296,6 +298,7 @@ class LeaseSpec:
     partition: str = ""
     account: str = ""
     max_nodes: int = 1
+    max_concurrent_leases: int = DEFAULT_MAX_CONCURRENT_LEASES
     time_limit: str | None = None
     handover_lead: str | None = None
     extra_args: tuple[str, ...] = ()
@@ -309,6 +312,7 @@ class LeaseSpec:
         out: dict[str, Any] = {
             "provider": self.provider,
             "max_nodes": self.max_nodes,
+            "max_concurrent_leases": self.max_concurrent_leases,
             "use_gres": self.use_gres,
             "storage_mode": self.storage_mode,
         }
@@ -329,6 +333,16 @@ class LeaseSpec:
         if self.helper_extra_args:
             out["helper_extra_args"] = list(self.helper_extra_args)
         return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LeaseSpec:
+        """Validate and construct a :class:`LeaseSpec` from a plain mapping."""
+        errors: list[str] = []
+        parsed = _validate_lease(data, errors, where="lease")
+        if errors or parsed is None:
+            bullet_list = "\n  - ".join(errors or ["'lease' must be a mapping"])
+            raise SiteSchemaError(f"invalid lease spec:\n  - {bullet_list}")
+        return parsed
 
 
 @dataclass(frozen=True)
@@ -459,7 +473,9 @@ class EnvironmentSpec:
         if self.lease is not None:
             lines.append(
                 f"Outer lease provisioner: provider=`{self.lease.provider}`, "
-                f"max_nodes={self.lease.max_nodes}, storage_mode=`{self.lease.storage_mode}`."
+                f"max_nodes={self.lease.max_nodes}, "
+                f"max_concurrent_leases={self.lease.max_concurrent_leases}, "
+                f"storage_mode=`{self.lease.storage_mode}`."
             )
         return "\n".join(lines)
 
@@ -729,6 +745,15 @@ def _validate_lease(block: Any, errors: list[str], *, where: str) -> LeaseSpec |
     else:
         max_nodes_val = int(max_nodes)
 
+    raw_max_leases = block.get("max_concurrent_leases", DEFAULT_MAX_CONCURRENT_LEASES)
+    if raw_max_leases is None:
+        max_concurrent_leases_val = DEFAULT_MAX_CONCURRENT_LEASES
+    elif not _is_int(raw_max_leases) or raw_max_leases < 1:
+        errors.append(f"'{where}.max_concurrent_leases' must be an integer >= 1")
+        max_concurrent_leases_val = DEFAULT_MAX_CONCURRENT_LEASES
+    else:
+        max_concurrent_leases_val = int(raw_max_leases)
+
     time_limit = block.get("time_limit")
     if time_limit is not None:
         _check_duration(time_limit, f"{where}.time_limit", errors)
@@ -780,6 +805,7 @@ def _validate_lease(block: Any, errors: list[str], *, where: str) -> LeaseSpec |
         partition=partition.strip(),
         account=account.strip(),
         max_nodes=max_nodes_val,
+        max_concurrent_leases=max_concurrent_leases_val,
         time_limit=None if time_limit is None else str(time_limit),
         handover_lead=None if handover_lead is None else str(handover_lead),
         extra_args=extra_args,
@@ -1251,6 +1277,7 @@ __all__ = [
     "DEFAULT_ACCESS_POLL_INTERVAL_S",
     "DEFAULT_ACCESS_TRANSIENT_RETRIES",
     "DEFAULT_CONTAINER_REPO_PATH",
+    "DEFAULT_MAX_CONCURRENT_LEASES",
     "DEVICE_KEYS",
     "DeviceSpec",
     "ENVIRONMENT_KEYS",
