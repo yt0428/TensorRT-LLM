@@ -20,6 +20,7 @@
 #include "kv_cache_manager_v2/coldPageCodec.h"
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/config.h"
+#include "kv_cache_manager_v2/diskIoEngine.h"
 #include "kv_cache_manager_v2/eventSink.h"
 #include "kv_cache_manager_v2/evictionController.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
@@ -46,9 +47,25 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 class Page;
 class KvCache;
 class CopyEngine;
+class DiskIoChannel;
 class StagingBuffer;
 class StagingBufferManager;
 struct BackgroundDiskWrites; // utils/copyUtils.h
+
+struct DiskIoIterationStats
+{
+    DiskIoStats io;
+    uint64_t reserveEvictedPages = 0;
+    uint64_t reserveDeferredPages = 0;
+    uint64_t lastLevelDroppedPages = 0;
+    uint64_t failedPages = 0;
+    uint64_t retainedCopiesCurrent = 0;
+    uint64_t retainedCopiesCreated = 0;
+    uint64_t retainedCopiesReused = 0;
+    uint64_t retainedCopiesReclaimed = 0;
+    uint64_t retainedCopiesDropped = 0;
+    bool streamMemOps = false;
+};
 
 using MigrationRecorder
     = std::function<void(std::vector<SharedPtr<Page>> const&, std::vector<Slot> const&, CacheLevel, CacheLevel)>;
@@ -187,6 +204,7 @@ public:
 
     // Release a slot back to its pool.
     void releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot);
+    void releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot, DiskIoTicket ticket);
     // Locality domain whose memory backs a slot of this life cycle at this level; nullopt when not localized.
     [[nodiscard]] std::optional<LocalityDomainId> localityDomainOf(CacheLevel level, LifeCycleId lc, SlotId slot) const;
 
@@ -254,6 +272,20 @@ public:
     int64_t prefetch(CacheLevel dstLevel,
         TypedVec<LifeCycleId, TypedVec<CacheLevel, std::vector<SharedPtr<Page>>>> const& pages,
         std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt);
+
+    // ---- Disk tier ---------------------------------------------------------
+
+    [[nodiscard]] DiskIoChannel* diskIo() const noexcept
+    {
+        return mDiskIo.get();
+    }
+
+    void reapDiskIo();
+    void maintainHostReserve();
+    DiskIoIterationStats getAndResetDiskIoStats();
+    void waitForPageIo(std::vector<SharedPtr<Page>> const& pages);
+    void waitForPageIo(Page& page);
+    void flushDiskIo();
 
     // ---- Query helpers -----------------------------------------------------
 
@@ -613,7 +645,12 @@ private:
     [[nodiscard]] LayerGroupId getMigrationBatchingLayerGroupId(
         CacheLevel dstLevel, CacheLevel srcLevel, LifeCycleId lifeCycle) const;
     void submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
-        PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
+        PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
+        std::vector<DiskIoTicket>* pageTickets = nullptr, bool fenceDisk = true);
+    void recordDiskBatch(
+        std::vector<SharedPtr<Page>> const& pages, std::vector<DiskIoTicket> const& pageTickets, bool isRead);
+    void detachFailedPage(SharedPtr<Page> const& page);
+    void evictForHostReserve(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& numPages);
 
     //! The level's storage when it is a remote level (storage/remoteMem.h), else null.
     [[nodiscard]] RemoteCacheLevelStorage* remoteLevel(CacheLevel level) const;
@@ -698,7 +735,41 @@ private:
     // Dedicated pinned-host ring for Remote <-> Disk migrations so slow NVMe I/O never head-of-line blocks
     // Remote <-> GPU onboards or Host <-> Remote transfers.
     std::unique_ptr<StagingBufferManager> mRemoteDiskStagingManager;
+    // Declared before mCopyEngine because CopyEngine borrows it.
+    std::unique_ptr<DiskIoChannel> mDiskIo;
     std::unique_ptr<CopyEngine> mCopyEngine;
+
+    struct DiskBatchRecord
+    {
+        bool isRead = false;
+        std::vector<DiskIoTicket> uniqueTickets;
+        std::vector<DiskIoTicket> pageTickets;
+        std::vector<WeakPtr<Page>> pages;
+    };
+
+    std::vector<DiskBatchRecord> mInflightDiskBatches;
+
+    struct DeferredRelease
+    {
+        CacheLevel level;
+        PoolGroupIndex poolGroup;
+        Slot slot;
+        DiskIoTicket ticket;
+    };
+
+    std::vector<DeferredRelease> mDeferredReleases;
+    bool mUnfencedDiskReads = false;
+    bool mUnfencedDiskWrites = false;
+    double mHostReserveFraction = 0.0;
+    size_t mMaxPendingWriteBytes = 0;
+    uint64_t mReserveEvictedPages = 0;
+    uint64_t mReserveDeferredPages = 0;
+    uint64_t mLastLevelDroppedPages = 0;
+    uint64_t mFailedPages = 0;
+    uint64_t mIterRetainedCreated = 0;
+    uint64_t mIterRetainedReused = 0;
+    uint64_t mIterRetainedReclaimed = 0;
+    uint64_t mIterRetainedDropped = 0;
     // One remote-memory client per rendezvous directory, shared by this manager's levels that name it. The page
     // staging buffer is registered with each and deregistered before the staging is freed.
     std::vector<SharedPtr<RemoteMemClient>> mRemoteClients;
@@ -777,15 +848,18 @@ private:
         // The write-through that made this copy, while it may still be running; promoted if an eviction takes the
         // copy back before it finishes. Null for copies kept after a restore.
         std::shared_ptr<BackgroundDiskWrites const> write;
+        // Unfenced DiskIoChannel read ticket that may still be reading from this slot.
+        DiskIoTicket inFlightTicket = kNoDiskIoTicket;
     };
 
     using RetainedCopyList = std::list<RetainedCopy>;
 
     void addRetainedCopy(Page& page, CacheLevel level, PoolGroupIndex pgIdx, Slot slot,
-        std::shared_ptr<BackgroundDiskWrites const> write = nullptr);
+        std::shared_ptr<BackgroundDiskWrites const> write = nullptr, DiskIoTicket inFlightTicket = kNoDiskIoTicket);
     //! Takes \p page's retained copy at \p level back as its slot. If the copy's write is still running, it is
     //! promoted to a required write; the slot's ready event orders the page after it.
     [[nodiscard]] std::optional<Slot> takeRetainedCopy(Page const& page, CacheLevel level);
+    [[nodiscard]] bool hasRetainedCopy(Page const& page, CacheLevel level) const noexcept;
     //! Whether \p page has a reusable retained copy at \p level: its write is still running, or has finished
     //! without error. A copy whose write failed is released instead. A running write that later fails leaves the
     //! page where a failed required write would.
@@ -793,7 +867,7 @@ private:
     bool reserveRetainedCopy(Page const& page, CacheLevel level, bool reserve) noexcept;
     void releaseRetainedCopies(CacheLevel level, PoolGroupIndex pgIdx, SlotCount count);
     void releaseAllRetainedCopies(std::optional<CacheLevel> level);
-    void eraseRetainedCopy(RetainedCopyList::iterator iter);
+    void eraseRetainedCopy(RetainedCopyList::iterator iter, bool waitInFlight = false);
 
     TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk tier
     TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk tier

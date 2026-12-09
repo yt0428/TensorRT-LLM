@@ -283,6 +283,11 @@ def disk_copy_counters(manager: Any) -> dict[str, int]:
     return dict(_cpp().disk_copy_counters(manager))
 
 
+def inject_disk_io_faults(manager: Any, reads: bool, count: int, errno_value: int) -> None:
+    """Fail the next ``count`` disk reads (or writes) with ``errno_value``; 0 stops it."""
+    _cpp().inject_disk_io_faults(manager, reads, count, errno_value)
+
+
 def sparse_cache_resident_ordinals(kv_cache: Any, lc_id: int) -> list[int]:
     """Resident unit ordinal per sparse cache entry, laid out [buffer][entry].
 

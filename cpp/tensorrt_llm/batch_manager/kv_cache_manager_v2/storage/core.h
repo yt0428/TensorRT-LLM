@@ -467,7 +467,7 @@ class DiskSlotPool : public SlotPoolBase
 {
 public:
     // directory: path under which to create the temp file.
-    DiskSlotPool(std::string const& directory, size_t slotSize, SlotCount numSlots);
+    DiskSlotPool(std::string const& directory, size_t slotSize, SlotCount numSlots, bool directIo = false);
     ~DiskSlotPool() override;
 
     SlotCount numSlots() const noexcept override;
@@ -490,8 +490,14 @@ public:
         return mFd;
     }
 
+    [[nodiscard]] bool usesDirectIo() const noexcept
+    {
+        return mDirectIo;
+    }
+
 private:
     int mFd = kBadFileDescriptor;
+    bool mDirectIo = false;
     // Tracks the file size, which only resize() changes: the file is created unlinked and owned
     // solely by this pool, so nothing else can grow or shrink it behind us. Held here because
     // slotAddress() bounds-checks against it on every call, and querying the file would make that
@@ -832,7 +838,8 @@ public:
 class DiskPoolGroup : public PoolGroupBase
 {
 public:
-    DiskPoolGroup(SlotCount numSlots, TypedVec<PoolIndex, size_t> const& slotSizeList, std::string const& directory);
+    DiskPoolGroup(SlotCount numSlots, TypedVec<PoolIndex, size_t> const& slotSizeList, std::string const& directory,
+        bool directIo = false);
 
     [[nodiscard]] CacheTier cacheTier() const noexcept override
     {
@@ -1231,7 +1238,7 @@ class DiskCacheLevelStorage : public CacheLevelStorage
 {
 public:
     DiskCacheLevelStorage(TypedVec<PoolGroupIndex, SlotDesc> const& slotDescList,
-        TypedVec<PoolGroupIndex, SlotCount> const& slotCountList, std::string directory);
+        TypedVec<PoolGroupIndex, SlotCount> const& slotCountList, std::string directory, bool directIo = false);
 
     CacheTier cacheTier() const noexcept override
     {

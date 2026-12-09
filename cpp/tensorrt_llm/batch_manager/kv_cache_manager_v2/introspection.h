@@ -77,6 +77,7 @@ public:
     // back-pointer invariant Block::replacePage() maintains.
     static std::optional<bool> committedPageIsLinked(KvCache const& kvCache, int ordinal, int lcId);
     static bool allTreePagesDroppable(KvCacheManager& manager);
+    static void injectDiskIoFaults(KvCacheManager& manager, bool reads, int count, int errnoValue);
 
     // The device-resident state of a request's sparse history cache for
     // one life cycle. Synchronises and copies back, so it is test-only. Empty when the

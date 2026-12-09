@@ -240,6 +240,10 @@ public:
     std::optional<BlockKey> probeFirstNewBlockKey(
         ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false);
 
+    // Read-only check whether the matched prefix currently has any page on disk or with an in-flight disk read.
+    bool hasDiskResidentPrefix(
+        ReuseScope reuseScope = {}, TokenSpan inputTokens = {}, bool knownNoDigest = false) const;
+
     // ---- Memory pool queries -----------------------------------------------
 
     // Base address of the memory pool. When indexMode is PER_LAYER, returns pool group base
@@ -412,6 +416,10 @@ public:
     void recordDiskPrefetchBlocks(int64_t numBlocks);
     // Return the number of disk-prefetched blocks since the last drain and reset it.
     int64_t getAndResetIterationDiskPrefetchBlocks();
+    // Settle finished disk I/O and refill the host write-behind reserve; no-op without a disk tier.
+    void maintainHostReserve();
+    // Return and reset disk tier I/O counters since the last drain.
+    DiskIoIterationStats getAndResetDiskIoStats();
     // Accumulate a request's initial current-residency cached-token attribution, indexed by cache
     // level, into the current iteration window. Committed alongside the scalar iteration stats so
     // both views cover exactly the same requests.

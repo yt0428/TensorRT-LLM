@@ -155,6 +155,13 @@ def drop_decoder_context_requests_waiting_for_encoder_output(
     return filtered_requests
 
 
+def is_context_request_waiting_for_kv_onboard(req: LlmRequest) -> bool:
+    """Return whether context scheduling is blocked on KV cache disk onboarding."""
+    # Compared with `is True` so a stand-in object answering every attribute name stays
+    # schedulable.
+    return getattr(req, "py_kv_onboard_pending", False) is True
+
+
 def split_encoder_from_decoder_context_requests(
     requests: RequestList,
 ) -> tuple[RequestList, RequestList]:
@@ -383,6 +390,8 @@ class RequestScheduler(ABC):
     def is_request_in_schedulable_state(self, request: LlmRequest) -> bool:
         """Return whether request state permits admission to a forward batch."""
         if is_decoder_context_request_waiting_for_encoder_output(request):
+            return False
+        if is_context_request_waiting_for_kv_onboard(request):
             return False
         if request.state in (
             LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER,

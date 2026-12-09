@@ -337,6 +337,9 @@ public:
     // Best-effort prefetch active pages to the target cache level.
     bool prefetch(CacheLevel target);
 
+    // Status of disk reads for this cache's active pages: PENDING, OK, or FAILED.
+    DiskIoStatus pollDiskReads(bool wait = false);
+
     // ---- Capacity / history ------------------------------------------------
 
     //! Resize capacity and/or history length, preserving OPTIONAL recovery by default.
@@ -983,6 +986,7 @@ private:
     TypedVec<LifeCycleId, ScratchSlots> mScratchSlots;
     // Previously active caches resume after sleep without new-request utilization gating.
     bool mResumeAfterSleep = false;
+    bool mDeferredCopySourceFailed = false;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

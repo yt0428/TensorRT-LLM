@@ -20,6 +20,7 @@
 #include "kv_cache_manager_v2/blockRadixTree.h"
 #include "kv_cache_manager_v2/coldPageCodec.h"
 #include "kv_cache_manager_v2/common.h"
+#include "kv_cache_manager_v2/diskIoChannel.h"
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/kvCacheManager.h"
 #include "kv_cache_manager_v2/sparseCacheKernels.h"
@@ -943,6 +944,8 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
             copiedSources[lcIdx] = lock->page();
 
             CacheLevel const sourceLevel = lock->page()->cacheLevel;
+            storageMgr.waitForPageIo(*lock->page());
+            mDeferredCopySourceFailed = mDeferredCopySourceFailed || lock->page()->ioFailed;
             storageMgr.copySlotData(lcIdx, kHotLevel, sourceLevel, newSlot.slotId(), lock->page()->slotId(), cudaStr);
             if ((!mManager->lifeCycles().isSsm(lcIdx)) && (recordManagerStats || recordRequestStats))
             {
@@ -1111,6 +1114,66 @@ bool KvCache::prefetch(CacheLevel target)
         return false;
     }
     return true;
+}
+
+DiskIoStatus KvCache::pollDiskReads(bool wait)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = mManager->lockExclusive();
+    auto& storageMgr = mManager->storage();
+    DiskIoChannel const* const diskIo = storageMgr.diskIo();
+    if (diskIo == nullptr)
+    {
+        return DiskIoStatus::kOk;
+    }
+    if (mDeferredCopySourceFailed)
+    {
+        return DiskIoStatus::kFailed;
+    }
+    auto& engine = diskIo->engine();
+    std::vector<SharedPtr<Page>> pages;
+    for (auto const& activePage : _activePages())
+    {
+        if (auto page = _page(activePage.ordinal, activePage.beamIdx, activePage.lcId))
+        {
+            pages.push_back(std::move(page));
+        }
+    }
+    bool pending = false;
+    for (auto const& page : pages)
+    {
+        if (page->ioFailed)
+        {
+            return DiskIoStatus::kFailed;
+        }
+        DiskIoTicket const ticket = page->diskIoTicket;
+        if (ticket == kNoDiskIoTicket)
+        {
+            continue;
+        }
+        DiskIoStatus const status = wait ? engine.wait(ticket) : engine.query(ticket);
+        if (status == DiskIoStatus::kPending)
+        {
+            pending = true;
+        }
+        else if (status == DiskIoStatus::kOk)
+        {
+            page->diskIoTicket = kNoDiskIoTicket;
+        }
+        else
+        {
+            storageMgr.reapDiskIo();
+            return DiskIoStatus::kFailed;
+        }
+    }
+    if (pending)
+    {
+        return DiskIoStatus::kPending;
+    }
+    storageMgr.reapDiskIo();
+    bool const anyFailed
+        = std::any_of(pages.begin(), pages.end(), [](SharedPtr<Page> const& page) { return page->ioFailed; });
+    return anyFailed ? DiskIoStatus::kFailed : DiskIoStatus::kOk;
 }
 
 void KvCache::suspend()

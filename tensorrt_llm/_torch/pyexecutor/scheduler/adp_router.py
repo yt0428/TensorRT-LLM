@@ -45,6 +45,14 @@ from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Set, Tuple
 
 from tensorrt_llm.bindings.executor import RequestType
 from tensorrt_llm.logger import logger
+from tensorrt_llm.runtime.working_set_routing import (
+    DEFAULT_L2_UNC_DECAY,
+    DEFAULT_L2_WINDOW_REQS,
+    ROUTING_MODE_GEN_AB,
+    ROUTING_MODE_GEN_AB_PHYS_UNC,
+    WorkingSetTracker,
+    resolve_routing_mode,
+)
 
 from ..llm_request import LlmRequestState
 from ..request_utils import can_process_attention_dp_request, get_from_waiting_queue
@@ -92,7 +100,13 @@ def _item_num_input_tokens(req_item: RequestQueueItem) -> int:
     return _num_input_tokens(req_item.request)
 
 
-_NEW_CONV_PLACEMENTS = ("round_robin", "least_queued", "least_tokens", "least_prefill")
+_NEW_CONV_PLACEMENTS = (
+    "round_robin",
+    "least_queued",
+    "least_tokens",
+    "least_prefill",
+    "working_set",
+)
 
 
 def _pending_prefill_tokens(req) -> int:
@@ -258,6 +272,7 @@ class ADPRouter(ABC):
     """
 
     needs_prefix_matches: bool = False
+    needs_physical_feedback: bool = False
     # Whether routing reads prompt token ids; if not, ranks receive only the prompts they own.
     reads_prompt_tokens: bool = False
 
@@ -390,6 +405,7 @@ class ADPRouter(ABC):
         include_kv_cache_load: bool = False,
         num_pending_new_requests: int = 0,
         iter_stats_enabled: bool = False,
+        physical_feedback: tuple[int, int] | None = None,
     ) -> list[RankState]:
         """Build local RankState, allgather across DP ranks, return all states.
 
@@ -419,6 +435,8 @@ class ADPRouter(ABC):
             iter_stats_enabled: Whether iteration stats are collected. It must be
                 identical on every rank (config-derived, not "a payload is
                 pending"), because it picks the collective.
+            physical_feedback: Optional ``(recent_disk_io_kb, recent_uncached_tokens)``
+                pair to piggyback for physical-feedback working-set routing.
         """
         local_state = self._build_local_rank_state(
             active_requests,
@@ -429,7 +447,13 @@ class ADPRouter(ABC):
             num_connector_transfers,
             connector_poll_failed,
         )
-        serialized = local_state.serialize(include_kv_cache_load)
+        include_physical_feedback = physical_feedback is not None
+        if physical_feedback is not None:
+            local_state.recent_disk_io_kb, local_state.recent_uncached_tokens = physical_feedback
+        serialized = local_state.serialize(
+            include_kv_cache_load,
+            include_physical_feedback=include_physical_feedback,
+        )
         if iter_stats_enabled:
             # The iteration payload carries a float hit rate and a KV snapshot
             # that only some ranks hold, so its width and types differ between
@@ -1263,6 +1287,8 @@ class ConversationAwareADPRouter(ADPRouter):
         home_wait_rounds: Optional[int] = None,
         strict_affinity: bool = False,
         strict_affinity_max_wait_iters: int = 0,
+        active_window_reqs: int = DEFAULT_L2_WINDOW_REQS,
+        routing_mode: str | None = None,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self._strict_affinity = strict_affinity
@@ -1276,6 +1302,12 @@ class ConversationAwareADPRouter(ADPRouter):
         self._new_conv_placement = (
             new_conv_placement if new_conv_placement in _NEW_CONV_PLACEMENTS else "round_robin"
         )
+        self._uses_working_set = self._new_conv_placement in ("least_tokens", "working_set")
+        self._routing_mode = resolve_routing_mode(routing_mode)
+        self.needs_physical_feedback = self._uses_working_set and self._routing_mode in (
+            ROUTING_MODE_GEN_AB,
+            ROUTING_MODE_GEN_AB_PHYS_UNC,
+        )
         # (prompt length, rank) of each conversation's last turn on its rank, under the same
         # LRU cap; kept only while least_prefill placement or the V2 scheduler's long-prefill
         # demotion consumes the estimate (set_publish_uncached_estimate).
@@ -1284,6 +1316,11 @@ class ConversationAwareADPRouter(ADPRouter):
         self._max_sessions = max(1, int(max_sessions))
         self._fair_share_multiplier = max(1.0, float(fair_share_multiplier))
         self._round_robin_cursor = 0
+        self._ws_tp_size = 0
+        self._ws_tracker: WorkingSetTracker[int] = WorkingSetTracker(
+            window_reqs=active_window_reqs,
+            unc_decay=DEFAULT_L2_UNC_DECAY,
+        )
 
     def create_rank_state(
         self,
@@ -1327,12 +1364,20 @@ class ConversationAwareADPRouter(ADPRouter):
         conv_id = self._conversation_id(req_item)
         return None if conv_id is None else self._conv_to_rank.get(conv_id)
 
-    def _record_target_rank(self, conv_id: str, rank: int) -> None:
+    def _ensure_ws_ranks(self, tp_size: int) -> None:
+        if self._ws_tp_size != tp_size:
+            self._ws_tp_size = tp_size
+            self._ws_tracker.reset_targets(range(tp_size))
+
+    def _record_target_rank(self, conv_id: str, rank: int, num_tokens: int = 0) -> None:
         """Bind/refresh the rank a conversation is pinned to (LRU-touch + evict)."""
         self._conv_to_rank[conv_id] = rank
         self._conv_to_rank.move_to_end(conv_id)
         while len(self._conv_to_rank) > self._max_sessions:
-            self._conv_to_rank.popitem(last=False)
+            evicted_id, _ = self._conv_to_rank.popitem(last=False)
+            self._ws_tracker.drop_session(evicted_id)
+        if self._uses_working_set and self._ws_tp_size > 0:
+            self._ws_tracker.record_turn(conv_id, rank, num_tokens)
 
     def set_publish_uncached_estimate(self, enabled: bool) -> None:
         """Publish py_uncached_prefill_tokens while the scheduler's long-prefill demotion uses
@@ -1497,15 +1542,67 @@ class ConversationAwareADPRouter(ADPRouter):
         waiting_queue.mark_admitted(chosen)
         return chosen, placement
 
-    def _pick_rank(self, num_active: List[int], token_load: List[int], soft_cap: int) -> int:
+    def _pick_rank(
+        self,
+        num_active: List[int],
+        token_load: List[int],
+        soft_cap: int,
+        phys_disk: Optional[List[float]] = None,
+        phys_unc: Optional[List[float]] = None,
+    ) -> int:
         """``new_conv_placement`` over all ranks, preferring ranks under ``soft_cap``.
 
-        ``token_load`` is read only by ``least_tokens`` and ``least_prefill``.
+        ``token_load`` is read only by ``least_tokens``, ``working_set``, and ``least_prefill``.
         """
         tp_size = len(num_active)
         preferred = [r for r in range(tp_size) if num_active[r] < soft_cap]
         cands = preferred or list(range(tp_size))
-        if self._new_conv_placement in ("least_tokens", "least_prefill"):
+        if self._uses_working_set:
+            self._ws_tracker.expire()
+            has_phys = (
+                self.needs_physical_feedback
+                and phys_disk is not None
+                and phys_unc is not None
+                and (
+                    sum(phys_disk[r] for r in cands) > 0.0
+                    or sum(phys_unc[r] for r in cands) > 0.0
+                )
+            )
+            if not self._ws_tracker.has_live_sessions and not has_phys:
+                rank = min(
+                    cands,
+                    key=lambda r: (
+                        token_load[r],
+                        num_active[r],
+                        (r - self._round_robin_cursor) % tp_size,
+                    ),
+                )
+            else:
+                q_vals = [float(num_active[r]) for r in cands]
+                secondary = [
+                    (
+                        token_load[r],
+                        num_active[r],
+                        (r - self._round_robin_cursor) % tp_size,
+                    )
+                    for r in cands
+                ]
+                best_idx = self._ws_tracker.select_best_index(
+                    cands,
+                    q_vals,
+                    secondary_keys=secondary,
+                    phys_disk_vals=[phys_disk[r] for r in cands]
+                    if (self.needs_physical_feedback and phys_disk is not None)
+                    else None,
+                    phys_unc_vals=[phys_unc[r] for r in cands]
+                    if (self.needs_physical_feedback and phys_unc is not None)
+                    else None,
+                    routing_mode=self._routing_mode,
+                )
+                rank = cands[best_idx]
+            self._round_robin_cursor = (rank + 1) % tp_size
+            return rank
+        if self._new_conv_placement == "least_prefill":
             rank = min(
                 cands,
                 key=lambda r: (
@@ -1557,7 +1654,9 @@ class ConversationAwareADPRouter(ADPRouter):
                 self._publish_uncached_prefill_estimate(req_item, target_dp_rank, None)
                 all_ranks_new_requests[target_dp_rank].append(req_item)
                 if conv_id is not None:
-                    self._record_target_rank(conv_id, target_dp_rank)
+                    self._record_target_rank(
+                        conv_id, target_dp_rank, _item_num_input_tokens(req_item)
+                    )
             else:
                 remaining.append(req_item)
         return remaining
@@ -1570,6 +1669,8 @@ class ConversationAwareADPRouter(ADPRouter):
         placement: Optional[Dict[int, int]] = None,
     ) -> Tuple[Dict[int, List[RequestQueueItem]], int]:
         tp_size = len(all_rank_states)
+        if self._uses_working_set:
+            self._ensure_ws_ranks(tp_size)
         all_ranks_new_requests: Dict[int, List[RequestQueueItem]] = {
             s.rank: [] for s in all_rank_states
         }
@@ -1582,7 +1683,9 @@ class ConversationAwareADPRouter(ADPRouter):
             if rank is None:
                 unplanned.append(req_item)
                 continue
-            self._record_target_rank(self._conversation_id(req_item), rank)  # LRU touch
+            self._record_target_rank(
+                self._conversation_id(req_item), rank, _item_num_input_tokens(req_item)
+            )  # LRU touch
             self._publish_uncached_prefill_estimate(req_item, rank, rank)
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
@@ -1606,7 +1709,9 @@ class ConversationAwareADPRouter(ADPRouter):
             self._publish_uncached_prefill_estimate(req_item, rank, rank)
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
-            self._record_target_rank(self._conversation_id(req_item), rank)
+            self._record_target_rank(
+                self._conversation_id(req_item), rank, _item_num_input_tokens(req_item)
+            )
 
         # 1) Honour an explicit attention_dp_rank for a new conversation and
         #    record that placement. Existing conversations keep their binding.
@@ -1619,7 +1724,7 @@ class ConversationAwareADPRouter(ADPRouter):
 
         # Only allgathered state and broadcast requests enter the estimate;
         # local KV statistics would make ranks disagree on placement.
-        by_tokens = self._new_conv_placement in ("least_tokens", "least_prefill")
+        by_tokens = self._uses_working_set or self._new_conv_placement == "least_prefill"
 
         def placement_tokens(req_item: RequestQueueItem) -> int:
             if self._new_conv_placement == "least_prefill" and req_item.request is not None:
@@ -1627,12 +1732,18 @@ class ConversationAwareADPRouter(ADPRouter):
             return _item_num_input_tokens(req_item)
 
         token_load: list[int] = []
+        phys_disk: list[float] = []
+        phys_unc: list[float] = []
         if by_tokens:
             token_load = [0] * tp_size
+            phys_disk = [0.0] * tp_size
+            phys_unc = [0.0] * tp_size
             for state in all_rank_states:
                 token_load[state.rank] = state.num_active_tokens + sum(
                     placement_tokens(item) for item in all_ranks_new_requests[state.rank]
                 )
+                phys_disk[state.rank] = float(max(0, state.recent_disk_io_kb))
+                phys_unc[state.rank] = float(max(0, state.recent_uncached_tokens))
 
         # 2) Soft cap for spreading new conversations across ranks, clamped to
         #    per-rank slot capacity so no placement path can overfill a rank.
@@ -1648,6 +1759,7 @@ class ConversationAwareADPRouter(ADPRouter):
 
         for req_item in remaining_unscheduled:
             conv_id = self._conversation_id(req_item)
+            req_tokens = _item_num_input_tokens(req_item)
             rank = None
             home_rank = None if conv_id is None else self._conv_to_rank.get(conv_id)
             # Ranks held for a request of an earlier admission group count as full (pop_requests).
@@ -1665,7 +1777,7 @@ class ConversationAwareADPRouter(ADPRouter):
                     and target_rank not in avoid
                 ):
                     rank = target_rank
-                    self._record_target_rank(conv_id, target_rank)  # LRU touch
+                    self._record_target_rank(conv_id, target_rank, req_tokens)  # LRU touch
                 # else: target saturated this batch -> fall through to overflow
                 # WITHOUT rebinding, so the conversation returns next batch.
 
@@ -1679,10 +1791,16 @@ class ConversationAwareADPRouter(ADPRouter):
                         max(n, max_num_active_requests) if r in avoid else n
                         for r, n in enumerate(counts)
                     ]
-                rank = self._pick_rank(counts, token_load, expected_num_active_requests)
+                rank = self._pick_rank(
+                    counts,
+                    token_load,
+                    expected_num_active_requests,
+                    phys_disk=phys_disk if self._uses_working_set else None,
+                    phys_unc=phys_unc if self._uses_working_set else None,
+                )
                 if conv_id is not None and conv_id not in self._conv_to_rank:
                     # Bind this new conversation to its first-turn rank.
-                    self._record_target_rank(conv_id, rank)
+                    self._record_target_rank(conv_id, rank, req_tokens)
 
             self._publish_uncached_prefill_estimate(req_item, rank, home_rank)
             all_ranks_new_requests[rank].append(req_item)

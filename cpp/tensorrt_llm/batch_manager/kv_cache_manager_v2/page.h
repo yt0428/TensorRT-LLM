@@ -19,6 +19,7 @@
 
 #include "kv_cache_manager_v2/blockRadixTree.h"
 #include "kv_cache_manager_v2/common.h"
+#include "kv_cache_manager_v2/diskIoEngine.h"
 #include "kv_cache_manager_v2/evictionController.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/storage/core.h"
@@ -65,6 +66,10 @@ public:
     std::optional<NodeRef> nodeRef; // present → scheduled for eviction
     //! Dedupes the pages of one batched call: the StorageManager::nextVisitStamp() of the last call that took it.
     uint64_t visitStamp = 0;
+    //! Ticket of the disk transfer that produced or read this page, or kNoDiskIoTicket.
+    DiskIoTicket diskIoTicket = kNoDiskIoTicket;
+    //! True when a disk transfer for this page failed and its contents cannot be trusted.
+    bool ioFailed = false;
 
     Page(StorageManager* mgr, LifeCycleId lc, CacheLevel level, Priority prio);
 

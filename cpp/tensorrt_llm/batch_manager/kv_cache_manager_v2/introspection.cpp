@@ -19,6 +19,7 @@
 
 #include "kv_cache_manager_v2/batch.h"
 #include "kv_cache_manager_v2/blockRadixTree.h"
+#include "kv_cache_manager_v2/diskIoChannel.h"
 
 #include "kv_cache_manager_v2/kvCache.h"
 #include "kv_cache_manager_v2/kvCacheManager.h"
@@ -890,6 +891,13 @@ std::optional<HostMemPlacement> KvCacheIntrospection::probeHostMemPlacement(size
 
     placement.nodePageCounts = residentPagesPerNode(base);
     return placement;
+}
+
+void KvCacheIntrospection::injectDiskIoFaults(KvCacheManager& manager, bool reads, int count, int errnoValue)
+{
+    auto* const diskIo = manager.storage().diskIo();
+    TLLM_CHECK_WITH_INFO(diskIo != nullptr, "injectDiskIoFaults requires a disk tier");
+    diskIo->engine().injectFaults(reads ? DiskIoKind::kRead : DiskIoKind::kWrite, count, errnoValue);
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

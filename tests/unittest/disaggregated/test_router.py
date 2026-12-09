@@ -3563,3 +3563,224 @@ async def test_conversation_router_follow_always_two_failed_requests_leave_no_en
     assert load == 30_100
     await finish(retry, 3, success=True)
     assert not router._conv_tokens_undo and not router._conv_tokens_setter
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_working_set_cold_start_and_heavy_tail():
+    """Cold-start bursts spread uniformly and heavy idle working sets are avoided."""
+    servers = ["ctx0", "ctx1"]
+    router = ConversationRouter(server_role=None, servers=servers)
+
+    counts = {s: 0 for s in servers}
+    for i in range(6):
+        req = _make_request(conversation_id=f"cold-{i}", prompt="p" * 100)
+        srv, _ = await router.get_next_server(req)
+        await router.finish_request(req)
+        counts[srv] += 1
+    assert counts == {"ctx0": 3, "ctx1": 3}
+
+    grow = _make_request(conversation_id="cold-0", prompt="a" * 2_000_000)
+    heavy_srv, _ = await router.get_next_server(grow)
+    await router.finish_request(grow)
+    light_srv = "ctx1" if heavy_srv == "ctx0" else "ctx0"
+    assert router._get_content_load(heavy_srv) == 0
+    assert router._get_content_load(light_srv) == 0
+
+    new_req = _make_request(conversation_id="fresh-after-heavy",
+                            prompt="b" * 1000)
+    picked, _ = await router.get_next_server(new_req)
+    await router.finish_request(new_req)
+    assert picked == light_srv
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_working_set_scale_invariance_and_no_kv_mult():
+    """10x prompt scaling gives identical placement; turn-0 length never biases selection."""
+
+    async def run_scaled(scale: int) -> list[str]:
+        router = ConversationRouter(server_role=None, servers=["ctx0", "ctx1"])
+        stream = [
+            ("c0", 100),
+            ("c1", 400),
+            ("c0", 2000),
+            ("c2", 150),
+            ("c3", 300),
+            ("c1", 600),
+            ("c4", 80),
+        ]
+        out = []
+        for cid, length in stream:
+            req = _make_request(conversation_id=cid,
+                                prompt="x" * (length * scale))
+            srv, _ = await router.get_next_server(req)
+            await router.finish_request(req)
+            out.append(srv)
+        return out
+
+    assert await run_scaled(1) == await run_scaled(10)
+
+    async def probe(prompt_len: int) -> str:
+        router = ConversationRouter(server_role=None, servers=["ctx0", "ctx1"])
+        for cid, length in [("r0", 500_000), ("r1", 100_000), ("r0", 1_500_000)]:
+            req = _make_request(conversation_id=cid, prompt="a" * length)
+            await router.get_next_server(req)
+            await router.finish_request(req)
+        probe_req = _make_request(conversation_id="probe",
+                                  prompt="b" * prompt_len)
+        srv, _ = await router.get_next_server(probe_req)
+        await router.finish_request(probe_req)
+        return srv
+
+    assert await probe(500) == await probe(1_500_000)
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_working_set_subagent_expiry_and_server_churn():
+    """Subagent affinity, window expiry + reactivation, and server add/remove cleanup."""
+    from tensorrt_llm.llmapi.disagg_utils import ServerRole
+
+    servers = ["ctx0", "ctx1"]
+    router = ConversationRouter(server_role=ServerRole.CONTEXT,
+                                servers=servers,
+                                active_window_reqs=3)
+
+    parent = _make_request(conversation_id="parent-1", prompt="p" * 250_000)
+    parent_srv, _ = await router.get_next_server(parent)
+    await router.finish_request(parent)
+
+    sub = CompletionRequest(
+        model="TinyLlama",
+        prompt=["s" * 500_000],
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+        conversation_params=ConversationParams(
+            conversation_id="sub-1", subagent_affinity_id="parent-1"),
+    )
+    sub_srv, _ = await router.get_next_server(sub)
+    await router.finish_request(sub)
+    assert sub_srv == parent_srv
+    assert router._ws_tracker.live_cnt(parent_srv) == 1
+    assert router._ws_tracker.live_ws(parent_srv) >= 100_000.0
+
+    other = _make_request(conversation_id="other", prompt="y" * 200_000)
+    other_srv, _ = await router.get_next_server(other)
+    await router.finish_request(other)
+    assert other_srv != parent_srv
+    for i in range(4):
+        rn = _make_request(conversation_id="other",
+                           prompt="y" * (200_000 + i * 1000))
+        assert (await router.get_next_server(rn))[0] == other_srv
+        await router.finish_request(rn)
+
+    router._ws_tracker.expire()
+    assert router._ws_tracker.live_cnt(parent_srv) == 0
+    assert router._ws_tracker.live_ws(parent_srv) == 0.0
+    assert router._ws_tracker.live_unc(parent_srv) == 0.0
+
+    ret = _make_request(conversation_id="parent-1", prompt="p" * 600_000)
+    assert (await router.get_next_server(ret))[0] == parent_srv
+    await router.finish_request(ret)
+    assert router._ws_tracker.live_cnt(parent_srv) == 1
+
+    await router.remove_server(parent_srv)
+    assert parent_srv not in router._ws_tracker._live_ws
+    assert parent_srv not in router._ws_tracker._live_cnt
+    await router.add_server("ctx2")
+    assert router._ws_tracker.live_cnt("ctx2") == 0
+    assert router._ws_tracker.live_ws("ctx2") == 0.0
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_3ctx_c600_uniform_and_heavy_tail_balance():
+    """3-CTX-node c=600 routing distributes ~200 sessions/node cleanly and balances heavy-tail WS."""
+    import random
+    from tensorrt_llm.llmapi.disagg_utils import ServerRole
+
+    servers = ["ctx0:8000", "ctx1:8000", "ctx2:8000"]
+    router = ConversationRouter(
+        server_role=ServerRole.CONTEXT,
+        servers=servers,
+        new_conversation_min_match_blocks=0,
+    )
+
+    # 1) Cold-start c=600 burst with shared system preamble: must split exactly 200/200/200!
+    shared_preamble = "system_prompt_prefix_" * 400
+    counts = {s: 0 for s in servers}
+    session_server = {}
+    for i in range(600):
+        cid = f"sess-{i}"
+        req = _make_request(conversation_id=cid,
+                            prompt=shared_preamble + f" user-{i}")
+        srv, _ = await router.get_next_server(req)
+        await router.finish_request(req)
+        counts[srv] += 1
+        session_server[cid] = srv
+    assert counts == {"ctx0:8000": 200, "ctx1:8000": 200, "ctx2:8000": 200}
+
+    # 2) Sticky follow-ups stay on their pinned CTX node; subagents follow parent across all 3 nodes.
+    for i in range(0, 600, 20):
+        cid = f"sess-{i}"
+        follow = _make_request(conversation_id=cid,
+                               prompt=shared_preamble + f" turn2-{i}")
+        srv, _ = await router.get_next_server(follow)
+        await router.finish_request(follow)
+        assert srv == session_server[cid]
+
+        sub = CompletionRequest(
+            model="TinyLlama",
+            prompt=[shared_preamble + f" subagent-{i}"],
+            disaggregated_params=DisaggregatedParams(
+                request_type="context_only"),
+            conversation_params=ConversationParams(
+                conversation_id=f"sub-{i}", subagent_affinity_id=cid),
+        )
+        sub_srv, _ = await router.get_next_server(sub)
+        await router.finish_request(sub)
+        assert sub_srv == session_server[cid]
+
+    # 3) Heavy-tail working-set imbalance on ctx0 steers new sessions to ctx1 & ctx2 (never ctx0).
+    router_ht = ConversationRouter(
+        server_role=ServerRole.CONTEXT,
+        servers=servers,
+        new_conversation_min_match_blocks=0,
+    )
+    rng = random.Random(42)
+    # Seed 1 session per server; make ctx0's session 20x heavier than ctx1/ctx2.
+    for idx, (cid, tok) in enumerate([
+        ("h0", 40_000),
+        ("h1", 40_000),
+        ("h2", 40_000),
+    ]):
+        req = _make_request(conversation_id=cid, prompt="w" * tok)
+        await router_ht.get_next_server(req)
+        await router_ht.finish_request(req)
+    heavy_srv = router_ht._session_table["h0"][0]
+    grow = _make_request(conversation_id="h0", prompt="w" * 2_000_000)
+    assert (await router_ht.get_next_server(grow))[0] == heavy_srv
+    await router_ht.finish_request(grow)
+
+    # Next 12 new sessions should heavily prefer the 2 light CTX servers over heavy_srv.
+    new_counts = {s: 0 for s in servers}
+    for i in range(12):
+        tok = rng.randint(50_000, 150_000)
+        req = _make_request(conversation_id=f"new-{i}", prompt="n" * tok)
+        srv, _ = await router_ht.get_next_server(req)
+        await router_ht.finish_request(req)
+        new_counts[srv] += 1
+    assert new_counts[heavy_srv] < min(
+        v for s, v in new_counts.items() if s != heavy_srv
+    ), f"Expected heavy_srv={heavy_srv} to receive fewer new sessions, got {new_counts}"
+
+    # 4) Coordinator by-key path also balances 3 CTX nodes evenly and updates _ws_tracker.
+    router_key = ConversationRouter(
+        server_role=ServerRole.CONTEXT,
+        servers=servers,
+        new_conversation_min_match_blocks=0,
+    )
+    key_counts = {s: 0 for s in servers}
+    for i in range(30):
+        key = {"conversation_id": f"k-{i}", "num_tokens": 4096}
+        srv, _, _ = await router_key.get_next_server_by_key(key, req_id=i + 1)
+        await router_key.finish_request_by_id(i + 1)
+        key_counts[srv] += 1
+    assert key_counts == {"ctx0:8000": 10, "ctx1:8000": 10, "ctx2:8000": 10}
+    assert [router_key._ws_tracker.live_cnt(s) for s in servers] == [10, 10, 10]

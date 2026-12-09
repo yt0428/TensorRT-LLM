@@ -18,6 +18,7 @@
 #include "kv_cache_manager_v2/kvCacheManager.h"
 #include "kv_cache_manager_v2/batch.h"
 #include "kv_cache_manager_v2/common.h"
+#include "kv_cache_manager_v2/diskIoChannel.h"
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/sparseCacheKernels.h"
 #include "kv_cache_manager_v2/storage/config.h"
@@ -1601,6 +1602,53 @@ int64_t KvCacheManager::getAndResetIterationDiskPrefetchBlocks()
     auto const numBlocks = mIterDiskPrefetchBlocks;
     mIterDiskPrefetchBlocks = 0;
     return numBlocks;
+}
+
+void KvCacheManager::maintainHostReserve()
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    storage().maintainHostReserve();
+}
+
+DiskIoIterationStats KvCacheManager::getAndResetDiskIoStats()
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    return storage().getAndResetDiskIoStats();
+}
+
+bool KvCacheManager::hasDiskResidentPrefix(ReuseScope reuseScope, TokenSpan inputTokens, bool knownNoDigest) const
+{
+    KVCM2_REJECT_IF_POISONED();
+    auto const apiLock = lockShared();
+    auto const* diskIo = mStorage->diskIo();
+    if (diskIo == nullptr)
+    {
+        return false;
+    }
+    auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
+    auto& engine = diskIo->engine();
+    for (auto const* block : match.blocks)
+    {
+        for (LifeCycleId lc{0}; lc < block->numLifeCycles(); ++lc)
+        {
+            auto const* page = block->getPage(lc);
+            if (page == nullptr)
+            {
+                continue;
+            }
+            if (mStorage->cacheTier(page->cacheLevel) == CacheTier::DISK)
+            {
+                return true;
+            }
+            if (page->diskIoTicket != kNoDiskIoTicket && engine.query(page->diskIoTicket) == DiskIoStatus::kPending)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void KvCacheManager::commitCachedTokensByLevel(CountsByLevel const& counts)

@@ -18,6 +18,7 @@
 #pragma once
 
 #include "kv_cache_manager_v2/common.h"
+#include "kv_cache_manager_v2/diskIoEngine.h"
 #include "kv_cache_manager_v2/stagingBuffer.h"
 
 #include <cstddef>
@@ -26,6 +27,8 @@
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
+
+class DiskIoChannel;
 
 struct CopyTask
 {
@@ -42,21 +45,30 @@ struct CopyTask
 class CopyEngine
 {
 public:
-    explicit CopyEngine(StagingBufferManager* pageStagingManager);
+    CopyEngine(StagingBufferManager* pageStagingManager, DiskIoChannel* diskIo = nullptr);
     ~CopyEngine() = default;
 
     CopyEngine(CopyEngine const&) = delete;
     CopyEngine& operator=(CopyEngine const&) = delete;
 
     // Transfer numBytes per task. Tasks must all share the same source and destination tiers.
-    void transfer(
-        CacheTier dstTier, CacheTier srcTier, size_t numBytes, std::vector<CopyTask> const& tasks, CUstream stream);
+    void transfer(CacheTier dstTier, CacheTier srcTier, size_t numBytes, std::vector<CopyTask> const& tasks,
+        CUstream stream, std::vector<DiskIoTicket>* taskTickets = nullptr, bool fenceDisk = true);
 
 private:
     [[nodiscard]] StagingBufferManager& pageStagingManager() const;
 
+    DiskIoTicket submitDisk(CacheTier dstTier, CacheTier srcTier, size_t numBytes, std::vector<CopyTask> const& tasks,
+        size_t begin, size_t end, CUstream stream, bool fence = true);
+
+    template <CacheTier DstTier, CacheTier MidTier, CacheTier SrcTier>
+    void twoHopTransfer(
+        size_t numBytes, std::vector<CopyTask> const& tasks, CUstream stream, std::vector<DiskIoTicket>* taskTickets);
+
     // Non-owning; null when every cold tier is GPU or host memory.
     StagingBufferManager* mPageStagingManager;
+    // Non-owning; null without an active DiskIoChannel.
+    DiskIoChannel* mDiskIo;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

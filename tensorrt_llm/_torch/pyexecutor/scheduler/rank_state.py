@@ -361,14 +361,20 @@ class RankState:
     num_generation_requests: int = 0
     num_connector_transfers: int = 0
     connector_poll_failed: bool = False
+    recent_disk_io_kb: int = 0
+    recent_uncached_tokens: int = 0
 
     def copy_iter_stats_from(self, iter_stats_payload: RankIterStatsPayload | None) -> None:
         if iter_stats_payload is not None:
             self.iter_stats = replace(iter_stats_payload)
 
-    def serialize(self, include_kv_cache_load: bool = False) -> list[int | float]:
+    def serialize(
+        self,
+        include_kv_cache_load: bool = False,
+        include_physical_feedback: bool = False,
+    ) -> list[int | float]:
         """Serialize to a flat list for allgather transport."""
-        return [
+        values: list[int | float] = [
             self.rank,
             self.num_active_requests,
             self.num_active_tokens,
@@ -380,6 +386,13 @@ class RankState:
             self.num_connector_transfers,
             int(self.connector_poll_failed),
         ]
+        if (
+            include_physical_feedback
+            or self.recent_disk_io_kb != 0
+            or self.recent_uncached_tokens != 0
+        ):
+            values.extend([self.recent_disk_io_kb, self.recent_uncached_tokens])
+        return values
 
     @classmethod
     def deserialize(cls, data: list[int | float]) -> RankState:
@@ -392,22 +405,29 @@ class RankState:
             stats_field_count = RankIterStatsPayload.snapshot_payload_size(
                 values[prefix_field_count:]
             )
-            if len(values) != prefix_field_count + stats_field_count + 4:
-                raise ValueError("Snapshot rank state requires four trailing fields")
+            tail_len = len(values) - (prefix_field_count + stats_field_count)
+            if tail_len not in (4, 6):
+                raise ValueError(
+                    "Snapshot rank state requires four trailing fields "
+                    "(or six with physical feedback)"
+                )
         else:
-            # Legacy messages have optional load telemetry and two or four tail
-            # fields. Keep their framing independent of the Python dataclass size.
+            # Legacy messages have optional load telemetry (9 vs 12 fields) and 0/2/4/6 tail
+            # fields. Compact wire lengths are even (14/16/18/20), full-KV-load lengths are odd
+            # (19/21/23), so framing stays unambiguous.
             telemetry_field_count = (
                 RankIterStatsPayload._ITER_STATS_FIELD_COUNT
                 + RankIterStatsPayload._KV_LOAD_FIELD_COUNT
             )
-            telemetry_payload_size = prefix_field_count + telemetry_field_count + 2
+            full_lengths = {
+                prefix_field_count + telemetry_field_count + tail for tail in (2, 4, 6)
+            }
             stats_field_count = (
                 telemetry_field_count
-                if len(values) >= telemetry_payload_size
+                if len(values) in full_lengths
                 else RankIterStatsPayload._ITER_STATS_FIELD_COUNT
             )
-        max_field_count = prefix_field_count + stats_field_count + 4
+        max_field_count = prefix_field_count + stats_field_count + 6
         if len(values) > max_field_count:
             raise ValueError(
                 f"RankState payload has {len(values)} fields, expected at most {max_field_count}"
@@ -440,4 +460,6 @@ class RankState:
             connector_poll_failed=bool(values[stats_end + 3])
             if len(values) > stats_end + 3
             else False,
+            recent_disk_io_kb=int(values[stats_end + 4]) if len(values) > stats_end + 4 else 0,
+            recent_uncached_tokens=int(values[stats_end + 5]) if len(values) > stats_end + 5 else 0,
         )

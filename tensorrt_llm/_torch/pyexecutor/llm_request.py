@@ -1332,6 +1332,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_ced_replay = None
         self.py_last_draft_tokens = None
         self.py_num_accepted_draft_tokens = 0
+        self.py_kv_onboard_pending = False
         # Denominator paired with py_num_accepted_draft_tokens: the number of
         # genuinely proposed draft tokens the sampler verified in the step it
         # wrote that numerator for (CUDA-graph padding excluded). Written by

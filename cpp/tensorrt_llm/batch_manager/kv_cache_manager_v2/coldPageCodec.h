@@ -149,4 +149,7 @@ public:
 //! Creates the lossless default codec that concatenates hot pools into one cold-page blob.
 [[nodiscard]] std::unique_ptr<IKvCacheColdPageCodec> createDefaultKvCacheColdPageCodec();
 
+//! Creates the default codec with cold pages padded up to a multiple of `coldPageAlignment` bytes.
+[[nodiscard]] std::unique_ptr<IKvCacheColdPageCodec> createAlignedDefaultKvCacheColdPageCodec(size_t coldPageAlignment);
+
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

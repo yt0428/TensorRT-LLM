@@ -385,6 +385,80 @@ class PrometheusExposure:
                 "to host by the prefetch mechanism. "
                 "Resets only when the serving process restarts."),
             labelnames=iteration_labelnames)
+        self.kv_cache_disk_write_bytes_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_write_bytes_total",
+            documentation="Total bytes the KV cache wrote to its disk tier",
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_required_write_bytes_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_disk_required_write_bytes_total",
+            documentation=(
+                "Total bytes written to the disk tier by fenced (required) "
+                "evictions"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_read_bytes_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_read_bytes_total",
+            documentation="Total bytes the KV cache read from its disk tier",
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_pending_write_bytes = Gauge(
+            name=self.metric_prefix + "kv_cache_disk_pending_write_bytes",
+            documentation="Disk tier write bytes queued but not yet complete",
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_failed_pages_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_failed_pages_total",
+            documentation=(
+                "Total KV cache pages whose disk read or write failed and "
+                "that left prefix reuse"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_retained_copies = Gauge(
+            name=self.metric_prefix + "kv_cache_disk_retained_copies",
+            documentation=(
+                "Current disk copies retained after restore for pages also "
+                "living in a hotter tier"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_retained_copies_reused_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_disk_retained_copies_reused_total",
+            documentation=(
+                "Total evictions to disk that reused a retained copy instead "
+                "of writing again"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_host_reserve_written_pages_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_host_reserve_written_pages_total",
+            documentation=(
+                "Total host pages written to disk ahead of demand to keep "
+                "the host tier's reserve of free slots"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_host_reserve_deferred_pages_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_host_reserve_deferred_pages_total",
+            documentation=(
+                "Host pages short of the reserve that were left for a later "
+                "step because queued disk writes were at their cap, summed "
+                "over steps"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_last_tier_dropped_pages_total = Counter(
+            name=self.metric_prefix + "kv_cache_last_tier_dropped_pages_total",
+            documentation=(
+                "Total KV cache pages dropped from the last cache tier to "
+                "make room, which leaves them in no tier"),
+            labelnames=iteration_labelnames)
+        self._disk_io_counters = (
+            ("writeBytes", self.kv_cache_disk_write_bytes_total),
+            ("requiredWriteBytes",
+             self.kv_cache_disk_required_write_bytes_total),
+            ("readBytes", self.kv_cache_disk_read_bytes_total),
+            ("failedPages", self.kv_cache_disk_failed_pages_total),
+            ("retainedCopiesReused",
+             self.kv_cache_disk_retained_copies_reused_total),
+            ("reserveEvictedPages",
+             self.kv_cache_host_reserve_written_pages_total),
+            ("reserveDeferredPages",
+             self.kv_cache_host_reserve_deferred_pages_total),
+            ("lastLevelDroppedPages",
+             self.kv_cache_last_tier_dropped_pages_total),
+        )
         self.kv_cache_alignment_forfeited_connector_tokens_total = Counter(
             name=self.metric_prefix +
             "kv_cache_alignment_forfeited_connector_tokens_total",
@@ -1803,6 +1877,19 @@ class PrometheusExposure:
         if disk_prefetch_blocks > 0:
             self._log_counter(self.kv_cache_disk_prefetch_blocks_total,
                               rank_labels, disk_prefetch_blocks)
+        if disk_io := iteration_stats.get("iterDiskIo"):
+            for key, counter in self._disk_io_counters:
+                value = disk_io.get(key, 0)
+                if value > 0:
+                    self._log_counter(counter, rank_labels, value)
+            if "pendingWriteBytes" in disk_io:
+                self._log_gauge(self.kv_cache_disk_pending_write_bytes,
+                                disk_io["pendingWriteBytes"],
+                                labels=rank_labels)
+            if "retainedCopiesCurrent" in disk_io:
+                self._log_gauge(self.kv_cache_disk_retained_copies,
+                                disk_io["retainedCopiesCurrent"],
+                                labels=rank_labels)
 
         self._log_cached_tokens_by_level(
             iteration_stats.get("iterCachedTokensByLevel"),

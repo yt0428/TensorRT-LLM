@@ -213,6 +213,17 @@ add_tllm_gtest(
   "unit;batch-manager;gpu")
 
 add_tllm_gtest(
+  kvCacheManagerV2DiskIoEngineTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2DiskIoEngineTest.cpp
+  LINK_LIBRARIES
+  tllm::kv_cache
+  LABELS
+  "unit;batch-manager")
+
+add_tllm_gtest(
   coldPageCodecTest
   OWNER
   batch-manager
