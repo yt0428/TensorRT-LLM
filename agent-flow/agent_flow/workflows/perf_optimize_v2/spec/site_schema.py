@@ -27,6 +27,8 @@ ENVIRONMENT_KINDS: tuple[str, ...] = ("local", "session_spool", "slurm_lease_spo
 POOL_ROLES: tuple[str, ...] = ("bench", "dev", "any")
 STORAGE_MODES: tuple[str, ...] = ("node_local", "shared_fs")
 StorageMode = Literal["node_local", "shared_fs"]
+MULTI_NODE_MODES: tuple[str, ...] = ("auto", "gang", "multistep")
+MultiNodeMode = Literal["auto", "gang", "multistep"]
 DEFAULT_CONTAINER_REPO_PATH: str = "/workspace/TensorRT-LLM"
 DEFAULT_ACCESS_POLL_INTERVAL_S: float = 15.0
 DEFAULT_ACCESS_TRANSIENT_RETRIES: int = 3
@@ -112,6 +114,7 @@ LEASE_KEYS: tuple[str, ...] = (
     "job_name_prefix",
     "helper_extra_args",
     "storage_mode",
+    "multi_node_mode",
 )
 AGENTS_TOP_KEYS: tuple[str, ...] = ("defaults", "roles")
 AGENT_ENTRY_KEYS: tuple[str, ...] = (
@@ -311,6 +314,7 @@ class LeaseSpec:
     job_name_prefix: str = ""
     helper_extra_args: tuple[str, ...] = ()
     storage_mode: StorageMode = "node_local"
+    multi_node_mode: MultiNodeMode = "auto"
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -319,6 +323,7 @@ class LeaseSpec:
             "max_concurrent_leases": self.max_concurrent_leases,
             "use_gres": self.use_gres,
             "storage_mode": self.storage_mode,
+            "multi_node_mode": self.multi_node_mode,
         }
         if self.partition:
             out["partition"] = self.partition
@@ -821,6 +826,21 @@ def _validate_lease(block: Any, errors: list[str], *, where: str) -> LeaseSpec |
     else:
         storage_mode = raw_storage_mode  # type: ignore[assignment]
 
+    raw_multi_node_mode = block.get("multi_node_mode", "auto")
+    if raw_multi_node_mode is None:
+        multi_node_mode: MultiNodeMode = "auto"
+    elif (
+        not isinstance(raw_multi_node_mode, str)
+        or raw_multi_node_mode.strip() not in MULTI_NODE_MODES
+    ):
+        errors.append(
+            f"'{where}.multi_node_mode' must be one of {MULTI_NODE_MODES}; "
+            f"got {raw_multi_node_mode!r}"
+        )
+        multi_node_mode = "auto"
+    else:
+        multi_node_mode = raw_multi_node_mode.strip()  # type: ignore[assignment]
+
     if not provider_str:
         return None
     return LeaseSpec(
@@ -839,6 +859,7 @@ def _validate_lease(block: Any, errors: list[str], *, where: str) -> LeaseSpec |
         job_name_prefix=job_name_prefix.strip(),
         helper_extra_args=helper_extra_args,
         storage_mode=storage_mode,
+        multi_node_mode=multi_node_mode,
     )
 
 
@@ -1312,6 +1333,8 @@ __all__ = [
     "LEASE_PROVIDER_PATTERN",
     "LEASE_PROVIDERS",
     "LeaseSpec",
+    "MULTI_NODE_MODES",
+    "MultiNodeMode",
     "POOL_ROLES",
     "SESSION_NAME_PATTERN",
     "SESSION_POOL_KEYS",

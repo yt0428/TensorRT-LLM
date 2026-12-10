@@ -637,6 +637,7 @@ class _LocalWatcherSummary:
     alive_free_gpus: int
     alive_max_remaining_s: float
     allocations: tuple[tuple[int, float], ...] = ()
+    gang_allocations: tuple[tuple[int, int, float], ...] = ()
 
 
 def _inspect_local_watchers(
@@ -707,6 +708,14 @@ def _inspect_local_watchers(
                 rem_s = None
 
         quarantined = {str(d) for d in (rec.get("quarantined") or ())}
+        devices = rec.get("devices")
+        if isinstance(devices, list):
+            w_total = sum(1 for d in devices if str(d) not in quarantined)
+        elif isinstance(rec.get("gpus"), int) and not isinstance(rec.get("gpus"), bool):
+            w_total = max(0, int(rec["gpus"]))
+        else:
+            w_total = 0
+
         handover = rec.get("handover") if isinstance(rec.get("handover"), Mapping) else {}
         if handover.get("successor"):
             # Dying watcher already has a live successor draining this spool.
@@ -720,16 +729,33 @@ def _inspect_local_watchers(
         else:
             w_free = 0
 
+        raw_running = rec.get("running")
+        running_gpu = isinstance(raw_running, list) and any(
+            isinstance(item, Mapping)
+            and (
+                bool(item.get("devices"))
+                or (
+                    isinstance(item.get("gpus"), int)
+                    and not isinstance(item.get("gpus"), bool)
+                    and int(item["gpus"]) > 0
+                )
+            )
+            for item in raw_running
+        )
+        w_is_idle_node = w_free > 0 and not running_gpu and (w_total == 0 or w_free >= w_total)
+
         slurm_job = str(rec.get("slurm_job") or "").strip()
         group_key = slurm_job or wkey
         entry = grouped.get(group_key)
         if entry is None:
             grouped[group_key] = {
                 "free_gpus": w_free,
+                "idle_nodes": 1 if w_is_idle_node else 0,
                 "remaining_s": rem_s,
             }
         else:
             entry["free_gpus"] = int(entry["free_gpus"]) + w_free
+            entry["idle_nodes"] = int(entry["idle_nodes"]) + (1 if w_is_idle_node else 0)
             if rem_s is not None:
                 prev_rem = entry["remaining_s"]
                 entry["remaining_s"] = rem_s if prev_rem is None else min(float(prev_rem), rem_s)
@@ -738,6 +764,7 @@ def _inspect_local_watchers(
         return _LocalWatcherSummary(True, 0, 0, 0.0)
 
     allocations: list[tuple[int, float]] = []
+    gang_allocations: list[tuple[int, int, float]] = []
     for entry in grouped.values():
         eff_rem = (
             float(default_remaining_s)
@@ -745,6 +772,7 @@ def _inspect_local_watchers(
             else round(float(entry["remaining_s"]), 1)
         )
         allocations.append((int(entry["free_gpus"]), eff_rem))
+        gang_allocations.append((int(entry["idle_nodes"]), int(entry["free_gpus"]), eff_rem))
 
     free_allocs = [pair for pair in allocations if pair[0] > 0]
     if free_allocs:
@@ -760,6 +788,7 @@ def _inspect_local_watchers(
         alive_free_gpus=alive_free_gpus,
         alive_max_remaining_s=alive_max_remaining_s,
         allocations=tuple(allocations),
+        gang_allocations=tuple(gang_allocations),
     )
 
 
@@ -772,6 +801,7 @@ class _SiteProbeState:
     last_error: str = ""
     last_merged_snapshot: SiteQueueSnapshot | None = None
     last_local_allocations: tuple[tuple[int, float], ...] = ()
+    last_local_gang_allocations: tuple[tuple[int, int, float], ...] = ()
 
 
 class AdaptiveSiteRouter:
@@ -908,6 +938,7 @@ class AdaptiveSiteRouter:
                     probed_at=base.probed_at or now_ts,
                 )
                 local_allocs = local_summary.allocations
+                local_gang_allocs = local_summary.gang_allocations
             else:
                 merged = replace(
                     base,
@@ -915,11 +946,13 @@ class AdaptiveSiteRouter:
                     probed_at=base.probed_at or now_ts,
                 )
                 local_allocs = ()
+                local_gang_allocs = ()
 
             with self._lock:
                 state = self._cache[endpoint.site_id]
                 state.last_merged_snapshot = merged
                 state.last_local_allocations = local_allocs
+                state.last_local_gang_allocations = local_gang_allocs
 
             return merged
 
@@ -1016,6 +1049,17 @@ class AdaptiveSiteRouter:
     ) -> float | None:
         with self._lock:
             local_allocs = self._cache[site_id].last_local_allocations
+            local_gang_allocs = self._cache[site_id].last_local_gang_allocations
+        ep = self._endpoints[site_id]
+        req_nodes = max(1, math.ceil(req_gpus / max(1, ep.gpus_per_node))) if req_gpus > 0 else 1
+
+        if req_nodes >= 2 and local_gang_allocs:
+            eligible_rems = [
+                rem
+                for idle_nodes, free_gpus, rem in local_gang_allocs
+                if idle_nodes >= req_nodes and free_gpus >= req_gpus and rem >= min_remaining_s
+            ]
+            return max(eligible_rems) if eligible_rems else None
 
         if local_allocs:
             if req_gpus <= 0:
@@ -1069,6 +1113,7 @@ class AdaptiveSiteRouter:
                 probed_at=base.probed_at or now_ts,
             )
             local_allocs = local_summary.allocations
+            local_gang_allocs = local_summary.gang_allocations
         else:
             merged = replace(
                 base,
@@ -1076,11 +1121,13 @@ class AdaptiveSiteRouter:
                 probed_at=base.probed_at or now_ts,
             )
             local_allocs = ()
+            local_gang_allocs = ()
 
         with self._lock:
             state = self._cache[endpoint.site_id]
             state.last_merged_snapshot = merged
             state.last_local_allocations = local_allocs
+            state.last_local_gang_allocations = local_gang_allocs
 
         return merged, local_summary
 
@@ -2507,6 +2554,7 @@ class MultiSiteSpoolExecutor:
                     session_entry_script=entry_script,
                     max_wall_s=ep.max_wall_s,
                     max_nodes=ep.max_nodes,
+                    max_concurrent_leases=ep.max_concurrent_leases,
                     now=now,
                 )
                 decisions.append(_normalize_lease_decision(raw, ep))

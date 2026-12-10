@@ -37,8 +37,10 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 
 from ..spec.site_schema import (
     DEFAULT_MAX_CONCURRENT_LEASES,
+    MULTI_NODE_MODES,
     STORAGE_MODES,
     AccessSpec,
+    MultiNodeMode,
     normalize_autotuner_cache_path,
 )
 from .spool_adapter import DEFAULT_WATCHER_STALE_S, SessionHealthStatus, check_session_ending
@@ -317,6 +319,7 @@ class LeaseSpec:
     use_segment: bool = False
     helper_extra_args: tuple[str, ...] = ()
     storage_mode: str = "node_local"
+    multi_node_mode: MultiNodeMode = "auto"
     step_args: tuple[str, ...] = ()
     helper_cmd: tuple[str, ...] = ()
     helper_python: str = ""
@@ -337,6 +340,14 @@ class LeaseSpec:
         if self.storage_mode not in STORAGE_MODES:
             raise ValueError(
                 f"invalid storage_mode {self.storage_mode!r}; expected one of {STORAGE_MODES}"
+            )
+        if (
+            not isinstance(self.multi_node_mode, str)
+            or self.multi_node_mode not in MULTI_NODE_MODES
+        ):
+            raise ValueError(
+                f"invalid multi_node_mode {self.multi_node_mode!r}; "
+                f"expected one of {MULTI_NODE_MODES}"
             )
         if self.segment is not None and (
             isinstance(self.segment, bool) or not isinstance(self.segment, int) or self.segment < 1
@@ -435,6 +446,7 @@ class LeaseSpec:
             "use_segment": self.use_segment,
             "helper_extra_args": list(self.helper_extra_args),
             "storage_mode": self.storage_mode,
+            "multi_node_mode": self.multi_node_mode,
             "step_args": list(self.step_args),
             "helper_cmd": list(self.helper_cmd),
             "helper_python": self.helper_python,
@@ -468,6 +480,15 @@ class LeaseSpec:
         raw_use_segment = data.get("use_segment", False)
         if not isinstance(raw_use_segment, bool):
             raise ValueError(f"use_segment must be a bool, got {raw_use_segment!r}")
+        raw_mn_mode = data.get("multi_node_mode", "auto")
+        if raw_mn_mode is None:
+            multi_node_mode: MultiNodeMode = "auto"
+        elif not isinstance(raw_mn_mode, str) or raw_mn_mode.strip() not in MULTI_NODE_MODES:
+            raise ValueError(
+                f"invalid multi_node_mode {raw_mn_mode!r}; expected one of {MULTI_NODE_MODES}"
+            )
+        else:
+            multi_node_mode = raw_mn_mode.strip()  # type: ignore[assignment]
         return cls(
             cluster=str(data.get("cluster") or "slurm"),
             role=str(data.get("role") or "bench"),  # type: ignore[arg-type]
@@ -499,6 +520,7 @@ class LeaseSpec:
             use_segment=raw_use_segment,
             helper_extra_args=tuple(str(a) for a in (data.get("helper_extra_args") or ())),
             storage_mode=str(data.get("storage_mode") or "node_local"),
+            multi_node_mode=multi_node_mode,
             step_args=tuple(str(a) for a in (data.get("step_args") or ())),
             helper_cmd=tuple(str(a) for a in (data.get("helper_cmd") or ())),
             helper_python=str(data.get("helper_python") or ""),
@@ -637,6 +659,15 @@ class LeaseSpec:
         storage_mode = str(
             lease_cfg.get("storage_mode") or env_cfg.get("storage_mode") or "node_local"
         )
+        raw_mn_mode = lease_cfg.get("multi_node_mode", "auto")
+        if raw_mn_mode is None:
+            multi_node_mode: MultiNodeMode = "auto"
+        elif not isinstance(raw_mn_mode, str) or raw_mn_mode.strip() not in MULTI_NODE_MODES:
+            raise ValueError(
+                f"invalid multi_node_mode {raw_mn_mode!r}; expected one of {MULTI_NODE_MODES}"
+            )
+        else:
+            multi_node_mode = raw_mn_mode.strip()  # type: ignore[assignment]
         exclusive = (
             True
             if parsed_exclusive is True
@@ -696,6 +727,7 @@ class LeaseSpec:
             use_segment=use_segment,
             helper_extra_args=helper_extra_args,
             storage_mode=storage_mode,
+            multi_node_mode=multi_node_mode,
             step_args=tuple(forwarded_step_args),
             helper_cmd=helper_cmd,
             helper_python=helper_python,
@@ -1979,13 +2011,20 @@ def parse_pending_spool_demands(
     spool_local_dir: str | Path,
     *,
     default_gpus_per_node: int | None = None,
+    gpus_per_node: int | None = None,
 ) -> list[dict[str, Any]]:
     """Parse ``#spool:`` headers from ``<spool>/pending/*.sh`` into pending demand records.
 
     Returns a list of dicts containing ``job_id``, ``gpus`` (``int`` or ``None`` for
-    ``gpus=all`` when ``default_gpus_per_node`` is unset), ``wall_s`` (integer seconds,
-    ``0`` if unspecified), and ``nodes`` (integer >= 1).
+    ``gpus=all`` when ``default_gpus_per_node`` / ``gpus_per_node`` is unset), ``wall_s``
+    (integer seconds, ``0`` if unspecified), and ``nodes`` (integer >= 1, parsed from
+    ``nodes=<K>`` or derived as ``ceil(gpus / gpus_per_node)`` when omitted).
     """
+    eff_gpn = gpus_per_node if gpus_per_node is not None else default_gpus_per_node
+    if eff_gpn is not None and (
+        isinstance(eff_gpn, bool) or not isinstance(eff_gpn, int) or eff_gpn < 1
+    ):
+        raise ValueError(f"gpus_per_node must be an integer >= 1, got {eff_gpn!r}")
     root = Path(spool_local_dir)
     pending_dir = root / "pending"
     if not pending_dir.is_dir():
@@ -2015,11 +2054,13 @@ def parse_pending_spool_demands(
                     header_kv[key.strip().lower()] = val.strip()
 
         nodes = 1
+        has_explicit_nodes = False
         if "nodes" in header_kv:
             try:
                 parsed_nodes = int(header_kv["nodes"])
                 if parsed_nodes >= 1:
                     nodes = parsed_nodes
+                    has_explicit_nodes = True
             except ValueError:
                 nodes = 1
 
@@ -2028,21 +2069,20 @@ def parse_pending_spool_demands(
         if raw_gpus is None:
             if job_id.startswith("free-"):
                 gpus = 0
-            elif default_gpus_per_node is not None:
-                gpus = int(default_gpus_per_node) * nodes
+            elif eff_gpn is not None:
+                gpus = int(eff_gpn) * nodes
             else:
                 gpus = None
         elif raw_gpus.lower() == "all":
-            gpus = int(default_gpus_per_node) * nodes if default_gpus_per_node is not None else None
+            gpus = int(eff_gpn) * nodes if eff_gpn is not None else None
         else:
             try:
                 gpus = max(0, int(raw_gpus))
             except ValueError:
-                gpus = (
-                    int(default_gpus_per_node) * nodes
-                    if default_gpus_per_node is not None
-                    else None
-                )
+                gpus = int(eff_gpn) * nodes if eff_gpn is not None else None
+
+        if not has_explicit_nodes and gpus is not None and gpus > 0 and eff_gpn is not None:
+            nodes = max(1, math.ceil(gpus / int(eff_gpn)))
 
         wall_s = _parse_nonneg_duration_seconds_lease(header_kv.get("wall")) or 0
         demands.append(
@@ -2176,6 +2216,17 @@ def _inspect_alive_watcher_allocations(
         else:
             w_free_gpus = w_gpus
 
+        w_holds_gpu = any(
+            bool(item.get("devices"))
+            or (
+                isinstance(item.get("gpus"), int)
+                and not isinstance(item.get("gpus"), bool)
+                and int(item["gpus"]) > 0
+            )
+            for item in running_items
+        )
+        w_is_idle_node = w_gpus > 0 and w_free_gpus >= w_gpus and not w_holds_gpu
+
         group_key = slurm_job or wkey
         entry = grouped.get(group_key)
         if entry is None:
@@ -2183,6 +2234,10 @@ def _inspect_alive_watcher_allocations(
                 "key": group_key,
                 "slurm_job": slurm_job,
                 "nodes": 1,
+                "idle_nodes": 1 if w_is_idle_node else 0,
+                "node_total_gpus": [w_gpus],
+                "node_free_gpus": [w_free_gpus],
+                "node_idle": [w_is_idle_node],
                 "gpus": w_gpus,
                 "free_gpus": w_free_gpus,
                 "remaining_s": rem_s,
@@ -2190,6 +2245,10 @@ def _inspect_alive_watcher_allocations(
             }
         else:
             entry["nodes"] = int(entry["nodes"]) + 1
+            entry["idle_nodes"] = int(entry["idle_nodes"]) + (1 if w_is_idle_node else 0)
+            entry["node_total_gpus"].append(w_gpus)
+            entry["node_free_gpus"].append(w_free_gpus)
+            entry["node_idle"].append(w_is_idle_node)
             entry["gpus"] = int(entry["gpus"]) + w_gpus
             entry["free_gpus"] = int(entry["free_gpus"]) + w_free_gpus
             entry["running_rem_s"] = max(float(entry["running_rem_s"]), w_running_rem_s)
@@ -2538,14 +2597,14 @@ def ensure_capacity_for_pending(
         eff_max_nodes = raw_max_nodes
 
     spool_root = Path(spool_local_dir)
-    demands = parse_pending_spool_demands(spool_root)
+    gpn = max(1, int(spec.gpus_per_node or 1))
+    demands = parse_pending_spool_demands(spool_root, default_gpus_per_node=gpn)
     if not demands:
         return LeaseDemandDecision(action="NOOP", reason="no pending spool jobs")
 
     all_pending_ids = tuple(str(d["job_id"]) for d in demands)
     now_ts = time.time() if now is None else float(now)
     margin = max(0, int(handover_margin_s))
-    gpn = max(1, int(spec.gpus_per_node or 1))
 
     allocations, alive_job_ids, stale_job_ids, _max_rem, max_alive_total_gpus = (
         _inspect_alive_watcher_allocations(spool_root, now=now_ts, stale_s=float(stale_s))
@@ -2570,36 +2629,86 @@ def ensure_capacity_for_pending(
             }
         )
 
-    virtual_free = [int(a["free_gpus"]) for a in allocations]
-    blocked_pending: list[dict[str, Any]] = []
-    for job in normalized_demands:
+    virtual_node_free = [list(a["node_free_gpus"]) for a in allocations]
+    virtual_node_idle = [list(a["node_idle"]) for a in allocations]
+    blocked_ids_set: set[str] = set()
+    # Pack multi-node Gang jobs before 1N jobs so a shared multi-node lease isn't fragmented.
+    sim_order = sorted(
+        normalized_demands,
+        key=lambda j: (int(j["needed_nodes"]), int(j["gpus"]), int(j["wall_s"])),
+        reverse=True,
+    )
+    for job in sim_order:
         req_gpus = int(job["gpus"])
-        req_nodes = int(job["nodes"])
+        req_needed_nodes = int(job["needed_nodes"])
         req_wall_s = int(job["wall_s"])
-        best_idx: int | None = None
-        best_key: tuple[int, float] | None = None
+
+        if req_needed_nodes >= 2:
+            best_alloc_idx: int | None = None
+            best_idle_nodes: list[int] = []
+            best_gang_key: tuple[int, int, float] | None = None
+            for idx, alloc in enumerate(allocations):
+                if int(alloc["nodes"]) < req_needed_nodes:
+                    continue
+                alloc_rem = alloc["remaining_s"]
+                if req_wall_s > 0:
+                    if alloc_rem is not None and float(alloc_rem) < req_wall_s + margin:
+                        continue
+                elif alloc_rem is not None and float(alloc_rem) <= 0.0:
+                    continue
+                idle_node_idxs = sorted(
+                    (ni for ni, is_idle in enumerate(virtual_node_idle[idx]) if is_idle),
+                    key=lambda ni: virtual_node_free[idx][ni],
+                    reverse=True,
+                )
+                if len(idle_node_idxs) < req_needed_nodes:
+                    continue
+                chosen_nodes = idle_node_idxs[:req_needed_nodes]
+                if sum(virtual_node_free[idx][ni] for ni in chosen_nodes) < req_gpus:
+                    continue
+                cand_gang_key = (
+                    len(idle_node_idxs),
+                    sum(virtual_node_free[idx]),
+                    float("inf") if alloc_rem is None else float(alloc_rem),
+                )
+                if best_gang_key is None or cand_gang_key < best_gang_key:
+                    best_gang_key = cand_gang_key
+                    best_alloc_idx = idx
+                    best_idle_nodes = chosen_nodes
+            if best_alloc_idx is not None:
+                for ni in best_idle_nodes:
+                    virtual_node_free[best_alloc_idx][ni] = 0
+                    virtual_node_idle[best_alloc_idx][ni] = False
+            else:
+                blocked_ids_set.add(str(job["job_id"]))
+            continue
+
+        best_1n: tuple[int, int] | None = None
+        best_1n_key: tuple[int, float] | None = None
         for idx, alloc in enumerate(allocations):
-            if int(alloc["nodes"]) < req_nodes:
-                continue
-            if virtual_free[idx] < req_gpus:
-                continue
             alloc_rem = alloc["remaining_s"]
             if req_wall_s > 0:
                 if alloc_rem is not None and float(alloc_rem) < req_wall_s + margin:
                     continue
             elif alloc_rem is not None and float(alloc_rem) <= 0.0:
                 continue
-            cand_key = (
-                virtual_free[idx],
-                float("inf") if alloc_rem is None else float(alloc_rem),
-            )
-            if best_key is None or cand_key < best_key:
-                best_key = cand_key
-                best_idx = idx
-        if best_idx is not None:
-            virtual_free[best_idx] -= req_gpus
+            rem_key = float("inf") if alloc_rem is None else float(alloc_rem)
+            for ni, node_free in enumerate(virtual_node_free[idx]):
+                if node_free < req_gpus:
+                    continue
+                cand_1n_key = (node_free, rem_key)
+                if best_1n_key is None or cand_1n_key < best_1n_key:
+                    best_1n_key = cand_1n_key
+                    best_1n = (idx, ni)
+        if best_1n is not None:
+            b_idx, b_ni = best_1n
+            if req_gpus > 0:
+                virtual_node_free[b_idx][b_ni] -= req_gpus
+                virtual_node_idle[b_idx][b_ni] = False
         else:
-            blocked_pending.append(job)
+            blocked_ids_set.add(str(job["job_id"]))
+
+    blocked_pending = [j for j in normalized_demands if str(j["job_id"]) in blocked_ids_set]
 
     if not blocked_pending:
         return LeaseDemandDecision(
@@ -2727,7 +2836,7 @@ def ensure_capacity_for_pending(
     overflow_jobs: list[dict[str, Any]] = []
     for job in blocked_pending:
         req_gpus = int(job["gpus"])
-        req_nodes = int(job["nodes"])
+        req_nodes = int(job["needed_nodes"])
         req_wall_s = int(job["wall_s"])
         fits_after_running = False
         for alloc in allocations:
@@ -2854,12 +2963,20 @@ def ensure_capacity_for_pending(
     unique_container_name = _sanitize_broker_name(
         f"{container_base}-{needed_nodes}n-{attempt_id[-8:]}"
     )
+    eff_use_segment = True if needed_nodes >= 2 else spec.use_segment
+    eff_segment = (
+        needed_nodes
+        if (needed_nodes >= 2 and spec.segment is not None and spec.segment < needed_nodes)
+        else spec.segment
+    )
     provision_spec = replace(
         spec,
         nodes=needed_nodes,
         wall_time=target_wall_str,
         job_name=unique_job_name,
         container_name=unique_container_name,
+        use_segment=eff_use_segment,
+        segment=eff_segment,
     )
     entry_str = str(session_entry_script).strip()
     if not entry_str:

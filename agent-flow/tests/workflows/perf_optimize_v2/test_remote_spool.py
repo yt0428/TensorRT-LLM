@@ -32,18 +32,22 @@ from agent_flow.workflows.perf_optimize_v2.execution import (
     BrokerLeaseBackend,
     BrokerStepSpec,
     CommandOutput,
+    GangTopologyPlan,
     LeaseSpec,
     MountedSharedSpoolExecutor,
     MountPathMapper,
     MultiStepTopologyPlan,
     NodePreflightReport,
+    OverlayValidationError,
     RemoteCommandResult,
     RemoteJobHandle,
     RemoteSpoolConfig,
     SlurmRemoteSpoolExecutor,
+    build_gang_job_script,
     build_multinode_or_disagg_steps,
     make_slurm_remote_runner,
     reconcile_orphaned_pending_jobs,
+    stage_compute_runtime,
 )
 from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
     _DISAGG_CONFIG_RENDER_PY,
@@ -3606,7 +3610,7 @@ def test_multinode_agg_tp8_and_tp16_multistep_routing_broker_and_sbatch(tmp_path
     assert "trtllm-llmapi-launch trtllm-serve" in srv_script
     assert "--tp_size 8" in srv_script
     assert "TLLM_AUTOTUNER_CACHE_PATH" in srv_script
-    assert "rank-${SLURM_PROCID:-0}.json" in srv_script
+    assert "rank-${_PERFOPT_AT_RANK}.json" in srv_script
     assert "provenance.json" in srv_script
     assert "mpirun" not in srv_script
     assert "127.0.0.1" not in srv_script
@@ -4022,7 +4026,7 @@ def test_multistep_venv_path_cli_flags_proxy_host_and_bash_syntax(tmp_path: Path
     """Verify every multistep script exports venv bin PATH, uses --extra_llm_api_options, and passes bash -n."""
     venv_bin = "/opt/custom-venv/bin"
     python_bin = f"{venv_bin}/python"
-    expected_path_export = f'export PATH="{venv_bin}:${{PATH:-}}"'
+    expected_path_export = f'export PATH="{venv_bin}${{PATH:+:${{PATH}}}}"'
 
     # 1. Multi-node Agg DEP8 without explicit moe_expert_parallel_size must NOT clobber with --ep_size 1.
     agg_plan = build_multinode_or_disagg_steps(
@@ -4517,7 +4521,7 @@ def test_submit_sweep_plan_stages_head_commit_without_eloop_mounts(tmp_path: Pat
     assert f"{remote_root}/spools:{remote_root}/spools:rw" in step0_mounts
     step0_script = plan_json["steps"][0]["command"][-1]
     assert f"cd {expected_staged} || exit 1" in step0_script
-    assert 'export PATH="/opt/formal-venv/bin:${PATH:-}"' in step0_script
+    assert 'export PATH="/opt/formal-venv/bin${PATH:+:${PATH}}"' in step0_script
     assert head_sha in step0_script
 
     sbatch_text = (tmp_path / "out-head" / "multistep.sbatch").read_text(encoding="utf-8")
@@ -4612,12 +4616,14 @@ def test_disagg_proxy_timeouts_and_multistep_triton_cache_isolation(tmp_path: Pa
     ):
         script = step.command[-1]
         _check_shell_syntax(script, tmp_path, f"triton_{tag}.sh")
-        assert (
-            f'_PERFOPT_LOCAL_TRITON_DIR="${{TMPDIR:-/tmp}}/perfopt-triton-${{SLURM_JOB_ID:-$$}}-{tag}-rank-${{SLURM_PROCID:-0}}"'
-            in script
+        expected_triton = (
+            'export _PERFOPT_TRITON_LOCAL_DIR="'
+            f"${{TMPDIR:-/tmp}}/perfopt-triton-${{SLURM_JOB_ID:-$$}}-{tag}"
+            '-rank-${SLURM_PROCID:-${OMPI_COMM_WORLD_RANK:-0}}"'
         )
-        assert 'export TRITON_CACHE_DIR="$_PERFOPT_LOCAL_TRITON_DIR"' in script
-        assert 'rm -rf "$_PERFOPT_LOCAL_TRITON_DIR"' in script
+        assert expected_triton in script
+        assert 'export TRITON_CACHE_DIR="$_PERFOPT_TRITON_LOCAL_DIR"' in script
+        assert 'rm -rf "$_PERFOPT_TRITON_LOCAL_DIR"' in script
 
     # Real bash execution: two Agg ranks under a shared TRITON_CACHE_DIR receive disjoint node-local
     # TRITON_CACHE_DIR paths under TMPDIR and clean them up cleanly on exit.
@@ -4655,10 +4661,12 @@ def test_disagg_proxy_timeouts_and_multistep_triton_cache_isolation(tmp_path: Pa
         env={"TRITON_CACHE_DIR": str(tmp_path / "shared-triton")},
     )
     agg_srv_script = agg_plan.steps[0].command[-1]
-    assert (
-        '_PERFOPT_LOCAL_TRITON_DIR="${TMPDIR:-/tmp}/perfopt-triton-${SLURM_JOB_ID:-$$}-agg-rank-${SLURM_PROCID:-0}"'
-        in agg_srv_script
+    expected_agg_triton = (
+        'export _PERFOPT_TRITON_LOCAL_DIR="'
+        "${TMPDIR:-/tmp}/perfopt-triton-${SLURM_JOB_ID:-$$}-agg"
+        '-rank-${SLURM_PROCID:-${OMPI_COMM_WORLD_RANK:-0}}"'
     )
+    assert expected_agg_triton in agg_srv_script
     for rank in ("0", "3"):
         res = subprocess.run(
             ["bash", "-c", agg_srv_script],
@@ -4740,16 +4748,16 @@ def test_multistep_setup_runs_before_role_and_overlay_env(tmp_path: Path) -> Non
         base_idx = script.index("export UCX_TLS=cuda_ipc,cuda_copy,sm,self,tcp")
         setup_idx = script.index(setup_cmd)
         role_idx = script.index(role_export)
-        path_idx = script.index(f'export PATH="{venv_bin}:${{PATH:-}}"')
+        path_idx = script.index(f'export PATH="{venv_bin}${{PATH:+:${{PATH}}}}"')
         assert base_idx < setup_idx < role_idx < path_idx
     assert ctx_script.index(setup_cmd) < ctx_script.index("export UCX_TLS=rc,cuda_copy")
     assert gen_script.index(setup_cmd) < gen_script.index("export UCX_TLS=rc,cuda_copy,sm")
     assert main_script.index(setup_cmd) < main_script.index("export UCX_TLS=tcp,sm")
     assert ctx_script.index("export CTX_ROLE_VAR=ctx_ok") < ctx_script.index(
-        'export TRITON_CACHE_DIR="$_PERFOPT_LOCAL_TRITON_DIR"'
+        'export TRITON_CACHE_DIR="$_PERFOPT_TRITON_LOCAL_DIR"'
     )
     assert gen_script.index("export GEN_ROLE_VAR=gen_ok") < gen_script.index(
-        'export TLLM_AUTOTUNER_CACHE_PATH="$_PERFOPT_AT_RANK"'
+        'export TLLM_AUTOTUNER_CACHE_PATH="$_PERFOPT_AT_FILE"'
     )
 
     # 2. Agg multi-node with overlay env: setup runs after base env and before overlay env + venv PATH.
@@ -4779,7 +4787,7 @@ def test_multistep_setup_runs_before_role_and_overlay_env(tmp_path: Path) -> Non
             script.index("export UCX_TLS=cuda_ipc,cuda_copy,sm,self,tcp")
             < script.index(setup_cmd)
             < script.index("export UCX_TLS=rc,ud")
-            < script.index(f'export PATH="{venv_bin}:${{PATH:-}}"')
+            < script.index(f'export PATH="{venv_bin}${{PATH:+:${{PATH}}}}"')
         )
 
     # 3. Real bash run: CTX worker keeps role UCX_TLS and venv PATH after setup `unset UCX_TLS`.
@@ -4981,3 +4989,403 @@ def test_submit_milestone_reconcile_overlay_and_multistep_segment(tmp_path: Path
         overlay_path=overlay_file,
     )
     assert seen_multi[-1]["overlay_path"] == overlay_file
+
+
+def test_build_gang_job_script_agg_and_disagg_including_4p2d_and_6p2d(tmp_path: Path) -> None:
+    """Verify build_gang_job_script for 2N Agg TP8, 3N 1P2D, 8N 4P2D, and 10N 6P2D (>8-step cap)."""
+    venv_bin = "/opt/formal-venv/bin"
+    python_bin = f"{venv_bin}/python"
+
+    # 1. 2N Agg TP8 with multi-point sweep commands reusing one server boot.
+    agg_plan = build_gang_job_script(
+        job_id="gang-agg-tp8",
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/gang-agg-tp8",
+        container_out_dir="/shared/runs/gang-agg-tp8/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump(
+            {
+                "name": "agg_tp8",
+                "tensor_parallel_size": 8,
+                "pipeline_parallel_size": 1,
+                "enable_attention_dp": True,
+                "moe_tensor_parallel_size": 1,
+            }
+        ),
+        overlay_mapping={
+            "serving_config_patch": {"kv_cache_config": {"free_gpu_memory_fraction": 0.9}},
+            "env": {"UCX_TLS": "rc,cuda_copy"},
+        },
+        bench_commands=[
+            (
+                'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
+                '--base-url "__BASE_URL__" --out-dir "__REMOTE_OUT_DIR__/points/c4" --concurrency 4'
+            ),
+            (
+                'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
+                '--base-url "__BASE_URL__" --out-dir "__REMOTE_OUT_DIR__/points/c32" '
+                "--concurrency 32"
+            ),
+        ],
+        env={"UCX_TLS": "cuda_ipc,cuda_copy,sm,self,tcp", "TLLM_AUTOTUNER_CACHE_DIR": "/shared/at"},
+        setup=("unset UCX_TLS",),
+        python_bin=python_bin,
+        wall_s=3600,
+        token="tok-gang-agg",
+    )
+    assert isinstance(agg_plan, GangTopologyPlan)
+    assert agg_plan.deployment == "agg"
+    assert agg_plan.topology_label == "dep8"
+    assert agg_plan.nodes == 2
+    assert agg_plan.total_gpus == 8
+    assert 22225 <= agg_plan.py_rsh_port <= 27224
+    assert len(agg_plan.py_rsh_token) == 64
+    assert "py_rsh_token" not in agg_plan.to_dict()
+    assert agg_plan.staged_files["py_rsh.token"].decode("utf-8").strip() == agg_plan.py_rsh_token
+    merged_agg_cfg = yaml.safe_load(
+        agg_plan.staged_files["config/merged_serving_config.yaml"].decode("utf-8")
+    )
+    assert "name" not in merged_agg_cfg
+    assert merged_agg_cfg["kv_cache_config"]["free_gpu_memory_fraction"] == 0.9
+
+    _check_shell_syntax(agg_plan.script, tmp_path, "gang_agg_tp8.sh")
+    assert (
+        "#spool: gpus=all nodes=2 token=tok-gang-agg tree=/workspace/TensorRT-LLM wall=3600"
+        in agg_plan.script
+    )
+    assert "/shared/spools/main/_compute/py_rsh.py" in agg_plan.script
+    assert f"_PERFOPT_PY_RSH_PORT={agg_plan.py_rsh_port}" in agg_plan.script
+    assert "/shared/runs/gang-agg-tp8/py_rsh.token" in agg_plan.script
+    assert "node_${NODE_RANK}.ready" in agg_plan.script
+    assert "SLURM_ PMIX_ PMI_ SRUN_" in agg_plan.script
+    assert "mpirun --allow-run-as-root --oversubscribe -H" in agg_plan.script
+    assert "--tp_size 8 --ep_size 8 --pp_size 1" in agg_plan.script
+    assert "--extra_llm_api_options " in agg_plan.script
+    assert "perfopt-triton-" in agg_plan.script
+    assert "_PERFOPT_AT_RANK >= 4" in agg_plan.script
+    assert "_check_service_failures" in agg_plan.script
+    assert "BENCH_OK=0" in agg_plan.script and "BENCH_OK=1" in agg_plan.script
+    assert "cleanup_py_rsh" in agg_plan.script
+    assert "_kill_pgid" in agg_plan.script
+    assert "--concurrency 4" in agg_plan.script and "--concurrency 32" in agg_plan.script
+    # setup runs after base env and strictly before role/overlay env and venv PATH.
+    assert (
+        agg_plan.script.index("export UCX_TLS=cuda_ipc,cuda_copy,sm,self,tcp")
+        < agg_plan.script.index("unset UCX_TLS")
+        < agg_plan.script.index("export UCX_TLS=rc,cuda_copy")
+        < agg_plan.script.index(f'export PATH="{venv_bin}${{PATH:+:${{PATH}}}}"')
+    )
+
+    # 2. 3N Disagg 1P2D (1x1N CTX + 2x1N GEN): CDMC=32/8, forced AL unset on CTX / preserved on GEN, 7200s timeouts.
+    disagg_1p2d = build_gang_job_script(
+        job_id="gang-disagg-1p2d",
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/gang-disagg-1p2d",
+        container_out_dir="/shared/runs/gang-disagg-1p2d/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={
+            "ctx_instances": 1,
+            "gen_instances": 2,
+            "ctx_nodes": 1,
+            "gen_nodes": 1,
+            "ctx_config": {"tensor_parallel_size": 4, "moe_expert_parallel_size": 4},
+            "gen_config": {"tensor_parallel_size": 4, "moe_expert_parallel_size": 4},
+        },
+        env={"TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "1.772"},
+        python_bin=python_bin,
+        wall_s=5400,
+    )
+    assert disagg_1p2d.nodes == 3
+    assert disagg_1p2d.total_gpus == 12
+    assert disagg_1p2d.topology_label == "1P2D"
+    assert disagg_1p2d.service_instance_names == ("ctx_0", "gen_0", "gen_1")
+    _check_shell_syntax(disagg_1p2d.script, tmp_path, "gang_disagg_1p2d.sh")
+    assert "#spool: gpus=all nodes=3 " in disagg_1p2d.script
+    assert "export CUDA_DEVICE_MAX_CONNECTIONS=32" in disagg_1p2d.script
+    assert "export CUDA_DEVICE_MAX_CONNECTIONS=8" in disagg_1p2d.script
+    assert "unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" in disagg_1p2d.script
+    assert "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772" in disagg_1p2d.script
+    assert "--server_start_timeout 7200 --request_timeout 7200" in disagg_1p2d.script
+    assert '"server_keep_alive_timeout": 3600' in disagg_1p2d.script
+    assert "AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true" in disagg_1p2d.script
+
+    # 3. 8N Disagg 4P2D (4x1N CTX + 2x2N DEP8 GEN): mixes 1N local mpirun and 2N cross-node mpirun -H!
+    disagg_4p2d = build_gang_job_script(
+        job_id="gang-disagg-4p2d",
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/gang-disagg-4p2d",
+        container_out_dir="/shared/runs/gang-disagg-4p2d/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={
+            "ctx_instances": 4,
+            "ctx_nodes": 1,
+            "gen_instances": 2,
+            "gen_nodes": 2,
+            "ctx_config": {
+                "tensor_parallel_size": 4,
+                "moe_expert_parallel_size": 4,
+                "enable_attention_dp": True,
+            },
+            "gen_config": {
+                "tensor_parallel_size": 8,
+                "moe_expert_parallel_size": 8,
+                "enable_attention_dp": True,
+            },
+        },
+        python_bin=python_bin,
+        wall_s=7200,
+    )
+    assert disagg_4p2d.nodes == 8
+    assert disagg_4p2d.total_gpus == 32
+    assert disagg_4p2d.topology_label == "4P2D"
+    assert disagg_4p2d.ctx_nodes_per_instance == (1, 1, 1, 1)
+    assert disagg_4p2d.gen_nodes_per_instance == (2, 2)
+    assert disagg_4p2d.service_instance_names == (
+        "ctx_0",
+        "ctx_1",
+        "ctx_2",
+        "ctx_3",
+        "gen_0",
+        "gen_1",
+    )
+    _check_shell_syntax(disagg_4p2d.script, tmp_path, "gang_disagg_4p2d.sh")
+    assert "#spool: gpus=all nodes=8 " in disagg_4p2d.script
+    assert "if (( NODE_RANK < 4 )); then" in disagg_4p2d.script
+    # Leads at ranks 0, 1, 2, 3 (1N local CTX), 4 (2N GEN0), 6 (2N GEN1); workers 5, 7 hit default `*` branch.
+    for lead_rank in ("0)", "1)", "2)", "3)", "4)", "6)"):
+        assert f"  {lead_rank}" in disagg_4p2d.script
+    assert "  5)" not in disagg_4p2d.script
+    assert "  7)" not in disagg_4p2d.script
+    assert 'export INST_MASTER_ADDR="127.0.0.1" INST_HOSTS="" SELF_HOST' in disagg_4p2d.script
+    assert "mpirun --allow-run-as-root --oversubscribe -np 4" in disagg_4p2d.script
+    assert 'mpirun --allow-run-as-root --oversubscribe -H "$INST_HOSTS" -np 8' in disagg_4p2d.script
+
+    # 4. 10N Disagg 6P2D (6x1N CTX + 2x2N DEP8 GEN = 8 instances, breaks broker 8-step cap in 1 script!).
+    disagg_6p2d = build_gang_job_script(
+        job_id="gang-disagg-6p2d",
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/gang-disagg-6p2d",
+        container_out_dir="/shared/runs/gang-disagg-6p2d/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={
+            "ctx_instances": 6,
+            "ctx_nodes": 1,
+            "gen_instances": 2,
+            "gen_nodes": 2,
+            "ctx_config": {"tensor_parallel_size": 4, "moe_expert_parallel_size": 4},
+            "gen_config": {"tensor_parallel_size": 8, "moe_expert_parallel_size": 8},
+        },
+        python_bin=python_bin,
+        wall_s=7200,
+    )
+    assert disagg_6p2d.nodes == 10
+    assert disagg_6p2d.total_gpus == 40
+    assert disagg_6p2d.topology_label == "6P2D"
+    assert len(disagg_6p2d.service_instance_names) == 8
+    _check_shell_syntax(disagg_6p2d.script, tmp_path, "gang_disagg_6p2d.sh")
+    assert "#spool: gpus=all nodes=10 " in disagg_6p2d.script
+    assert "endpoints/ctx_5.endpoint" in disagg_6p2d.script
+    assert "endpoints/gen_1.endpoint" in disagg_6p2d.script
+
+    # 5. Overlay validation enforces common_runtime security policies (forbidden env / locked invariant).
+    with pytest.raises(OverlayValidationError, match="CUDA_VISIBLE_DEVICES"):
+        build_gang_job_script(
+            job_id="gang-bad-ov",
+            container_workdir="/workspace/TensorRT-LLM",
+            container_run_dir="/shared/runs/gang-bad-ov",
+            container_out_dir="/shared/runs/gang-bad-ov/out",
+            container_spool_dir="/shared/spools/main",
+            deployment="agg",
+            total_gpus=8,
+            gpus_per_node=4,
+            base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8}),
+            overlay_mapping={"env": {"CUDA_VISIBLE_DEVICES": "0"}},
+        )
+
+
+def test_gang_script_real_bash_failfast_cleanup_and_routing_modes(tmp_path: Path) -> None:
+    """Verify Gang real bash fail-fast (<5s), cleanup, and multi_node_mode=gang/auto/multistep routing."""
+    import socket
+
+    # 1. Real bash execution of a 2N Agg Gang script on rank 0 with staged py_rsh.py:
+    #    fake mpirun fails immediately -> <5s fail-fast, done receipt has execution_mode='gang',
+    #    py_rsh + /tmp/perfopt-triton-* are cleaned up completely.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = int(s.getsockname()[1])
+
+    spool_dir = tmp_path / "spool"
+    stage_compute_runtime(spool_dir)
+    run_dir = tmp_path / "run-gang-ff"
+    out_dir = run_dir / "out"
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    local_tmp = tmp_path / "node-tmp"
+    local_tmp.mkdir()
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    at_dir = tmp_path / "at-cache"
+    at_dir.mkdir()
+    (at_dir / "rank-0.json").write_text('{"seed": "from-rank0"}\n', encoding="utf-8")
+
+    # Fake mpirun verifies SLURM_*/PMIX_* were stripped, runs the rank shim with rank=4 to prove
+    # AutoTuner warm-seeding (rank-0.json -> rank-4.json), then exits 42 to trigger fail-fast!
+    stripped_dump = tmp_path / "mpirun_env.json"
+    (fake_bin / "mpirun").write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "bad = [k for k in os.environ if k.startswith(('SLURM_', 'PMIX_', 'PMI_', 'SRUN_'))]\n"
+        f"Path({str(stripped_dump)!r}).write_text(json.dumps({{'bad': bad}}), encoding='utf-8')\n"
+        "idx = sys.argv.index('bash')\n"
+        "shim_cmd = sys.argv[idx : idx + 4]\n"
+        "env = {**os.environ, 'OMPI_COMM_WORLD_RANK': '4', 'OMPI_COMM_WORLD_SIZE': '8'}\n"
+        "subprocess.run(shim_cmd + ['true'], env=env, check=True)\n"
+        "sys.exit(42)\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "mpirun").chmod(0o755)
+
+    ff_plan = build_gang_job_script(
+        job_id="gang-ff-test",
+        container_workdir=str(workdir),
+        container_run_dir=str(run_dir),
+        container_out_dir=str(out_dir),
+        container_spool_dir=str(spool_dir),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        ready_timeout_s=1800,
+        python_bin=sys.executable,
+        token="tok-gang-ff",
+        env={"TLLM_AUTOTUNER_CACHE_DIR": str(at_dir), "TRITON_CACHE_DIR": "/shared/forbidden"},
+        py_rsh_port=free_port,
+    )
+    run_dir.mkdir(parents=True, exist_ok=True)
+    tok_file = run_dir / "py_rsh.token"
+    tok_file.write_text(ff_plan.py_rsh_token + "\n", encoding="utf-8")
+    tok_file.chmod(0o600)
+    # Pre-seed node_1.ready so rank 0 passes the 2-node barrier immediately.
+    (run_dir / "gang_ready").mkdir(parents=True, exist_ok=True)
+    (run_dir / "gang_ready" / "node_1.ready").write_text("127.0.0.1\n", encoding="utf-8")
+
+    t0 = time.monotonic()
+    res = subprocess.run(
+        ["bash", "-c", ff_plan.script],
+        env={
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "TMPDIR": str(local_tmp),
+            "SLURM_JOB_ID": "777001",
+            "SLURM_PROCID": "0",
+            "PMIX_RANK": "0",
+            "MV2FLOW_JOB_NODE_RANK": "0",
+            "MV2FLOW_JOB_NODES": "2",
+            "MV2FLOW_JOB_HOSTS": "127.0.0.1,127.0.0.1",
+            "MV2FLOW_JOB_MASTER": "127.0.0.1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    elapsed = time.monotonic() - t0
+    assert res.returncode == 42, res.stderr
+    assert elapsed < 8.0, f"expected fast gang fail-fast, took {elapsed:.2f}s"
+    assert json.loads(stripped_dump.read_text(encoding="utf-8"))["bad"] == []
+    assert json.loads((at_dir / "rank-4.json").read_text(encoding="utf-8")) == {
+        "seed": "from-rank0"
+    }
+    assert (run_dir / "gang_done").is_file()
+    assert (spool_dir / "done" / "gang-ff-test.rc").read_text(encoding="utf-8").strip() == "42"
+    done_meta = json.loads((spool_dir / "done" / "gang-ff-test.json").read_text(encoding="utf-8"))
+    assert done_meta["execution_mode"] == "gang"
+    assert done_meta["rc"] == 42
+    assert done_meta["token"] == "tok-gang-ff"
+    # Node-local /tmp triton dirs & gang shim dirs must be completely cleaned up!
+    assert list(local_tmp.glob("perfopt-triton-*")) == []
+    assert list(local_tmp.glob("perfopt-gang-shim-*")) == []
+
+    # 2. Routing modes: multi_node_mode="gang" -> <spool>/pending/, "auto" with staged runtime -> gang,
+    #    "multistep" -> submit-steps/sbatch even when _compute/py_rsh.py is staged!
+    broker_calls: list[tuple[str, ...]] = []
+
+    def _broker_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        broker_calls.append(cmd)
+        return CommandOutput(0, stdout='{"job_id": "880099"}\n')
+
+    broker = BrokerLeaseBackend(broker_cli="/opt/bin/slurm-broker", command_runner=_broker_runner)
+    executor, local_spool, runner_dir, _ = _make_mounted_multistep_setup(
+        tmp_path,
+        tag="gang-route",
+        broker_backend=broker,
+    )
+    tp8_cfg = tmp_path / "tp8.yaml"
+    tp8_cfg.write_text(yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}))
+
+    # 2a. Explicit multi_node_mode="gang" writes #spool: gpus=all nodes=2 to pending/ with 0 broker calls.
+    executor.lease_spec = LeaseSpec(
+        **{**executor.lease_spec.to_dict(), "multi_node_mode": "gang"}  # type: ignore[union-attr]
+    )
+    meta_gang = executor.submit_bench_candidate(
+        {"id": "cand-gang-tp8"},
+        commit_sha="deadbeef1234",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-gang-tp8",
+        base_config_path=tp8_cfg,
+    )
+    assert broker_calls == []
+    assert meta_gang["execution_mode"] == "gang"
+    assert meta_gang["nodes"] == 2
+    assert meta_gang["total_gpus"] == 8
+    pending_script = local_spool / "pending" / f"{meta_gang['job_id']}.sh"
+    assert pending_script.is_file()
+    pending_text = pending_script.read_text(encoding="utf-8")
+    assert "#spool: gpus=all nodes=2 " in pending_text
+    assert (local_spool / "_compute" / "py_rsh.py").is_file()
+    local_token = executor._to_local(meta_gang["remote_run_dir"]) / "py_rsh.token"
+    assert local_token.is_file()
+    assert (local_token.stat().st_mode & 0o777) == 0o600
+    _check_shell_syntax(pending_text, tmp_path, "submitted_gang_tp8.sh")
+
+    # 2b. multi_node_mode="auto" with _compute/py_rsh.py staged routes <= max_nodes (8N 4P2D) to gang!
+    executor.lease_spec = LeaseSpec(**{**executor.lease_spec.to_dict(), "multi_node_mode": "auto"})
+    meta_auto_gang = executor.submit_sweep_plan(
+        {"id": "sweep-auto-4p2d"},
+        sweep_points=[{"point_id": "c64", "concurrency": 64}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-auto-4p2d",
+        deployment="disagg",
+        disagg_spec={"ctx_instances": 4, "ctx_nodes": 1, "gen_instances": 2, "gen_nodes": 2},
+    )
+    assert broker_calls == []
+    assert meta_auto_gang["execution_mode"] == "gang"
+    assert meta_auto_gang["nodes"] == 8
+    assert (local_spool / "pending" / f"{meta_auto_gang['job_id']}.sh").is_file()
+
+    # 2c. multi_node_mode="multistep" ALWAYS routes to submit-steps even though _compute/py_rsh.py exists!
+    executor.lease_spec = LeaseSpec(
+        **{**executor.lease_spec.to_dict(), "multi_node_mode": "multistep"}
+    )
+    meta_ms = executor.submit_bench_candidate(
+        {"id": "cand-ms-tp8"},
+        commit_sha="deadbeef1234",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-ms-tp8",
+        base_config_path=tp8_cfg,
+    )
+    assert meta_ms["execution_mode"] == "multistep"
+    assert len(broker_calls) == 1
+    assert "submit-steps" in broker_calls[0]
+    assert not (local_spool / "pending" / f"{meta_ms['job_id']}.sh").exists()

@@ -1284,3 +1284,35 @@ def test_site_lease_segment_and_use_segment_validation(tmp_path: Path) -> None:
     for bad_patch in ({"segment": 0}, {"segment": True}, {"use_segment": "yes"}):
         with pytest.raises(SiteSchemaError):
             SiteLeaseSpec.from_dict({"provider": "native_slurm", **bad_patch})
+
+
+def test_site_lease_multi_node_mode_validation_and_defaults(tmp_path: Path) -> None:
+    """Verify environment.lease.multi_node_mode defaults to 'auto', round-trips, and rejects invalid values."""
+    from agent_flow.workflows.perf_optimize_v2.spec.site_schema import LEASE_KEYS
+
+    assert "multi_node_mode" in LEASE_KEYS
+
+    # Backward compatibility: YAML omitting multi_node_mode defaults to 'auto'.
+    default_lease = SiteLeaseSpec.from_dict({"provider": "native_slurm"})
+    assert default_lease.multi_node_mode == "auto"
+    assert default_lease.to_dict()["multi_node_mode"] == "auto"
+    assert SiteLeaseSpec.from_dict(default_lease.to_dict()) == default_lease
+
+    for mode in ("auto", "gang", "multistep"):
+        site_raw = _site_dict()
+        site_raw["environment"]["lease"]["multi_node_mode"] = mode
+        site_file = tmp_path / f"site_{mode}.yaml"
+        site_file.write_text(yaml.safe_dump(site_raw), encoding="utf-8")
+        site = load_and_validate_site_yaml(site_file)
+        assert site.environment is not None and site.environment.lease is not None
+        assert site.environment.lease.multi_node_mode == mode
+        assert site.environment.lease.to_dict()["multi_node_mode"] == mode
+        assert SiteLeaseSpec.from_dict(site.environment.lease.to_dict()) == site.environment.lease
+
+    for bad_mode in ("hybrid", 123, True):
+        bad_raw = _site_dict()
+        bad_raw["environment"]["lease"]["multi_node_mode"] = bad_mode
+        bad_file = tmp_path / f"site_bad_{bad_mode}.yaml"
+        bad_file.write_text(yaml.safe_dump(bad_raw), encoding="utf-8")
+        with pytest.raises(SiteSchemaError, match="multi_node_mode"):
+            load_and_validate_site_yaml(bad_file)
