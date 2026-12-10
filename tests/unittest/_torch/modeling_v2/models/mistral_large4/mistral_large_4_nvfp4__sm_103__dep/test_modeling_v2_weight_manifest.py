@@ -786,8 +786,6 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
         "wq": (8192, 6144, 0),
         "wkv_b": (12288, 512, 0),
         "wo": (6144, 8192, 1),
-        "w1": (24576, 6144, 0),
-        "w3": (24576, 6144, 0),
         "w2": (6144, 24576, 1),
     }
     shards = {key: [] for key in projections}
@@ -799,8 +797,8 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
         )
         manifest = W.MODEL_WEIGHTS.manifest(core)
         added = set(manifest) - set(off)
-        assert len(added) == 38
-        keys = {manifest[name][0][0] for name in added}
+        assert len(added) == 35
+        keys = {src[0] for name in added for src in manifest[name]}
         assert len(keys) == 38 and all(key.startswith("mtp_dspark.") for key in keys)
         assert not keys.intersection(W.MODEL_WEIGHTS.expected_unconsumed(core, dict.fromkeys(keys)))
         with torch.device("meta"):
@@ -809,6 +807,15 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
         assert tuple(declared["draft_joint"].shape) == (1536, 7168)
         assert tuple(declared["draft_joint_bias"].shape) == (1536,)
         assert tuple(declared["draft_mask"].shape) == (2, 6144)
+        for layer_idx in range(3):
+            name = f"l{layer_idx}_draft_w13"
+            assert tuple(declared[name].shape) == (49152, 6144)
+            sources = manifest[name]
+            assert len(sources) == 2
+            assert sources[0][0] == f"mtp_dspark.backbone.layers.{layer_idx}.feed_forward.w1.weight"
+            assert sources[0][1] == (slice(0, 24576),)
+            assert sources[1][0] == f"mtp_dspark.backbone.layers.{layer_idx}.feed_forward.w3.weight"
+            assert sources[1][1] == (slice(24576, 49152),)
         assert all(declared[name].dtype == torch.bfloat16 for name in added)
         for role, (rows, cols, axis) in projections.items():
             ids = torch.arange((rows, cols)[axis])
