@@ -36,10 +36,17 @@ from typing import Any, Callable, Collection, Literal, Mapping, Sequence
 
 from ..run.orchestrator import JobPollResult
 from .lease_bridge import (
+    DEFAULT_MAINTENANCE_MAX_COOLDOWN_S,
+    MAINTENANCE_BACKOFF_SCHEDULE_S,
     MAINTENANCE_REASON_TOKENS,
     RC_MAINTENANCE_BLOCKED,
+    SITE_MAINTENANCE_FILENAME,
+    clear_site_maintenance,
+    compute_maintenance_backoff_s,
     failover_pending_jobs_for_maintenance,
     is_maintenance_reason,
+    read_site_maintenance,
+    write_site_maintenance,
 )
 from .lease_bridge import ensure_capacity_for_pending as lease_ensure_capacity_for_pending
 from .lease_bridge import reclaim_idle_leases as lease_reclaim_idle_leases
@@ -1004,6 +1011,7 @@ class _SiteProbeState:
     last_local_allocation_views: tuple[_LocalAllocationView, ...] = ()
     unavailable_until: float | None = None
     unavailable_reason: str = ""
+    maintenance_streak: int = 0
 
 
 class AdaptiveSiteRouter:
@@ -1038,6 +1046,44 @@ class AdaptiveSiteRouter:
         self._cache: dict[str, _SiteProbeState] = {
             site_id: _SiteProbeState() for site_id in self._endpoint_order
         }
+        self._load_persisted_maintenance_states()
+
+    def _load_persisted_maintenance_states(self) -> None:
+        now_ts = float(self._clock())
+        for site_id in self._endpoint_order:
+            ep = self._endpoints[site_id]
+            rec = read_site_maintenance(ep.resolve_local_spool_dir())
+            if rec is None:
+                continue
+            streak = max(0, int(rec["streak"]))
+            until_epoch = float(rec["until_epoch"])
+            eff_reason = str(rec["reason"] or "").strip() or "site marked unavailable"
+            with self._lock:
+                state = self._cache[site_id]
+                state.maintenance_streak = max(state.maintenance_streak, streak)
+                if until_epoch > now_ts:
+                    snap = SiteQueueSnapshot(
+                        site_id=site_id,
+                        healthy=False,
+                        probed_at=now_ts,
+                        detail=eff_reason,
+                        maintenance_blocked=True,
+                    )
+                    state.unavailable_until = until_epoch
+                    state.unavailable_reason = eff_reason
+                    state.queue_snapshot = snap
+                    state.last_merged_snapshot = snap
+                    state.last_probe_at = now_ts
+                    state.last_error = eff_reason
+            if until_epoch > now_ts:
+                logger.info(
+                    "restored persisted maintenance circuit breaker for site %s "
+                    "(streak=%d, %.0fs remaining): %s",
+                    site_id,
+                    streak,
+                    until_epoch - now_ts,
+                    eff_reason,
+                )
 
     @property
     def endpoints(self) -> tuple[SiteEndpoint, ...]:
@@ -1065,27 +1111,55 @@ class AdaptiveSiteRouter:
 
     def invalidate_cache(self, site_id: str | None = None) -> None:
         """Reset cached queue probe timestamps and circuit breakers for fresh probing."""
+        targets = [str(site_id).strip()] if site_id is not None else list(self._endpoint_order)
         with self._lock:
-            targets = [str(site_id).strip()] if site_id is not None else list(self._endpoint_order)
             for sid in targets:
                 state = self._cache.get(sid)
                 if state is not None:
                     state.last_probe_at = None
                     state.unavailable_until = None
                     state.unavailable_reason = ""
+                    state.maintenance_streak = 0
+        for sid in targets:
+            ep = self._endpoints.get(sid)
+            if ep is not None:
+                clear_site_maintenance(ep.resolve_local_spool_dir())
+
+    def clear_site_unavailable(self, site_id: str) -> None:
+        """Clear circuit breaker, reset maintenance streak, and remove persisted marker."""
+        endpoint = self.get_endpoint(site_id)
+        with self._lock:
+            state = self._cache[endpoint.site_id]
+            state.unavailable_until = None
+            state.unavailable_reason = ""
+            state.maintenance_streak = 0
+            if state.queue_snapshot is not None and state.queue_snapshot.maintenance_blocked:
+                state.queue_snapshot = None
+                state.last_probe_at = None
+            if (
+                state.last_merged_snapshot is not None
+                and state.last_merged_snapshot.maintenance_blocked
+            ):
+                state.last_merged_snapshot = None
+        clear_site_maintenance(endpoint.resolve_local_spool_dir())
 
     def mark_site_unavailable(
         self,
         site_id: str,
         *,
         reason: str,
-        ttl_s: float = DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
+        ttl_s: float | None = None,
         now: float | None = None,
     ) -> SiteQueueSnapshot:
-        """Trip a TTL-bounded circuit breaker marking ``site_id`` maintenance-blocked."""
+        """Trip a persisted TTL-bounded circuit breaker with exponential backoff.
+
+        When ``ttl_s`` is omitted (``None``), applies exponential backoff across
+        consecutive maintenance hits (``600s -> 1800s -> 3600s`` cap). Persists the
+        circuit breaker atomically to ``<spool>/.site_maintenance.json`` so hot
+        restarts inherit active maintenance windows immediately.
+        """
         endpoint = self.get_endpoint(site_id)
         now_ts = float(self._clock()) if now is None else float(now)
-        eff_ttl = max(0.0, float(ttl_s))
         eff_reason = str(reason or "").strip() or "site marked unavailable"
         snap = SiteQueueSnapshot(
             site_id=endpoint.site_id,
@@ -1096,7 +1170,18 @@ class AdaptiveSiteRouter:
         )
         with self._lock:
             state = self._cache[endpoint.site_id]
-            state.unavailable_until = now_ts + eff_ttl
+            state.maintenance_streak += 1
+            streak = state.maintenance_streak
+            if ttl_s is None:
+                eff_ttl = compute_maintenance_backoff_s(
+                    streak,
+                    base_cooldown_s=DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
+                    max_cooldown_s=DEFAULT_MAINTENANCE_MAX_COOLDOWN_S,
+                )
+            else:
+                eff_ttl = max(0.0, float(ttl_s))
+            until_epoch = now_ts + eff_ttl
+            state.unavailable_until = until_epoch
             state.unavailable_reason = eff_reason
             state.queue_snapshot = snap
             state.last_merged_snapshot = snap
@@ -1105,10 +1190,21 @@ class AdaptiveSiteRouter:
             state.last_local_allocations = ()
             state.last_local_gang_allocations = ()
             state.last_local_allocation_views = ()
+        if eff_ttl > 0.0:
+            write_site_maintenance(
+                endpoint.resolve_local_spool_dir(),
+                site_id=endpoint.site_id,
+                reason=eff_reason,
+                until_epoch=until_epoch,
+                streak=streak,
+            )
+        else:
+            clear_site_maintenance(endpoint.resolve_local_spool_dir())
         logger.warning(
-            "marked site %s unavailable for %.0fs: %s",
+            "marked site %s unavailable for %.0fs (streak=%d): %s",
             endpoint.site_id,
             eff_ttl,
+            streak,
             eff_reason,
         )
         return snap
@@ -1236,13 +1332,21 @@ class AdaptiveSiteRouter:
                     probed_at=now_ts,
                     detail="local watcher probe only (no queue_probe_fn)",
                 )
+                should_clear_local_maint = False
                 with self._lock:
                     state = self._cache[endpoint.site_id]
+                    if state.maintenance_streak > 0 or state.unavailable_until is not None:
+                        should_clear_local_maint = True
                     state.queue_snapshot = base
                     state.last_healthy_snapshot = base
                     state.last_probe_at = now_ts
                     state.consecutive_failures = 0
                     state.last_error = ""
+                    state.unavailable_until = None
+                    state.unavailable_reason = ""
+                    state.maintenance_streak = 0
+                if should_clear_local_maint:
+                    clear_site_maintenance(endpoint.resolve_local_spool_dir())
             else:
                 should_probe = (
                     force
@@ -1334,6 +1438,8 @@ class AdaptiveSiteRouter:
             healthy=False if probed.maintenance_blocked else probed.healthy,
             probed_at=now_ts if probed.probed_at <= 0.0 else probed.probed_at,
         )
+        maint_persist: tuple[str, float, int] | None = None
+        should_clear_maint = False
         with self._lock:
             state = self._cache[endpoint.site_id]
             state.last_probe_at = now_ts
@@ -1343,10 +1449,33 @@ class AdaptiveSiteRouter:
                 state.last_error = ""
                 state.unavailable_until = None
                 state.unavailable_reason = ""
+                state.maintenance_streak = 0
                 state.last_healthy_snapshot = normalized
+                should_clear_maint = True
             else:
                 state.consecutive_failures += 1
                 state.last_error = normalized.detail or "queue probe reported unhealthy"
+                if normalized.maintenance_blocked:
+                    state.maintenance_streak += 1
+                    backoff_s = compute_maintenance_backoff_s(
+                        state.maintenance_streak,
+                        base_cooldown_s=DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
+                        max_cooldown_s=DEFAULT_MAINTENANCE_MAX_COOLDOWN_S,
+                    )
+                    eff_reason = normalized.detail or "site blocked by maintenance reservation"
+                    state.unavailable_until = now_ts + backoff_s
+                    state.unavailable_reason = eff_reason
+                    maint_persist = (eff_reason, state.unavailable_until, state.maintenance_streak)
+        if should_clear_maint:
+            clear_site_maintenance(endpoint.resolve_local_spool_dir())
+        elif maint_persist is not None:
+            write_site_maintenance(
+                endpoint.resolve_local_spool_dir(),
+                site_id=endpoint.site_id,
+                reason=maint_persist[0],
+                until_epoch=maint_persist[1],
+                streak=maint_persist[2],
+            )
         return normalized
 
     def probe_all(
@@ -1893,22 +2022,42 @@ class MultiSiteSpoolExecutor:
         now_ts = float(self.router._clock()) if now is None else float(now)
         healthy_candidates: list[tuple[tuple[int, int, int, int], SiteEndpoint]] = []
         non_maint_candidates: list[tuple[tuple[int, int, int, int], SiteEndpoint]] = []
+        unavailable_sites: list[str] = []
 
         for idx, ep in enumerate(self.router.endpoints):
             if self.router.is_site_unavailable(ep.site_id, now=now_ts):
+                _, unavail_reason, _rem = self.router._unavailable_window_detail(
+                    ep.site_id, now=now_ts
+                )
+                unavailable_sites.append(
+                    f"{ep.site_id} ({unavail_reason})" if unavail_reason else ep.site_id
+                )
                 continue
             snap = self.router.cached_snapshot(ep.site_id)
             if snap is not None and snap.maintenance_blocked:
+                detail = snap.detail or "maintenance_blocked"
+                unavailable_sites.append(f"{ep.site_id} ({detail})")
                 continue
             if not ep.resolve_spool_dir():
                 continue
-            has_live = 1 if (snap is not None and snap.alive_watchers > 0) else 0
+            if snap is not None:
+                has_live = 1 if (snap.alive_watchers > 0 and not snap.in_handover) else 0
+            else:
+                local_summary = _inspect_local_watchers(
+                    ep.resolve_local_spool_dir(),
+                    now=now_ts,
+                    stale_s=self.router.watcher_stale_s,
+                    default_remaining_s=float(ep.max_wall_s),
+                )
+                has_live = (
+                    1 if (local_summary.alive_watchers > 0 and not local_summary.in_handover) else 0
+                )
             is_pref = (
                 1
                 if (self.default_preferred_site and ep.site_id == self.default_preferred_site)
                 else 0
             )
-            rank = (has_live, is_pref, ep.priority, -idx)
+            rank = (has_live, is_pref, -ep.priority, -idx)
             non_maint_candidates.append((rank, ep))
             if snap is None or snap.healthy:
                 healthy_candidates.append((rank, ep))
@@ -1917,7 +2066,15 @@ class MultiSiteSpoolExecutor:
             return max(healthy_candidates, key=lambda item: item[0])[1]
         if non_maint_candidates:
             return max(non_maint_candidates, key=lambda item: item[0])[1]
-        return self.router.endpoints[0]
+        fallback_ep = self.router.endpoints[0]
+        if unavailable_sites:
+            logger.warning(
+                "all configured sites are unavailable (unavailable_sites=%s); "
+                "falling back to primary site %s",
+                unavailable_sites,
+                fallback_ep.site_id,
+            )
+        return fallback_ep
 
     def preferred_healthy_spool_dir(
         self,
@@ -1969,13 +2126,18 @@ class MultiSiteSpoolExecutor:
         now_ts = float(self.router._clock())
         sites_info: dict[str, Any] = {}
         unavailable_sites: list[str] = []
+        unavailable_details: dict[str, str] = {}
         for ep in self.router.endpoints:
             snap = self.router.cached_snapshot(ep.site_id)
-            is_unavail = self.router.is_site_unavailable(ep.site_id, now=now_ts) or bool(
-                snap is not None and snap.maintenance_blocked
+            is_unavail_win, unavail_reason, _rem = self.router._unavailable_window_detail(
+                ep.site_id, now=now_ts
             )
+            is_unavail = is_unavail_win or bool(snap is not None and snap.maintenance_blocked)
             if is_unavail:
                 unavailable_sites.append(ep.site_id)
+                unavailable_details[ep.site_id] = (
+                    unavail_reason or (snap.detail if snap is not None else "") or "unavailable"
+                )
             sites_info[ep.site_id] = {
                 "interconnect_class": ep.interconnect_class,
                 "gpus_per_node": ep.gpus_per_node,
@@ -1995,6 +2157,9 @@ class MultiSiteSpoolExecutor:
             "preferred_healthy_site": healthy_ep.site_id,
             "preferred_healthy_spool_dir": healthy_spool,
             "unavailable_sites": unavailable_sites,
+            "unavailable_details": unavailable_details,
+            "all_sites_unavailable": bool(self.router.endpoints)
+            and len(unavailable_sites) == len(self.router.endpoints),
             "sites": sites_info,
         }
 
@@ -3076,16 +3241,18 @@ class MultiSiteSpoolExecutor:
                 try:
                     raw = _call_filtered(exec_ensure, now=now)
                     normalized = _normalize_lease_decision(raw, ep)
-                    if str(normalized.get("action") or "").strip().upper() == "MAINTENANCE_BLOCKED":
+                    act_upper = str(normalized.get("action") or "").strip().upper()
+                    if act_upper == "MAINTENANCE_BLOCKED":
                         self.router.mark_site_unavailable(
                             ep.site_id,
                             reason=str(
                                 normalized.get("reason")
                                 or "site blocked by maintenance reservation"
                             ),
-                            ttl_s=DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
                             now=now_ts,
                         )
+                    elif act_upper in ("PROVISIONED", "ALREADY_PENDING"):
+                        self.router.clear_site_unavailable(ep.site_id)
                     decisions.append(normalized)
                 except Exception as exc:
                     logger.warning(
@@ -3135,15 +3302,17 @@ class MultiSiteSpoolExecutor:
                     now=now,
                 )
                 normalized = _normalize_lease_decision(raw, ep)
-                if str(normalized.get("action") or "").strip().upper() == "MAINTENANCE_BLOCKED":
+                act_upper = str(normalized.get("action") or "").strip().upper()
+                if act_upper == "MAINTENANCE_BLOCKED":
                     self.router.mark_site_unavailable(
                         ep.site_id,
                         reason=str(
                             normalized.get("reason") or "site blocked by maintenance reservation"
                         ),
-                        ttl_s=DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
                         now=now_ts,
                     )
+                elif act_upper in ("PROVISIONED", "ALREADY_PENDING"):
+                    self.router.clear_site_unavailable(ep.site_id)
                 decisions.append(normalized)
             except Exception as exc:
                 logger.warning("ensure_capacity_for_pending failed on site %s: %s", ep.site_id, exc)
@@ -3193,13 +3362,16 @@ class MultiSiteSpoolExecutor:
 
 
 __all__ = [
+    "DEFAULT_MAINTENANCE_MAX_COOLDOWN_S",
     "DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S",
     "DEFAULT_MIN_PROBE_INTERVAL_S",
     "DEFAULT_UNHEALTHY_FAILURE_THRESHOLD",
     "DEFAULT_WATCHER_HANDOVER_MARGIN_S",
+    "MAINTENANCE_BACKOFF_SCHEDULE_S",
     "MAINTENANCE_NODE_STATES",
     "MAINTENANCE_REASON_TOKENS",
     "NON_SCHEDULABLE_PENDING_REASONS",
+    "SITE_MAINTENANCE_FILENAME",
     "AdaptiveSiteRouter",
     "MultiSiteSpoolExecutor",
     "SiteEndpoint",

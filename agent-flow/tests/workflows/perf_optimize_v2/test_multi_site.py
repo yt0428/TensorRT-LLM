@@ -21,10 +21,13 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     LeaseSpec,
 )
 from agent_flow.workflows.perf_optimize_v2.execution.multi_site import (
+    DEFAULT_MAINTENANCE_MAX_COOLDOWN_S,
     DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
     DEFAULT_MIN_PROBE_INTERVAL_S,
+    MAINTENANCE_BACKOFF_SCHEDULE_S,
     MAINTENANCE_NODE_STATES,
     MAINTENANCE_REASON_TOKENS,
+    SITE_MAINTENANCE_FILENAME,
     AdaptiveSiteRouter,
     MultiSiteSpoolExecutor,
     SiteEndpoint,
@@ -3478,3 +3481,156 @@ def test_tier1_avoids_watchers_in_handover_window_pickable_false(tmp_path: Path)
     sel_remote = remote_router.select_site(req_gpus=4, req_wall_s=1800, now=now)
     assert sel_remote.tier == "fastest_queue"
     assert sel_remote.site_id == "remote-b"
+
+
+def test_maintenance_circuit_breaker_persists_across_hot_restart_and_exponential_backoff(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Maintenance breaker persists to .site_maintenance.json, survives restart, and backs off 600->1800->3600s."""
+    exec_a, spool_a, remote_spool_a = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, remote_spool_b = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+    exec_c, spool_c, remote_spool_c = _make_mounted_executor(tmp_path, "site-c", gpus_per_node=4)
+
+    assert DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S == pytest.approx(600.0)
+    assert DEFAULT_MAINTENANCE_MAX_COOLDOWN_S == pytest.approx(3600.0)
+    assert MAINTENANCE_BACKOFF_SCHEDULE_S == (600.0, 1800.0, 3600.0)
+
+    clock_now = [100_000.0]
+    probe_b_state = {"in_maint": True, "calls": 0}
+
+    def _probe_a() -> SiteQueueSnapshot:
+        return SiteQueueSnapshot("site-a", healthy=True, idle_nodes=4)
+
+    def _probe_b() -> SiteQueueSnapshot:
+        probe_b_state["calls"] += 1
+        if probe_b_state["in_maint"]:
+            return SiteQueueSnapshot(
+                "site-b",
+                healthy=False,
+                idle_nodes=0,
+                maintenance_blocked=True,
+                detail="ReqNodeNotAvail, Reserved for maintenance",
+            )
+        return SiteQueueSnapshot("site-b", healthy=True, idle_nodes=32)
+
+    def _probe_c() -> SiteQueueSnapshot:
+        return SiteQueueSnapshot("site-c", healthy=True, idle_nodes=2)
+
+    def _make_endpoints() -> list[SiteEndpoint]:
+        return [
+            SiteEndpoint(
+                "site-a", exec_a, priority=0, gpus_per_node=4, max_nodes=4, queue_probe_fn=_probe_a
+            ),
+            SiteEndpoint(
+                "site-b", exec_b, priority=1, gpus_per_node=4, max_nodes=4, queue_probe_fn=_probe_b
+            ),
+            SiteEndpoint(
+                "site-c", exec_c, priority=2, gpus_per_node=4, max_nodes=4, queue_probe_fn=_probe_c
+            ),
+        ]
+
+    # 1. Cold-pool ordering: all 3 sites healthy with 0 live watchers -> MUST pick primary endpoints[0] (site-a),
+    #    never reversing to priority=2 (site-c)!
+    router1 = AdaptiveSiteRouter(_make_endpoints(), clock=lambda: clock_now[0])
+    multi1 = MultiSiteSpoolExecutor(router1)
+    assert multi1.preferred_healthy_site().site_id == "site-a"
+    assert multi1.preferred_healthy_spool_dir() == remote_spool_a
+
+    # 2. Mark site-b maintenance-blocked (hit #1 -> 600s) -> writes .site_maintenance.json atomically.
+    t0 = clock_now[0]
+    router1.mark_site_unavailable(
+        "site-b",
+        reason="ReqNodeNotAvail, Reserved for maintenance",
+        now=t0,
+    )
+    maint_file_b = spool_b / SITE_MAINTENANCE_FILENAME
+    assert maint_file_b.is_file()
+    persisted1 = json.loads(maint_file_b.read_text(encoding="utf-8"))
+    assert persisted1["site_id"] == "site-b"
+    assert persisted1["streak"] == 1
+    assert persisted1["until_epoch"] == pytest.approx(t0 + 600.0)
+    assert "Reserved for maintenance" in persisted1["reason"]
+    assert persisted1["updated_at"]
+
+    # 3. Simulate hot restart 30s later with brand-new AdaptiveSiteRouter + MultiSiteSpoolExecutor!
+    clock_now[0] = t0 + 30.0
+    router_restarted = AdaptiveSiteRouter(_make_endpoints(), clock=lambda: clock_now[0])
+    multi_restarted = MultiSiteSpoolExecutor(router_restarted)
+    assert router_restarted.is_site_unavailable("site-b") is True
+    assert multi_restarted.preferred_healthy_site().site_id == "site-a"
+    assert multi_restarted.preferred_healthy_spool_dir() == remote_spool_a
+    # Even if site-a is also unavailable, site-b is still skipped in favor of healthy site-c.
+    router_restarted.mark_site_unavailable("site-a", reason="site-a maint", ttl_s=120.0)
+    assert multi_restarted.preferred_healthy_site().site_id == "site-c"
+    assert multi_restarted.preferred_healthy_spool_dir() == remote_spool_c
+    router_restarted.clear_site_unavailable("site-a")
+    assert not (spool_a / SITE_MAINTENANCE_FILENAME).exists()
+
+    # select_site avoids site-b (even when pinned) with zero probes to site-b!
+    sel_after_restart = router_restarted.select_site(
+        req_gpus=4, req_wall_s=1800, preferred_site="site-b", now=clock_now[0]
+    )
+    assert sel_after_restart.site_id == "site-a"
+    assert "site-b" in sel_after_restart.reason
+    assert probe_b_state["calls"] == 0
+
+    # 4. Exponential backoff across consecutive maintenance hits (surviving restart):
+    #    Hit #1 was 600s (t0 + 600). At expiry (t0 + 600), Hit #2 -> 1800s (until t0 + 2400).
+    t1 = t0 + 600.0
+    clock_now[0] = t1
+    assert router_restarted.is_site_unavailable("site-b", now=t1) is False
+    snap2 = router_restarted.probe_site("site-b", now=t1)
+    assert snap2.maintenance_blocked is True
+    assert probe_b_state["calls"] == 1
+    persisted2 = json.loads(maint_file_b.read_text(encoding="utf-8"))
+    assert persisted2["streak"] == 2
+    assert persisted2["until_epoch"] == pytest.approx(t1 + 1800.0)
+    assert router_restarted.is_site_unavailable("site-b", now=t1 + 1799.0) is True
+
+    #    Hit #3 at t1 + 1800 -> 3600s cap (until t2 + 3600).
+    t2 = t1 + 1800.0
+    clock_now[0] = t2
+    router_restarted.mark_site_unavailable("site-b", reason="still in maintenance", now=t2)
+    persisted3 = json.loads(maint_file_b.read_text(encoding="utf-8"))
+    assert persisted3["streak"] == 3
+    assert persisted3["until_epoch"] == pytest.approx(t2 + 3600.0)
+    assert router_restarted.is_site_unavailable("site-b", now=t2 + 3599.0) is True
+
+    #    Hit #4 at t2 + 3600 -> stays capped at 3600s!
+    t3 = t2 + 3600.0
+    clock_now[0] = t3
+    router_restarted.mark_site_unavailable("site-b", reason="extended maintenance", now=t3)
+    persisted4 = json.loads(maint_file_b.read_text(encoding="utf-8"))
+    assert persisted4["streak"] == 4
+    assert persisted4["until_epoch"] == pytest.approx(t3 + 3600.0)
+
+    # 5. Once maintenance ends and TTL expires, healthy probe resets streak=0 and deletes .site_maintenance.json!
+    probe_b_state["in_maint"] = False
+    t4 = t3 + 3600.0
+    clock_now[0] = t4
+    assert router_restarted.is_site_unavailable("site-b", now=t4) is False
+    recovered = router_restarted.probe_site("site-b", now=t4)
+    assert recovered.healthy is True
+    assert recovered.maintenance_blocked is False
+    assert not maint_file_b.exists()
+
+    # Subsequent fresh maintenance starts back at streak=1 (600s), proving streak was reset.
+    router_restarted.mark_site_unavailable("site-b", reason="fresh maint window", now=t4 + 10.0)
+    persisted_reset = json.loads(maint_file_b.read_text(encoding="utf-8"))
+    assert persisted_reset["streak"] == 1
+    assert persisted_reset["until_epoch"] == pytest.approx(t4 + 10.0 + 600.0)
+
+    # 6. When ALL sites are unavailable, preferred_healthy_site logs explicit unavailable_sites diagnostic
+    #    and resource_snapshot marks all_sites_unavailable=True before falling back to primary site-a.
+    clock_now[0] = t4 + 20.0
+    router_restarted.mark_site_unavailable("site-a", reason="maint-a", now=clock_now[0])
+    router_restarted.mark_site_unavailable("site-c", reason="maint-c", now=clock_now[0])
+    with caplog.at_level("WARNING"):
+        fallback_ep = multi_restarted.preferred_healthy_site(now=clock_now[0])
+    assert fallback_ep.site_id == "site-a"
+    assert any("unavailable_sites=" in rec.message for rec in caplog.records)
+    res_snap = multi_restarted.resource_snapshot()
+    assert res_snap["all_sites_unavailable"] is True
+    assert set(res_snap["unavailable_sites"]) == {"site-a", "site-b", "site-c"}
+    assert set(res_snap["unavailable_details"]) == {"site-a", "site-b", "site-c"}

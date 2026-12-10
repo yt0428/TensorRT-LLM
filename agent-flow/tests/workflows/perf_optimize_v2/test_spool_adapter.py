@@ -16,6 +16,7 @@ import pytest
 
 from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import (
     COMPUTE_RUNTIME_DIRNAME,
+    SPOOL_STANDARD_SUBDIRS,
     build_cache_env,
     build_nvme_cache_setup,
     check_session_ending,
@@ -1099,7 +1100,7 @@ def test_staged_spoolctl_allow_cold_spool_breaks_exit_70_deadlock(tmp_path: Path
 
     # Plant a 4000s stale watcher heartbeat (exact cold-spool exit 70 scenario).
     watchers_dir = spool / "watchers"
-    watchers_dir.mkdir(parents=True)
+    watchers_dir.mkdir(parents=True, exist_ok=True)
     (watchers_dir / "dead-node-1234.json").write_text(
         json.dumps(
             {
@@ -1275,3 +1276,48 @@ def test_staged_spoolctl_allow_cold_spool_breaks_exit_70_deadlock(tmp_path: Path
     assert "PERFOPT_ALLOW_COLD_SPOOL=1" in desc
     assert "--allow-cold" in desc
     assert f"{spool}/_compute/spoolctl.py" in desc
+
+
+def test_stage_and_install_precreate_all_standard_spool_subdirs(tmp_path: Path) -> None:
+    """stage_compute_runtime and install_session_scripts pre-create all 11 standard spool subdirs."""
+    expected = (
+        "pending",
+        "running",
+        "done",
+        "cancel",
+        "logs",
+        "watchers",
+        "gangs",
+        "history",
+        "lease-logs",
+        "_stage",
+        "_compute",
+    )
+    assert SPOOL_STANDARD_SUBDIRS == expected
+    assert len(SPOOL_STANDARD_SUBDIRS) == 11
+
+    # 1. Brand-new cold spool via stage_compute_runtime.
+    cold_spool = tmp_path / "cold-stage-spool"
+    assert not cold_spool.exists()
+    compute_dir = stage_compute_runtime(cold_spool)
+    assert compute_dir == cold_spool / "_compute"
+    for subdir in expected:
+        assert (cold_spool / subdir).is_dir(), f"missing standard subdir after stage: {subdir}"
+
+    # 2. Brand-new cold spool via install_session_scripts (both self_contained_spool=True and False).
+    site_dict = _sample_site_dict(tmp_path)
+    for sc_flag, name in ((True, "install-sc-true"), (False, "install-sc-false")):
+        target = tmp_path / name
+        assert not target.exists()
+        installed = install_session_scripts(
+            site_dict,
+            "dev-vr200",
+            out_dir=target,
+            self_contained_spool=sc_flag,
+        )
+        assert installed["entry"].is_file()
+        assert installed["env"].is_file()
+        for subdir in expected:
+            assert (target / subdir).is_dir(), (
+                f"missing standard subdir after install (self_contained={sc_flag}): {subdir}"
+            )

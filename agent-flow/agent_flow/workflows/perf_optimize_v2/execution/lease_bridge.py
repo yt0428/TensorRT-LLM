@@ -126,6 +126,10 @@ DEFAULT_SCRATCH_MOUNT = ""
 DEFAULT_SLURM_TIMEOUT_S = 60
 DEFAULT_DEMAND_HANDOVER_MARGIN_S = 120
 DEFAULT_MAINTENANCE_COOLDOWN_S: float = 600.0
+DEFAULT_MAINTENANCE_MAX_COOLDOWN_S: float = 3600.0
+MAINTENANCE_BACKOFF_SCHEDULE_S: tuple[float, ...] = (600.0, 1800.0, 3600.0)
+_MAINTENANCE_BACKOFF_MULTIPLIERS: tuple[float, ...] = (1.0, 3.0, 6.0)
+SITE_MAINTENANCE_FILENAME: str = ".site_maintenance.json"
 RC_MAINTENANCE_BLOCKED: int = 75
 MAINTENANCE_BLOCKED_REASON: str = "maintenance_blocked"
 SHORT_MULTINODE_WALL_THRESHOLD_S = 3600
@@ -2310,6 +2314,99 @@ def failover_pending_jobs_for_maintenance(
         failed_over.append(job_id)
 
     return failed_over
+
+
+def compute_maintenance_backoff_s(
+    streak: int,
+    *,
+    base_cooldown_s: float = DEFAULT_MAINTENANCE_COOLDOWN_S,
+    max_cooldown_s: float = DEFAULT_MAINTENANCE_MAX_COOLDOWN_S,
+) -> float:
+    """Compute exponential maintenance cooldown duration (default 600s -> 1800s -> 3600s)."""
+    base = float(base_cooldown_s)
+    if not math.isfinite(base) or base <= 0.0:
+        return 0.0
+    step = min(max(1, int(streak)) - 1, len(_MAINTENANCE_BACKOFF_MULTIPLIERS) - 1)
+    eff_max = max(float(max_cooldown_s), base)
+    return min(base * _MAINTENANCE_BACKOFF_MULTIPLIERS[step], eff_max)
+
+
+def read_site_maintenance(spool_local_dir: str | Path | None) -> dict[str, Any] | None:
+    """Read ``<spool_local_dir>/.site_maintenance.json`` if present and valid."""
+    if spool_local_dir is None:
+        return None
+    path = Path(spool_local_dir) / SITE_MAINTENANCE_FILENAME
+    try:
+        if not path.is_file():
+            return None
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, Mapping):
+        return None
+    raw_until = loaded.get("until_epoch")
+    if isinstance(raw_until, bool) or not isinstance(raw_until, (int, float)):
+        return None
+    until_epoch = float(raw_until)
+    if not math.isfinite(until_epoch):
+        return None
+    raw_streak = loaded.get("streak", 1)
+    if isinstance(raw_streak, bool) or not isinstance(raw_streak, (int, float)):
+        streak = 1
+    else:
+        streak = max(1, int(raw_streak))
+    return {
+        "site_id": str(loaded.get("site_id") or "").strip(),
+        "reason": str(loaded.get("reason") or "").strip(),
+        "until_epoch": until_epoch,
+        "streak": streak,
+        "updated_at": str(loaded.get("updated_at") or "").strip(),
+    }
+
+
+def write_site_maintenance(
+    spool_local_dir: str | Path | None,
+    *,
+    site_id: str,
+    reason: str,
+    until_epoch: float,
+    streak: int,
+    updated_at: str | None = None,
+) -> Path | None:
+    """Atomically persist ``.site_maintenance.json`` under an existing local spool directory."""
+    if spool_local_dir is None:
+        return None
+    root = Path(spool_local_dir)
+    try:
+        if not root.is_dir():
+            return None
+    except OSError:
+        return None
+    payload = {
+        "site_id": str(site_id or "").strip(),
+        "reason": str(reason or "").strip(),
+        "until_epoch": float(until_epoch),
+        "streak": max(1, int(streak)),
+        "updated_at": (updated_at or "").strip() or _utc_now_iso(),
+    }
+    try:
+        return _write_json_atomic(root / SITE_MAINTENANCE_FILENAME, payload)
+    except OSError:
+        return None
+
+
+def clear_site_maintenance(spool_local_dir: str | Path | None) -> bool:
+    """Delete ``<spool_local_dir>/.site_maintenance.json`` if present."""
+    if spool_local_dir is None:
+        return False
+    path = Path(spool_local_dir) / SITE_MAINTENANCE_FILENAME
+    try:
+        if path.is_file():
+            path.unlink()
+            return True
+    except OSError:
+        return False
+    return False
 
 
 def _safe_nonneg_float(value: Any) -> float:
@@ -4672,6 +4769,7 @@ class LeaseSupervisor:
         ending_threshold_s: float | None = None,
         timeout_seconds: int = DEFAULT_SLURM_TIMEOUT_S,
         maintenance_cooldown_s: float = DEFAULT_MAINTENANCE_COOLDOWN_S,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         if (
             isinstance(maintenance_cooldown_s, bool)
@@ -4715,10 +4813,25 @@ class LeaseSupervisor:
         self.stale_s = float(stale_s)
         self.ending_threshold_s = ending_threshold_s
         self.maintenance_cooldown_s: float = float(maintenance_cooldown_s)
+        self._clock: Callable[[], float] = clock or time.time
         self._maintenance_blocked_until: float = 0.0
         self._maintenance_blocked_reason: str = ""
+        self._maintenance_streak: int = 0
         self._maintenance_had_running_leases: bool = False
         self._lease_idle_since: dict[str, float] = {}
+        self._sync_maintenance_from_disk(float(self._clock()))
+
+    def _sync_maintenance_from_disk(self, now_ts: float) -> None:
+        rec = read_site_maintenance(self.local_spool)
+        if rec is None:
+            return
+        streak = max(0, int(rec["streak"]))
+        if streak > self._maintenance_streak:
+            self._maintenance_streak = streak
+        until_epoch = float(rec["until_epoch"])
+        if until_epoch > now_ts and until_epoch > self._maintenance_blocked_until:
+            self._maintenance_blocked_until = until_epoch
+            self._maintenance_blocked_reason = str(rec["reason"] or "")
 
     def load_state(self) -> LeaseState:
         """Load persisted :class:`LeaseState` or create a fresh ``IDLE`` state from spec."""
@@ -5244,7 +5357,8 @@ class LeaseSupervisor:
         handover_margin_s: int = DEFAULT_DEMAND_HANDOVER_MARGIN_S,
     ) -> LeaseDemandDecision:
         """Reclaim idle leases and provision capacity when pending spool jobs need it."""
-        now_ts = time.time() if now is None else float(now)
+        now_ts = float(self._clock()) if now is None else float(now)
+        self._sync_maintenance_from_disk(now_ts)
         if self._maintenance_blocked_until > 0.0 and now_ts < self._maintenance_blocked_until:
             remaining_s = max(0.0, self._maintenance_blocked_until - now_ts)
             reclaimed = self.reclaim_idle_leases(now=now_ts, handover_margin_s=handover_margin_s)
@@ -5301,10 +5415,23 @@ class LeaseSupervisor:
         elif decision.action == "RECLAIMED":
             self._sync_reclaimed_state([decision])
         if decision.action == "MAINTENANCE_BLOCKED":
-            if self.maintenance_cooldown_s > 0.0:
-                self._maintenance_blocked_until = now_ts + self.maintenance_cooldown_s
+            self._maintenance_streak += 1
+            backoff_s = compute_maintenance_backoff_s(
+                self._maintenance_streak,
+                base_cooldown_s=self.maintenance_cooldown_s,
+            )
+            if backoff_s > 0.0:
+                self._maintenance_blocked_until = now_ts + backoff_s
+                write_site_maintenance(
+                    self.local_spool,
+                    site_id=self.spec.cluster,
+                    reason=decision.reason,
+                    until_epoch=self._maintenance_blocked_until,
+                    streak=self._maintenance_streak,
+                )
             else:
                 self._maintenance_blocked_until = 0.0
+                clear_site_maintenance(self.local_spool)
             self._maintenance_blocked_reason = decision.reason
             allocations_after, _, _, _, _ = _inspect_alive_watcher_allocations(
                 self.local_spool,
@@ -5326,6 +5453,11 @@ class LeaseSupervisor:
             self._maintenance_blocked_until = 0.0
             self._maintenance_blocked_reason = ""
             self._maintenance_had_running_leases = False
+            if decision.action in ("PROVISIONED", "ALREADY_PENDING") or (
+                decision.action == "NOOP" and "active watcher" in decision.reason.lower()
+            ):
+                self._maintenance_streak = 0
+                clear_site_maintenance(self.local_spool)
         if decision.action == "PROVISIONED" and decision.job_id:
             state = self.load_state()
             if not state.job_id:
@@ -5390,6 +5522,7 @@ __all__ = [
     "DEFAULT_IDLE_RELEASE_MULTINODE_S",
     "DEFAULT_IDLE_RELEASE_SINGLENODE_S",
     "DEFAULT_MAINTENANCE_COOLDOWN_S",
+    "DEFAULT_MAINTENANCE_MAX_COOLDOWN_S",
     "DEFAULT_MAX_CONCURRENT_LEASES",
     "DEFAULT_SCRATCH_MOUNT",
     "DEFAULT_SLURM_TIMEOUT_S",
@@ -5402,6 +5535,7 @@ __all__ = [
     "ENV_SLURM_HELPER_ARGS",
     "ENV_SLURM_PYTHON",
     "LEASE_STATE_FILENAME",
+    "MAINTENANCE_BACKOFF_SCHEDULE_S",
     "MAINTENANCE_BLOCKED_REASON",
     "MAINTENANCE_REASON_TOKENS",
     "MAX_BROKER_STEPS",
@@ -5411,6 +5545,7 @@ __all__ = [
     "SHORT_MULTINODE_LEASE_BUFFER_S",
     "SHORT_MULTINODE_LEASE_MIN_WALL_S",
     "SHORT_MULTINODE_WALL_THRESHOLD_S",
+    "SITE_MAINTENANCE_FILENAME",
     "TERMINAL_SLURM_STATES",
     "VALID_LEASE_ROLES",
     "AccessPreflightResult",
@@ -5427,6 +5562,8 @@ __all__ = [
     "LeaseSpec",
     "LeaseState",
     "LeaseSupervisor",
+    "clear_site_maintenance",
+    "compute_maintenance_backoff_s",
     "default_broker_args",
     "default_broker_cli",
     "default_broker_head_node_env",
@@ -5442,9 +5579,11 @@ __all__ = [
     "make_slurm_runner",
     "normalize_enroot_image",
     "parse_pending_spool_demands",
+    "read_site_maintenance",
     "reclaim_idle_leases",
     "render_multistep_sbatch",
     "render_slurm_lease_sbatch",
     "run_access_preflight",
     "split_helper_cmd",
+    "write_site_maintenance",
 ]

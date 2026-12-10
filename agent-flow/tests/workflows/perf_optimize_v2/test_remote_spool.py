@@ -6569,3 +6569,178 @@ def test_topology_worlds_subnode_packing_and_harness_driver_integration(tmp_path
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_mounted_spool_poll_job_reaps_orphaned_running_and_preserves_live_watcher_jobs(
+    tmp_path: Path,
+) -> None:
+    """poll_job reaps stale running/<id>.{sh,json} with dead watchers (rc=137) but never kills live jobs."""
+    local_root = tmp_path / "mnt-site"
+    remote_root = "/shared/site-a/perf-opt"
+    remote_spool = f"{remote_root}/spools/bench"
+    local_spool = local_root / "spools" / "bench"
+    for sub in ("pending", "running", "done", "logs", "watchers"):
+        (local_spool / sub).mkdir(parents=True, exist_ok=True)
+
+    cfg = RemoteSpoolConfig(
+        lease_job_id="44001",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        gpus_per_node=4,
+        storage_mode="shared_fs",
+        mount_map={remote_root: str(local_root)},
+    )
+    mapper = MountPathMapper(((remote_root, str(local_root)),))
+    with pytest.raises(ValueError, match="orphan_running_grace_s"):
+        MountedSharedSpoolExecutor(cfg, mount_map=mapper, orphan_running_grace_s=-1.0)
+
+    executor = MountedSharedSpoolExecutor(cfg, mount_map=mapper, spool_dir=remote_spool)
+    assert executor.orphan_running_grace_s == pytest.approx(300.0)
+
+    now = 500_000.0
+
+    # 1. Orphaned running job whose watcher heartbeat expired >300s ago AND running mtime >300s ago
+    #    -> auto-reaped with done=True, rc=137, reason="orphaned_running_lease_lost" & done receipt written!
+    orphan_sh = local_spool / "running" / "orphan-job.sh"
+    orphan_json = local_spool / "running" / "orphan-job.json"
+    orphan_sh.write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-orphan-1 wall=1800\necho orphan\n",
+        encoding="utf-8",
+    )
+    orphan_json.write_text(
+        json.dumps(
+            {
+                "name": "orphan-job",
+                "watcher": "dead-node-9001",
+                "host": "node-09",
+                "slurm_job": "9001",
+                "started_epoch": now - 600.0,
+                "token": "tok-orphan-1",
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(orphan_sh, (now - 450.0, now - 450.0))
+    os.utime(orphan_json, (now - 450.0, now - 450.0))
+
+    # Dead watcher (stale heartbeat > 300s ago) still mentioning orphan-job in its stale snapshot.
+    (local_spool / "watchers" / "dead-node-9001.json").write_text(
+        json.dumps(
+            {
+                "watcher": "dead-node-9001",
+                "slurm_job": "9001",
+                "alive_epoch": now - 1200.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": [],
+                "running": [{"name": "orphan-job", "gpus": 4, "devices": ["0", "1", "2", "3"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Young running job (< 300s grace) must NOT be reaped even with dead watcher!
+    young_sh = local_spool / "running" / "young-job.sh"
+    young_json = local_spool / "running" / "young-job.json"
+    young_sh.write_text("#!/bin/bash\necho young\n", encoding="utf-8")
+    young_json.write_text(
+        json.dumps({"name": "young-job", "watcher": "dead-node-9001", "started_epoch": now - 60.0}),
+        encoding="utf-8",
+    )
+    os.utime(young_sh, (now - 60.0, now - 60.0))
+    os.utime(young_json, (now - 60.0, now - 60.0))
+    young_polled = executor.poll_job(None, "young-job", now=now)
+    assert young_polled.done is False
+    assert young_sh.is_file()
+    assert not (local_spool / "done" / "young-job.rc").exists()
+
+    # Now poll orphan-job -> reaped cleanly!
+    orphan_polled = executor.poll_job(None, "orphan-job", now=now)
+    assert isinstance(orphan_polled, JobPollResult)
+    assert orphan_polled.done is True
+    assert orphan_polled.rc == 137
+    assert getattr(orphan_polled, "reason", "") == "orphaned_running_lease_lost"
+    assert getattr(orphan_polled, "session_lost", False) is True
+    assert not orphan_sh.exists()
+    assert not orphan_json.exists()
+    assert (local_spool / "done" / "orphan-job.rc").read_text(encoding="utf-8").strip() == "137"
+    done_rec = json.loads((local_spool / "done" / "orphan-job.json").read_text(encoding="utf-8"))
+    assert done_rec["name"] == "orphan-job"
+    assert done_rec["rc"] == 137
+    assert done_rec["reason"] == "orphaned_running_lease_lost"
+    assert done_rec["token"] == "tok-orphan-1"
+
+    # Subsequent poll reads persisted done/ receipt cleanly with identical verdict.
+    orphan_repoll = executor.poll_job(None, "orphan-job", now=now + 10.0)
+    assert orphan_repoll.done is True
+    assert orphan_repoll.rc == 137
+    assert getattr(orphan_repoll, "reason", "") == "orphaned_running_lease_lost"
+
+    # 2. Control case (anti-false-kill): live watcher heartbeating & running live-job for 1800s
+    #    MUST strictly return done=False and NEVER touch running/ or write done/.
+    live_sh = local_spool / "running" / "live-job.sh"
+    live_json = local_spool / "running" / "live-job.json"
+    live_sh.write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-live wall=7200\nsleep 3600\n", encoding="utf-8"
+    )
+    live_json.write_text(
+        json.dumps(
+            {
+                "name": "live-job",
+                "watcher": "live-node-9002",
+                "host": "node-02",
+                "slurm_job": "9002",
+                "started_epoch": now - 1800.0,
+                "token": "tok-live",
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(live_sh, (now - 1800.0, now - 1800.0))
+    os.utime(live_json, (now - 1800.0, now - 1800.0))
+    (local_spool / "watchers" / "live-node-9002.json").write_text(
+        json.dumps(
+            {
+                "watcher": "live-node-9002",
+                "slurm_job": "9002",
+                "alive_epoch": now - 15.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": [],
+                "running": [{"name": "live-job", "gpus": 4, "devices": ["0", "1", "2", "3"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    live_polled = executor.poll_job(None, "live-job", now=now)
+    assert live_polled.done is False
+    assert live_sh.is_file()
+    assert live_json.is_file()
+    assert not (local_spool / "done" / "live-job.rc").exists()
+
+    # 3. Gang job member (.node1) active on a live peer watcher also protects running/live-gang.{sh,json}!
+    gang_sh = local_spool / "running" / "live-gang.sh"
+    gang_json = local_spool / "running" / "live-gang.json"
+    gang_sh.write_text("#!/bin/bash\necho gang\n", encoding="utf-8")
+    gang_json.write_text(
+        json.dumps({"name": "live-gang", "watcher": "lead-gone", "started_epoch": now - 1800.0}),
+        encoding="utf-8",
+    )
+    os.utime(gang_sh, (now - 1800.0, now - 1800.0))
+    os.utime(gang_json, (now - 1800.0, now - 1800.0))
+    (local_spool / "watchers" / "live-node-9003.json").write_text(
+        json.dumps(
+            {
+                "watcher": "live-node-9003",
+                "slurm_job": "9003",
+                "alive_epoch": now - 20.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": [],
+                "running": [{"name": "live-gang.node1", "gpus": 4}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    gang_polled = executor.poll_job(None, "live-gang", now=now)
+    assert gang_polled.done is False
+    assert gang_sh.is_file()
+    assert not (local_spool / "done" / "live-gang.rc").exists()
