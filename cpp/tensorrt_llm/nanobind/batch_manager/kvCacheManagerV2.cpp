@@ -25,6 +25,7 @@
 #include "kv_cache_manager_v2/cudaVirtMem.h"
 #include "kv_cache_manager_v2/eventManager.h"
 #include "kv_cache_manager_v2/exceptions.h"
+#include "kv_cache_manager_v2/externalEvictionRing.h"
 #include "kv_cache_manager_v2/introspection.h"
 #include "kv_cache_manager_v2/kvCache.h"
 #include "kv_cache_manager_v2/kvCacheManager.h"
@@ -2187,7 +2188,85 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 self.setBasePageIndexBuf(typedBeamIdx, typedLayerGroupId, static_cast<int32_t*>(view.buf),
                     static_cast<int>(view.len / sizeof(int32_t)));
             },
-            nb::arg("beam_idx"), nb::arg("layer_group_id"), nb::arg("buf").none());
+            nb::arg("beam_idx"), nb::arg("layer_group_id"), nb::arg("buf").none())
+        .def(
+            "set_external_block_keys",
+            [](kv::KvCache& self, std::vector<int> const& blockOrdinals, std::vector<nb::bytes> const& keyHashes)
+            {
+                if (blockOrdinals.size() != keyHashes.size())
+                {
+                    throw std::invalid_argument("set_external_block_keys: block_ordinals and key_hashes length mismatch");
+                }
+                std::vector<kv::ExternalKeyHash> rawHashes;
+                rawHashes.reserve(keyHashes.size());
+                for (auto const& b : keyHashes)
+                {
+                    if (nb::len(b) != 16)
+                    {
+                        throw std::invalid_argument("set_external_block_keys: each key hash must be exactly 16 bytes");
+                    }
+                    kv::ExternalKeyHash h{};
+                    std::memcpy(h.data(), b.c_str(), 16);
+                    rawHashes.push_back(h);
+                }
+                nb::gil_scoped_release release;
+                return self.setExternalBlockKeys(blockOrdinals, rawHashes);
+            },
+            nb::arg("block_ordinals"), nb::arg("key_hashes"));
+
+    // ExternalEvictionRing: bounded GPU-NUMA-local pinned ring for Host L1 -> external store offload.
+    nb::class_<kv::ExternalEvictionRing>(m, "ExternalEvictionRing")
+        .def_prop_ro("base_address", &kv::ExternalEvictionRing::baseAddress)
+        .def_prop_ro("total_bytes", &kv::ExternalEvictionRing::totalBytes)
+        .def_prop_ro("slot_stride", &kv::ExternalEvictionRing::slotStride)
+        .def_prop_ro("payload_bytes", &kv::ExternalEvictionRing::payloadBytes)
+        .def_prop_ro("capacity_slots", &kv::ExternalEvictionRing::capacitySlots)
+        .def_prop_ro("gpu_numa_node", &kv::ExternalEvictionRing::gpuNumaNode)
+        .def_prop_ro("actual_numa_node", &kv::ExternalEvictionRing::actualNumaNode)
+        .def_prop_ro("is_pinned", &kv::ExternalEvictionRing::isPinned)
+        .def_prop_ro("num_free_slots", &kv::ExternalEvictionRing::numFreeSlots)
+        .def_prop_ro("enqueue_timeout_ms", &kv::ExternalEvictionRing::enqueueTimeoutMs)
+        .def_prop_ro("is_closed", &kv::ExternalEvictionRing::isClosed)
+        .def(
+            "pop_batch",
+            [](kv::ExternalEvictionRing& self, size_t maxItems, uint32_t timeoutMs)
+            {
+                std::vector<kv::EvictedPageEntry> batch;
+                {
+                    nb::gil_scoped_release release;
+                    batch = self.popBatch(maxItems, timeoutMs);
+                }
+                nb::list out;
+                for (auto const& e : batch)
+                {
+                    out.append(nb::make_tuple(e.slotIndex, e.layerGroupId, e.payloadBytes,
+                        nb::bytes(reinterpret_cast<char const*>(e.keyHash.data()), e.keyHash.size())));
+                }
+                return out;
+            },
+            nb::arg("max_items") = 256, nb::arg("timeout_ms") = 50)
+        .def("release_slots", &kv::ExternalEvictionRing::releaseSlots, nb::arg("slot_indices"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("close", &kv::ExternalEvictionRing::close, nb::call_guard<nb::gil_scoped_release>())
+        .def("stats",
+            [](kv::ExternalEvictionRing const& self)
+            {
+                auto const s = self.stats();
+                nb::dict d;
+                d["enqueued_pages"] = s.enqueuedPages;
+                d["enqueued_bytes"] = s.enqueuedBytes;
+                d["dropped_full_pages"] = s.droppedFullPages;
+                d["skipped_untagged_pages"] = s.skippedUntaggedPages;
+                d["reserve_evicted_pages"] = s.reserveEvictedPages;
+                d["backpressure_waits"] = s.backpressureWaits;
+                d["backpressure_wait_us"] = s.backpressureWaitUs;
+                d["capacity_slots"] = s.capacitySlots;
+                d["free_slots"] = s.freeSlots;
+                d["gpu_numa_node"] = s.gpuNumaNode;
+                d["actual_numa_node"] = s.actualNumaNode;
+                d["pinned"] = s.pinned;
+                return d;
+            });
 
     // Make Status accessible as _KVCache.Status.
     m.attr("_KVCache").attr("Status") = kvCacheStatus;
@@ -2832,6 +2911,18 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "maintain_host_reserve", &kv::KvCacheManager::maintainHostReserve, nb::call_guard<nb::gil_scoped_release>())
         .def("get_and_reset_disk_io_stats", &kv::KvCacheManager::getAndResetDiskIoStats,
             nb::call_guard<nb::gil_scoped_release>())
+        .def("enable_external_eviction_ring", &kv::KvCacheManager::enableExternalEvictionRing,
+            nb::arg("payload_bytes"), nb::arg("num_slots"), nb::arg("host_reserve_fraction") = 0.08,
+            nb::arg("max_proactive_batch") = 512, nb::arg("allow_remote_numa_fallback") = true,
+            nb::arg("enqueue_timeout_ms") = 150, nb::call_guard<nb::gil_scoped_release>())
+        .def("disable_external_eviction_ring", &kv::KvCacheManager::disableExternalEvictionRing,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro("has_external_eviction_ring", &kv::KvCacheManager::hasExternalEvictionRing)
+        .def(
+            "cold_page_bytes",
+            [](kv::KvCacheManager const& self, int layerGroupId)
+            { return self.coldPageBytes(kv::LayerGroupId{layerGroupId}); },
+            nb::arg("layer_group_id"), nb::call_guard<nb::gil_scoped_release>())
         .def(
             "get_life_cycle_pool_group_indices",
             [](kv::KvCacheManager const& self, int cacheLevel)

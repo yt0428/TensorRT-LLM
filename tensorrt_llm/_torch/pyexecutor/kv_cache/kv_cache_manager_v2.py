@@ -1737,6 +1737,7 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         disk_cache_size = kv_cache_config.disk_cache_size
         self._disk_tier_enabled = disk_cache_size is not None and disk_cache_size > 0
+        self._external_eviction_enabled = False
         if self._disk_tier_enabled:
             disk_cache_path = kv_cache_config.disk_cache_path
             assert disk_cache_path is not None
@@ -1844,7 +1845,16 @@ class KVCacheManagerV2(BaseResourceManager):
 
         self.kv_cache_map: dict[int, _KVCache] = {}
         self._disagg_receive_ready: dict[int, torch.cuda.Event] = {}
+        # See `wait_allocation_fences`.
+        self._allocation_stream: torch.cuda.Stream | None = None
+        self._on_allocation_stream: set[int] = set()
+        self._allocation_ready: dict[int, torch.cuda.Event] = {}
         self._request_stats_enabled_ids: set[int] = set()
+        # Pure-Python fallback for connector reuse stats when running against
+        # a C++ _KVCache binding built without record_connector_reuse (#20180).
+        self._pending_py_connector_reuse: dict[int, tuple[int, int]] = {}
+        self._iter_py_connector_cached_tokens: int = 0
+        self._iter_py_connector_reused_blocks: int = 0
         # Context requests whose reusable prefix is being read from disk into host memory, each with
         # the transient cache that holds the matched blocks until the reads land.
         self._context_onboards: dict[int, _ContextOnboard] = {}
@@ -1868,6 +1878,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # unbounded capacity growth.
 
         self._allocated_draft_lens: dict[int, int] = {}
+        self._retained_generation_allocations: dict[int, int] = {}
 
         # Draft widths of generation allocations that update_resources has not
         # reconciled yet, oldest first. Under the overlap scheduler step N+1 is
@@ -3247,6 +3258,81 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         return self.impl.get_page_index_upper_bound(0, Role.KEY)
 
+    def wait_allocation_fences(self, request_ids: Iterable[int]) -> None:
+        """Block until the pages given to these requests are free of earlier GPU work.
+
+        For writers no CUDA stream orders, such as the NIC. Caches the connector
+        may write into are allocated on a side stream until their batch is
+        reported, so waiting for them skips the execution stream. Any other
+        request waits for the execution stream.
+
+        Args:
+            request_ids: Requests whose pages are about to be written.
+        """
+        if self._fresh_page_fill is not None:
+            # The diagnostic fill writes fresh pages on the stream, after the
+            # allocation, and only the stream orders the NIC behind it.
+            self._stream.synchronize()
+            return
+        events = []
+        for request_id in request_ids:
+            ready = self._allocation_ready.get(request_id)
+            if ready is not None:
+                events.append(ready)
+            elif request_id in self.kv_cache_map:
+                self._stream.synchronize()
+                return
+        for ready in events:
+            ready.synchronize()
+
+    def _cache_stream(self, request_id: int) -> int:
+        """The stream a request's cache is resumed on before its batch is reported."""
+        if request_id in self._on_allocation_stream:
+            return self._allocation_stream.cuda_stream
+        return self._stream.cuda_stream
+
+    def _place_on_allocation_stream(self, req: LlmRequest, kv_cache: _KVCache | None) -> None:
+        """Allocate a connector-served context cache on the side stream.
+
+        An active cache stays where it is, since moving it would make the side
+        stream wait for the execution stream.
+        """
+        if kv_cache is not None and kv_cache.is_active:
+            return
+        if not self._connector_may_serve(req) or req.py_connector_allocation_reported:
+            return
+        if self._allocation_stream is None:
+            self._allocation_stream = torch.cuda.Stream(device=self._stream.device)
+        self._on_allocation_stream.add(req.py_request_id)
+
+    def _adopt_allocation_stream(self, scheduled_batch: ScheduledRequests) -> None:
+        """Move the batch's caches from the side stream to the execution stream.
+
+        Setting an active cache's stream makes the new stream wait for the old
+        one, so the forward pass stays ordered behind the allocation.
+        """
+        self._adopt_allocation_stream_for_ids(
+            [
+                req.py_request_id
+                for req in scheduled_batch.context_requests
+                if req.py_request_id in self._on_allocation_stream
+            ]
+        )
+
+    def _adopt_allocation_stream_for_ids(self, request_ids: Sequence[int]) -> None:
+        """Record the side-stream allocation fence and adopt *request_ids* onto `_stream`."""
+        adopted = [req_id for req_id in request_ids if req_id in self._on_allocation_stream]
+        if not adopted:
+            return
+        ready = torch.cuda.Event()
+        ready.record(self._allocation_stream)
+        for request_id in adopted:
+            self._on_allocation_stream.discard(request_id)
+            self._allocation_ready[request_id] = ready
+            kv_cache = self.kv_cache_map.get(request_id)
+            if kv_cache is not None:
+                kv_cache.cuda_stream = self._stream.cuda_stream
+
     def is_attention_layer(self, layer_idx: int) -> bool:
         """Return whether ``layer_idx`` uses attention KV cache storage."""
         layer_offset = self.layer_offsets[layer_idx]
@@ -3486,6 +3572,11 @@ class KVCacheManagerV2(BaseResourceManager):
             return
         dirty_req_ids = self.impl.get_dirty_stats_kv_cache_ids()
         for req in scheduled_batch.all_requests():
+            pending_conn = self._pending_py_connector_reuse.pop(req.py_request_id, None)
+            if pending_conn is not None and self.enable_stats and not req.is_dummy:
+                conn_tokens, conn_blocks = pending_conn
+                self._iter_py_connector_cached_tokens += conn_tokens
+                self._iter_py_connector_reused_blocks += conn_blocks
             if req.py_request_id in dirty_req_ids:
                 kv_cache = self.kv_cache_map.get(req.py_request_id)
                 if kv_cache is None:
@@ -3612,6 +3703,20 @@ class KVCacheManagerV2(BaseResourceManager):
             return False
 
         request_id = req.py_request_id
+        retained = self._retained_generation_allocations.pop(request_id, None)
+        if retained is not None:
+            # The connector already holds these pages: reuse the skipped step's
+            # allocation, growing it only if this retry drafts more tokens.
+            draft_slots = max(retained, self._generation_draft_slots(req))
+            extra_slots = draft_slots - retained
+            if extra_slots > 0:
+                if not kv_cache.resize(kv_cache.capacity + extra_slots):
+                    self._retained_generation_allocations[request_id] = retained
+                    return False
+                self._fill_fresh_kv_pages(request_id)
+            self._allocated_draft_lens[request_id] = draft_slots
+            self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
+            return True
         draft_slots = self._generation_draft_slots(req)
         self._allocated_draft_lens.pop(request_id, None)
         is_helix_req = self._has_cp_helix and not req.is_dummy_request
@@ -3630,6 +3735,19 @@ class KVCacheManagerV2(BaseResourceManager):
         self._allocated_draft_lens[request_id] = draft_slots
         self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
         return True
+
+    def keep_generation_allocation(self, req: LlmRequest) -> None:
+        """Keep a published allocation for the next attempt of a skipped step."""
+        request_id = req.py_request_id
+        draft_slots = self._allocated_draft_lens.pop(request_id, None)
+        if draft_slots is None:
+            return
+        self._retained_generation_allocations[request_id] = draft_slots
+        inflight = self._inflight_draft_lens[request_id]
+        retained_slots = inflight.pop()
+        assert retained_slots == draft_slots
+        if not inflight:
+            del self._inflight_draft_lens[request_id]
 
     def revert_allocate_generation(self, req: LlmRequest) -> None:
         """Undo the capacity growth from try_allocate_generation.
@@ -3671,14 +3789,22 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         self._after_shrink(request_id, kv_cache)
 
+    def drop_context_allocation(self, req: LlmRequest) -> None:
+        """Release a context request's allocation and rewind it to run from the start."""
+        self.free_resources(req)
+        rewind_context_after_cache_drop(req, self.tokens_per_block)
+
+    def keep_context_allocation(self, req: LlmRequest) -> None:
+        """Keep a reported context allocation for the next attempt of a skipped step."""
+        req.py_ctx_pre_resize_cap = None
+
     def revert_allocate_context(self, req: LlmRequest) -> bool:
         """Undo this iteration's context resize. False means the cache was dropped,
         not shrunk (history outran pre-resize capacity); the caller drops any draft pool.
         """
         if self._connector_reservations_enabled():
             if self.kv_connector_manager.get_prefix_reservation(req) is not None:
-                self.free_resources(req)
-                rewind_context_after_cache_drop(req, self.tokens_per_block)
+                self.drop_context_allocation(req)
                 return False
         pre_cap = getattr(req, "py_ctx_pre_resize_cap", None)
         if pre_cap is None:
@@ -3690,8 +3816,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if pre_cap >= kv_cache.capacity:
             return True
         if kv_cache.history_length > pre_cap:
-            self.free_resources(req)
-            rewind_context_after_cache_drop(req, self.tokens_per_block)
+            self.drop_context_allocation(req)
             return False
         history_length = min(kv_cache.history_length, pre_cap)
         if not kv_cache.resize(pre_cap, history_length):
@@ -3702,6 +3827,7 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         self._after_shrink(req.py_request_id, kv_cache)
         if pre_cap > 0:
+            self._wait_connector_saves_before_suspend(req)
             kv_cache.suspend()
         return True
 
@@ -3763,12 +3889,11 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         if kv_cache.is_active:
             return True
+        stream = self._cache_stream(req_id)
         if not (
-            kv_cache.resume(self._stream.cuda_stream)
+            kv_cache.resume(stream)
             if optional_reuse_groups is None
-            else kv_cache.resume(
-                self._stream.cuda_stream, optional_reuse_groups=optional_reuse_groups
-            )
+            else kv_cache.resume(stream, optional_reuse_groups=optional_reuse_groups)
         ):
             return False
         if self._disk_tier_enabled:
@@ -3846,6 +3971,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if self.conversation_manager is not None:
                 self.conversation_manager.prepare_request(req)
             kv_cache = self.kv_cache_map.get(req.py_request_id)
+            self._place_on_allocation_stream(req, kv_cache)
             # Stays None when the cache was resumed rather than freshly
             # matched, which is also the case where no branch point applies.
             num_lookup_tokens = None
@@ -3873,7 +3999,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
                 if kv_cache is None:
                     return None
-                kv_cache.cuda_stream = self._stream.cuda_stream
+                kv_cache.cuda_stream = self._cache_stream(req.py_request_id)
 
             if not self.enable_block_reuse:
                 kv_cache.stop_committing()
@@ -4003,6 +4129,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.free_resources(req)
                 rewind_context_after_cache_drop(req, self.tokens_per_block)
             elif req.is_first_context_chunk:
+                self._wait_connector_saves_before_suspend(req)
                 kv_cache.suspend()
             return False
         self._fill_fresh_kv_pages(req.py_request_id)
@@ -4130,10 +4257,25 @@ class KVCacheManagerV2(BaseResourceManager):
         if inflight:
             inflight[-1] = current_draft_len
 
+    def _wait_connector_saves_before_suspend(self, req: LlmRequest) -> None:
+        """Drain any queued/in-flight connector saves reading *req*'s GPU slots before suspend.
+
+        With a host tier enabled, `kv_cache.suspend()` transitions GPU pages from
+        LOCKED to HELD so eviction may migrate them to Host and reassign their GPU
+        slots to another request. Waiting for *req*'s saves guarantees the save
+        thread never reads a reassigned GPU slot.
+        """
+        connector = getattr(self, "kv_connector_manager", None)
+        if connector is not None and not getattr(self, "is_draft", False) and not connector.capacity_only:
+            wait_fn = getattr(connector, "wait_for_request_saves", None)
+            if callable(wait_fn):
+                wait_fn(req)
+
     def suspend_request(self, req: LlmRequest) -> None:
         """Suspend a request's KV cache, allowing pages to migrate to a secondary tier."""
         kv_cache = self.kv_cache_map.get(req.py_request_id)
         if kv_cache is not None and kv_cache.is_active:
+            self._wait_connector_saves_before_suspend(req)
             kv_cache.suspend()
 
     def resume_request(self, req: LlmRequest) -> bool:
@@ -4353,11 +4495,51 @@ class KVCacheManagerV2(BaseResourceManager):
         if self.kv_connector_manager is not None and not self.kv_connector_manager.capacity_only:
             self._run_kv_connector_hooks(scheduled_batch)
         self._publish_sparse_metadata()
-        if self._disk_tier_enabled:
-            # After this iteration's allocations, so the next one finds host slots whose disk
-            # writes already ran.
+        if self._disk_tier_enabled or self._external_eviction_enabled:
+            # After this iteration's allocations, so the next one finds host slots ready
+            # (for disk tier or eviction-triggered external store offload).
             self.impl.maintain_host_reserve()
-            self._maybe_log_disk_io()
+            if self._disk_tier_enabled:
+                self._maybe_log_disk_io()
+
+    def setup_external_eviction_ring(self, layout, connector_manager) -> None:
+        """Enable KVCM2's NUMA-local pinned Host eviction ring and verify layout parity."""
+        tiers = list(self.impl.cache_tier_list)
+        if len(tiers) < 2 or tiers[-1] != CacheTier.HOST_MEM:
+            raise ValueError(
+                "eviction_only_save requires HOST_MEM as the last KVCM2 tier "
+                f"(got cache_tier_list={tiers})"
+            )
+        if not layout.groups:
+            raise ValueError("eviction_only_save requires at least one KV layer group")
+        max_page_bytes = 0
+        for group in layout.groups:
+            lg_id = int(group.layer_group_id)
+            expected = int(group.bytes_per_page)
+            cold_bytes = int(self.impl.cold_page_bytes(lg_id))
+            if cold_bytes != expected:
+                raise ValueError(
+                    f"KVCM2 cold page byte layout mismatch for layer group {lg_id}: "
+                    f"cold_page_bytes={cold_bytes} != connector bytes_per_page={expected}"
+                )
+            max_page_bytes = max(max_page_bytes, expected)
+
+        cfg = connector_manager.worker.config
+        ring_bytes = int(getattr(cfg, "eviction_ring_bytes", 2 * (1 << 30)))
+        reserve_frac = float(getattr(cfg, "eviction_host_reserve_fraction", 0.08))
+        max_proactive = int(getattr(cfg, "eviction_max_proactive_batch", 512))
+        enqueue_timeout_ms = int(getattr(cfg, "eviction_enqueue_timeout_ms", 150))
+        num_slots = max(16, ring_bytes // max_page_bytes)
+        ring = self.impl.enable_external_eviction_ring(
+            payload_bytes=max_page_bytes,
+            num_slots=num_slots,
+            host_reserve_fraction=reserve_frac,
+            max_proactive_batch=max_proactive,
+            allow_remote_numa_fallback=True,
+            enqueue_timeout_ms=enqueue_timeout_ms,
+        )
+        connector_manager.attach_eviction_ring(ring)
+        self._external_eviction_enabled = True
 
     def _publish_sparse_metadata(self) -> None:
         """Refresh stable GPU rows on the execution stream before model work.
@@ -4423,6 +4605,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if self.kv_connector_manager is not None and not self.is_draft:
             if finalize_prefix_reservations and self._connector_reservations_enabled():
                 self._accept_connector_prefix_reservations(scheduled_batch)
+            self._adopt_allocation_stream(scheduled_batch)
             self.kv_connector_manager.build_scheduler_output(scheduled_batch, self)
         # Connector acceptance can resize requests after prepare_resources.
         self._publish_sparse_metadata()
@@ -4511,6 +4694,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.kv_connector_manager.accept_prefix_load(
                     req, reservation.start, reservation.end, by_group
                 )
+                self._record_connector_reuse(req, kv_cache, reservation.start, reservation.end)
                 req.py_served_prefix_end = reservation.end
             self.kv_connector_manager.update_state_after_alloc(req, flat, by_group)
             req.py_connector_allocation_reported = True
@@ -4553,6 +4737,17 @@ class KVCacheManagerV2(BaseResourceManager):
         num_tokens, load_async = self.kv_connector_manager.query_num_new_matched_tokens(
             req, local_end
         )
+        if getattr(req, "py_connector_load_failed", False):
+            # After a failed load the request computes locally, even if the
+            # connector keeps offering tokens.
+            num_tokens = 0
+            if load_async:
+                logger.warning_once(
+                    "KV connector started another asynchronous load after a failed load; "
+                    "decline requests with py_connector_load_failed set to avoid delaying "
+                    "local recomputation",
+                    key="kv_connector_async_reload_after_failure",
+                )
         offered_end = min(local_end + num_tokens, req.prompt_len - 1)
 
         position = local_end
@@ -4574,7 +4769,26 @@ class KVCacheManagerV2(BaseResourceManager):
                 num_tokens,
             )
         self.kv_connector_manager.commit_new_matched_tokens(req, position - local_end, load_async)
+        self._record_connector_reuse(req, kv_cache, local_end, position)
         return position > local_end
+
+    def _record_connector_reuse(self, req: LlmRequest, kv_cache, start: int, end: int) -> None:
+        """Book the prompt tokens a connector fills in ``[start, end)`` as cached."""
+        if start >= end:
+            return
+        native_record = getattr(kv_cache, "record_connector_reuse", None)
+        if native_record is not None:
+            native_record(start, end)
+            return
+        tpb = self.tokens_per_block
+        block_begin = (start + tpb - 1) // tpb
+        block_end = end // tpb
+        full_blocks = max(0, block_end - block_begin)
+        prev_tokens, prev_blocks = self._pending_py_connector_reuse.get(req.py_request_id, (0, 0))
+        self._pending_py_connector_reuse[req.py_request_id] = (
+            prev_tokens + (end - start),
+            prev_blocks + full_blocks,
+        )
 
     def _reserve_connector_prefix(
         self, req: LlmRequest, kv_cache, local_end: int, offered_end: int
@@ -4651,6 +4865,249 @@ class KVCacheManagerV2(BaseResourceManager):
             # grew nothing there is no record, and this growth would then
             # survive a `revert_allocate_context`.
             req.py_ctx_pre_resize_cap = pre_cap
+        return True
+
+    def preadmit_connector_async_loads(self, active_requests: Sequence[LlmRequest]) -> int:
+        """Prefetch external lookups and concurrently pre-admit async prefix loads.
+
+        Runs before scheduling so multiple waiting context requests with external
+        prefix hits can start their asynchronous transfers in parallel without
+        consuming compute token budget (`max_num_tokens`), bounded by
+        `max_inflight_async_loads` and `async_load_kv_high_watermark`.
+
+        When `defer_large_prefix_truncation` is enabled, a waiting context request
+        whose known external prefix match cannot yet fit into primary GPU KV is
+        flagged with `py_connector_prefix_deferred = True` so the normal compute
+        scheduler defers it while other requests drain and free KV pages, rather
+        than admitting it under a 1-chunk allocation and truncating an 800k-token
+        external hit down to a single chunk.
+
+        Returns:
+            Number of requests newly parked into asynchronous prefix loading.
+        """
+        connector = self.kv_connector_manager
+        if (
+            connector is None
+            or self.is_draft
+            or connector.capacity_only
+            or self._connector_reservations_enabled()
+        ):
+            return 0
+
+        lookup_async = connector.lookup_async_enabled
+        max_inflight = connector.max_inflight_async_loads
+        if not lookup_async and max_inflight <= 0:
+            return 0
+
+        high_watermark = connector.async_load_kv_high_watermark
+        defer_truncation = connector.defer_large_prefix_truncation
+        admitted_ids: list[int] = []
+
+        # Clear any deferral flags from the previous step before re-evaluating
+        # against current GPU KV headroom.
+        for req in active_requests:
+            if getattr(req, "py_connector_prefix_deferred", False):
+                req.py_connector_prefix_deferred = False
+
+        # 1. Start non-blocking background prefix lookups on arrival for waiting
+        #    first-chunk context requests so Master RPC latency is hidden.
+        #    Cache local reuse end per request so Loop 2 does not re-probe the
+        #    C++ radix tree a second time in the same iteration.
+        local_ends: dict[int, int] = {}
+        if lookup_async:
+            for req in active_requests:
+                if not self._eligible_for_connector_preadmit(req):
+                    continue
+                local_end = self._probe_local_reuse_end(req)
+                local_ends[req.py_request_id] = local_end
+                connector.start_async_lookup(req, local_end)
+
+        if max_inflight <= 0:
+            return 0
+
+        # 2. Pre-admit up to `max_inflight` concurrent async prefix loads while
+        #    primary GPU KV utilization stays below `high_watermark`, checking
+        #    prospective post-admission utilization so one huge prefix cannot
+        #    fill the pool past the watermark and starve concurrent requests.
+        inflight = connector.num_pending_async_loads()
+        used_blocks, total_blocks = self.get_primary_block_counts()
+        tpb = max(1, int(self.tokens_per_block))
+        # Only defer a large external prefix when other work is holding GPU KV
+        # (so freeing it will make room) and the prefix itself can physically
+        # fit in an empty primary pool.
+        can_wait_for_kv = inflight > 0 or used_blocks > 0
+        for req in active_requests:
+            if not self._eligible_for_connector_preadmit(req):
+                continue
+
+            local_end = local_ends.get(req.py_request_id)
+            if local_end is None:
+                local_end = self._probe_local_reuse_end(req)
+            matched_tokens: Optional[int] = None
+            if lookup_async:
+                matched_tokens = connector.poll_async_lookup(req, local_end)
+                if matched_tokens is None:
+                    # Background lookup still in flight: defer from normal
+                    # scheduling when other work can run so a large external
+                    # hit is not accidentally admitted and truncated before its
+                    # lookup lands.
+                    if defer_truncation and can_wait_for_kv:
+                        req.py_connector_prefix_deferred = True
+                    continue
+                if matched_tokens <= 0:
+                    continue
+
+            # Prospective primary KV blocks needed to hold this request's
+            # external prefix plus a small compute-tail cushion.
+            offered_tokens = (
+                min(local_end + matched_tokens, max(0, req.prompt_len - 1))
+                if matched_tokens is not None
+                else max(0, req.prompt_len - 1)
+            )
+            est_needed_blocks = (offered_tokens + tpb - 1) // tpb
+
+            if inflight >= max_inflight:
+                if defer_truncation and matched_tokens is not None and matched_tokens > 0:
+                    if total_blocks <= 0 or est_needed_blocks < total_blocks:
+                        req.py_connector_prefix_deferred = True
+                continue
+
+            current_util = (used_blocks / total_blocks) if total_blocks > 0 else 0.0
+            prospective_util = (
+                ((used_blocks + est_needed_blocks) / total_blocks)
+                if total_blocks > 0
+                else 0.0
+            )
+            # Always allow admission when the pool is otherwise empty (so a
+            # single huge request whose prefix exceeds `high_watermark` can
+            # still run once active work drains), otherwise enforce the
+            # watermark on both current and prospective utilization.
+            over_watermark = (
+                total_blocks > 0
+                and can_wait_for_kv
+                and (
+                    current_util >= high_watermark
+                    or (
+                        matched_tokens is not None
+                        and used_blocks > 0
+                        and prospective_util > high_watermark
+                    )
+                )
+            )
+            if over_watermark:
+                if defer_truncation and matched_tokens is not None and matched_tokens > 0:
+                    if est_needed_blocks < total_blocks:
+                        req.py_connector_prefix_deferred = True
+                continue
+
+            if not self._preadmit_single_connector_async_load(req):
+                # Out of KV capacity or a miss; if we knew it was a positive
+                # external hit that fits in the pool, defer it so normal
+                # scheduling does not truncate it to a single chunk.
+                used_blocks, total_blocks = self.get_primary_block_counts()
+                can_wait_for_kv = inflight > 0 or used_blocks > 0
+                if (
+                    defer_truncation
+                    and can_wait_for_kv
+                    and matched_tokens is not None
+                    and matched_tokens > 0
+                    and (total_blocks <= 0 or est_needed_blocks < total_blocks)
+                ):
+                    req.py_connector_prefix_deferred = True
+                continue
+
+            admitted_ids.append(req.py_request_id)
+            inflight += 1
+            used_blocks, total_blocks = self.get_primary_block_counts()
+            can_wait_for_kv = True
+
+        # Also protect requests whose `lookup_async` is off (so `matched_tokens`
+        # was not polled ahead of time) or whose resize failed mid-preadmit by
+        # keeping `can_wait_for_kv` accurate as the loop progresses.
+        if admitted_ids:
+            self._adopt_allocation_stream_for_ids(admitted_ids)
+            connector.dispatch_preadmitted_async_loads(
+                self.wait_allocation_fences,
+                self._stream,
+            )
+
+        return len(admitted_ids)
+
+    def _eligible_for_connector_preadmit(self, req: LlmRequest) -> bool:
+        if req.state != LlmRequestState.CONTEXT_INIT:
+            return False
+        if not req.is_first_context_chunk:
+            return False
+        if not self._connector_may_serve(req):
+            return False
+        if req.py_connector_allocation_reported:
+            return False
+        if getattr(req, "py_connector_load_failed", False):
+            return False
+        if getattr(req, "py_kv_onboard_pending", False):
+            return False
+        if req.py_request_id in self.kv_cache_map:
+            return False
+        if not self.kv_connector_manager.should_add_sequence(req):
+            return False
+        if self.kv_connector_manager.has_pending_load(req):
+            return False
+        return True
+
+    def _probe_local_reuse_end(self, req: LlmRequest) -> int:
+        if not self.enable_block_reuse:
+            return 0
+        probed = self.probe_context_reuse(req)
+        if probed is None:
+            return 0
+        return int(probed)
+
+    def _primary_kv_utilization(self) -> float:
+        used, total = self.get_primary_block_counts()
+        if total <= 0:
+            return 0.0
+        return used / total
+
+    def _preadmit_single_connector_async_load(self, req: LlmRequest) -> bool:
+        """Allocate pages for *req*'s matched external prefix and park it for async loading."""
+        if not self.prepare_context(req):
+            return False
+        kv_cache = self.kv_cache_map.get(req.py_request_id)
+        if kv_cache is None:
+            return False
+
+        local_end = kv_cache.num_committed_tokens
+        num_tokens, load_async = self.kv_connector_manager.query_num_new_matched_tokens(
+            req, local_end
+        )
+        offered_end = min(local_end + num_tokens, req.prompt_len - 1)
+        if not load_async or offered_end <= local_end:
+            # Miss or synchronous-only match: release the tentative cache so
+            # normal compute scheduling sees a clean request with no wasted KV.
+            self.drop_context_allocation(req)
+            return False
+
+        # Allocate only the prefix pages needed to receive the async transfer
+        # (`[0, offered_end)`), leaving the compute token budget untouched.
+        if not self._resize_for_served_prefix(req, kv_cache, offered_end, offered_end):
+            self.drop_context_allocation(req)
+            return False
+
+        self._mark_connector_prefix_populated(
+            req,
+            offered_end,
+            max(1, req.prompt_len - offered_end),
+        )
+        req.py_ctx_pre_resize_cap = None
+        self.kv_connector_manager.commit_new_matched_tokens(
+            req, offered_end - local_end, True
+        )
+        self._record_connector_reuse(req, kv_cache, local_end, offered_end)
+        req.py_connector_allocation_reported = True
+        by_group = self.get_page_indices_by_layer_group(req)
+        flat = by_group[0] if len(by_group) == 1 else []
+        self.kv_connector_manager.update_state_after_alloc(req, flat, by_group)
+        req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
         return True
 
     def _mark_connector_prefix_populated(
@@ -5272,6 +5729,7 @@ class KVCacheManagerV2(BaseResourceManager):
         secondary_peak_stats_by_level,
         reuse_delta,
         reused_blocks_by_level=None,
+        connector_reused_blocks: int = 0,
     ) -> KVCacheV2LifeCycleIterationStats:
         pool_group_id, window_size, kind = life_cycle_metadata[life_cycle_id]
         assert kind == "attention"
@@ -5296,6 +5754,7 @@ class KVCacheManagerV2(BaseResourceManager):
             partial_reused_blocks_by_level=(
                 list(reused_blocks_by_level.partial) if reused_blocks_by_level is not None else []
             ),
+            connector_reused_blocks=connector_reused_blocks,
         )
 
     @staticmethod
@@ -5387,6 +5846,16 @@ class KVCacheManagerV2(BaseResourceManager):
         disk_io = self._drain_disk_io_stats() if self._disk_tier_enabled else {}
         cached_tokens_by_level = self.impl.get_and_reset_iteration_cached_tokens_by_level()
         reused_blocks_by_level = self.impl.get_and_reset_iteration_reused_blocks_by_level()
+        if hasattr(self.impl, "get_and_reset_iteration_connector_cached_tokens"):
+            connector_cached_tokens = self.impl.get_and_reset_iteration_connector_cached_tokens()
+            connector_reused_blocks = self.impl.get_and_reset_iteration_connector_reused_blocks()
+            py_connector_reused_blocks = 0
+        else:
+            connector_cached_tokens = self._iter_py_connector_cached_tokens
+            self._iter_py_connector_cached_tokens = 0
+            py_connector_reused_blocks = self._iter_py_connector_reused_blocks
+            self._iter_py_connector_reused_blocks = 0
+            connector_reused_blocks = {}
 
         life_cycle_metadata = self._stats_life_cycle_metadata()
         pool_groups_by_window = self._storage_pool_groups_by_window()
@@ -5459,6 +5928,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 secondary_peak_stats_by_level,
                 reuse_delta,
                 reused_blocks_by_level.get(life_cycle_id),
+                connector_reused_blocks.get(life_cycle_id, py_connector_reused_blocks),
             )
             for life_cycle_id, reuse_delta in sorted(reuse_deltas_by_life_cycle.items())
         }
@@ -5488,6 +5958,17 @@ class KVCacheManagerV2(BaseResourceManager):
             disk_io=disk_io,
             cached_tokens_by_level=list(cached_tokens_by_level),
             cache_level_tiers=self._stats_cache_level_tier_names(),
+            connector_cached_tokens=(
+                connector_cached_tokens if self._connector_reports_cached_tokens() else None
+            ),
+        )
+
+    def _connector_reports_cached_tokens(self) -> bool:
+        """Whether a KV connector can serve prompt tokens, so its cache tier is reported."""
+        return (
+            self.kv_connector_manager is not None
+            and not self.is_draft
+            and not self.kv_connector_manager.capacity_only
         )
 
     def _drain_disk_io_stats(self) -> dict[str, float]:
@@ -5794,6 +6275,14 @@ class KVCacheManagerV2(BaseResourceManager):
             # TODO: On a disaggregated prefill server, pass is_end=True for
             # the last context chunk to improve performance.
             kv_cache.commit(tokens)
+            connector = getattr(self, "kv_connector_manager", None)
+            if (
+                connector is not None
+                and not getattr(self, "is_draft", False)
+                and getattr(connector, "eviction_only_save", False)
+            ):
+                num_committed_blocks = kv_cache.num_committed_tokens // self.tokens_per_block
+                connector.apply_eviction_tags(request, kv_cache, num_committed_blocks)
         if request.context_remaining_length == 0:
             kv_cache.stop_committing()
 
@@ -5845,15 +6334,20 @@ class KVCacheManagerV2(BaseResourceManager):
             # delta against pages that no longer exist, and a connector that
             # walks only `new_requests` issues no load at all.
             self.kv_connector_manager.reset_request_state(request)
+            self.kv_connector_manager.clear_eviction_tags(request)
         if self.conversation_manager is not None:
             self.conversation_manager.finish_request(request)
         self._allocated_draft_lens.pop(request.py_request_id, None)
+        self._retained_generation_allocations.pop(request.py_request_id, None)
         self._inflight_draft_lens.pop(request.py_request_id, None)
         self._request_stats_enabled_ids.discard(request.py_request_id)
+        self._pending_py_connector_reuse.pop(request.py_request_id, None)
         # The next owner of these pages fills them again; keeping the set would
         # both leak and let a recycled page skip its fill.
         self._fresh_pages_filled.pop(request.py_request_id, None)
         self._disagg_receive_ready.pop(request.py_request_id, None)
+        self._on_allocation_stream.discard(request.py_request_id)
+        self._allocation_ready.pop(request.py_request_id, None)
         kv_cache = self.kv_cache_map.pop(request.py_request_id, None)
         if kv_cache is None:
             self.impl.clear_stats_excluded(request.py_request_id)
@@ -6128,12 +6622,16 @@ class KVCacheManagerV2(BaseResourceManager):
         for kv_cache in self.kv_cache_map.values():
             kv_cache.close()
         self.kv_cache_map.clear()
+        self._retained_generation_allocations.clear()
         if self._disk_tier_enabled:
             for onboard in self._context_onboards.values():
                 onboard.kv_cache.close()
             self._context_onboards.clear()
         self._disagg_receive_ready.clear()
+        self._on_allocation_stream.clear()
+        self._allocation_ready.clear()
         self._request_stats_enabled_ids.clear()
+        self._pending_py_connector_reuse.clear()
         self._fresh_pages_filled.clear()
         # Drop the outstanding plans before the manager shuts down: discarding a handle applies
         # its plan, which mutates manager state.

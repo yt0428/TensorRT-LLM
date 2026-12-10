@@ -955,6 +955,9 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Set while the KV cache reads this request's reused prefix from disk; the scheduler
         # leaves the request out of the batch until the reads land.
         self.py_kv_onboard_pending = False
+        # Set while a large external KV connector prefix hit waits for primary GPU KV
+        # headroom so normal scheduling does not truncate it down to a single chunk.
+        self.py_connector_prefix_deferred = False
         # Prevent recreation after a send session drops peer registration.
         self.py_kv_send_session_retired = False
 
@@ -1017,6 +1020,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Destination pages are reported once per allocation. Destroying the
         # allocation clears this flag so replay can report its new pages.
         self.py_connector_allocation_reported = False
+
+        # Survives allocation resets so a failed external read cannot keep
+        # restarting the request while the store still advertises its keys.
+        self.py_connector_load_failed: bool = False
 
         # End of the prefix served from outside the manager (a KV cache
         # connector's load, or a staging fetch the request resumes from) retained

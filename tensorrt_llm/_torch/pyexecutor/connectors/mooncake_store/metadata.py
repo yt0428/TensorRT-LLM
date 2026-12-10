@@ -23,7 +23,12 @@ each worker prefixes its own rank namespace, so one broadcast serves all shards.
 from dataclasses import dataclass, field
 from typing import List
 
-__all__ = ["MooncakeStoreMetadata", "PageTransfer", "RequestTransfers"]
+__all__ = [
+    "MooncakeStoreMetadata",
+    "PageTransfer",
+    "RequestEvictionTags",
+    "RequestTransfers",
+]
 
 
 @dataclass
@@ -51,12 +56,23 @@ class RequestTransfers:
 
 
 @dataclass
+class RequestEvictionTags:
+    """Newly computed full-block hashes to tag on KVCM2 CommittedPages for Host-eviction offload."""
+
+    request_id: int
+    block_ordinals: List[int] = field(default_factory=list)
+    block_hashes: List[bytes] = field(default_factory=list)
+
+
+@dataclass
 class MooncakeStoreMetadata:
-    """Loads to perform before the next forward pass, saves to start after it."""
+    """Loads to perform before or overlapping the next forward pass, saves/tags after it."""
 
     loads: List[RequestTransfers] = field(default_factory=list)
+    async_loads: List[RequestTransfers] = field(default_factory=list)
     saves: List[RequestTransfers] = field(default_factory=list)
+    eviction_tags: List[RequestEvictionTags] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         """Whether there is any work at all this iteration."""
-        return bool(self.loads or self.saves)
+        return bool(self.loads or self.async_loads or self.saves or self.eviction_tags)

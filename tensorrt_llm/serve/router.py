@@ -25,6 +25,9 @@ from blake3 import blake3
 from tensorrt_llm.llmapi.disagg_utils import (MetadataServerConfig,
                                               RouterConfig, ServerRole)
 from tensorrt_llm.logger import logger
+from tensorrt_llm.runtime.working_set_routing import (
+    DEFAULT_L1_UNC_DECAY, DEFAULT_L1_WINDOW_REQS, ROUTING_MODE_GEN_A,
+    WorkingSetTracker)
 from tensorrt_llm.serve.conversation_id import get_request_routing_id
 from tensorrt_llm.serve.metadata_server import JsonDictionary
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest
@@ -1315,6 +1318,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                  hash_skip_count: int = 0,
                  max_sessions: int = 100000,
                  use_harmony: Optional[bool] = None,
+                 active_window_reqs: int = DEFAULT_L1_WINDOW_REQS,
                  **kwargs):
         super().__init__(server_role, servers, metadata_server_cfg,
                          metadata_server, **kwargs)
@@ -1326,6 +1330,11 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         self._hash_skip_count = hash_skip_count
         self._max_sessions = max_sessions
         self._disagg_node_id = kwargs.get("disagg_node_id", 0)
+        self._ws_tracker: WorkingSetTracker[str] = WorkingSetTracker(
+            servers or [],
+            window_reqs=active_window_reqs,
+            unc_decay=DEFAULT_L1_UNC_DECAY,
+        )
 
         # conversation_id -> (server, block_hashes)  LRU-ordered
         self._session_table: OrderedDict[str,
@@ -1413,6 +1422,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 server, set())
             if server not in self._server_content_load:
                 self._server_content_load[server] = 0
+        self._ws_tracker.ensure_targets(new_servers)
 
         # Evict sessions pointing to removed servers
         removed_servers = set(old_servers) - set(new_servers)
@@ -1421,9 +1431,38 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 entry = self._session_table.pop(conv_id, None)
                 if entry is not None:
                     self._hash_trie.remove(conv_id, entry[1])
+                self._ws_tracker.drop_session(conv_id)
             self._server_content_load.pop(removed, None)
+            self._ws_tracker.remove_target(removed)
 
         self._server_sessions = new_server_sessions
+
+    def _select_working_set_server(
+            self, exclude_server: Optional[str] = None) -> Optional[str]:
+        """Select server via scale-free Gen-A-KVheavy working-set scoring."""
+        candidates = [s for s in self._servers if s != exclude_server]
+        if not candidates:
+            return None
+        self._ws_tracker.expire()
+        if not self._ws_tracker.has_live_sessions:
+            return self._select_least_loaded(exclude_server)
+        n = len(candidates)
+        q_vals = [
+            float(self._server_state[s]._num_active_requests)
+            for s in candidates
+        ]
+        rr_base = self._rr_counter % n
+        secondary = [(self._get_content_load(candidates[i]),
+                      self._server_state[candidates[i]]._num_active_requests,
+                      (i - rr_base) % n) for i in range(n)]
+        best_idx = self._ws_tracker.select_best_index(
+            candidates,
+            q_vals,
+            secondary_keys=secondary,
+            routing_mode=ROUTING_MODE_GEN_A,
+        )
+        self._rr_counter = (best_idx + 1) % n
+        return candidates[best_idx]
 
     # ── text extraction & block-hash prefix matching ──
 
@@ -1562,6 +1601,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         self._hash_trie.remove(conv_id, hashes)
         if server in self._server_sessions:
             self._server_sessions[server].discard(conv_id)
+        self._ws_tracker.drop_session(conv_id)
 
     # ── public interface ──
 
@@ -1586,28 +1626,31 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 entry = self._session_table.get(conv_id)
                 if (entry is not None and entry[0] in self._server_state
                         and entry[0] != exclude_server):
-                    # Sticky hit: keep the pinned server, refresh LRU only.
+                    # Sticky hit: keep the pinned server, refresh LRU and working set.
                     server = entry[0]
                     self._session_table.move_to_end(conv_id)
                     await self._register_request(server, request)
                     self._add_content_load(server, request, weight)
+                    self._ws_tracker.record_turn(conv_id, server, weight)
                 else:
                     # New conversation_id (or its server is gone/excluded):
-                    # pin to the least-loaded server. Store no block hashes --
-                    # the trie is only read for conversation_id-less requests.
-                    server = self._select_least_loaded(exclude_server)
+                    # pin via scale-free working-set scoring. Store no block
+                    # hashes -- the trie is only read for conversation_id-less
+                    # requests.
+                    server = self._select_working_set_server(exclude_server)
                     if server is None:
                         raise ValueError("No available servers after excluding "
                                          f"{exclude_server}")
                     await self._register_request(server, request)
                     self._add_content_load(server, request, weight)
                     self._update_session(conv_id, server, [])
+                    self._ws_tracker.record_turn(conv_id, server, weight)
                 return server, {
                     "server_info": self._server_info.get(server, {})
                 }
 
         # No conversation_id: content-based routing. Compute block hashes
-        # (outside the lock) for implicit prefix matching, else least-loaded.
+        # (outside the lock) for implicit prefix matching, else working-set.
         block_hashes = self._request_to_block_hashes(request)
         weight = self._estimate_content_weight(request, block_hashes)
 
@@ -1619,6 +1662,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 self._update_session(matched_id, server, block_hashes)
                 await self._register_request(server, request)
                 self._add_content_load(server, request, weight)
+                self._ws_tracker.record_turn(matched_id, server, weight)
                 logger.debug(
                     f"ConversationRouter: IMPLICIT match conv_id={matched_id} "
                     f"-> server={server}, weight={weight}")
@@ -1626,7 +1670,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                     "server_info": self._server_info.get(server, {})
                 }
 
-            server = self._select_least_loaded(exclude_server)
+            server = self._select_working_set_server(exclude_server)
             if server is None:
                 raise ValueError(
                     f"No available servers after excluding {exclude_server}")
@@ -1634,6 +1678,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             self._add_content_load(server, request, weight)
             implicit_id = self._generate_implicit_id()
             self._update_session(implicit_id, server, block_hashes)
+            self._ws_tracker.record_turn(implicit_id, server, weight)
             logger.debug(f"ConversationRouter: FALLBACK conv_id={implicit_id} "
                          f"-> server={server}, weight={weight}")
             return server, {"server_info": self._server_info.get(server, {})}
@@ -1672,14 +1717,16 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                     and entry[0] != exclude_server):
                 server = entry[0]
                 self._session_table.move_to_end(conv_id)
+                self._ws_tracker.record_turn(conv_id, server, 0.0)
             else:
-                server = self._select_least_loaded(exclude_server)
+                server = self._select_working_set_server(exclude_server)
                 if server is None:
                     raise ValueError(
                         f"No available servers after excluding {exclude_server}"
                     )
                 if conv_id:
                     self._update_session(conv_id, server, [])
+                    self._ws_tracker.record_turn(conv_id, server, 0.0)
             # Request-count load (no request object at the coordinator). Keyed by
             # the disagg req_id -- the sole id crossing the HTTP hop on /finish.
             self._server_content_load[server] = (

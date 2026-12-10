@@ -80,22 +80,33 @@ def apply_effective_settings(llm_args: "TorchLlmArgs") -> None:
     role = effective.role if effective is not None else None
     if role is None and pool is not None:
         role = StoreRole(pool.role)
+    allow_host_cache_tier = bool(
+        effective is not None and effective.allow_host_cache_tier
+    )
     if role is not None and role.transfers:
-        apply_transferring_role_overrides(kv_cache_config)
+        apply_transferring_role_overrides(
+            kv_cache_config, allow_host_cache_tier=allow_host_cache_tier
+        )
 
 
-def apply_transferring_role_overrides(kv_cache_config: "KvCacheConfig") -> None:
+def apply_transferring_role_overrides(
+    kv_cache_config: "KvCacheConfig", *, allow_host_cache_tier: bool = False
+) -> None:
     """Every setting the pool supersedes for a role that moves KV.
 
     Call this behind whichever answer about the role the caller has: the
     resolved config before any worker exists, and `capacity_only` off the
     worker once one does.
     """
-    disable_native_kv_offload(kv_cache_config)
+    disable_native_kv_offload(
+        kv_cache_config, allow_host_cache_tier=allow_host_cache_tier
+    )
     disable_partial_reuse(kv_cache_config)
 
 
-def disable_native_kv_offload(kv_cache_config: "KvCacheConfig") -> None:
+def disable_native_kv_offload(
+    kv_cache_config: "KvCacheConfig", *, allow_host_cache_tier: bool = False
+) -> None:
     """Turn off this engine's own host and disk cache tiers.
 
     For a role that transfers KV. Such a rank registers page addresses with the
@@ -104,10 +115,31 @@ def disable_native_kv_offload(kv_cache_config: "KvCacheConfig") -> None:
     neither problem and keeps the tiers it was configured with, including the
     host tier `KVCacheManagerV2` auto-provisions from an unset `host_cache_size`.
 
+    When `allow_host_cache_tier=True`, an explicitly configured positive
+    `host_cache_size` is retained as the in-process L1 tier ahead of Mooncake
+    L2/L3 (while an unset `host_cache_size` is still pinned to 0 to avoid
+    unbounded auto-sizing, and `disk_cache_size` is always pinned to 0).
+
     Both fields are pinned to 0 rather than left unset, since a host_cache_size
     of None asks KVCacheManagerV2 to size a host tier automatically. Call this
     before the KV cache manager is built, which reads both to decide its tiers.
     """
+    if allow_host_cache_tier:
+        if kv_cache_config.host_cache_size is None:
+            kv_cache_config.host_cache_size = 0
+        elif kv_cache_config.host_cache_size > 0:
+            logger.info(
+                f"Retaining kv_cache_config.host_cache_size={kv_cache_config.host_cache_size} "
+                "as in-process L1 host tier ahead of mooncake-store L2/L3."
+            )
+        if kv_cache_config.disk_cache_size:
+            logger.warning(
+                f"Ignoring kv_cache_config disk_cache_size={kv_cache_config.disk_cache_size}: "
+                "the mooncake-store connector provides the L2/L3 offload tier."
+            )
+        kv_cache_config.disk_cache_size = 0
+        return
+
     if kv_cache_config.host_cache_size == 0 and kv_cache_config.disk_cache_size == 0:
         return
     explicit = {

@@ -37,7 +37,7 @@ To implement a custom KV connector, you need to implement both the scheduler and
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypeVar
 
 import torch
 
@@ -50,6 +50,7 @@ from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 
+from ..llm_request import LlmRequest as PythonLlmRequest
 from ..llm_request import get_draft_token_length
 from ..scheduler import ScheduledRequests
 from .prefix_load_completion import PrefixLoadCompletionTracker
@@ -57,6 +58,19 @@ from .prefix_load_completion import PrefixLoadCompletionTracker
 if TYPE_CHECKING:
     from ..resource_manager import KVCacheManager
     from .kv_cache_layout import KvCacheLayout
+
+
+_SchedulerResult = TypeVar("_SchedulerResult")
+
+#: See `KvCacheConnectorWorker.get_allocation_fence`.
+AllocationFence = Callable[[Iterable[int]], None]
+
+
+def _is_dummy_request(request: LlmRequest) -> bool:
+    """Whether the request is an attention-DP padding placeholder."""
+    if isinstance(request, PythonLlmRequest):
+        return request.is_dummy_request or request.is_attention_dp_dummy
+    return getattr(request, "is_dummy_request", False) is True
 
 
 # Used to store data for a single inflight request.
@@ -93,6 +107,11 @@ class RequestData:
     # BAD_PAGE_INDEX in place, keeping ordinals aligned to token ranges. Empty
     # when block IDs are a single flat space, which `new_block_ids` describes.
     new_block_ids_by_layer_group: List[List[int]] = field(default_factory=list)
+    # Full live GPU page slot snapshot per layer group for this iteration.
+    # Refreshed on every scheduled step so a request whose pages migrated
+    # through a host tier (suspend -> evict -> resume into new GPU slots) never
+    # exposes stale pre-eviction slot IDs to the connector.
+    all_block_ids_by_layer_group: List[List[int]] = field(default_factory=list)
 
 
 # A class to store some basic data regarding all inflight requests.
@@ -105,6 +124,9 @@ class SchedulerOutput:
     # Requests being scheduled, that have already shown up in `new_requests`.
     cached_requests: List[RequestData] = field(default_factory=list)
 
+    # Owner of the local block IDs under attention DP. None denotes the
+    # shared-request tensor-parallel path. This is not a storage namespace.
+    attention_dp_rank: int | None = None
     # Confirmed transfers, including loads whose requests are parked outside
     # the compute batch. A reservation ID identifies one destination allocation.
     prefix_loads: List["PrefixLoad"] = field(default_factory=list)
@@ -167,9 +189,26 @@ def _satisfy_flat_abstracts(cls: type, base: type, pairs: Dict[str, str]) -> Non
 
 
 class KvCacheConnectorWorker(ABC):
+    # Opt in only when transfers, endpoints and completion are owner-local,
+    # and the backend can safely share compatible cache content across owners.
+    supports_attention_dp: bool = False
+    #: Opt in when a prefix load can come up short (a page offered at lookup
+    #: is gone at load time) and the worker reports the affected requests
+    #: through `take_failed_load_requests` and
+    #: `take_failed_async_load_requests` instead of raising; the runtime
+    #: restarts only those requests. A tensor-parallel worker must still raise,
+    #: since its peers hold shards of the same pages. Requires
+    #: `drop_bound_saves`, `KVCacheManagerV2` and prefix reservations off. Only
+    #: an explicit True counts.
+    reports_failed_loads: bool = False
+    #: Opt in when the connector safely coexists with a KVCacheManagerV2
+    #: HOST_MEM tier (live slot refresh + pre-suspend save drain fence).
+    supports_host_cache_tier: bool = False
+
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
         self._metadata = None
+        self._allocation_fence: Optional[AllocationFence] = None
         super().__init__()
 
     def __init_subclass__(cls, **kwargs):
@@ -203,6 +242,20 @@ class KvCacheConnectorWorker(ABC):
 
     def _clear_connector_meta(self):
         self._metadata = None
+
+    def bind_allocation_fence(self, fence: Optional[AllocationFence]):
+        self._allocation_fence = fence
+
+    def get_allocation_fence(self) -> Optional[AllocationFence]:
+        """A callable that blocks until the named requests' pages are free of earlier GPU work.
+
+        A writer no CUDA stream orders, such as the NIC, must call it with the
+        requests it is about to write into first.
+
+        Returns:
+            The fence, or None when the KV cache manager offers none.
+        """
+        return self._allocation_fence
 
     def register_forward_pass_callable(self) -> Callable:
         """
@@ -330,6 +383,29 @@ class KvCacheConnectorWorker(ABC):
         """
         return []
 
+    def take_failed_load_requests(self) -> Set[int]:
+        """Return and forget the requests whose last synchronous prefix load came up short."""
+        return set()
+
+    def take_failed_async_load_requests(self) -> Set[int]:
+        """Return and forget the parked requests whose asynchronous load came up short."""
+        return set()
+
+    def drop_bound_saves(self, request_ids: Iterable[int]) -> None:
+        """Remove these requests' saves from the metadata bound for this pass."""
+        raise NotImplementedError(
+            f"{type(self).__name__} declares reports_failed_loads but does not "
+            "implement drop_bound_saves"
+        )
+
+    def wait_for_request_saves(self, request_id: int) -> None:
+        """Block until all queued/in-flight saves reading `request_id`'s GPU pages finish.
+
+        Called by `KVCacheManagerV2` before suspending a request's cache when a
+        host tier is enabled, so pages cannot be evicted and reassigned on GPU
+        while a background save is still reading them.
+        """
+
     def shutdown(self) -> None:
         """Release whatever this worker holds, once the executor is done with it.
 
@@ -339,6 +415,11 @@ class KvCacheConnectorWorker(ABC):
 
 
 class KvCacheConnectorScheduler(ABC):
+    # ADP creates one adapter per rank. Adapters may connect to the same
+    # logical storage pool; their request and allocation state stays local.
+    supports_attention_dp: bool = False
+    supports_host_cache_tier: bool = False
+
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
         super().__init__()
@@ -574,6 +655,7 @@ class KvCacheConnectorSchedulerOutputRequest:
         tokens = req.get_tokens(0)
 
         new_block_ids_by_layer_group: List[List[int]] = []
+        all_block_ids_by_layer_group: List[List[int]] = []
         if is_v2:
             # Block hashes and retention priorities have no V2 accessor yet, so
             # they are reported empty rather than guessed at.
@@ -582,10 +664,12 @@ class KvCacheConnectorSchedulerOutputRequest:
             while len(self.block_ids_by_layer_group) < len(indices_by_group):
                 self.block_ids_by_layer_group.append([])
             for layer_group_id, indices in enumerate(indices_by_group):
-                seen = self.block_ids_by_layer_group[layer_group_id]
-                new_ids = indices[len(seen) :]
-                seen.extend(new_ids)
+                live_indices = list(indices)
+                prev_len = len(self.block_ids_by_layer_group[layer_group_id])
+                new_ids = live_indices[prev_len:]
+                self.block_ids_by_layer_group[layer_group_id] = live_indices
                 new_block_ids_by_layer_group.append(new_ids)
+                all_block_ids_by_layer_group.append(live_indices)
             # A page index is scoped to a layer group, so several groups cannot
             # be flattened into `new_block_ids`; with one group -- every
             # non-VSWA, non-hybrid model -- that group's indices are the flat
@@ -593,7 +677,11 @@ class KvCacheConnectorSchedulerOutputRequest:
             new_block_ids = (
                 new_block_ids_by_layer_group[0] if len(new_block_ids_by_layer_group) == 1 else []
             )
-            self.block_ids.extend(new_block_ids)
+            self.block_ids = (
+                list(all_block_ids_by_layer_group[0])
+                if len(all_block_ids_by_layer_group) == 1
+                else []
+            )
         else:
             block_ids = kv_cache_manager.get_cache_indices(req)
 
@@ -638,6 +726,7 @@ class KvCacheConnectorSchedulerOutputRequest:
             priorities=priorities,
             cache_salt=req.cache_salt,
             new_block_ids_by_layer_group=new_block_ids_by_layer_group,
+            all_block_ids_by_layer_group=all_block_ids_by_layer_group,
         )
 
 
@@ -655,6 +744,8 @@ class KvCacheConnectorSchedulerOutputManager:
         scheduler_output = SchedulerOutput()
 
         for req in scheduled_batch.context_requests:
+            if _is_dummy_request(req):
+                continue
             if req.request_id in new_async_requests.loading_ids:
                 continue
 
@@ -674,6 +765,8 @@ class KvCacheConnectorSchedulerOutputManager:
                 scheduler_output.cached_requests.append(request_data)
 
         for req in scheduled_batch.generation_requests:
+            if _is_dummy_request(req):
+                continue
             request_data = self.requests[req.request_id].update_and_build_data(
                 req, kv_cache_manager
             )
@@ -706,29 +799,55 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
     It has the following responsibilities:
     1. Managing the state of async requests (both offload and onboard)
-    2. Handling MPI communication. We only run the leader on one rank,
-       but need the results of the leader API on all ranks.
+    2. Handling MPI communication for tensor parallelism. Under attention DP,
+       each rank runs its own scheduler adapter and worker without connector
+       collectives. Adapters can use a shared external storage pool.
 
     Note: This class is solely an implementation detail, and is not part of the connector interface itself.
     When implementing a connector API, you do not need to implement this class.
     """
 
+    capacity_only: bool = False
+    reports_failed_loads: bool = False
+    supports_host_cache_tier: bool = False
+
     def __init__(
-        self, worker: KvCacheConnectorWorker, scheduler: Optional[KvCacheConnectorScheduler]
-    ):
-        assert (scheduler is not None) == (mpi_rank() == 0), (
-            "The scheduler may only exist on rank 0!"
+        self,
+        worker: KvCacheConnectorWorker,
+        scheduler: Optional[KvCacheConnectorScheduler],
+        *,
+        enable_attention_dp: bool = False,
+    ) -> None:
+        assert (scheduler is not None) == (enable_attention_dp or mpi_rank() == 0), (
+            "A scheduler is required on every attention-DP owner, or only rank 0 for TP."
         )
+        if enable_attention_dp:
+            self.validate_attention_dp(type(worker), type(scheduler))
 
         super().__init__()
 
         self.worker = worker
         self.scheduler = scheduler
+        self.enable_attention_dp = enable_attention_dp
         #: Whether the attached connector moves KV at all; see
         #: `KvCacheConnectorWorker.capacity_only`. Compared against True
         #: because this disables most of the per-request path, which is too
         #: much to infer from a merely truthy value.
         self.capacity_only = worker.capacity_only is True
+        #: See `KvCacheConnectorWorker.reports_failed_loads`. Compared against
+        #: True like `capacity_only`, and off for a role that loads nothing.
+        self.reports_failed_loads = worker.reports_failed_loads is True and not self.capacity_only
+        #: Whether the connector safely coexists with a KVCM2 HOST_MEM L1 tier.
+        self.supports_host_cache_tier = (
+            getattr(worker, "supports_host_cache_tier", False) is True
+            and (
+                scheduler is None
+                or getattr(scheduler, "supports_host_cache_tier", False) is True
+            )
+            and not self.capacity_only
+        )
+        if self.reports_failed_loads:
+            self._validate_failed_load_reporting(worker)
 
         # Requests that haven't yet been passed into get_finished.
         self.new_async_requests = AsyncRequests(dict(), dict())
@@ -743,6 +862,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self.finished_async_loading_requests = dict()
 
         self._scheduler_output = None
+        self._allocation_fence: Optional[AllocationFence] = None
         self.scheduler_output_manager = KvCacheConnectorSchedulerOutputManager()
         self.prefix_reservations_enabled = False
         self._prefix_capability = None
@@ -754,15 +874,57 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._bound_scheduler_output: Optional[SchedulerOutput] = None
         self._bound_prefix_load_ids: Set[int] = set()
         self._dispatched_prefix_load_ids: Set[int] = set()
+        self._load_layer_indices: tuple[int, ...] = ()
+        self._loads_await_forward = False
         self._local_finished_prefix_load_ids: Set[int] = set()
         self._prefix_completion_tracker: PrefixLoadCompletionTracker | None = None
         self._deferred_load_terminations: Dict[int, LlmRequest] = {}
         self._finished_load_terminations: List[LlmRequest] = []
+        self._last_finished_load_ids: Set[int] = set()
 
-    def _run_on_leader(self, f: Callable[[], Any]) -> Any:
+    @staticmethod
+    def validate_attention_dp(
+        worker_cls: type[KvCacheConnectorWorker],
+        scheduler_cls: type[KvCacheConnectorScheduler],
+        *,
+        pp_size: int = 1,
+        cp_size: int = 1,
+    ) -> None:
+        if pp_size != 1 or cp_size != 1:
+            raise NotImplementedError("Attention-DP KV connector requires PP=1 and CP=1.")
+        for connector_cls in (worker_cls, scheduler_cls):
+            if getattr(connector_cls, "supports_attention_dp", False) is not True:
+                raise NotImplementedError(
+                    "The connector must declare supports_attention_dp=True "
+                    "and implement owner-local scheduling/transfers against a shared pool."
+                )
+
+    @staticmethod
+    def _validate_failed_load_reporting(worker: KvCacheConnectorWorker) -> None:
+        """Require all failure hooks, including methods bound on the instance."""
+        missing = []
+        for name in (
+            "take_failed_load_requests",
+            "take_failed_async_load_requests",
+            "drop_bound_saves",
+        ):
+            method = getattr(worker, name, None)
+            implementation = getattr(method, "__func__", method)
+            if not callable(method) or implementation is getattr(KvCacheConnectorWorker, name):
+                missing.append(name)
+        if missing:
+            raise ValueError(
+                f"{type(worker).__name__} declares reports_failed_loads=True but does not "
+                f"implement {', '.join(missing)}; a failed prefix load would have no way "
+                "back to the runtime."
+            )
+
+    def _run_on_leader(self, f: Callable[[], _SchedulerResult]) -> _SchedulerResult:
         """
-        Run a function on the leader rank, and broadcast the result to all other ranks.
+        Run locally under ADP, or broadcast the TP leader's result to its workers.
         """
+        if self.enable_attention_dp:
+            return f()
         if self.scheduler is not None:
             assert mpi_rank() == 0, "The scheduler may only exist on rank 0!"
             res = f()
@@ -771,15 +933,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         return mpi_broadcast(res, root=0)
 
     def configure_prefix_reservations(self, enabled: bool) -> None:
-        """Enable reservations when both connector roles implement the protocol.
-
-        A capacity-only role has no prefix to reserve, and leaving the protocol
-        off is what keeps ``reserve_prefix`` -- a leader broadcast per context
-        request -- and the per-iteration completion poll out of its path. The
-        capability probe below still runs on every rank: it is collective, and
-        a role that reads it differently would strand the others. The probe
-        carries capacity_only, which must agree for the same reason.
-        """
+        """Enable reservations when both connector roles implement the protocol."""
         if self._prefix_capability is None:
             scheduler_methods = self._run_on_leader(
                 lambda: [
@@ -790,25 +944,41 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 ]
             )
             worker_method = getattr(type(self.worker), "get_finished_prefix_loads", None)
-            probe = mpi_allgather(
-                (
-                    worker_method is not None
-                    and worker_method is not KvCacheConnectorWorker.get_finished_prefix_loads,
-                    self.capacity_only,
-                )
+            local_probe = (
+                worker_method is not None
+                and worker_method is not KvCacheConnectorWorker.get_finished_prefix_loads,
+                self.capacity_only,
+                self.reports_failed_loads,
+                self.supports_host_cache_tier,
             )
-            worker_capabilities = [reports_prefix_loads for reports_prefix_loads, _ in probe]
-            capacity_only_ranks = [
-                rank for rank, (_, capacity_only) in enumerate(probe) if capacity_only
-            ]
-            if capacity_only_ranks and len(capacity_only_ranks) != len(probe):
-                raise ValueError(
-                    "KV connector capacity_only must be the same on every rank, but "
-                    f"only rank(s) {capacity_only_ranks} of {len(probe)} report it. "
+            probe = [local_probe] if self.enable_attention_dp else mpi_allgather(local_probe)
+            worker_capabilities = [rank_probe[0] for rank_probe in probe]
+            split_consequences = {
+                "capacity_only": (
                     "It gates collectives the other ranks still enter, such as the "
-                    "get_finished allgather, so a split hangs rather than fails. "
-                    "Give every rank of this server the same connector role."
-                )
+                    "get_finished allgather, so a split hangs rather than fails."
+                ),
+                "reports_failed_loads": (
+                    "Some ranks would poll for failed loads and restart the request "
+                    "while the others raise on the same failure."
+                ),
+                "supports_host_cache_tier": (
+                    "Some ranks would allow host-tier eviction while others reject it."
+                ),
+            }
+            for index, (declaration, consequence) in enumerate(split_consequences.items(), start=1):
+                declaring_ranks = [
+                    rank
+                    for rank, rank_probe in enumerate(probe)
+                    if len(rank_probe) > index and rank_probe[index]
+                ]
+                if declaring_ranks and len(declaring_ranks) != len(probe):
+                    raise ValueError(
+                        f"KV connector {declaration} must be the same on every rank, but "
+                        f"only rank(s) {declaring_ranks} of {len(probe)} declare it. "
+                        f"{consequence} "
+                        "Give every rank of this server the same connector class and role."
+                    )
             capabilities = scheduler_methods + worker_capabilities
             if any(capabilities) and not all(capabilities):
                 raise ValueError(
@@ -820,13 +990,20 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self.prefix_reservations_enabled = (
             enabled and self._prefix_capability and not self.capacity_only
         )
+        if self.prefix_reservations_enabled and self.reports_failed_loads:
+            raise ValueError(
+                "KV connector reports_failed_loads is not supported together with "
+                "prefix reservations."
+            )
         if self.prefix_reservations_enabled and self._prefix_completion_tracker is None:
-            comm = mpi_comm().Dup() if mpi_world_size() > 1 else None
+            comm = (
+                mpi_comm().Dup() if not self.enable_attention_dp and mpi_world_size() > 1 else None
+            )
             self._prefix_completion_tracker = PrefixLoadCompletionTracker(comm)
 
     def reserve_prefix(self, request: LlmRequest, local_end: int) -> Optional[PrefixReservation]:
         """Query once per pending attempt and protect the promised source range."""
-        if not self.prefix_reservations_enabled:
+        if not self.prefix_reservations_enabled or _is_dummy_request(request):
             return None
         if local_end < 0:
             raise ValueError("A prefix reservation cannot start before the prompt")
@@ -961,6 +1138,80 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             or self.local_finished_async_requests.loading
         )
 
+    def num_pending_async_loads(self) -> int:
+        """Count requests currently parked in asynchronous prefix loading."""
+        return (
+            len(self._prefix_load_requests)
+            + len(self.new_async_requests.loading)
+            + len(self.pending_async_requests.loading)
+            + len(self.local_finished_async_requests.loading)
+        )
+
+    @property
+    def max_inflight_async_loads(self) -> int:
+        """Configured per-rank cap on zero-token-budget pre-admitted async loads."""
+        if self.capacity_only or self.scheduler is None:
+            return 0
+        return int(getattr(self.scheduler, "max_inflight_async_loads", 0))
+
+    @property
+    def async_load_kv_high_watermark(self) -> float:
+        """GPU KV primary-tier utilization ceiling for pre-admitting async loads."""
+        if self.scheduler is None:
+            return 0.60
+        return float(getattr(self.scheduler, "async_load_kv_high_watermark", 0.60))
+
+    @property
+    def defer_large_prefix_truncation(self) -> bool:
+        """Whether large external prefix hits wait for KV headroom instead of truncating."""
+        if self.capacity_only or self.scheduler is None:
+            return False
+        return bool(getattr(self.scheduler, "defer_large_prefix_truncation", False))
+
+    @property
+    def lookup_async_enabled(self) -> bool:
+        """Whether the connector scheduler supports non-blocking arrival-time lookup."""
+        if self.capacity_only or self.scheduler is None:
+            return False
+        return bool(getattr(self.scheduler, "lookup_async_enabled", False))
+
+    def start_async_lookup(self, request: LlmRequest, num_computed_tokens: int) -> None:
+        """Trigger a non-blocking external prefix lookup on the leader scheduler."""
+        if self.capacity_only or self.scheduler is None or _is_dummy_request(request):
+            return
+        fn = getattr(self.scheduler, "start_async_lookup", None)
+        if fn is not None:
+            fn(request, num_computed_tokens)
+
+    def poll_async_lookup(self, request: LlmRequest, num_computed_tokens: int) -> Optional[int]:
+        """Return completed async prefix lookup token count, or None if still pending."""
+        if self.capacity_only or self.scheduler is None or _is_dummy_request(request):
+            return None
+        fn = getattr(self.scheduler, "poll_async_lookup", None)
+        if fn is None:
+            return None
+        return fn(request, num_computed_tokens)
+
+    def dispatch_preadmitted_async_loads(
+        self, allocation_fence: Optional[AllocationFence], stream: torch.cuda.Stream
+    ) -> bool:
+        """Dispatch any pre-admitted async loads to the worker without a forward batch."""
+        if self.capacity_only or self.scheduler is None:
+            return False
+        take_meta = getattr(self.scheduler, "take_pending_async_loads_metadata", None)
+        if take_meta is None:
+            return False
+        metadata = self._run_on_leader(take_meta)
+        if metadata is None:
+            return False
+        self.worker.bind_allocation_fence(allocation_fence)
+        self.worker.bind_connector_meta(metadata)
+        try:
+            self.worker.start_load_kv(stream)
+        finally:
+            self.worker._clear_connector_meta()
+        return True
+
     def release_unstarted_prefix_loads(self, request: LlmRequest) -> None:
         """Abandon accepted work only while no worker has been authorized to write."""
         for reservation_id, load in list(self._prefix_loads.items()):
@@ -1027,6 +1278,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         ``KVCacheManagerV2`` holds the Python subclass where it is a method, so
         no single spelling of the check reads correctly in both.
         """
+        if _is_dummy_request(request):
+            return 0, False
         if self.capacity_only:
             # No page of this cache is registered, so nothing can be loaded
             # into it, and the query would cost the leader broadcast below on
@@ -1067,6 +1320,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         ``cancel_load``, and a parked request carries no honoured count into
         ``build_connector_meta``.
         """
+        if _is_dummy_request(request):
+            return
         if self.capacity_only:
             # Only `build_scheduler_output` consumes `external_loads`, and this
             # role skips it, so an entry recorded here would be carried until
@@ -1206,9 +1461,127 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         req_id = request.request_id
         return req_id not in self.finished_async_loading_requests
 
+    def take_failed_load_requests(self) -> Set[int]:
+        """Return the requests whose synchronous prefix load in this pass came up short."""
+        if not self.reports_failed_loads:
+            return set()
+        return self._require_restartable(set(self.worker.take_failed_load_requests()))
+
+    def pop_failed_async_loads(self) -> List[LlmRequest]:
+        """Return the parked requests whose asynchronous prefix load came up short."""
+        if not self.reports_failed_loads:
+            return []
+        failed = self._require_restartable(set(self.worker.take_failed_async_load_requests()))
+        still_loading = sorted(
+            request_id
+            for request_id in failed
+            if any(
+                request_id in requests.loading
+                for requests in (
+                    self.new_async_requests,
+                    self.pending_async_requests,
+                    self.local_finished_async_requests,
+                )
+            )
+        )
+        if still_loading:
+            raise RuntimeError(
+                f"KV connector reported failed asynchronous loads for requests {still_loading} "
+                "that it has not reported finished; the destination pages may still be written."
+            )
+        late = sorted(failed - self._last_finished_load_ids)
+        if late:
+            raise RuntimeError(
+                f"KV connector reported failed asynchronous loads for requests {late} after an "
+                "earlier get_finished returned them as finished; they may already be scheduled "
+                "over the missing pages."
+            )
+        restarted = []
+        for request_id in sorted(failed):
+            request = self.finished_async_loading_requests.pop(request_id, None)
+            if request is not None:
+                restarted.append(request)
+        return restarted
+
+    def drop_bound_saves(self, requests: Iterable[LlmRequest]) -> None:
+        """Drop failed-load requests' bound saves before their allocations are released."""
+        self.worker.drop_bound_saves([request.request_id for request in requests])
+
+    def wait_for_request_saves(self, request: LlmRequest) -> None:
+        """Drain in-flight connector saves reading *request*'s GPU pages before suspend."""
+        if self.capacity_only or _is_dummy_request(request):
+            return
+        wait_fn = getattr(self.worker, "wait_for_request_saves", None)
+        if callable(wait_fn):
+            wait_fn(request.request_id)
+
+    @property
+    def eviction_only_save(self) -> bool:
+        """Whether the worker offloads to external storage on KVCM2 Host L1 eviction only."""
+        return getattr(self.worker, "eviction_only_save", False) is True and not self.capacity_only
+
+    def attach_eviction_ring(self, ring) -> None:
+        """Attach KVCM2's NUMA-local pinned Host eviction ring to the connector worker."""
+        if self.capacity_only:
+            return
+        attach_fn = getattr(self.worker, "attach_eviction_ring", None)
+        if not callable(attach_fn):
+            raise RuntimeError("Connector worker does not implement attach_eviction_ring")
+        attach_fn(ring)
+
+    def apply_eviction_tags(self, request: LlmRequest, kv_cache, num_committed_blocks: int) -> int:
+        """Attach pending external block key hashes onto newly committed KVCM2 blocks."""
+        if not self.eviction_only_save or _is_dummy_request(request):
+            return 0
+        apply_fn = getattr(self.worker, "apply_eviction_tags", None)
+        if callable(apply_fn):
+            return int(apply_fn(request.request_id, kv_cache, num_committed_blocks))
+        return 0
+
+    def clear_eviction_tags(self, request: LlmRequest) -> None:
+        """Drop any uncommitted external eviction tags for *request*."""
+        if not self.eviction_only_save or _is_dummy_request(request):
+            return
+        clear_fn = getattr(self.worker, "clear_eviction_tags", None)
+        if callable(clear_fn):
+            clear_fn(request.request_id)
+
+    def _require_restartable(self, failed: Set[int]) -> Set[int]:
+        """Refuse failed-load reports from a tensor-parallel rank."""
+        if failed and not self.enable_attention_dp and mpi_world_size() > 1:
+            raise RuntimeError(
+                f"KV connector reported failed prefix loads for requests {sorted(failed)} on a "
+                "tensor-parallel rank; restarts are owner-local (attention DP or a single "
+                "rank). The connector must raise instead."
+            )
+        return failed
+
+    def has_pending_transfers(self, request_id: int) -> bool:
+        """Keep canceled requests allocated until the worker releases DMA access."""
+        return request_id in self._prefix_load_requests or any(
+            request_id in requests.saving or request_id in requests.loading
+            for requests in (
+                self.new_async_requests,
+                self.pending_async_requests,
+                self.local_finished_async_requests,
+            )
+        )
+
+    def get_pending_transfer_requests(self) -> Dict[int, LlmRequest]:
+        """Snapshot requests whose pages are still owned by connector transfers."""
+        requests: Dict[int, LlmRequest] = dict(self._prefix_load_requests)
+        for transfers in (
+            self.new_async_requests,
+            self.pending_async_requests,
+            self.local_finished_async_requests,
+        ):
+            requests.update(transfers.loading)
+            requests.update(transfers.saving)
+        return requests
+
     def build_scheduler_output(
         self, scheduled_batch: ScheduledRequests, kv_cache_manager: "KVCacheManager"
-    ):
+    ) -> None:
         if self.capacity_only:
             # The output would describe no loads and no saves, and both KV
             # cache managers build one per iteration from `prepare_resources`,
@@ -1229,11 +1602,16 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._scheduler_output = self.scheduler_output_manager.build_scheduler_output(
             scheduled_batch, async_requests, kv_cache_manager
         )
+        # Every page of this batch is allocated by now; see
+        # `KvCacheConnectorWorker.get_allocation_fence`.
+        self._allocation_fence = getattr(kv_cache_manager, "wait_allocation_fences", None)
         self._scheduler_output.prefix_loads = [
             load
             for reservation_id, load in self._prefix_loads.items()
             if reservation_id not in self._dispatched_prefix_load_ids
         ]
+        if self.enable_attention_dp:
+            self._scheduler_output.attention_dp_rank = mpi_rank()
 
     def take_scheduled_requests_pending_load(self, scheduled_requests: ScheduledRequests):
         """
@@ -1287,6 +1665,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._bound_scheduler_output = self._scheduler_output
         self._scheduler_output = None
 
+        self.worker.bind_allocation_fence(self._allocation_fence)
+        self._allocation_fence = None
         self.worker.bind_connector_meta(metadata)
 
     def request_finished(
@@ -1309,6 +1689,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             operations. If true, we do not immediately call
             free_resources on the request.
         """
+
+        if _is_dummy_request(req):
+            return False
 
         if req.request_id in self.finished_async_loading_requests:
             del self.finished_async_loading_requests[req.request_id]
@@ -1338,6 +1721,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         if saving_async:
             self.new_async_requests.saving[req.request_id] = req
             req.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
+
+        if self.enable_attention_dp:
+            self.scheduler_output_manager.reset_request(req.request_id)
 
         return saving_async
 
@@ -1399,7 +1785,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         finished_saving = list(self.local_finished_async_requests.saving_ids)
         finished_loading = list(self.local_finished_async_requests.loading_ids)
 
-        all_results = mpi_allgather((finished_saving, finished_loading))
+        all_results = (
+            [(finished_saving, finished_loading)]
+            if self.enable_attention_dp
+            else mpi_allgather((finished_saving, finished_loading))
+        )
 
         # Find only the requests that have been reported complete by all workers.
         intersect_finished_saving = set.intersection(*[set(res[0]) for res in all_results])
@@ -1413,6 +1803,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         # For requests that have finished loading, move them back to the context state.
         for req in all_finished.loading.values():
             self._finish_load(req, is_async=True)
+        if self.reports_failed_loads:
+            self._last_finished_load_ids = set(all_finished.loading)
 
         if self.prefix_reservations_enabled:
             finished = (
@@ -1422,6 +1814,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self._local_finished_prefix_load_ids.update(finished)
             self._prefix_completion_tracker.report(finished)
             self._prefix_completion_tracker.poll()
+            if self.enable_attention_dp:
+                self.finish_prefix_loads(self.take_finished_prefix_loads())
 
         # Return the requests that have finished saving.
         # The execution loop will call _terminate_request on these requests.
@@ -1470,8 +1864,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         req: LlmRequest,
         block_ids: List[int],
         block_ids_by_layer_group: Optional[List[List[int]]] = None,
-    ):
-        if self.scheduler is None or self.capacity_only:
+    ) -> None:
+        if self.scheduler is None or self.capacity_only or _is_dummy_request(req):
             return
         # A cache that reports per layer group is reported that way, whatever
         # the group count -- including one empty list per group for a request
@@ -1490,6 +1884,27 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             loads.update({load.reservation_id: load for load in scheduler_output.prefix_loads})
             scheduler_output.prefix_loads = list(loads.values())
         self._scheduler_output = scheduler_output
+
+    def register_load_layers(self, layer_indices: List[int]) -> None:
+        """Record the decoder layers whose pre-hooks wait for this connector's loads."""
+        self._load_layer_indices = tuple(layer_indices)
+
+    def mark_loads_started(self) -> None:
+        """Record that this pass started loads for the next forward to wait on."""
+        self._loads_await_forward = True
+
+    def mark_loads_waited(self) -> None:
+        """Record that a forward ran, and its layer hooks waited for every started load."""
+        self._loads_await_forward = False
+
+    def finish_loads_of_skipped_forward(self, stream: torch.cuda.Stream) -> None:
+        """Complete loads started for a forward that will not run."""
+        if not self._loads_await_forward:
+            return
+        for layer_idx in self._load_layer_indices:
+            self.worker.wait_for_layer_load(layer_idx, stream)
+        stream.synchronize()
+        self._loads_await_forward = False
 
     def layer_pre_hook(self, module, *args):
         self.worker.wait_for_layer_load(module.layer_idx, torch.cuda.current_stream())

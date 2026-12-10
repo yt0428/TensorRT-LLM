@@ -539,6 +539,11 @@ StorageManager::~StorageManager()
 
 void StorageManager::destroy()
 {
+    if (mExternalEvictionRing)
+    {
+        mExternalEvictionRing->close();
+        mExternalEvictionRing.reset();
+    }
     // Queued disk transfers still use the pool files and host slots released below.
     if (mDiskIo)
     {
@@ -1172,6 +1177,10 @@ void StorageManager::forceEvict(
             {
                 TLLM_CHECK_DEBUG_WITH_INFO(page->status() == PageStatus::DROPPABLE, "Corrupted eviction controller");
             }
+            if (!pages.empty())
+            {
+                offloadEvictedHostPages(level, pages);
+            }
             mLastLevelDroppedPages += pages.size();
         }
         if (dropRecorder)
@@ -1469,6 +1478,10 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
             TLLM_CHECK_DEBUG_WITH_INFO(
                 std::all_of(ev.begin(), ev.end(), [](auto const& p) { return p->status() == PageStatus::DROPPABLE; }),
                 "Evicted page at last level must be DROPPABLE");
+            if (!ev.empty())
+            {
+                offloadEvictedHostPages(lvlId, ev);
+            }
             if (dropRecorder && !ev.empty())
             {
                 dropRecorder(ev, lvlId);
@@ -2363,10 +2376,123 @@ void StorageManager::evictForHostReserve(CacheLevel level, TypedVec<PoolGroupInd
     mReserveEvictedPages += numMoved;
 }
 
+void StorageManager::setExternalEvictionRing(
+    std::shared_ptr<ExternalEvictionRing> ring, double hostReserveFraction, uint32_t maxProactiveBatch)
+{
+    mExternalEvictionRing = std::move(ring);
+    mExternalHostReserveFraction = std::clamp(hostReserveFraction, 0.0, 0.5);
+    mExternalMaxProactiveBatch = std::max<uint32_t>(1, maxProactiveBatch);
+}
+
+void StorageManager::offloadEvictedHostPages(CacheLevel level, std::vector<SharedPtr<Page>> const& pages)
+{
+    if (!mExternalEvictionRing || pages.empty() || cacheTier(level) != CacheTier::HOST_MEM)
+    {
+        return;
+    }
+    auto& ring = *mExternalEvictionRing;
+    size_t const ringPayloadBytes = ring.payloadBytes();
+    static constexpr uint32_t kNotifyBatchPages = 256;
+    uint32_t enqueuedSinceNotify = 0;
+    for (auto const& page : pages)
+    {
+        if (!page || page->cacheLevel != level || !page->isCommitted() || page->ioFailed || !page->hasValidSlot())
+        {
+            continue;
+        }
+        auto const& committed = static_cast<CommittedPage const&>(*page);
+        if (!committed.hasExternalKey)
+        {
+            ring.recordSkippedUntagged();
+            continue;
+        }
+        PoolGroupIndex const pgIdx = getPoolGroupIndex(level, page->lifeCycle);
+        auto const& sizes = slotSize(level, pgIdx);
+        size_t const lgColdBytes = coldPageBytes(page->lifeCycle);
+        if (sizes.stdSize() != 1 || lgColdBytes == 0 || lgColdBytes > ringPayloadBytes
+            || sizes.at(PoolIndex{0}) < lgColdBytes)
+        {
+            continue;
+        }
+        // Guarantee GPU->Host D2H copy completed before reading the cold host bytes.
+        if (!page->readyEvent.queryComplete())
+        {
+            page->readyEvent.synchronize();
+        }
+        Address const srcAddr = slotAddress(level, pgIdx, page->slotId(), PoolIndex{0});
+        auto const* memAddr = std::get_if<MemAddress>(&srcAddr);
+        if (memAddr == nullptr || *memAddr == 0)
+        {
+            continue;
+        }
+        if (ring.tryEnqueueFromHost(reinterpret_cast<void const*>(*memAddr), page->lifeCycle.value(), lgColdBytes,
+                committed.externalKeyHash, /*notifyConsumer=*/false))
+        {
+            if (++enqueuedSinceNotify >= kNotifyBatchPages)
+            {
+                ring.notifyReady();
+                enqueuedSinceNotify = 0;
+            }
+        }
+    }
+    if (enqueuedSinceNotify > 0)
+    {
+        ring.notifyReady();
+    }
+}
+
 void StorageManager::maintainHostReserve()
 {
     if (!mDiskIo)
     {
+        if (!mExternalEvictionRing || mExternalHostReserveFraction <= 0.0 || numCacheLevels() < CacheLevel{2})
+        {
+            return;
+        }
+        CacheLevel const hostLevel = numCacheLevels() - 1;
+        if (cacheTier(hostLevel) != CacheTier::HOST_MEM)
+        {
+            return;
+        }
+        uint32_t remainingBudget = std::min(mExternalEvictionRing->numFreeSlots(), mExternalMaxProactiveBatch);
+        if (remainingBudget == 0)
+        {
+            return;
+        }
+        auto& levelManager = mLevels.at(hostLevel);
+        TypedVec<PoolGroupIndex, SlotCount> shortfall(numPoolGroups(hostLevel), 0);
+        bool anyShortfall = false;
+        for (PoolGroupIndex pgIdx{0}; pgIdx < shortfall.size() && remainingBudget > 0; ++pgIdx)
+        {
+            auto const total = static_cast<double>(levelManager.storage->numSlots(pgIdx));
+            auto const reserve = static_cast<SlotCount>(std::ceil(total * mExternalHostReserveFraction));
+            SlotCount const free = levelManager.storage->numFreeSlots(pgIdx);
+            if (free < reserve)
+            {
+                SlotCount const want = std::min(reserve - free, levelManager.controller.numEvictablePages(pgIdx));
+                SlotCount const take = std::min(want, static_cast<SlotCount>(remainingBudget));
+                if (take > 0)
+                {
+                    shortfall[pgIdx] = take;
+                    remainingBudget -= static_cast<uint32_t>(take);
+                    anyShortfall = true;
+                }
+            }
+        }
+        if (!anyShortfall)
+        {
+            return;
+        }
+        auto evicted = levelManager.controller.evict(shortfall);
+        for (auto const& pages : evicted)
+        {
+            if (!pages.empty())
+            {
+                offloadEvictedHostPages(hostLevel, pages);
+                mLastLevelDroppedPages += pages.size();
+                mExternalEvictionRing->recordReserveEvicted(pages.size());
+            }
+        }
         return;
     }
     reapDiskIo();

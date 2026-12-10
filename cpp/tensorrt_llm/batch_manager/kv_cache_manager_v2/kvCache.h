@@ -346,6 +346,10 @@ public:
     // Stop committing (called by close() automatically).
     void stopCommitting();
 
+    // Attach external KV store key hashes (16-byte digests) to already-committed full blocks
+    // for eviction-triggered Host L1 -> external store offload. Returns count of tagged pages.
+    int setExternalBlockKeys(std::vector<int> const& blockOrdinals, std::vector<ExternalKeyHash> const& keyHashes);
+
     // ---- Page index queries ------------------------------------------------
 
     // Get base page indices (slot_id) for beamIdx × layerGroupId.

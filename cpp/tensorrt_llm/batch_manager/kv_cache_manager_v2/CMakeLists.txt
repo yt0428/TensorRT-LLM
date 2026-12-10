@@ -53,6 +53,7 @@ set(KV_CACHE_MANAGER_V2_SRCS
     kv_cache_manager_v2/storage/config.cpp
     kv_cache_manager_v2/storage/core.cpp
     kv_cache_manager_v2/evictionController.cpp
+    kv_cache_manager_v2/externalEvictionRing.cpp
     kv_cache_manager_v2/stagingBuffer.cpp
     kv_cache_manager_v2/copyEngine.cpp
     kv_cache_manager_v2/diskIoEngine.cpp

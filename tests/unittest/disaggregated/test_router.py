@@ -2577,3 +2577,124 @@ def test_v2_sha256_64_block_hashes_are_big_endian_prefix_of_frozen_values(
         for key in _V2_GOLDEN_PARTIAL_TAIL
     ]
     assert block_hashes == [expected]
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_working_set_cold_start_and_heavy_tail():
+    """Cold-start bursts spread uniformly and heavy idle working sets are avoided."""
+    servers = ["ctx0", "ctx1"]
+    router = ConversationRouter(server_role=None, servers=servers)
+
+    counts = {s: 0 for s in servers}
+    for i in range(6):
+        req = _make_request(conversation_id=f"cold-{i}", prompt="p" * 100)
+        srv, _ = await router.get_next_server(req)
+        await router.finish_request(req)
+        counts[srv] += 1
+    assert counts == {"ctx0": 3, "ctx1": 3}
+
+    grow = _make_request(conversation_id="cold-0", prompt="a" * 2_000_000)
+    heavy_srv, _ = await router.get_next_server(grow)
+    await router.finish_request(grow)
+    light_srv = "ctx1" if heavy_srv == "ctx0" else "ctx0"
+    assert router._get_content_load(heavy_srv) == 0
+    assert router._get_content_load(light_srv) == 0
+
+    new_req = _make_request(conversation_id="fresh-after-heavy",
+                            prompt="b" * 1000)
+    picked, _ = await router.get_next_server(new_req)
+    await router.finish_request(new_req)
+    assert picked == light_srv
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_working_set_scale_invariance_and_no_kv_mult():
+    """10x prompt scaling gives identical placement; turn-0 length never biases selection."""
+    async def run_scaled(scale: int) -> list[str]:
+        router = ConversationRouter(server_role=None, servers=["ctx0", "ctx1"])
+        stream = [
+            ("c0", 100),
+            ("c1", 400),
+            ("c0", 2000),
+            ("c2", 150),
+            ("c3", 300),
+            ("c1", 600),
+            ("c4", 80),
+        ]
+        out = []
+        for cid, length in stream:
+            req = _make_request(conversation_id=cid, prompt="x" * (length * scale))
+            srv, _ = await router.get_next_server(req)
+            await router.finish_request(req)
+            out.append(srv)
+        return out
+
+    assert await run_scaled(1) == await run_scaled(10)
+
+    async def probe(prompt_len: int) -> str:
+        router = ConversationRouter(server_role=None, servers=["ctx0", "ctx1"])
+        for cid, length in [("r0", 500_000), ("r1", 100_000), ("r0", 1_500_000)]:
+            req = _make_request(conversation_id=cid, prompt="a" * length)
+            await router.get_next_server(req)
+            await router.finish_request(req)
+        probe_req = _make_request(conversation_id="probe", prompt="b" * prompt_len)
+        srv, _ = await router.get_next_server(probe_req)
+        await router.finish_request(probe_req)
+        return srv
+
+    assert await probe(500) == await probe(1_500_000)
+
+
+@pytest.mark.asyncio
+async def test_conversation_router_working_set_subagent_expiry_and_server_churn():
+    """Subagent affinity, window expiry + reactivation, and server add/remove cleanup."""
+    from tensorrt_llm.llmapi.disagg_utils import ServerRole
+
+    servers = ["ctx0", "ctx1"]
+    router = ConversationRouter(server_role=ServerRole.CONTEXT,
+                                servers=servers,
+                                active_window_reqs=3)
+
+    parent = _make_request(conversation_id="parent-1", prompt="p" * 250_000)
+    parent_srv, _ = await router.get_next_server(parent)
+    await router.finish_request(parent)
+
+    sub = CompletionRequest(
+        model="TinyLlama",
+        prompt=["s" * 500_000],
+        disaggregated_params=DisaggregatedParams(request_type="context_only"),
+        conversation_params=ConversationParams(
+            conversation_id="sub-1", subagent_affinity_id="parent-1"),
+    )
+    sub_srv, _ = await router.get_next_server(sub)
+    await router.finish_request(sub)
+    assert sub_srv == parent_srv
+    assert router._ws_tracker.live_cnt(parent_srv) == 1
+    assert router._ws_tracker.live_ws(parent_srv) >= 100_000.0
+
+    other = _make_request(conversation_id="other", prompt="y" * 200_000)
+    other_srv, _ = await router.get_next_server(other)
+    await router.finish_request(other)
+    assert other_srv != parent_srv
+    for i in range(4):
+        rn = _make_request(conversation_id="other",
+                           prompt="y" * (200_000 + i * 1000))
+        assert (await router.get_next_server(rn))[0] == other_srv
+        await router.finish_request(rn)
+
+    router._ws_tracker.expire()
+    assert router._ws_tracker.live_cnt(parent_srv) == 0
+    assert router._ws_tracker.live_ws(parent_srv) == 0.0
+    assert router._ws_tracker.live_unc(parent_srv) == 0.0
+
+    ret = _make_request(conversation_id="parent-1", prompt="p" * 600_000)
+    assert (await router.get_next_server(ret))[0] == parent_srv
+    await router.finish_request(ret)
+    assert router._ws_tracker.live_cnt(parent_srv) == 1
+
+    await router.remove_server(parent_srv)
+    assert parent_srv not in router._ws_tracker._live_ws
+    assert parent_srv not in router._ws_tracker._live_cnt
+    await router.add_server("ctx2")
+    assert router._ws_tracker.live_cnt("ctx2") == 0
+    assert router._ws_tracker.live_ws("ctx2") == 0.0

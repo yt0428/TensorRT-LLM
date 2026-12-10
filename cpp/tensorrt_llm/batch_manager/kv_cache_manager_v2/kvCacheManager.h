@@ -290,10 +290,18 @@ public:
     // Return the number of disk-prefetched blocks since the last drain and reset it.
     int64_t getAndResetIterationDiskPrefetchBlocks();
     // Disk tier upkeep, once per scheduling iteration: settles finished disk transfers and refills the
-    // host reserve (see StorageManager::maintainHostReserve). A no-op without a disk tier.
+    // host reserve (see StorageManager::maintainHostReserve). A no-op without a disk tier or external ring.
     void maintainHostReserve();
     // Disk I/O counters since the last call; all zero without a disk tier.
     DiskIoIterationStats getAndResetDiskIoStats();
+
+    // ---- External Host-eviction offload ring (e.g. Mooncake L2/L3) ----------
+    std::shared_ptr<ExternalEvictionRing> enableExternalEvictionRing(size_t payloadBytes, uint32_t numSlots,
+        double hostReserveFraction = 0.08, uint32_t maxProactiveBatch = 512, bool allowRemoteNumaFallback = true,
+        uint32_t enqueueTimeoutMs = 150);
+    void disableExternalEvictionRing();
+    [[nodiscard]] bool hasExternalEvictionRing() const noexcept;
+    [[nodiscard]] size_t coldPageBytes(LayerGroupId layerGroupId) const;
     // Accumulate a request's initial current-residency cached-token attribution, indexed by cache
     // level, into the current iteration window. Committed alongside the scalar iteration stats so
     // both views cover exactly the same requests.

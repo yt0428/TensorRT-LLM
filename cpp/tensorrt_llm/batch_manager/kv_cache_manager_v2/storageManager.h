@@ -23,6 +23,7 @@
 #include "kv_cache_manager_v2/diskIoEngine.h"
 #include "kv_cache_manager_v2/eventSink.h"
 #include "kv_cache_manager_v2/evictionController.h"
+#include "kv_cache_manager_v2/externalEvictionRing.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
@@ -270,6 +271,21 @@ public:
     // Completes every queued disk transfer and settles it, so no slot is in use by I/O. For operations
     // that move or drop slots wholesale, such as resizing a level. Caller holds the exclusive lock.
     void flushDiskIo();
+
+    // ---- External Host-eviction offload ring (e.g. Mooncake L2/L3) ----------
+
+    void setExternalEvictionRing(std::shared_ptr<ExternalEvictionRing> ring, double hostReserveFraction = 0.02,
+        uint32_t maxProactiveBatch = 64);
+
+    [[nodiscard]] std::shared_ptr<ExternalEvictionRing> const& externalEvictionRing() const noexcept
+    {
+        return mExternalEvictionRing;
+    }
+
+    [[nodiscard]] size_t coldPageBytes(LayerGroupId layerGroupId) const noexcept
+    {
+        return mColdPageCodec ? mColdPageCodec->queryColdPageBytes(layerGroupId) : 0;
+    }
 
     // ---- Query helpers -----------------------------------------------------
 
@@ -641,6 +657,12 @@ private:
     static constexpr size_t kIndexStagingBytes = 256u << 10u;
     // Allocated only when a codec requests device indices; protected through codec completion.
     std::unique_ptr<StagingBufferManager> mIndexStagingManager;
+
+    // Optional bounded NUMA-local pinned ring for non-blocking Host L1 eviction offload.
+    void offloadEvictedHostPages(CacheLevel level, std::vector<SharedPtr<Page>> const& pages);
+    std::shared_ptr<ExternalEvictionRing> mExternalEvictionRing;
+    double mExternalHostReserveFraction = 0.0;
+    uint32_t mExternalMaxProactiveBatch = 64;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

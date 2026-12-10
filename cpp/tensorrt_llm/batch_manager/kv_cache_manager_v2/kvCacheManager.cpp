@@ -687,6 +687,40 @@ DiskIoIterationStats KvCacheManager::getAndResetDiskIoStats()
     return storage().getAndResetDiskIoStats();
 }
 
+std::shared_ptr<ExternalEvictionRing> KvCacheManager::enableExternalEvictionRing(size_t payloadBytes, uint32_t numSlots,
+    double hostReserveFraction, uint32_t maxProactiveBatch, bool allowRemoteNumaFallback, uint32_t enqueueTimeoutMs)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    auto ring
+        = std::make_shared<ExternalEvictionRing>(payloadBytes, numSlots, allowRemoteNumaFallback, enqueueTimeoutMs);
+    storage().setExternalEvictionRing(ring, hostReserveFraction, maxProactiveBatch);
+    return ring;
+}
+
+void KvCacheManager::disableExternalEvictionRing()
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    if (auto const& ring = storage().externalEvictionRing())
+    {
+        ring->close();
+    }
+    storage().setExternalEvictionRing(nullptr, 0.0, 64);
+}
+
+bool KvCacheManager::hasExternalEvictionRing() const noexcept
+{
+    return mStorage && mStorage->externalEvictionRing() != nullptr;
+}
+
+size_t KvCacheManager::coldPageBytes(LayerGroupId layerGroupId) const
+{
+    KVCM2_REJECT_IF_POISONED();
+    auto const apiLock = lockShared();
+    return mStorage ? mStorage->coldPageBytes(layerGroupId) : 0;
+}
+
 void KvCacheManager::commitCachedTokensByLevel(CountsByLevel const& counts)
 {
     TLLM_CHECK_DEBUG(std::all_of(counts.begin(), counts.end(), [](int64_t count) { return count >= 0; }));

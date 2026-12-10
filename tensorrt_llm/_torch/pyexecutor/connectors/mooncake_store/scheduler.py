@@ -24,6 +24,7 @@ do the moving. That needs two pieces of per-request bookkeeping:
   allocated before it is full and is savable only once it is full.
 """
 
+from concurrent.futures import Future
 from typing import Dict, List, Optional, Tuple
 
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
@@ -34,7 +35,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 from ..kv_cache_connector import KvCacheConnectorScheduler, RequestData, SchedulerOutput
 from .config import MooncakeStoreConnectorConfig
 from .keys import BlockHashChain, ReuseScope
-from .metadata import MooncakeStoreMetadata, PageTransfer, RequestTransfers
+from .metadata import MooncakeStoreMetadata, PageTransfer, RequestEvictionTags, RequestTransfers
 from .validation import validate_llm_args
 from .worker import MooncakeStoreConnectorWorker, resolve_local_worker
 
@@ -104,6 +105,7 @@ class _RequestState:
         "saved_upto",
         "load_first_block",
         "load_blocks",
+        "load_is_async",
         "emitted_saves",
     )
 
@@ -118,11 +120,14 @@ class _RequestState:
         #: The offer made by `get_num_new_matched_tokens`, in block ordinals.
         self.load_first_block = 0
         self.load_blocks = 0
+        self.load_is_async = False
         self.emitted_saves = False
 
 
 class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     """Chooses which pages the Mooncake pool serves and which it receives."""
+
+    supports_attention_dp: bool = True
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -131,16 +136,180 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         self._config = MooncakeStoreConnectorConfig.resolve(llm_args)
         self._tokens_per_block = int(llm_args.kv_cache_config.tokens_per_block)
         self._requests: Dict[int, _RequestState] = {}
+        self._pending_async_loads: List[RequestTransfers] = []
         self._worker: Optional[MooncakeStoreConnectorWorker] = None
+        #: In-flight background prefix lookups keyed by request_id.
+        #: Value is `(first_block, last_block, future)` where `future` resolves
+        #: to the number of matched blocks starting at `first_block`.
+        self._lookup_futures: Dict[int, Tuple[int, int, Future]] = {}
+        #: Completed background prefix lookups cached until consumed or reset.
+        #: Value is `(first_block, last_block, hit_blocks)`.
+        self._lookup_results: Dict[int, Tuple[int, int, int]] = {}
 
         logger.warning(
             f"mooncake-store leader ready (role={self._config.role.value}, "
-            f"tokens_per_block={self._tokens_per_block})"
+            f"tokens_per_block={self._tokens_per_block}, "
+            f"async_load={self._config.async_load}, "
+            f"lookup_async={self._config.lookup_async}, "
+            f"max_inflight_async_loads={self._config.max_inflight_async_loads}, "
+            f"allow_host_cache_tier={self._config.allow_host_cache_tier})"
         )
+
+    @property
+    def async_load_enabled(self) -> bool:
+        return bool(
+            self._config.async_load
+            and self._config.role.loads
+            and not self._config.capacity_only
+        )
+
+    @property
+    def lookup_async_enabled(self) -> bool:
+        return bool(
+            self._config.lookup_async
+            and self._config.role.loads
+            and not self._config.capacity_only
+        )
+
+    @property
+    def max_inflight_async_loads(self) -> int:
+        if not self.async_load_enabled:
+            return 0
+        return self._config.max_inflight_async_loads
+
+    @property
+    def async_load_kv_high_watermark(self) -> float:
+        return self._config.async_load_kv_high_watermark
+
+    @property
+    def defer_large_prefix_truncation(self) -> bool:
+        return bool(
+            self.async_load_enabled
+            and self._config.max_inflight_async_loads > 0
+            and self._config.defer_large_prefix_truncation
+        )
+
+    @property
+    def supports_host_cache_tier(self) -> bool:
+        return bool(self._config.allow_host_cache_tier)
 
     def wait_for_initialization(self):
         """Bind to the process-local worker, which owns the store handle."""
         self._worker = resolve_local_worker()
+
+    # ---- async arrival-time lookup & pre-admission helpers ----
+
+    def start_async_lookup(self, request: LlmRequest, num_computed_tokens: int) -> None:
+        """Start a non-blocking background prefix lookup for *request* if eligible."""
+        if not self.lookup_async_enabled:
+            return
+        if getattr(request, "py_connector_load_failed", False):
+            return
+        if num_computed_tokens % self._tokens_per_block:
+            return
+        req_id = request.request_id
+        tokens = request.get_tokens(0)
+        first_block = num_computed_tokens // self._tokens_per_block
+        last_block = (len(tokens) - 1) // self._tokens_per_block
+        if first_block >= last_block:
+            self._lookup_results[req_id] = (first_block, last_block, 0)
+            return
+
+        cached = self._lookup_results.get(req_id)
+        if cached is not None and cached[0] == first_block and cached[1] == last_block:
+            return
+        inflight = self._lookup_futures.get(req_id)
+        if inflight is not None and inflight[0] == first_block and inflight[1] == last_block:
+            return
+
+        scope = _reuse_scope(request)
+        if scope is None:
+            return
+        worker = self._require_worker()
+        if not worker.is_registered:
+            return
+
+        submit_chain = getattr(worker, "submit_async_lookup_for_chain", None)
+        if callable(submit_chain):
+            state = self._get_or_create_state(request, scope)
+            future = submit_chain(state.chain, tokens, first_block, last_block)
+        else:
+            state = self._state_for(request, tokens, scope)
+            candidates = state.chain.hashes[first_block:last_block]
+            if not candidates:
+                self._lookup_results[req_id] = (first_block, last_block, 0)
+                return
+            future = worker.submit_async_lookup(candidates)
+        if future is not None:
+            self._lookup_futures[req_id] = (first_block, last_block, future)
+
+    def poll_async_lookup(self, request: LlmRequest, num_computed_tokens: int) -> Optional[int]:
+        """Return cached/completed matched token count without blocking, or None if pending."""
+        if not self.lookup_async_enabled:
+            return None
+        if num_computed_tokens % self._tokens_per_block:
+            return 0
+        req_id = request.request_id
+        tokens = request.get_tokens(0)
+        first_block = num_computed_tokens // self._tokens_per_block
+        last_block = (len(tokens) - 1) // self._tokens_per_block
+        if first_block >= last_block:
+            return 0
+
+        cached = self._lookup_results.get(req_id)
+        if cached is not None and cached[0] == first_block and cached[1] == last_block:
+            return cached[2] * self._tokens_per_block
+
+        inflight = self._lookup_futures.get(req_id)
+        if inflight is None or inflight[0] != first_block or inflight[1] != last_block:
+            return None
+        _, _, future = inflight
+        if not future.done():
+            return None
+        self._lookup_futures.pop(req_id, None)
+        try:
+            hit_blocks = int(future.result())
+        except Exception as exc:
+            logger.warning(
+                f"mooncake-store async lookup failed for request {req_id}; treating as miss: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            hit_blocks = 0
+        self._lookup_results[req_id] = (first_block, last_block, hit_blocks)
+        return hit_blocks * self._tokens_per_block
+
+    def _consume_lookup_hit_blocks(
+        self, request_id: int, first_block: int, last_block: int
+    ) -> Optional[int]:
+        """Consume a cached or completed async lookup matching `(first_block, last_block)`."""
+        cached = self._lookup_results.pop(request_id, None)
+        if cached is not None and cached[0] == first_block and cached[1] == last_block:
+            return cached[2]
+        inflight = self._lookup_futures.pop(request_id, None)
+        if inflight is not None and inflight[0] == first_block and inflight[1] == last_block:
+            try:
+                return int(inflight[2].result())
+            except Exception as exc:
+                logger.warning(
+                    f"mooncake-store async lookup wait failed for request {request_id}; "
+                    f"treating as miss: {type(exc).__name__}: {exc}"
+                )
+                return 0
+        return None
+
+    def _drop_lookup_state(self, request_id: int) -> None:
+        self._lookup_results.pop(request_id, None)
+        inflight = self._lookup_futures.pop(request_id, None)
+        if inflight is not None:
+            inflight[2].cancel()
+
+    def take_pending_async_loads_metadata(self) -> Optional[MooncakeStoreMetadata]:
+        """Pop any pre-admitted async loads into a standalone metadata object."""
+        if not self._pending_async_loads:
+            return None
+        metadata = MooncakeStoreMetadata(async_loads=self._pending_async_loads)
+        self._pending_async_loads = []
+        return metadata
 
     # ---- lookup ----
 
@@ -172,6 +341,20 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         state = self._state_for(request, tokens, scope)
         state.load_first_block = 0
         state.load_blocks = 0
+        state.load_is_async = False
+        # Local GPU L0 / Host L1 hits are already materialized locally and were
+        # saved when first computed; advance `saved_upto` past full locally
+        # matched blocks even when Mooncake returns 0 hits so L0/L1 hits never
+        # emit redundant Mooncake save RPCs or pin GPU pages at request_finished.
+        local_blocks = max(0, int(num_computed_tokens)) // self._tokens_per_block
+        if local_blocks > 0:
+            state.saved_upto = max(state.saved_upto, local_blocks)
+
+        if getattr(request, "py_connector_load_failed", False):
+            # Decline further external reads after a failed load so a stale
+            # metadata hit cannot restart the request repeatedly, while keeping
+            # `_RequestState` initialized so newly recomputed blocks are saved.
+            return 0, False
 
         if not self._config.role.loads:
             return 0, False
@@ -191,32 +374,85 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if not candidates:
             return 0, False
 
-        hit_blocks = self._require_worker().count_prefix_hit(candidates)
+        hit_blocks = self._consume_lookup_hit_blocks(
+            request.request_id, first_block, last_block
+        )
+        if hit_blocks is None:
+            hit_blocks = self._require_worker().count_prefix_hit(candidates)
         if hit_blocks == 0:
             return 0, False
 
+        use_async = self._config.async_load
         state.load_first_block = first_block
         state.load_blocks = hit_blocks
+        state.load_is_async = use_async
         logger.debug(
             f"mooncake-store matched {hit_blocks} blocks "
-            f"({hit_blocks * self._tokens_per_block} tokens) "
+            f"({hit_blocks * self._tokens_per_block} tokens, async={use_async}) "
             f"for request {request.request_id}"
         )
-        return hit_blocks * self._tokens_per_block, False
+        return hit_blocks * self._tokens_per_block, use_async
 
     def update_state_after_alloc(self, request: LlmRequest, block_ids: List[int]):
-        """No-op: page indices are read from the scheduler output instead.
+        """Capture allocated flat pages for a single-layer-group async prefix load."""
+        if block_ids:
+            self.update_state_after_alloc_by_layer_group(request, [block_ids])
 
-        The flat `block_ids` here are a single space, but a V2 page index is
-        scoped to a layer group, so this connector reads only
-        `RequestData.new_block_ids_by_layer_group`.
+    def update_state_after_alloc_by_layer_group(
+        self, request: LlmRequest, block_ids_by_layer_group: List[List[int]]
+    ):
+        """Capture allocated destination pages for parked asynchronous prefix loads.
+
+        Parked async-loading requests are skipped by `SchedulerOutputManager.build_scheduler_output`,
+        so their destination page indices arrive here rather than in `SchedulerOutput.new_requests`.
         """
+        state = self._requests.get(request.request_id)
+        if state is None or not state.load_is_async:
+            return
+
+        honoured_tokens = getattr(request, "py_num_connector_matched_tokens", None)
+        if honoured_tokens is None:
+            honoured_blocks = state.load_blocks
+        else:
+            honoured_blocks = min(
+                state.load_blocks, max(0, int(honoured_tokens) // self._tokens_per_block)
+            )
+
+        transfers = RequestTransfers(request.request_id)
+        if block_ids_by_layer_group and honoured_blocks > 0:
+            group_limit = min(len(indices) for indices in block_ids_by_layer_group)
+            limit = min(len(state.chain.hashes), group_limit)
+            for offset in range(honoured_blocks):
+                block = state.load_first_block + offset
+                if block >= limit:
+                    break
+                block_hash = state.chain.hashes[block]
+                pages: List[PageTransfer] = []
+                valid = True
+                for lg_id, indices in enumerate(block_ids_by_layer_group):
+                    page_index = int(indices[block])
+                    if page_index == BAD_PAGE_INDEX:
+                        valid = False
+                        break
+                    pages.append(PageTransfer(block_hash, lg_id, page_index))
+                if valid:
+                    transfers.pages.extend(pages)
+
+        # Always enqueue the entry (even with 0 pages on a 0-block short honour)
+        # so the worker reports this request completed on the next `get_finished`.
+        self._pending_async_loads.append(transfers)
+        state.saved_upto = max(state.saved_upto, state.load_first_block + honoured_blocks)
+        state.load_blocks = 0
+        state.load_is_async = False
 
     # ---- work lists ----
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> MooncakeStoreMetadata:
         """Turn this iteration's scheduled requests into load and save lists."""
         metadata = MooncakeStoreMetadata()
+        if self._pending_async_loads:
+            metadata.async_loads = self._pending_async_loads
+            self._pending_async_loads = []
         for request_data in (*scheduler_output.new_requests, *scheduler_output.cached_requests):
             state = self._requests.get(request_data.request_id)
             if state is None:
@@ -241,10 +477,15 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             state.load_blocks = 0
 
             if self._config.role.saves:
-                saves = self._saves_for(state, request_data)
-                if saves.pages:
-                    state.emitted_saves = True
-                    metadata.saves.append(saves)
+                if self._config.eviction_only_save:
+                    tags = self._eviction_tags_for(state, request_data)
+                    if tags.block_ordinals:
+                        metadata.eviction_tags.append(tags)
+                else:
+                    saves = self._saves_for(state, request_data)
+                    if saves.pages:
+                        state.emitted_saves = True
+                        metadata.saves.append(saves)
         return metadata
 
     def request_finished(self, request: LlmRequest, cache_block_ids: List[int]) -> bool:
@@ -262,7 +503,18 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             overwrite bytes mid-transfer.
         """
         state = self._requests.pop(request.request_id, None)
+        self._drop_lookup_state(request.request_id)
+        if self._pending_async_loads:
+            self._pending_async_loads = [
+                entry for entry in self._pending_async_loads if entry.request_id != request.request_id
+            ]
         return bool(state is not None and state.emitted_saves)
+
+    def request_finished_by_layer_group(
+        self, request: LlmRequest, cache_block_ids_by_layer_group: List[List[int]]
+    ) -> bool:
+        """Per-layer-group companion to `request_finished`."""
+        return self.request_finished(request, [])
 
     def request_reset(self, request: LlmRequest) -> None:
         """Forget a request whose pages were released for it to run again.
@@ -271,6 +523,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         and the lookup preceding the next attempt rebuilds the rest.
         """
         self._requests.pop(request.request_id, None)
+        self._drop_lookup_state(request.request_id)
+        if self._pending_async_loads:
+            self._pending_async_loads = [
+                entry for entry in self._pending_async_loads if entry.request_id != request.request_id
+            ]
 
     # ---- internals ----
 
@@ -279,20 +536,35 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             self._worker = resolve_local_worker()
         return self._worker
 
-    def _state_for(
-        self, request: LlmRequest, tokens: List[int], scope: ReuseScope
-    ) -> _RequestState:
+    def _get_or_create_state(self, request: LlmRequest, scope: ReuseScope) -> _RequestState:
         state = self._requests.get(request.request_id)
         if state is None:
             state = _RequestState(BlockHashChain(self._tokens_per_block, scope=scope))
             self._requests[request.request_id] = state
+        return state
+
+    def _state_for(
+        self, request: LlmRequest, tokens: List[int], scope: ReuseScope
+    ) -> _RequestState:
+        state = self._get_or_create_state(request, scope)
         # The lookup runs before the request is scheduled, so the chain has to
         # be ready before any scheduler output exists.
         state.chain.extend(tokens)
         return state
 
     def _record_pages(self, state: _RequestState, request_data: RequestData) -> None:
-        """Append this step's newly allocated page indices, by block ordinal."""
+        """Record this step's live page slot indices, by block ordinal.
+
+        When `all_block_ids_by_layer_group` is supplied (KVCacheManagerV2),
+        replace `state.pages` with the live GPU-locked slot snapshot for this
+        iteration so any page reassigned after suspend/host-eviction/resume
+        never carries a stale pre-eviction slot_id.
+        """
+        live_by_group = getattr(request_data, "all_block_ids_by_layer_group", None)
+        if live_by_group:
+            for layer_group_id, indices in enumerate(live_by_group):
+                state.pages[layer_group_id] = [int(index) for index in indices]
+            return
         by_group = request_data.new_block_ids_by_layer_group
         if not by_group:
             # The flat `new_block_ids` the manager also fills does not say
@@ -327,6 +599,20 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             self._append_pages(state, transfers, block)
         state.saved_upto = max(state.saved_upto, limit)
         return transfers
+
+    def _eviction_tags_for(
+        self, state: _RequestState, request_data: RequestData
+    ) -> RequestEvictionTags:
+        """Emit 16-byte block hashes for newly computed full blocks to tag on KVCM2 CommittedPages."""
+        tags = RequestEvictionTags(request_data.request_id)
+        limit = self._addressable_blocks(state)
+        for block in range(state.saved_upto, limit):
+            if any(indices[block] == BAD_PAGE_INDEX for indices in state.pages.values()):
+                continue
+            tags.block_ordinals.append(block)
+            tags.block_hashes.append(state.chain.hashes[block])
+        state.saved_upto = max(state.saved_upto, limit)
+        return tags
 
     def _append_pages(self, state: _RequestState, transfers: RequestTransfers, block: int) -> None:
         """Add one block's page from every layer group, or none of them."""

@@ -20,6 +20,7 @@
 #include "kv_cache_manager_v2/blockRadixTree.h"
 #include "kv_cache_manager_v2/common.h"
 #include "kv_cache_manager_v2/evictionController.h"
+#include "kv_cache_manager_v2/externalEvictionRing.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/storage/core.h"
 #include "kv_cache_manager_v2/utils/cudaEvent.h"
@@ -126,6 +127,10 @@ public:
     // Number of outstanding PlannedDropHandles that intend to drop this page.
     // Mirrors Python's CommittedPage.planned_drop_count.
     int plannedDropCount{0};
+
+    // Optional external KV store key hash (16-byte blake2b) attached for Host-eviction offload.
+    bool hasExternalKey{false};
+    ExternalKeyHash externalKeyHash{};
 
     CommittedPage(StorageManager* mgr, SharedPtr<Block> blk, LifeCycleId lc, CacheLevel level, int numTokensInBlock,
         Priority prio);

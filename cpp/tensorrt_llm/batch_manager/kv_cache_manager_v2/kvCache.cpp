@@ -2614,6 +2614,54 @@ void KvCache::stopCommitting()
     TLLM_CHECK_DEBUG(mCommitState == CommitState::USER_STOP);
 }
 
+int KvCache::setExternalBlockKeys(
+    std::vector<int> const& blockOrdinals, std::vector<ExternalKeyHash> const& keyHashes)
+{
+    KVCM2_API_GUARD();
+    if (blockOrdinals.size() != keyHashes.size())
+    {
+        throw std::invalid_argument("setExternalBlockKeys: blockOrdinals and keyHashes sizes must match");
+    }
+    if (blockOrdinals.empty() || mStatus == Status::CLOSED)
+    {
+        return 0;
+    }
+    auto const apiLock = mManager->lockExclusive();
+    int tagged = 0;
+    int const committedBlocks = mNumCommittedBlocks;
+    int const totalBlocks = static_cast<int>(mBlocks.stdSize());
+    for (size_t i = 0; i < blockOrdinals.size(); ++i)
+    {
+        int const ordVal = blockOrdinals[i];
+        if (ordVal < 0 || ordVal >= committedBlocks || ordVal >= totalBlocks)
+        {
+            continue;
+        }
+        auto const& seqBlock = mBlocks.at(BlockOrdinal{ordVal});
+        if (!seqBlock.isCommitted() || seqBlock.pages.stdSize() == 0)
+        {
+            continue;
+        }
+        auto const& beamPages = seqBlock.pages.at(kDefaultBeamIndex);
+        for (LifeCycleId lc{0}; lc < beamPages.size(); ++lc)
+        {
+            auto const& pg = blockPageGetPage(beamPages.at(lc));
+            if (!pg || !pg->isCommitted())
+            {
+                continue;
+            }
+            auto* committed = static_cast<CommittedPage*>(pg.get());
+            if (committed->numTokensInBlock >= mTokensPerBlock && !committed->hasExternalKey)
+            {
+                committed->externalKeyHash = keyHashes[i];
+                committed->hasExternalKey = true;
+                ++tagged;
+            }
+        }
+    }
+    return tagged;
+}
+
 // ---------------------------------------------------------------------------
 // PlannedDropHandle — mirrors Python's PlannedDropHandle.
 // ---------------------------------------------------------------------------

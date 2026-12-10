@@ -583,6 +583,45 @@ class KVCacheV2Scheduler(RequestScheduler):
             else frozenset()
         )
 
+        # Prioritize context requests that already hold populated KV caches
+        # (chunk continuations or finished async connector loads) ahead of fresh
+        # unstarted context requests so ready prefill tails immediately fill
+        # compute budget and release their KV pages sooner.
+        deferred_for_connector_prefix = False
+        if pending_ctx:
+            connector_mgr = getattr(self.kv_cache_manager, "kv_connector_manager", None)
+            if connector_mgr is not None and not getattr(connector_mgr, "capacity_only", True):
+                # Hold back requests whose known external prefix match is waiting
+                # for GPU KV headroom, as long as other work (scheduled gen,
+                # in-flight requests, pending async loads, or other non-deferred
+                # context requests) can make progress and free pages.
+                non_deferred_ctx = [
+                    r for r in pending_ctx if getattr(r, "py_connector_prefix_deferred", False) is not True
+                ]
+                if len(non_deferred_ctx) < len(pending_ctx):
+                    has_other_progress = bool(
+                        non_deferred_ctx
+                        or scheduled_gen
+                        or inflight_request_ids
+                        or any(self._has_pending_connector_load(r) for r in requests_list)
+                    )
+                    if has_other_progress:
+                        pending_ctx = non_deferred_ctx
+                        deferred_for_connector_prefix = True
+                if len(pending_ctx) > 1:
+                    finished_loads = getattr(connector_mgr, "finished_async_loading_requests", None)
+                    if finished_loads:
+                        pending_ctx.sort(
+                            key=lambda r: (
+                                0
+                                if (
+                                    not r.is_first_context_chunk
+                                    or r.py_request_id in finished_loads
+                                )
+                                else 1
+                            )
+                        )
+
         for req in pending_ctx:
             if budget.requests_full:
                 break
@@ -679,6 +718,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             or evicted
             or recompute_paused
             or deferred_behind_contributor
+            or deferred_for_connector_prefix
         )
         if (
             self.remote_tail_phase is None
@@ -1795,7 +1835,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         # A connector rejects every tier below GPU at bring-up
         # (`PyExecutor._reject_non_gpu_cache_tiers`), so offering host_cache_size
         # there is advice the user cannot act on.
-        if getattr(self.kv_cache_manager, "kv_connector_manager", None) is not None:
+        connector_mgr = getattr(self.kv_cache_manager, "kv_connector_manager", None)
+        if connector_mgr is not None and not getattr(
+            connector_mgr, "supports_host_cache_tier", False
+        ):
             remedy = (
                 "A KV connector is attached, which requires a GPU-only cache, "
                 "so no secondary tier can be configured. Increase "
