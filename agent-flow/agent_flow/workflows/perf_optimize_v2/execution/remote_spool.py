@@ -119,6 +119,8 @@ DEFAULT_DISAGG_CTX_BASE_PORT: int = 8100
 DEFAULT_DISAGG_GEN_BASE_PORT: int = 8200
 DEFAULT_DISAGG_SUBAGENT_HEADER: str = "X-Dynamo-Parent-Session-ID"
 DEFAULT_DISAGG_KEEP_ALIVE_TIMEOUT_S: int = 3600
+DEFAULT_DISAGG_SERVER_START_TIMEOUT_S: int = 7200
+DEFAULT_DISAGG_REQUEST_TIMEOUT_S: int = 7200
 DEFAULT_STANDARD_JOB_WALL_S: int = 1500
 DEFAULT_MAX_JOB_WALL_S: int = 13500
 MAX_EXPLICIT_JOB_WALL_S: int = 21600
@@ -2775,6 +2777,16 @@ def _render_provenance_probe_cmd(
     )
 
 
+def _render_triton_rank_cache_lines(step_tag: str) -> list[str]:
+    """Isolate ``TRITON_CACHE_DIR`` per job/step/rank on node-local temporary storage."""
+    safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "-", step_tag.strip()).strip("-") or "svc"
+    return [
+        f'_PERFOPT_LOCAL_TRITON_DIR="${{TMPDIR:-/tmp}}/perfopt-triton-${{SLURM_JOB_ID:-$$}}-{safe_tag}-rank-${{SLURM_PROCID:-0}}"',
+        'mkdir -p "$_PERFOPT_LOCAL_TRITON_DIR"',
+        'export TRITON_CACHE_DIR="$_PERFOPT_LOCAL_TRITON_DIR"',
+    ]
+
+
 def _render_service_status_trap_lines(
     *,
     service_status_dir: str,
@@ -2786,6 +2798,7 @@ def _render_service_status_trap_lines(
         f"_PERFOPT_SVC_RC_FILE={shlex.quote(status_file)}",
         'mkdir -p "$_PERFOPT_SVC_STATUS_DIR"',
         '_PERFOPT_SVC_PID=""',
+        '_PERFOPT_LOCAL_TRITON_DIR=""',
         "_PERFOPT_SVC_RECORDED=0",
         "_write_service_rc() {",
         '  local _rc="${1:-$?}"',
@@ -2810,6 +2823,9 @@ def _render_service_status_trap_lines(
         "    done",
         '    kill -KILL "${_PERFOPT_SVC_PID}" 2>/dev/null || true',
         '    wait "${_PERFOPT_SVC_PID}" 2>/dev/null || true',
+        "  fi",
+        '  if [[ -n "${_PERFOPT_LOCAL_TRITON_DIR:-}" ]]; then',
+        '    rm -rf "$_PERFOPT_LOCAL_TRITON_DIR" 2>/dev/null || true',
         "  fi",
         '  _write_service_rc "$_rc"',
         '  exit "$_rc"',
@@ -3215,6 +3231,7 @@ def build_multinode_or_disagg_steps(
             f'_WORLD_SIZE="${{SLURM_NTASKS:-{inferred_gpus}}}"',
             'export RANK="$_RANK" LOCAL_RANK="$_LOCAL_RANK" WORLD_SIZE="$_WORLD_SIZE"',
             *_render_autotuner_rank_lines(),
+            *_render_triton_rank_cache_lines("agg"),
             *_render_head_node_lines(eff_head_env, python_bin=python_bin),
             'STEP_HOST="$(hostname -f 2>/dev/null || hostname)"',
             'if [[ -z "$STEP_HOST" ]]; then STEP_HOST="$HEAD_NODE"; fi',
@@ -3378,7 +3395,16 @@ def build_multinode_or_disagg_steps(
     keep_alive_timeout = int(
         disagg_spec.get("server_keep_alive_timeout", DEFAULT_DISAGG_KEEP_ALIVE_TIMEOUT_S)
     )
-    server_start_timeout = int(disagg_spec.get("server_start_timeout", ready_timeout_s))
+    raw_start_timeout = disagg_spec.get("server_start_timeout")
+    if raw_start_timeout is not None:
+        server_start_timeout = max(1, int(raw_start_timeout))
+    else:
+        server_start_timeout = max(DEFAULT_DISAGG_SERVER_START_TIMEOUT_S, int(ready_timeout_s))
+    raw_req_timeout = disagg_spec.get("request_timeout")
+    if raw_req_timeout is not None:
+        request_timeout = max(1, int(raw_req_timeout))
+    else:
+        request_timeout = DEFAULT_DISAGG_REQUEST_TIMEOUT_S
     proxy_port = int(disagg_spec.get("proxy_port", server_port))
     ctx_base_port = int(disagg_spec.get("ctx_base_port", DEFAULT_DISAGG_CTX_BASE_PORT))
     gen_base_port = int(disagg_spec.get("gen_base_port", DEFAULT_DISAGG_GEN_BASE_PORT))
@@ -3454,6 +3480,7 @@ def build_multinode_or_disagg_steps(
             f'_WORLD_SIZE="${{SLURM_NTASKS:-{p_gpus}}}"',
             'export RANK="$_RANK" LOCAL_RANK="$_LOCAL_RANK" WORLD_SIZE="$_WORLD_SIZE"',
             *_render_autotuner_rank_lines(f"ctx-{p_idx}"),
+            *_render_triton_rank_cache_lines(f"ctx-{p_idx}"),
             'STEP_HOST="$(hostname -f 2>/dev/null || hostname)"',
             'if [[ "$_RANK" == "0" ]]; then',
             f"  mkdir -p {shlex.quote(out_dir + '/server')} {shlex.quote(endpoints_dir)}",
@@ -3566,6 +3593,7 @@ def build_multinode_or_disagg_steps(
             f'_WORLD_SIZE="${{SLURM_NTASKS:-{d_gpus}}}"',
             'export RANK="$_RANK" LOCAL_RANK="$_LOCAL_RANK" WORLD_SIZE="$_WORLD_SIZE"',
             *_render_autotuner_rank_lines(f"gen-{d_idx}"),
+            *_render_triton_rank_cache_lines(f"gen-{d_idx}"),
             'STEP_HOST="$(hostname -f 2>/dev/null || hostname)"',
             'if [[ "$_RANK" == "0" ]]; then',
             f"  mkdir -p {shlex.quote(out_dir + '/server')} {shlex.quote(endpoints_dir)}",
@@ -3671,7 +3699,8 @@ def build_multinode_or_disagg_steps(
         ),
         (
             f"trtllm-serve disaggregated -c {shlex.quote(disagg_cfg_path)} "
-            f"--server_start_timeout {max(1, int(server_start_timeout))} "
+            f"--server_start_timeout {server_start_timeout} "
+            f"--request_timeout {request_timeout} "
             f">{shlex.quote(proxy_log)} 2>&1 &"
         ),
         "PROXY_PID=$!",

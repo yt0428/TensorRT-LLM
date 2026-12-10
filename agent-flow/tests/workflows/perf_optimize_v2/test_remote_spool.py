@@ -3803,7 +3803,8 @@ def test_disagg_2p1d_multistep_routing_and_step_bounds(tmp_path: Path) -> None:
     _check_shell_syntax(main_script, tmp_path, "disagg_main.sh")
     assert "disagg_server_config.yaml" in main_script
     assert "trtllm-serve disaggregated -c" in main_script
-    assert "--server_start_timeout 1800" in main_script
+    assert "--server_start_timeout 7200" in main_script
+    assert "--request_timeout 7200" in main_script
     assert "X-Dynamo-Parent-Session-ID" in main_script
     assert "AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true" in main_script
     assert "run_bench.sh" in main_script
@@ -4540,3 +4541,148 @@ def test_submit_sweep_plan_stages_head_commit_without_eloop_mounts(tmp_path: Pat
     assert meta_base["src_remote_dir"] == remote_base_src
     assert meta_base["workdir"] == "/workspace/TensorRT-LLM"
     assert not (local_root / "spools" / "main" / "_stage" / base_sha[:12]).exists()
+
+
+def test_disagg_proxy_timeouts_and_multistep_triton_cache_isolation(tmp_path: Path) -> None:
+    """Verify disagg proxy --server_start_timeout/--request_timeout and node-local TRITON_CACHE_DIR isolation."""
+    # 1. Default disagg timeouts: --server_start_timeout 7200, --request_timeout 7200, keep_alive 3600.
+    default_plan = build_multinode_or_disagg_steps(
+        job_id="disagg-timeouts-default",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=("/shared:/shared",),
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/disagg-timeouts-default",
+        container_out_dir="/shared/runs/disagg-timeouts-default/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={"ctx_instances": 1, "gen_instances": 2},
+        env={"TRITON_CACHE_DIR": "/shared/cache/triton"},
+    )
+    proxy_default = default_plan.steps[-1].command[-1]
+    _check_shell_syntax(proxy_default, tmp_path, "disagg_proxy_default.sh")
+    assert "--server_start_timeout 7200 --request_timeout 7200" in proxy_default
+    assert '"server_keep_alive_timeout": 3600' in proxy_default
+
+    # 2. Explicit overrides in disagg_spec are honored, and ready_timeout_s > 7200 raises start timeout.
+    custom_plan = build_multinode_or_disagg_steps(
+        job_id="disagg-timeouts-custom",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=("/shared:/shared",),
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/disagg-timeouts-custom",
+        container_out_dir="/shared/runs/disagg-timeouts-custom/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={
+            "ctx_instances": 1,
+            "gen_instances": 1,
+            "server_start_timeout": 5400,
+            "request_timeout": 9000,
+            "server_keep_alive_timeout": 4200,
+        },
+    )
+    proxy_custom = custom_plan.steps[-1].command[-1]
+    _check_shell_syntax(proxy_custom, tmp_path, "disagg_proxy_custom.sh")
+    assert "--server_start_timeout 5400 --request_timeout 9000" in proxy_custom
+    assert '"server_keep_alive_timeout": 4200' in proxy_custom
+
+    scaled_plan = build_multinode_or_disagg_steps(
+        job_id="disagg-timeouts-scaled",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=("/shared:/shared",),
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/disagg-timeouts-scaled",
+        container_out_dir="/shared/runs/disagg-timeouts-scaled/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="disagg",
+        gpus_per_node=4,
+        ready_timeout_s=8400,
+        disagg_spec={"ctx_instances": 1, "gen_instances": 1},
+    )
+    assert "--server_start_timeout 8400 --request_timeout 7200" in scaled_plan.steps[-1].command[-1]
+
+    # 3. Every multistep worker step (Agg, Disagg CTX, Disagg GEN) isolates TRITON_CACHE_DIR per
+    #    job/step/rank under node-local ${TMPDIR:-/tmp} to prevent distributed-FS Errno 521 races.
+    for tag, step in (
+        ("ctx-0", default_plan.steps[0]),
+        ("gen-0", default_plan.steps[1]),
+        ("gen-1", default_plan.steps[2]),
+    ):
+        script = step.command[-1]
+        _check_shell_syntax(script, tmp_path, f"triton_{tag}.sh")
+        assert (
+            f'_PERFOPT_LOCAL_TRITON_DIR="${{TMPDIR:-/tmp}}/perfopt-triton-${{SLURM_JOB_ID:-$$}}-{tag}-rank-${{SLURM_PROCID:-0}}"'
+            in script
+        )
+        assert 'export TRITON_CACHE_DIR="$_PERFOPT_LOCAL_TRITON_DIR"' in script
+        assert 'rm -rf "$_PERFOPT_LOCAL_TRITON_DIR"' in script
+
+    # Real bash execution: two Agg ranks under a shared TRITON_CACHE_DIR receive disjoint node-local
+    # TRITON_CACHE_DIR paths under TMPDIR and clean them up cleanly on exit.
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    agg_run = tmp_path / "run-agg-triton"
+    fake_bin = tmp_path / "fake-venv" / "bin"
+    fake_bin.mkdir(parents=True)
+    record_file = tmp_path / "triton_dirs.txt"
+    fake_launcher = fake_bin / "trtllm-llmapi-launch"
+    fake_launcher.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s:%s\\n" "${{SLURM_PROCID:-0}}" "${{TRITON_CACHE_DIR:-}}" >> {shlex.quote(str(record_file))}\n'
+        'test -d "${TRITON_CACHE_DIR}"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_launcher.chmod(0o755)
+    local_tmp = tmp_path / "node-tmp"
+    local_tmp.mkdir()
+
+    agg_plan = build_multinode_or_disagg_steps(
+        job_id="agg-triton-iso",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=(),
+        container_workdir=str(workdir),
+        container_run_dir=str(agg_run),
+        container_out_dir=str(agg_run / "out"),
+        container_spool_dir=str(tmp_path / "spool"),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        python_bin=sys.executable,
+        env={"TRITON_CACHE_DIR": str(tmp_path / "shared-triton")},
+    )
+    agg_srv_script = agg_plan.steps[0].command[-1]
+    assert (
+        '_PERFOPT_LOCAL_TRITON_DIR="${TMPDIR:-/tmp}/perfopt-triton-${SLURM_JOB_ID:-$$}-agg-rank-${SLURM_PROCID:-0}"'
+        in agg_srv_script
+    )
+    for rank in ("0", "3"):
+        res = subprocess.run(
+            ["bash", "-c", agg_srv_script],
+            env={
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "HOME": str(tmp_path),
+                "TMPDIR": str(local_tmp),
+                "SLURM_JOB_ID": "991234",
+                "SLURM_PROCID": rank,
+                "SLURM_LOCALID": rank,
+                "SLURM_NTASKS": "8",
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+
+    recorded = dict(
+        line.split(":", 1) for line in record_file.read_text(encoding="utf-8").strip().splitlines()
+    )
+    assert recorded["0"] == str(local_tmp / "perfopt-triton-991234-agg-rank-0")
+    assert recorded["3"] == str(local_tmp / "perfopt-triton-991234-agg-rank-3")
+    assert recorded["0"] != recorded["3"]
+    assert not Path(recorded["0"]).exists()
+    assert not Path(recorded["3"]).exists()
