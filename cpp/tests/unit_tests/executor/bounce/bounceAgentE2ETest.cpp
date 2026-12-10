@@ -31,6 +31,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
+#include <cuda_runtime.h>
 #include <memory>
 #include <string>
 #include <thread>
@@ -421,4 +423,118 @@ TEST(BounceAgentE2E, MultiAgentManySendersToOneReceiver)
     {
         freeXferBufs(x);
     }
+}
+
+// kVRAM -> kDRAM bounce into DEVICEMAP-registered pinned host memory (mirroring GEN HostSlotPool):
+// exercises ML4-sized 20,992 B pages (exceeding the default 16 KiB maxAverageDescriptorSizeBytes gate)
+// plus a contiguous slice larger than max_chunk_size to prove splitting, MNNVL bounce, and C2C scatter
+// land 100% bit-exact without NIXL-registering the source/destination buffers.
+TEST(BounceAgentE2E, VramToDeviceMappedDramBitExact)
+{
+    if (!hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    std::string skipMsg;
+    auto cfgS = makeBounceConfig("dramBounceS", /*arenaSizeMb=*/4, /*granularityBytes=*/"4096");
+    cfgS.bounceParams["max_chunk_size"] = "65536";
+    // Keep default min_descriptor_count (1024) and max_average_descriptor_size (16 KiB) to verify
+    // kVRAM->kDRAM bypasses the small-descriptor gate and never falls back to RoCE.
+    cfgS.bounceParams.erase("min_descriptor_count");
+    auto cfgR = cfgS;
+    cfgR.name = "dramBounceR";
+
+    auto sender = tryMakeAgent(cfgS, skipMsg);
+    auto recv = sender ? tryMakeAgent(cfgR, skipMsg) : nullptr;
+    if (!sender || !recv)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
+    }
+    sender->loadRemoteAgent("dramBounceR", recv->getLocalAgentDesc());
+
+    // 8 x 20,992 B pages (167,936 B) + 1 x 131,072 B contiguous slice (> 64 KiB max_chunk_size).
+    std::vector<std::size_t> const sizes = {20992, 20992, 20992, 20992, 20992, 20992, 20992, 20992, 131072};
+    std::size_t totalBytes = 0;
+    for (auto s : sizes)
+    {
+        totalBytes += s;
+    }
+
+    void* dSrc = nullptr;
+    ASSERT_EQ(cudaMalloc(&dSrc, totalBytes), cudaSuccess);
+    void* hDst = nullptr;
+    ASSERT_EQ(cudaHostAlloc(&hDst, totalBytes, cudaHostAllocPortable | cudaHostAllocMapped), cudaSuccess);
+    std::memset(hDst, 0, totalBytes);
+
+    std::vector<std::uint8_t> expected(totalBytes);
+    for (std::size_t i = 0; i < totalBytes; ++i)
+    {
+        expected[i] = static_cast<std::uint8_t>((i * 131U + 17U) & 0xFFU);
+    }
+    ASSERT_EQ(cudaMemcpy(dSrc, expected.data(), totalBytes, cudaMemcpyHostToDevice), cudaSuccess);
+
+    std::vector<kvc::MemoryDesc> srcList;
+    std::vector<kvc::MemoryDesc> dstList;
+    std::size_t off = 0;
+    for (auto s : sizes)
+    {
+        srcList.emplace_back(reinterpret_cast<std::uintptr_t>(dSrc) + off, s, /*deviceId=*/0);
+        dstList.emplace_back(reinterpret_cast<std::uintptr_t>(hDst) + off, s, /*deviceId=*/0);
+        off += s;
+    }
+    kvc::TransferRequest req{kvc::TransferOp::kWRITE, kvc::TransferDescs{kvc::MemoryType::kVRAM, std::move(srcList)},
+        kvc::TransferDescs{kvc::MemoryType::kDRAM, std::move(dstList)}, "dramBounceR", std::nullopt};
+
+    auto status = sender->submitTransferRequests(req);
+    ASSERT_NE(status, nullptr);
+    EXPECT_EQ(waitTerminal(status, 30), kvc::TransferState::kSUCCESS) << status->getLastStatusStr();
+    EXPECT_EQ(sender->getBounceSubmitCount(), 1u);
+    EXPECT_EQ(sender->getBounceRejectCount(), 0u);
+    EXPECT_EQ(std::memcmp(hDst, expected.data(), totalBytes), 0);
+
+    sender->shutdown();
+    recv->shutdown();
+    (void) cudaFreeHost(hDst);
+    (void) cudaFree(dSrc);
+}
+
+// Negative safety test: scattering into unregistered plain host memory must NACK cleanly without
+// raising a CUDA illegal memory access.
+TEST(BounceAgentE2E, VramToUnregisteredDramNacksCleanly)
+{
+    if (!hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    std::string skipMsg;
+    auto cfgS = makeBounceConfig("unregDramS");
+    auto cfgR = makeBounceConfig("unregDramR");
+    auto sender = tryMakeAgent(cfgS, skipMsg);
+    auto recv = sender ? tryMakeAgent(cfgR, skipMsg) : nullptr;
+    if (!sender || !recv)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
+    }
+    sender->loadRemoteAgent("unregDramR", recv->getLocalAgentDesc());
+
+    constexpr std::size_t kBytes = 4096;
+    void* dSrc = nullptr;
+    ASSERT_EQ(cudaMalloc(&dSrc, kBytes), cudaSuccess);
+    std::vector<std::uint8_t> plainHost(kBytes, 0x5AU);
+
+    kvc::TransferRequest req{kvc::TransferOp::kWRITE,
+        kvc::TransferDescs{kvc::MemoryType::kVRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(dSrc), kBytes, 0}}},
+        kvc::TransferDescs{kvc::MemoryType::kDRAM,
+            {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(plainHost.data()), kBytes, 0}}},
+        "unregDramR", std::nullopt};
+
+    auto status = sender->submitTransferRequests(req);
+    ASSERT_NE(status, nullptr);
+    EXPECT_EQ(waitTerminal(status, 30), kvc::TransferState::kFAILURE);
+    EXPECT_EQ(sender->getBounceSubmitCount(), 1u);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    sender->shutdown();
+    recv->shutdown();
+    (void) cudaFree(dSrc);
 }

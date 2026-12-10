@@ -71,6 +71,7 @@ struct NixlBounceState
     std::unique_ptr<ControlChannel> channel; // ZmqControlChannel
     std::unique_ptr<BounceArena> arena;      // ONE shared buffer: receiver targets + local gather staging
     std::unique_ptr<ExecPool> exec;          // gather/scatter exec contexts (streams/scratch)
+    std::atomic<bool> dramSubmitLogged{false};
     // Declared last -> destroyed first: BounceTransport::~ joins its threads (which use the
     // agent/channel/arena/exec) before those are torn down.
     std::unique_ptr<BounceTransport> transport;
@@ -287,7 +288,11 @@ std::optional<bounce::BounceRejectReason> NixlTransferAgent::bounceRejectReason(
     {
         return BounceRejectReason::kNotWrite;
     }
-    if (request.getSrcDescs().getType() != MemoryType::kVRAM || request.getDstDescs().getType() != MemoryType::kVRAM)
+    auto const srcType = request.getSrcDescs().getType();
+    auto const dstType = request.getDstDescs().getType();
+    bool const isVramToVram = (srcType == MemoryType::kVRAM && dstType == MemoryType::kVRAM);
+    bool const isVramToDram = (srcType == MemoryType::kVRAM && dstType == MemoryType::kDRAM);
+    if (!isVramToVram && !isVramToDram)
     {
         return BounceRejectReason::kNotVram;
     }
@@ -304,7 +309,7 @@ std::optional<bounce::BounceRejectReason> NixlTransferAgent::bounceRejectReason(
     }
     auto const& srcs = request.getSrcDescs().getDescs();
     auto const& dsts = request.getDstDescs().getDescs();
-    if (srcs.empty() || srcs.size() != dsts.size() || srcs.size() < cfg.minDescriptorCount)
+    if (srcs.empty() || srcs.size() != dsts.size() || (isVramToVram && srcs.size() < cfg.minDescriptorCount))
     {
         return BounceRejectReason::kDescriptorCount;
     }
@@ -318,12 +323,10 @@ std::optional<bounce::BounceRejectReason> NixlTransferAgent::bounceRejectReason(
     // request must never throw out of submitTransferRequests — it either runs on bounce or is
     // routed to the standard per-descriptor NIXL path.
     std::uint64_t totalBytes = 0;
-    // BounceTransport may clamp the configured cap further to the buddy allocator's usable capacity.
-    auto const maxChunkSizeBytes = mBounce->transport->maxChunkSizeBytes();
     for (std::size_t i = 0; i < srcs.size(); ++i)
     {
         auto const len = srcs[i].getLen();
-        if (len != dsts[i].getLen() || len > maxChunkSizeBytes || srcs[i].getDeviceId() != sourceDeviceId
+        if (len != dsts[i].getLen() || len >= (1ULL << 32U) || srcs[i].getDeviceId() != sourceDeviceId
             || dsts[i].getDeviceId() != destinationDeviceId)
         {
             return BounceRejectReason::kDescriptorShape;
@@ -331,9 +334,11 @@ std::optional<bounce::BounceRejectReason> NixlTransferAgent::bounceRejectReason(
         totalBytes += len;
     }
     // max_average_descriptor_size = 0 disables outbound routing (gate off): reject unconditionally (an all-zero-length
-    // request would otherwise pass "avg > 0").
+    // request would otherwise pass "avg > 0"). For kVRAM->kDRAM, bypass the descriptor-size ceiling so
+    // offloaded host pools always traverse the MNNVL VRAM bounce -> DEVICEMAP C2C scatter path instead
+    // of falling back to RoCE.
     std::uint64_t const avg = totalBytes / srcs.size();
-    if (cfg.maxAverageDescriptorSizeBytes == 0 || avg > cfg.maxAverageDescriptorSizeBytes)
+    if (cfg.maxAverageDescriptorSizeBytes == 0 || (isVramToVram && avg > cfg.maxAverageDescriptorSizeBytes))
     {
         return BounceRejectReason::kAverageDescriptorSize;
     }
@@ -1067,6 +1072,12 @@ bool NixlTransferAgent::peerSupportsBounce(std::string const& name) const
     if (shouldUseBounce(request))
     {
         mBounceSubmitCount.fetch_add(1, std::memory_order_relaxed);
+        if (request.getDstDescs().getType() == MemoryType::kDRAM
+            && !mBounce->dramSubmitLogged.exchange(true, std::memory_order_relaxed))
+        {
+            TLLM_LOG_INFO("NixlTransferAgent(%s): first kVRAM->kDRAM bounce submit to peer=%s (descs=%zu)",
+                mName.c_str(), request.getRemoteName().c_str(), request.getSrcDescs().getDescs().size());
+        }
         // Debug-level so it's silent by default but lets ops confirm the bounce fast path actually
         // engaged for a given write (enable via TLLM_LOG_LEVEL_BY_MODULE "debug:executor").
         // Programmatic check: getBounceSubmitCount() / bounce_submit_count on the Python binding.

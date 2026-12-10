@@ -19,6 +19,7 @@
 
 #include "tensorrt_llm/common/assert.h"
 
+#include <algorithm>
 #include <limits>
 
 namespace tensorrt_llm::executor::kv_cache::bounce
@@ -142,8 +143,6 @@ BounceTransferPlan BounceTransferPlan::build(TransferDescs const& srcDescs, Tran
         TLLM_CHECK_WITH_INFO(dst.getDeviceId() == destinationDeviceId,
             "BounceTransferPlan: mixed destination device ids are unsupported (idx %zu has %u, expected %u)", i,
             dst.getDeviceId(), destinationDeviceId);
-        TLLM_CHECK_WITH_INFO(len <= maxChunkSizeBytes,
-            "BounceTransferPlan: single desc (%zu B) exceeds maxChunkSizeBytes (%zu B)", len, maxChunkSizeBytes);
         TLLM_CHECK_WITH_INFO(len < (1ULL << 32U), "BounceTransferPlan: single desc (%zu B) exceeds 4 GiB", len);
 
         // A zero-length desc carries no data; skip it so it never forces an empty chunk.
@@ -153,45 +152,56 @@ BounceTransferPlan BounceTransferPlan::build(TransferDescs const& srcDescs, Tran
             continue;
         }
 
-        bool const overflow = (cursor + len > maxChunkSizeBytes);
-        bool const tooManyDescs = (current.srcPtrs.size() >= maxDescsPerChunk);
-
-        // Extend the previous desc in place when src, dst AND the bounce cursor all advance
-        // contiguously (the aligned cursor left no gap): one desc instead of two shrinks the gather
-        // plan, the scatter runs and the wire messages. Only within the current chunk (`!overflow`)
-        // and staying within the u32 per-desc size field.
-        bool const srcDstContig = !current.srcPtrs.empty() && !overflow
-            && src.getAddr() == current.srcPtrs.back() + current.sizes.back()
-            && dst.getAddr() == current.dstPtrs.back() + current.sizes.back()
-            && cursor == current.bounceOffsets.back() + current.sizes.back()
-            && static_cast<std::uint64_t>(current.sizes.back()) + len <= std::numeric_limits<std::uint32_t>::max();
-        if (srcDstContig)
+        // Split any descriptor larger than maxChunkSizeBytes into chunk-sized sub-slices so large
+        // coalesced runs (e.g. contiguous kVRAM->kDRAM sparse host history regions) always pack cleanly.
+        std::uint64_t srcBase = static_cast<std::uint64_t>(src.getAddr());
+        std::uint64_t dstBase = static_cast<std::uint64_t>(dst.getAddr());
+        std::size_t remaining = len;
+        bool counted = false;
+        while (remaining > 0)
         {
-            current.sizes.back() += static_cast<std::uint32_t>(len);
-            current.totalBytes += len;
-            current.packedBytes = current.bounceOffsets.back() + current.sizes.back();
-            cursor = alignUp(current.packedBytes, kAlignment);
-            plan.mTotalBytes += len;
-            plan.mTotalDescs += 1;
-            continue;
+            std::size_t const sliceLen = std::min(remaining, maxChunkSizeBytes);
+            bool const overflow = (cursor + sliceLen > maxChunkSizeBytes);
+            bool const tooManyDescs = (current.srcPtrs.size() >= maxDescsPerChunk);
+
+            bool const srcDstContig = !current.srcPtrs.empty() && !overflow
+                && srcBase == current.srcPtrs.back() + current.sizes.back()
+                && dstBase == current.dstPtrs.back() + current.sizes.back()
+                && cursor == current.bounceOffsets.back() + current.sizes.back()
+                && static_cast<std::uint64_t>(current.sizes.back()) + sliceLen
+                    <= std::numeric_limits<std::uint32_t>::max();
+            if (srcDstContig)
+            {
+                current.sizes.back() += static_cast<std::uint32_t>(sliceLen);
+                current.totalBytes += sliceLen;
+                current.packedBytes = current.bounceOffsets.back() + current.sizes.back();
+                cursor = alignUp(current.packedBytes, kAlignment);
+            }
+            else
+            {
+                if (overflow || tooManyDescs)
+                {
+                    flush();
+                    current.dstDeviceId = destinationDeviceId;
+                }
+                current.srcPtrs.push_back(srcBase);
+                current.dstPtrs.push_back(dstBase);
+                current.sizes.push_back(static_cast<std::uint32_t>(sliceLen));
+                current.bounceOffsets.push_back(cursor);
+                current.totalBytes += sliceLen;
+                current.packedBytes = cursor + sliceLen;
+                cursor = alignUp(cursor + sliceLen, kAlignment);
+            }
+            plan.mTotalBytes += sliceLen;
+            if (!counted)
+            {
+                plan.mTotalDescs += 1;
+                counted = true;
+            }
+            srcBase += sliceLen;
+            dstBase += sliceLen;
+            remaining -= sliceLen;
         }
-
-        if (overflow || tooManyDescs)
-        {
-            flush();
-            current.dstDeviceId = destinationDeviceId;
-        }
-
-        current.srcPtrs.push_back(static_cast<std::uint64_t>(src.getAddr()));
-        current.dstPtrs.push_back(static_cast<std::uint64_t>(dst.getAddr()));
-        current.sizes.push_back(static_cast<std::uint32_t>(len));
-        current.bounceOffsets.push_back(cursor);
-        current.totalBytes += len;
-        current.packedBytes = cursor + len; // extent to transfer (this desc is the furthest so far)
-        cursor = alignUp(cursor + len, kAlignment);
-
-        plan.mTotalBytes += len;
-        plan.mTotalDescs += 1;
     }
     flush();
 

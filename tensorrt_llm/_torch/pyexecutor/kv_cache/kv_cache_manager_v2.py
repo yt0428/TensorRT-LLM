@@ -7891,6 +7891,24 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _prepare_disagg_gen_init_cache(self, req: LlmRequest) -> bool:
         """Allocate a disagg generation init request's cache; see ``prepare_disagg_gen_init``."""
+        prompt_len = req.total_input_len_cp if self._has_cp_helix else req.prompt_len
+        target = prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens
+        if (
+            not self.enable_block_reuse
+            and not self.is_draft
+            and req.is_first_context_chunk
+            and req.py_request_id not in self.kv_cache_map
+            and getattr(req, "py_csa2_remote_tail_start", None) is None
+        ):
+            needed_blocks = ceil_div(target, self.tokens_per_block)
+            pool_stats = self._get_storage_statistics(GPU_LEVEL)
+            for window_size, pool_group_ids in self._storage_pool_groups_by_window().items():
+                if window_size >= self.max_seq_len:
+                    for pg_id in pool_group_ids:
+                        if pg_id < len(pool_stats):
+                            st = pool_stats[pg_id]
+                            if st.available + getattr(st, "evictable", 0) < needed_blocks:
+                                return False
         reused = self.prepare_context_cache(req)
         if reused is None:
             return False
@@ -7917,8 +7935,6 @@ class KVCacheManagerV2(BaseResourceManager):
             if remote_tail_start is not None
             else (req.total_input_len_cp if self._has_cp_helix else req.prompt_len)
         )
-        prompt_len = req.total_input_len_cp if self._has_cp_helix else req.prompt_len
-        target = prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens
         capacity = max(kv_cache.capacity, target)
         pre_cap = kv_cache.capacity
 

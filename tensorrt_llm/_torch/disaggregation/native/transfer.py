@@ -1502,44 +1502,51 @@ class Sender(SenderBase):
                             task._native_inflight += 1
                 try:
                     completed, detail = True, None
+                    # Submit all members of a transfer group (e.g. VRAM->VRAM and VRAM->DRAM) before
+                    # waiting so direct MNNVL and MNNVL bounce+C2C overlap cleanly in parallel.
+                    submitted_statuses = []
                     for index, member in enumerate(requests):
                         with self._admission_lock:
                             if self._agent_failed:
                                 completed, detail = False, "NIXL agent recovery is pending"
                                 break
-                        status = None
-                        retired = True
                         try:
-                            status = self._agent.submit_transfer_requests(member)
+                            st = self._agent.submit_transfer_requests(member)
+                            submitted_statuses.append(st)
                             if index == 0 and on_submitted is not None:
                                 with disagg_diagnostics.suppress_diagnostic_errors():
                                     on_submitted()
-                            completed = status.wait(
+                        except RuntimeError as error:
+                            completed, detail = False, str(error)
+                            break
+                    for status in submitted_statuses:
+                        retired = True
+                        try:
+                            member_ok = status.wait(
                                 timeout_ms=max(1, int(self._retirement_timeout_s * 1000)),
                                 stop_requested=lambda: self._agent_failed,
                             )
-                            if not completed:
+                            if not member_ok and completed:
+                                completed = False
                                 detail = status.last_status_str()
                         except RuntimeError as error:
-                            completed, detail = False, str(error)
+                            if completed:
+                                completed, detail = False, str(error)
                         finally:
-                            if status is not None:
-                                if getattr(status, "in_progress", False) is True:
+                            if getattr(status, "in_progress", False) is True:
+                                retired = False
+                            else:
+                                try:
+                                    retired = status.release()
+                                except RuntimeError:
                                     retired = False
-                                else:
-                                    try:
-                                        retired = status.release()
-                                    except RuntimeError:
-                                        retired = False
                             if not retired:
                                 retirement_event = threading.Event()
                                 self._unreleased_statuses.append((status, task, retirement_event))
                                 with self._admission_lock:
                                     self._agent_failed = True
                                 completed, detail = False, "NIXL request awaits agent teardown"
-                            del status
-                        if not completed:
-                            break
+                    del submitted_statuses
                 finally:
                     if retirement_event is None:
                         with task.lock:

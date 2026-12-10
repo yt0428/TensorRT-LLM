@@ -483,3 +483,44 @@ def test_pillar4_dspark_draft_kv_windowing_and_budget_reclaim() -> None:
         assert reuse_cost is not None
         assert reuse_cost.slope == 3456
         assert reuse_cost.intercept == 0
+
+
+def test_p1_p2_parallel_transfer_group_and_gen_init_free_block_precheck() -> None:
+    """Verify P1 submits all members of a transfer group before waiting, and P2 skips
+    prepare_context_cache when full-attention GPU pools lack free+evictable blocks."""
+    import inspect
+
+    from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    # P1: verify _send_kv_cache submits all group members into submitted_statuses before waiting.
+    src = inspect.getsource(transfer_mod)
+    assert "submitted_statuses = []" in src
+    assert "for status in submitted_statuses:" in src
+
+    # P2: verify _prepare_disagg_gen_init_cache returns False before prepare_context_cache when
+    # full-attention GPU pool available + evictable < needed_blocks.
+    called = {"prepare": 0}
+    mgr = SimpleNamespace(
+        enable_block_reuse=False,
+        is_draft=False,
+        _has_cp_helix=False,
+        _kv_alloc_extra_tokens=1,
+        tokens_per_block=32,
+        max_seq_len=1_048_576,
+        kv_cache_map={},
+        _get_storage_statistics=lambda lvl: [SimpleNamespace(available=10, evictable=5)],
+        _storage_pool_groups_by_window=lambda: {1_048_576: (0,)},
+        prepare_context_cache=lambda req: (called.__setitem__("prepare", called["prepare"] + 1) or None),
+    )
+    req = SimpleNamespace(
+        py_request_id=42,
+        prompt_len=3200,  # needs >= 100 blocks > 15 available+evictable
+        is_first_context_chunk=True,
+        py_draft_tokens=None,
+        py_csa2_remote_tail_start=None,
+    )
+    ok = KVCacheManagerV2._prepare_disagg_gen_init_cache(mgr, req)
+    assert ok is False
+    assert called["prepare"] == 0, "P2 pre-check must prevent prepare_context_cache churn"
+

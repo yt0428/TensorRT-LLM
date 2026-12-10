@@ -766,19 +766,62 @@ void BounceReceiver::scatterWorkerLoop()
                     auto const bufs = planBufs(ctx, nTotal);
                     std::size_t idx = 0;
                     seen = 0;
-                    for (std::uint32_t i = 0; i < n; ++i)
+                    for (std::uint32_t i = 0; i < n && srcInBounds; ++i)
                     {
                         auto const& e = job.entries[i];
+                        // Resolve GPU-accessible destination base for both VRAM and DEVICEMAP-pinned DRAM
+                        // (HostSlotPool); reject unregistered/non-device-mapped host pointers cleanly with NACK.
+                        std::uint64_t dstDevBase = e.dstAddr;
+                        cudaPointerAttributes attr{};
+                        cudaError_t const attrErr = cudaPointerGetAttributes(&attr, reinterpret_cast<void*>(e.dstAddr));
+                        if (attrErr != cudaSuccess)
+                        {
+                            (void) cudaGetLastError();
+                            TLLM_LOG_WARNING(
+                                "BounceTransport(%s): rejected scatter dst=0x%llx (cudaPointerGetAttributes=%d) "
+                                "rid=%llu chunk=%u",
+                                mCtx.selfName.c_str(), static_cast<unsigned long long>(e.dstAddr),
+                                static_cast<int>(attrErr), static_cast<unsigned long long>(job.rid), job.chunkIdx);
+                            srcInBounds = false;
+                            break;
+                        }
+                        if (attr.type == cudaMemoryTypeHost)
+                        {
+                            if (attr.devicePointer == nullptr)
+                            {
+                                TLLM_LOG_WARNING(
+                                    "BounceTransport(%s): rejected scatter to non-DEVICEMAP host dst=0x%llx "
+                                    "rid=%llu chunk=%u",
+                                    mCtx.selfName.c_str(), static_cast<unsigned long long>(e.dstAddr),
+                                    static_cast<unsigned long long>(job.rid), job.chunkIdx);
+                                srcInBounds = false;
+                                break;
+                            }
+                            dstDevBase = reinterpret_cast<std::uint64_t>(attr.devicePointer);
+                        }
+                        else if (attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeManaged)
+                        {
+                            TLLM_LOG_WARNING(
+                                "BounceTransport(%s): rejected scatter to non-GPU-accessible dst=0x%llx (type=%d) "
+                                "rid=%llu chunk=%u",
+                                mCtx.selfName.c_str(), static_cast<unsigned long long>(e.dstAddr),
+                                static_cast<int>(attr.type), static_cast<unsigned long long>(job.rid), job.chunkIdx);
+                            srcInBounds = false;
+                            break;
+                        }
                         for (std::uint32_t p = 0; p < e.count; ++p)
                         {
                             ++seen;
                             appendSplitInto(bufs, idx,
                                 regionBase + e.bounceOffset + static_cast<std::uint64_t>(p) * e.bounceStride,
-                                e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride, e.pieceSize,
+                                dstDevBase + static_cast<std::uint64_t>(p) * e.dstStride, e.pieceSize,
                                 splitBudget(idx, static_cast<std::size_t>(rawPieces - seen), maxEntries));
                         }
                     }
-                    launchErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments);
+                    if (srcInBounds)
+                    {
+                        launchErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments);
+                    }
                 }
                 else if (srcInBounds && nTotal == 0)
                 {
