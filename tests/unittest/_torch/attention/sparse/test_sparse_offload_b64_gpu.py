@@ -39,24 +39,24 @@ def test_b64_k3_merge_verify_and_remap_cuda_graph():
     raw = torch.randint(0, max_seq, (B, Q, topk), dtype=torch.int32, device="cuda", generator=gen)
     history = torch.full((B,), max_seq, dtype=torch.int32, device="cuda")
     batch_rows = torch.arange(B, dtype=torch.int32, device="cuda")
-    num_active = torch.tensor([B], dtype=torch.int32, device="cuda")
 
     merged = torch.full((B, Q * topk), -1, dtype=torch.int32, device="cuda")
+    units = torch.full((B, Q * topk), -1, dtype=torch.int32, device="cuda")
     remap = torch.full((B, Q, topk), -1, dtype=torch.int32, device="cuda")
 
     # Warmup eager
-    merge_verify_selections(raw, batch_rows, num_active, history, merged, remap, unit_tokens=1)
+    merge_verify_selections(raw, history, merged, units, remap, unit_tokens=1)
     torch.cuda.synchronize()
-    # Every valid entry must map to a valid merged slot in [0, Q*topk)
     assert (remap >= 0).all()
     assert (remap < Q * topk).all()
 
     # Capture & replay inside CUDA graph at B=64 (max_num_tokens=256)
     g = torch.cuda.CUDAGraph()
     merged_cg = torch.full((B, Q * topk), -1, dtype=torch.int32, device="cuda")
+    units_cg = torch.full((B, Q * topk), -1, dtype=torch.int32, device="cuda")
     remap_cg = torch.full((B, Q, topk), -1, dtype=torch.int32, device="cuda")
     with torch.cuda.graph(g):
-        merge_verify_selections(raw, batch_rows, num_active, history, merged_cg, remap_cg, unit_tokens=1)
+        merge_verify_selections(raw, history, merged_cg, units_cg, remap_cg, unit_tokens=1)
     g.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(merged_cg, merged)
@@ -65,20 +65,16 @@ def test_b64_k3_merge_verify_and_remap_cuda_graph():
     # Verify remap_verify_slots at B=64, Q=4, topk=2048
     fetched = torch.arange(B * Q * topk, dtype=torch.int32, device="cuda").reshape(B, Q * topk)
     writes = torch.arange(B * 6, dtype=torch.int32, device="cuda").reshape(B, 6)
-    lengths = torch.full((B * Q,), max_seq + 4, dtype=torch.int32, device="cuda")
     out = torch.full((B * Q, topk), -1, dtype=torch.int32, device="cuda")
     remap_verify_slots(
-        raw.reshape(B * Q, topk),
-        remap,
-        batch_rows,
-        num_active,
-        lengths,
-        history,
         fetched,
         writes,
+        batch_rows,
+        history,
+        raw,
+        remap,
         out,
         unit_tokens=1,
-        num_verify_tokens=Q,
     )
     torch.cuda.synchronize()
     assert (out >= 0).all()
@@ -105,7 +101,10 @@ def test_b64_sparse_resolve_smem_and_cuda_graph():
         layers=[
             AttentionLayerConfig(
                 layer_id=LayerId(0),
-                buffers=[BufferConfig(role=DataRole("latent"), size=page_bytes, is_sparse=True)],
+                buffers=[
+                    BufferConfig(role=DataRole("latent"), size=page_bytes, is_sparse=True),
+                    BufferConfig(role=DataRole("index_key"), size=tokens_per_block * 132, is_sparse=False),
+                ],
                 sparse_cache=SparseCacheConfig(
                     num_selected_blocks=selection_width,
                     max_cached_units=max_cached_units,
