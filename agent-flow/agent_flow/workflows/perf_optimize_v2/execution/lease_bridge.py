@@ -4332,47 +4332,40 @@ def ensure_capacity_for_pending(
     criterion_b_triggered = len(blocked_pending) > incoming_leases_count
 
     target_pool = uncovered_overflow_jobs or unmatched_blocked or blocked_pending
-    max_req_gpus = max(int(d["gpus"]) for d in target_pool)
-    max_req_nodes = max(int(d["nodes"]) for d in target_pool)
-    max_req_wall_s = max(int(d["wall_s"]) for d in target_pool)
-
-    needed_nodes = max(1, max_req_nodes, math.ceil(max_req_gpus / gpn))
-    if eff_max_nodes is not None:
-        needed_nodes = min(eff_max_nodes, needed_nodes)
-
     configured_wall_s = min(spec_wall_s, eff_max_wall_s)
-    multinode_target_jobs = [d for d in target_pool if int(d["needed_nodes"]) >= 2]
-    if (
-        needed_nodes >= 2
-        and multinode_target_jobs
-        and all(int(d["wall_s"]) > 0 for d in multinode_target_jobs)
-    ):
-        max_multinode_wall_s = max(int(d["wall_s"]) for d in multinode_target_jobs)
-        if max_multinode_wall_s <= SHORT_MULTINODE_WALL_THRESHOLD_S:
-            target_wall_s = min(
-                configured_wall_s,
-                max(
-                    SHORT_MULTINODE_LEASE_MIN_WALL_S,
-                    max_multinode_wall_s + max(SHORT_MULTINODE_LEASE_BUFFER_S, margin),
-                ),
-            )
-        else:
-            target_wall_s = min(
-                eff_max_wall_s,
-                max(
+
+    def _compute_lease_shape(pool: Sequence[Mapping[str, Any]]) -> tuple[int, int, str]:
+        pool_max_gpus = max(int(d["gpus"]) for d in pool)
+        pool_max_nodes = max(int(d["nodes"]) for d in pool)
+        pool_max_wall_s = max(int(d["wall_s"]) for d in pool)
+
+        req_nodes = max(1, pool_max_nodes, math.ceil(pool_max_gpus / gpn))
+        if eff_max_nodes is not None:
+            req_nodes = min(eff_max_nodes, req_nodes)
+
+        multinode_jobs = [d for d in pool if int(d["needed_nodes"]) >= 2]
+        if req_nodes >= 2 and multinode_jobs and all(int(d["wall_s"]) > 0 for d in multinode_jobs):
+            max_multinode_wall_s = max(int(d["wall_s"]) for d in multinode_jobs)
+            if max_multinode_wall_s <= SHORT_MULTINODE_WALL_THRESHOLD_S:
+                wall_s = min(
                     configured_wall_s,
-                    (max_req_wall_s + max(margin, 600)) if max_req_wall_s > 0 else 0,
-                ),
-            )
-    else:
-        target_wall_s = min(
+                    max(
+                        SHORT_MULTINODE_LEASE_MIN_WALL_S,
+                        max_multinode_wall_s + max(SHORT_MULTINODE_LEASE_BUFFER_S, margin),
+                    ),
+                )
+                return req_nodes, wall_s, _format_slurm_wall_time(wall_s)
+
+        wall_s = min(
             eff_max_wall_s,
             max(
                 configured_wall_s,
-                (max_req_wall_s + max(margin, 600)) if max_req_wall_s > 0 else 0,
+                (pool_max_wall_s + max(margin, 600)) if pool_max_wall_s > 0 else 0,
             ),
         )
-    target_wall_str = _format_slurm_wall_time(target_wall_s)
+        return req_nodes, wall_s, _format_slurm_wall_time(wall_s)
+
+    needed_nodes, target_wall_s, target_wall_str = _compute_lease_shape(target_pool)
 
     covering_job_id = (
         matched_lease_ids[0]
@@ -4419,24 +4412,38 @@ def ensure_capacity_for_pending(
             pending_jobs=blocked_ids,
         )
 
+    hol_fit_budget: int | None = None
     if eff_max_nodes is not None and total_active_nodes + needed_nodes > eff_max_nodes:
-        if reclaimed_decisions:
-            return _summarize_reclaimed_decisions(reclaimed_decisions)
-        return LeaseDemandDecision(
-            action="ALREADY_PENDING",
-            job_id=covering_job_id,
-            nodes=needed_nodes,
-            wall_time=target_wall_str,
-            reason=(
-                f"node budget cap reached: max_nodes={eff_max_nodes} "
-                f"(active_nodes={total_active_nodes} + needed_nodes={needed_nodes} > "
-                f"{eff_max_nodes}, active_leases={total_active_leases}, "
-                f"running={running_leases_count}, pending={pending_leases_count}, "
-                f"blocked_pending={len(blocked_pending)}, "
-                f"effective_after_running_s={eff_after_str})"
-            ),
-            pending_jobs=blocked_ids,
-        )
+        remaining_budget = max(0, eff_max_nodes - total_active_nodes)
+        fitting_pool: list[dict[str, Any]] = []
+        if remaining_budget >= 1:
+            fitting_pool = [d for d in target_pool if int(d["needed_nodes"]) <= remaining_budget]
+            if not fitting_pool and criterion_b_triggered and unmatched_blocked:
+                fitting_pool = [
+                    d for d in unmatched_blocked if int(d["needed_nodes"]) <= remaining_budget
+                ]
+        if fitting_pool:
+            target_pool = fitting_pool
+            needed_nodes, target_wall_s, target_wall_str = _compute_lease_shape(target_pool)
+            hol_fit_budget = remaining_budget
+        else:
+            if reclaimed_decisions:
+                return _summarize_reclaimed_decisions(reclaimed_decisions)
+            return LeaseDemandDecision(
+                action="ALREADY_PENDING",
+                job_id=covering_job_id,
+                nodes=needed_nodes,
+                wall_time=target_wall_str,
+                reason=(
+                    f"node budget cap reached: max_nodes={eff_max_nodes} "
+                    f"(active_nodes={total_active_nodes} + needed_nodes={needed_nodes} > "
+                    f"{eff_max_nodes}, active_leases={total_active_leases}, "
+                    f"running={running_leases_count}, pending={pending_leases_count}, "
+                    f"blocked_pending={len(blocked_pending)}, "
+                    f"effective_after_running_s={eff_after_str})"
+                ),
+                pending_jobs=blocked_ids,
+            )
 
     scale_reasons: list[str] = []
     if criterion_a_triggered:
@@ -4447,6 +4454,8 @@ def ensure_capacity_for_pending(
         scale_reasons.append(
             f"parallel_scaleout(blocked_pending={len(blocked_pending)}>incoming={incoming_leases_count})"
         )
+    if hol_fit_budget is not None:
+        scale_reasons.append(f"hol_fit(budget={hol_fit_budget})")
     scale_reason_str = "+".join(scale_reasons)
 
     attempt_id = _new_attempt_id()

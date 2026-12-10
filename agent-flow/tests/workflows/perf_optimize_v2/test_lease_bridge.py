@@ -4760,3 +4760,322 @@ def test_broker_missing_nodes_nodelist_parser_and_no_3n_lease_storm(
         "905": 3,  # gpus (12 / 4)
         "906": 1,  # fallback 1
     }
+
+
+def test_ensure_capacity_hol_skips_oversized_job_to_provision_fitting_job(
+    tmp_path: Path,
+) -> None:
+    """Oversized pending jobs must not HoL-block smaller jobs that fit remaining node budget."""
+    now = 80_000.0
+
+    def _make_setup(
+        name: str,
+        active_leases: list[dict[str, Any]],
+    ) -> tuple[
+        Path,
+        LeaseSpec,
+        BrokerLeaseBackend,
+        list[dict[str, Any]],
+        list[tuple[str, ...]],
+    ]:
+        spool = tmp_path / name
+        (spool / "pending").mkdir(parents=True)
+        spec = LeaseSpec(
+            cluster="slurm_broker",
+            role="bench",
+            spool=str(spool),
+            nodes=4,
+            gpus_per_node=4,
+            partition="gpu-part",
+            account="perf-acct",
+            wall_time="04:00:00",
+            container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+            use_gres=False,
+            storage_mode="shared_fs",
+            multi_node_mode="gang",
+            helper_extra_args=("--cluster", "site-alpha"),
+            max_concurrent_leases=4,
+        )
+        broker_jobs: list[dict[str, Any]] = [dict(item) for item in active_leases]
+        submitted: list[tuple[str, ...]] = []
+
+        def _runner(argv: Sequence[str]) -> CommandOutput:
+            cmd = tuple(str(a) for a in argv)
+            if "list" in cmd:
+                return CommandOutput(0, stdout=json.dumps(broker_jobs))
+            if "submit" in cmd:
+                submitted.append(cmd)
+                jid = f"940{len(submitted)}"
+                broker_jobs.append(
+                    {
+                        "job_id": jid,
+                        "job_name": cmd[cmd.index("--job-name") + 1],
+                        "state": "PENDING",
+                        "nodes": int(cmd[cmd.index("--nodes") + 1]),
+                        "time_limit": cmd[cmd.index("--time-limit") + 1],
+                    }
+                )
+                return CommandOutput(0, stdout=json.dumps({"job_id": jid}))
+            return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+        backend = BrokerLeaseBackend(
+            spec=spec, broker_cli="/opt/bin/slurm-broker", command_runner=_runner
+        )
+        return spool, spec, backend, broker_jobs, submitted
+
+    # 1. max_nodes=8, 6 active nodes (4N + 2N busy, low remaining time -> remaining budget = 2).
+    #    pending/ has 4N (long wall=9600s) + 2N short verify (wall=2400s).
+    #    Must skip 4N and provision nodes=2, wall=01:10:00 with hol_fit(budget=2).
+    spool_fit, spec_fit, backend_fit, _jobs_fit, sub_fit = _make_setup(
+        "spool-hol-fit",
+        [
+            {
+                "job_id": "9301",
+                "job_name": "perfopt-bench-lease-4n-aaaa1111",
+                "state": "RUNNING",
+                "nodes": 4,
+                "time_limit": "04:00:00",
+            },
+            {
+                "job_id": "9302",
+                "job_name": "perfopt-bench-lease-2n-bbbb2222",
+                "state": "RUNNING",
+                "nodes": 2,
+                "time_limit": "04:00:00",
+            },
+        ],
+    )
+    for idx in range(4):
+        _write_watcher(
+            spool_fit,
+            watcher=f"node-a{idx}-9301",
+            slurm_job="9301",
+            alive_epoch=now - 5.0,
+            ends_at_epoch=now + 1200.0,
+            free=[],
+            running=[{"job_id": "busy-4n", "remaining_s": 1000}],
+        )
+    for idx in range(2):
+        _write_watcher(
+            spool_fit,
+            watcher=f"node-b{idx}-9302",
+            slurm_job="9302",
+            alive_epoch=now - 5.0,
+            ends_at_epoch=now + 1200.0,
+            free=[],
+            running=[{"job_id": "busy-2n", "remaining_s": 1000}],
+        )
+    (spool_fit / "pending" / "job-4n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=4 wall=9600\necho bench-4n\n",
+        encoding="utf-8",
+    )
+    (spool_fit / "pending" / "job-2n-verify.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=2 wall=2400\necho verify-2n\n",
+        encoding="utf-8",
+    )
+
+    d_fit = ensure_capacity_for_pending(
+        spec_fit,
+        spool_fit,
+        broker_backend=backend_fit,
+        max_wall_s=14400,
+        max_nodes=8,
+        now=now,
+    )
+    assert d_fit.action == "PROVISIONED"
+    assert d_fit.nodes == 2
+    assert d_fit.wall_time == "01:10:00"
+    assert "hol_fit(budget=2)" in d_fit.reason
+    assert len(sub_fit) == 1
+    assert sub_fit[0][sub_fit[0].index("--nodes") + 1] == "2"
+    assert sub_fit[0][sub_fit[0].index("--time-limit") + 1] == "01:10:00"
+
+    # Follow-up tick with 8/8 nodes now active (remaining_budget=0) must hold without extra submits.
+    d_full = ensure_capacity_for_pending(
+        spec_fit,
+        spool_fit,
+        broker_backend=backend_fit,
+        max_wall_s=14400,
+        max_nodes=8,
+        now=now + 10.0,
+    )
+    assert d_full.action == "ALREADY_PENDING"
+    assert "node budget cap reached" in d_full.reason
+    assert "max_nodes=8" in d_full.reason
+    assert len(sub_fit) == 1
+
+    # 1b. Two busy 3N leases with long remaining time (6/8 active): 4N is in uncovered_overflow_jobs
+    #     while 2N verify only appears in unmatched_blocked under Criterion B -> still provisions 2N.
+    spool_b, spec_b, backend_b, _jobs_b, sub_b = _make_setup(
+        "spool-hol-fit-criterion-b",
+        [
+            {
+                "job_id": "9311",
+                "job_name": "perfopt-bench-lease-3n-cccc1111",
+                "state": "RUNNING",
+                "nodes": 3,
+                "time_limit": "04:00:00",
+            },
+            {
+                "job_id": "9312",
+                "job_name": "perfopt-bench-lease-3n-dddd2222",
+                "state": "RUNNING",
+                "nodes": 3,
+                "time_limit": "04:00:00",
+            },
+        ],
+    )
+    for jid, prefix in (("9311", "c"), ("9312", "d")):
+        for idx in range(3):
+            _write_watcher(
+                spool_b,
+                watcher=f"node-{prefix}{idx}-{jid}",
+                slurm_job=jid,
+                alive_epoch=now - 5.0,
+                ends_at_epoch=now + 12000.0,
+                free=[],
+                running=[{"job_id": f"busy-{jid}", "remaining_s": 1200}],
+            )
+    (spool_b / "pending" / "job-4n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=4 wall=9600\necho bench-4n\n",
+        encoding="utf-8",
+    )
+    (spool_b / "pending" / "job-2n-verify.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=2 wall=2400\necho verify-2n\n",
+        encoding="utf-8",
+    )
+
+    d_fit_b = ensure_capacity_for_pending(
+        spec_b,
+        spool_b,
+        broker_backend=backend_b,
+        max_wall_s=14400,
+        max_nodes=8,
+        now=now,
+    )
+    assert d_fit_b.action == "PROVISIONED"
+    assert d_fit_b.nodes == 2
+    assert d_fit_b.wall_time == "01:10:00"
+    assert "hol_fit(budget=2)" in d_fit_b.reason
+    assert len(sub_b) == 1
+    assert sub_b[0][sub_b[0].index("--nodes") + 1] == "2"
+    assert sub_b[0][sub_b[0].index("--time-limit") + 1] == "01:10:00"
+
+    # 2. Control: max_nodes=8, 6 active nodes, pending/ has ONLY 4N and 3N (both > 2) ->
+    #    strictly returns ALREADY_PENDING (node budget cap reached) with zero submits.
+    spool_cap, spec_cap, backend_cap, _jobs_cap, sub_cap = _make_setup(
+        "spool-hol-cap",
+        [
+            {
+                "job_id": "9321",
+                "job_name": "perfopt-bench-lease-4n-eeee1111",
+                "state": "RUNNING",
+                "nodes": 4,
+                "time_limit": "04:00:00",
+            },
+            {
+                "job_id": "9322",
+                "job_name": "perfopt-bench-lease-2n-ffff2222",
+                "state": "RUNNING",
+                "nodes": 2,
+                "time_limit": "04:00:00",
+            },
+        ],
+    )
+    for idx in range(4):
+        _write_watcher(
+            spool_cap,
+            watcher=f"node-e{idx}-9321",
+            slurm_job="9321",
+            alive_epoch=now - 5.0,
+            ends_at_epoch=now + 1200.0,
+            free=[],
+            running=[{"job_id": "busy-4n", "remaining_s": 1000}],
+        )
+    for idx in range(2):
+        _write_watcher(
+            spool_cap,
+            watcher=f"node-f{idx}-9322",
+            slurm_job="9322",
+            alive_epoch=now - 5.0,
+            ends_at_epoch=now + 1200.0,
+            free=[],
+            running=[{"job_id": "busy-2n", "remaining_s": 1000}],
+        )
+    (spool_cap / "pending" / "job-4n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=4 wall=9600\necho bench-4n\n",
+        encoding="utf-8",
+    )
+    (spool_cap / "pending" / "job-3n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=3 wall=2400\necho verify-3n\n",
+        encoding="utf-8",
+    )
+
+    d_cap = ensure_capacity_for_pending(
+        spec_cap,
+        spool_cap,
+        broker_backend=backend_cap,
+        max_wall_s=14400,
+        max_nodes=8,
+        now=now,
+    )
+    assert d_cap.action == "ALREADY_PENDING"
+    assert "node budget cap reached" in d_cap.reason
+    assert "max_nodes=8" in d_cap.reason
+    assert "hol_fit" not in d_cap.reason
+    assert len(sub_cap) == 0
+
+    # 3. Anti-duplicate control: 4N RUNNING + 2N PENDING (6/8 active, remaining_budget=2) with
+    #    pending 4N + 2N verify -> 2N is already covered by the PENDING lease, so must NOT submit
+    #    a duplicate 2N lease.
+    spool_dup, spec_dup, backend_dup, _jobs_dup, sub_dup = _make_setup(
+        "spool-hol-no-dup",
+        [
+            {
+                "job_id": "9331",
+                "job_name": "perfopt-bench-lease-4n-1111aaaa",
+                "state": "RUNNING",
+                "nodes": 4,
+                "time_limit": "04:00:00",
+            },
+            {
+                "job_id": "9332",
+                "job_name": "perfopt-bench-lease-2n-2222bbbb",
+                "state": "PENDING",
+                "nodes": 2,
+                "time_limit": "01:10:00",
+            },
+        ],
+    )
+    for idx in range(4):
+        _write_watcher(
+            spool_dup,
+            watcher=f"node-g{idx}-9331",
+            slurm_job="9331",
+            alive_epoch=now - 5.0,
+            ends_at_epoch=now + 1200.0,
+            free=[],
+            running=[{"job_id": "busy-4n", "remaining_s": 1000}],
+        )
+    (spool_dup / "pending" / "job-4n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=4 wall=9600\necho bench-4n\n",
+        encoding="utf-8",
+    )
+    (spool_dup / "pending" / "job-2n-verify.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=2 wall=2400\necho verify-2n\n",
+        encoding="utf-8",
+    )
+
+    d_dup = ensure_capacity_for_pending(
+        spec_dup,
+        spool_dup,
+        broker_backend=backend_dup,
+        max_wall_s=14400,
+        max_nodes=8,
+        now=now,
+    )
+    assert d_dup.action == "ALREADY_PENDING"
+    assert "node budget cap reached" in d_dup.reason
+    assert "max_nodes=8" in d_dup.reason
+    assert "hol_fit" not in d_dup.reason
+    assert len(sub_dup) == 0
