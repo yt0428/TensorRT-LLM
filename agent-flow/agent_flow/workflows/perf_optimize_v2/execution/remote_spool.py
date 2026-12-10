@@ -151,6 +151,14 @@ LONG_BENCH_POINT_BUFFER_S: int = 1200
 LONG_BENCH_STARTUP_BUFFER_S: int = 1800
 MIN_SAFE_BENCH_POINT_BUFFER_S: int = 900
 MIN_SAFE_BENCH_STARTUP_BUFFER_S: int = 600
+_HEAVY_BENCH_DURATION_THRESHOLD_S: int = 3600
+_HEAVY_BENCH_CONCURRENCY_THRESHOLD: int = 32
+_HEAVY_BENCH_POINT_BUFFER_S: int = 2400
+_HEAVY_BENCH_STARTUP_BUFFER_S: int = 3600
+_HEAVY_MIN_SAFE_BENCH_POINT_BUFFER_S: int = 1800
+_HEAVY_MIN_SAFE_BENCH_STARTUP_BUFFER_S: int = 1800
+_DEFAULT_FALLBACK_MULTISTEP_WALL_S: int = 14400
+_FALLBACK_MULTISTEP_WALL_BUFFER_S: int = 1800
 DEFAULT_WALL_HANDOVER_MARGIN_S: int = 180
 _SEED_METADATA_KEYS: frozenset[str] = SEED_METADATA_KEYS
 _PY_RSH_PORT_SPAN: int = 5000
@@ -746,6 +754,28 @@ def assess_wall_time_budget(
     }
 
 
+def _extract_max_concurrency(
+    sweep_points: Sequence[Mapping[str, Any]] | None,
+) -> int | None:
+    """Return the maximum positive integer concurrency across ``sweep_points``, or ``None``."""
+    if not sweep_points:
+        return None
+    best: int | None = None
+    for pt in sweep_points:
+        if not isinstance(pt, Mapping):
+            continue
+        raw = pt.get("concurrency")
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if val > 0 and (best is None or val > best):
+            best = val
+    return best
+
+
 def _resolve_job_wall_bounds(
     task: Any,
     *,
@@ -761,6 +791,8 @@ def _resolve_job_wall_bounds(
     handover_lead_s: int | float | str | None = None,
     apply_bench_duration_floor: bool = True,
     est_minutes_scale: float = 1.0,
+    deployment: str = "",
+    max_concurrency: int | None = None,
 ) -> tuple[int, int, int, str]:
     """Compute ``(chosen_wall_s, preferred_wall_s, min_safe_wall_s, advisory)``.
 
@@ -793,6 +825,30 @@ def _resolve_job_wall_bounds(
     else:
         eff_duration_s = extracted_duration_s
 
+    eff_deployment = str(deployment or "").strip().lower()
+    if not eff_deployment and task is not None:
+        eff_deployment = str(_extract_attr_or_key(task, "deployment") or "").strip().lower()
+        if not eff_deployment and isinstance(_extract_attr_or_key(task, "disagg_spec"), Mapping):
+            eff_deployment = "disagg"
+
+    eff_max_conc: int | None = None
+    if max_concurrency is not None and not isinstance(max_concurrency, bool):
+        try:
+            conc_val = int(max_concurrency)
+        except (TypeError, ValueError):
+            conc_val = 0
+        if conc_val > 0:
+            eff_max_conc = conc_val
+
+    is_heavy_long_bench = (
+        apply_bench_duration_floor
+        and eff_duration_s >= _HEAVY_BENCH_DURATION_THRESHOLD_S
+        and (
+            eff_deployment == "disagg"
+            or (eff_max_conc is not None and eff_max_conc >= _HEAVY_BENCH_CONCURRENCY_THRESHOLD)
+        )
+    )
+
     is_long_bench = apply_bench_duration_floor and (
         harness == "aiperf_agentx" or eff_duration_s >= LONG_BENCH_DURATION_THRESHOLD_S
     )
@@ -802,6 +858,11 @@ def _resolve_job_wall_bounds(
         bench_floor_s = int(
             pts * (floor_dur + LONG_BENCH_POINT_BUFFER_S) + LONG_BENCH_STARTUP_BUFFER_S
         )
+    if is_heavy_long_bench:
+        heavy_preferred_floor_s = int(
+            pts * (eff_duration_s + _HEAVY_BENCH_POINT_BUFFER_S) + _HEAVY_BENCH_STARTUP_BUFFER_S
+        )
+        bench_floor_s = max(bench_floor_s, heavy_preferred_floor_s)
 
     session_cap_s = _extract_session_wall_cap_s(task, config, session_time_limit_s, handover_lead_s)
     auto_cap_s = session_cap_s if session_cap_s is not None else DEFAULT_MAX_JOB_WALL_S
@@ -813,6 +874,12 @@ def _resolve_job_wall_bounds(
         min_safe_wall_s = int(
             pts * (eff_duration_s + MIN_SAFE_BENCH_POINT_BUFFER_S) + MIN_SAFE_BENCH_STARTUP_BUFFER_S
         )
+        if is_heavy_long_bench:
+            heavy_min_safe_floor_s = int(
+                pts * (eff_duration_s + _HEAVY_MIN_SAFE_BENCH_POINT_BUFFER_S)
+                + _HEAVY_MIN_SAFE_BENCH_STARTUP_BUFFER_S
+            )
+            min_safe_wall_s = max(min_safe_wall_s, heavy_min_safe_floor_s)
         if preferred_wall_s < min_safe_wall_s:
             preferred_wall_s = min_safe_wall_s
     else:
@@ -870,6 +937,8 @@ def _resolve_job_wall_s(
     lease_remaining_s: int | float | None = None,
     apply_bench_duration_floor: bool = True,
     est_minutes_scale: float = 1.0,
+    deployment: str = "",
+    max_concurrency: int | None = None,
 ) -> int | str:
     """Resolve an explicit ``wall_s`` supporting long AgentX runs and session limits."""
     session_cap_s = _extract_session_wall_cap_s(task, config, session_time_limit_s, handover_lead_s)
@@ -921,6 +990,8 @@ def _resolve_job_wall_s(
         handover_lead_s=handover_lead_s,
         apply_bench_duration_floor=apply_bench_duration_floor,
         est_minutes_scale=est_minutes_scale,
+        deployment=deployment,
+        max_concurrency=max_concurrency,
     )
     if advisory:
         logger.warning("%s", advisory)
@@ -2933,6 +3004,42 @@ def _render_health_wait_lines(
     return lines
 
 
+def _render_write_done_receipt_fn_lines(
+    *,
+    python_bin: str,
+    job_id: str,
+    token: str,
+    deployment: str,
+    nodes: int,
+    total_gpus: int,
+    execution_mode: str = "multistep",
+    rank0_only: bool = False,
+) -> list[str]:
+    guard = (
+        '  if [[ "$NODE_RANK" != "0" || "${_DONE_RECEIPT_WRITTEN:-0}" -ne 0 ]]; then'
+        if rank0_only
+        else '  if [[ "${_DONE_RECEIPT_WRITTEN:-0}" -ne 0 ]]; then'
+    )
+    return [
+        "write_done_receipt() {",
+        '  local _receipt_rc="${1:-0}"',
+        guard,
+        "    return 0",
+        "  fi",
+        "  _DONE_RECEIPT_WRITTEN=1",
+        '  mkdir -p "$DONE_DIR" 2>/dev/null || true',
+        (
+            f"  {shlex.quote(python_bin)} -c {shlex.quote(_DONE_RECEIPT_PY)} "
+            '"$DONE_JSON" "$DONE_RC" "$_receipt_rc" '
+            f"{shlex.quote(job_id)} {shlex.quote(token)} {shlex.quote(deployment)} "
+            f"{int(nodes)} {int(total_gpus)} {shlex.quote(execution_mode)} || {{"
+        ),
+        '    printf \'%s\\n\' "$_receipt_rc" > "${DONE_RC}.tmp.$$" && mv -f "${DONE_RC}.tmp.$$" "$DONE_RC" || true',
+        "  }",
+        "}",
+    ]
+
+
 def _render_done_receipt_trap_lines(
     *,
     python_bin: str,
@@ -2953,8 +3060,17 @@ def _render_done_receipt_trap_lines(
         f"DONE_JSON={shlex.quote(done_json)}",
         f"DONE_RC={shlex.quote(done_rc)}",
         'mkdir -p "$DONE_DIR"',
-        "_PERFOPT_DONE_WRITTEN=0",
+        "_DONE_RECEIPT_WRITTEN=0",
         "BENCH_OK=0",
+        *_render_write_done_receipt_fn_lines(
+            python_bin=python_bin,
+            job_id=job_id,
+            token=token,
+            deployment=deployment,
+            nodes=nodes,
+            total_gpus=total_gpus,
+            execution_mode=execution_mode,
+        ),
         "cleanup_main() {",
         '  local rc="${1:-$?}"',
         "  trap - EXIT INT TERM",
@@ -2975,18 +3091,7 @@ def _render_done_receipt_trap_lines(
         )
     lines.extend(
         [
-            '  if [[ "$_PERFOPT_DONE_WRITTEN" -eq 0 ]]; then',
-            "    _PERFOPT_DONE_WRITTEN=1",
-            '    mkdir -p "$DONE_DIR" || true',
-            (
-                f"    {shlex.quote(python_bin)} -c {shlex.quote(_DONE_RECEIPT_PY)} "
-                '"$DONE_JSON" "$DONE_RC" "$rc" '
-                f"{shlex.quote(job_id)} {shlex.quote(token)} {shlex.quote(deployment)} "
-                f"{int(nodes)} {int(total_gpus)} {shlex.quote(execution_mode)} || {{"
-            ),
-            '      printf \'%s\\n\' "$rc" > "${DONE_RC}.tmp.$$" && mv -f "${DONE_RC}.tmp.$$" "$DONE_RC" || true',
-            "    }",
-            "  fi",
+            '  write_done_receipt "$rc"',
             '  exit "$rc"',
             "}",
             "trap 'cleanup_main \"$?\"' EXIT",
@@ -3301,6 +3406,7 @@ def build_multinode_or_disagg_steps(
             ),
             *_default_bench_cmds(base_url_expr),
             "BENCH_OK=1",
+            "write_done_receipt 0",
         ]
         main_script = "\n".join(main_lines) + "\n"
         staged_files["steps/step_1_agg_main.sh"] = main_script.encode("utf-8")
@@ -3766,6 +3872,7 @@ def build_multinode_or_disagg_steps(
         "export AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true",
         *_default_bench_cmds(proxy_base_url),
         "BENCH_OK=1",
+        "write_done_receipt 0",
     ]
     main_script = "\n".join(main_lines) + "\n"
     staged_files[f"steps/step_{len(steps_list)}_disagg_main.sh"] = main_script.encode("utf-8")
@@ -4134,7 +4241,7 @@ def build_gang_job_script(
             '_PERFOPT_PY_RSH_LOG_FILE=""',
             '_PERFOPT_PY_RSH_PID_FILE=""',
             '_PERFOPT_PY_RSH_READY_FILE=""',
-            "_PERFOPT_DONE_WRITTEN=0",
+            "_DONE_RECEIPT_WRITTEN=0",
             "BENCH_OK=0",
             'SERVER_PID=""',
             'SERVER_PGID=""',
@@ -4142,6 +4249,17 @@ def build_gang_job_script(
             'CTX0_PGID=""',
             'PROXY_PID=""',
             'PROXY_PGID=""',
+            "",
+            *_render_write_done_receipt_fn_lines(
+                python_bin=python_bin,
+                job_id=safe_id,
+                token=eff_token,
+                deployment=dep,
+                nodes=num_nodes,
+                total_gpus=resolved_gpus,
+                execution_mode="gang",
+                rank0_only=True,
+            ),
             "",
             "_kill_pgid() {",
             '  local _pid="${1:-}"',
@@ -4215,18 +4333,7 @@ def build_gang_job_script(
             '  if [[ -n "${_PERFOPT_PY_RSH_STATE_DIR:-}" ]]; then',
             '    rmdir "$_PERFOPT_PY_RSH_STATE_DIR" 2>/dev/null || true',
             "  fi",
-            '  if [[ "$NODE_RANK" == "0" && "$_PERFOPT_DONE_WRITTEN" -eq 0 ]]; then',
-            "    _PERFOPT_DONE_WRITTEN=1",
-            '    mkdir -p "$DONE_DIR" 2>/dev/null || true',
-            (
-                f"    {shlex.quote(python_bin)} -c {shlex.quote(_DONE_RECEIPT_PY)} "
-                '"$DONE_JSON" "$DONE_RC" "$_rc" '
-                f"{shlex.quote(safe_id)} {shlex.quote(eff_token)} {shlex.quote(dep)} "
-                f"{int(num_nodes)} {int(resolved_gpus)} gang || {{"
-            ),
-            '      printf \'%s\\n\' "$_rc" > "${DONE_RC}.tmp.$$" && mv -f "${DONE_RC}.tmp.$$" "$DONE_RC" || true',
-            "    }",
-            "  fi",
+            '  write_done_receipt "$_rc"',
             '  exit "$_rc"',
             "}",
             "trap 'cleanup_gang \"$?\"' EXIT",
@@ -4402,6 +4509,7 @@ def build_gang_job_script(
             ),
             *(f"  {cmd}" for cmd in _default_bench_cmds(base_url_expr)),
             "  BENCH_OK=1",
+            "  write_done_receipt 0",
             "else",
             '  while [[ ! -f "$GANG_DONE_FILE" ]]; do',
             '    if [[ -n "${_PERFOPT_PY_RSH_PID:-}" ]] && ! kill -0 "$_PERFOPT_PY_RSH_PID" 2>/dev/null; then',
@@ -4861,6 +4969,7 @@ def build_gang_job_script(
         "    export AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true",
         *(f"    {cmd}" for cmd in _default_bench_cmds(proxy_base_url)),
         "    BENCH_OK=1",
+        "    write_done_receipt 0",
         "    ;;",
     ]
 
@@ -5304,6 +5413,8 @@ class _BaseRemoteSpoolExecutor:
         num_points: int = 1,
         apply_bench_duration_floor: bool = True,
         est_minutes_scale: float = 1.0,
+        deployment: str = "",
+        max_concurrency: int | None = None,
     ) -> tuple[int | str, int | None, int | None, str]:
         lease_rem = self._resolve_lease_remaining_s(task)
         has_explicit_wall = wall_s is not None
@@ -5329,6 +5440,8 @@ class _BaseRemoteSpoolExecutor:
                 lease_remaining_s=lease_rem,
                 apply_bench_duration_floor=apply_bench_duration_floor,
                 est_minutes_scale=est_minutes_scale,
+                deployment=deployment,
+                max_concurrency=max_concurrency,
             )
             wall_seconds = _parse_duration_seconds(resolved_wall_s)
             preferred_wall_s = wall_seconds
@@ -5352,6 +5465,8 @@ class _BaseRemoteSpoolExecutor:
                     config=self.config,
                     apply_bench_duration_floor=apply_bench_duration_floor,
                     est_minutes_scale=est_minutes_scale,
+                    deployment=deployment,
+                    max_concurrency=max_concurrency,
                 )
             )
             resolved_wall_s = chosen_wall_s
@@ -5520,6 +5635,7 @@ class _BaseRemoteSpoolExecutor:
         wall_s: int | float | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         concurrency: int | None = None,
+        max_concurrency: int | None = None,
         run_l1_logits: bool = False,
         num_points: int = 1,
         apply_bench_duration_floor: bool = True,
@@ -5576,6 +5692,8 @@ class _BaseRemoteSpoolExecutor:
                 num_points=num_points,
                 apply_bench_duration_floor=apply_bench_duration_floor,
                 est_minutes_scale=est_minutes_scale,
+                deployment=deployment,
+                max_concurrency=max_concurrency if max_concurrency is not None else concurrency,
             )
         )
 
@@ -5711,49 +5829,54 @@ class _BaseRemoteSpoolExecutor:
         workdir: str,
     ) -> LeaseSpec:
         wall_secs = _parse_duration_seconds(wall_s) or DEFAULT_STANDARD_JOB_WALL_S
-        wall_hms = _format_slurm_wall_time(wall_secs)
         spool_dir = self.default_spool_dir
 
+        base: LeaseSpec | None = None
         if self.lease_spec is not None:
-            return replace(
-                self.lease_spec,
-                nodes=int(nodes),
-                gpus_per_node=int(gpus_per_node),
-                wall_time=wall_hms,
-                job_name=job_name,
-                spool=self.lease_spec.spool or spool_dir,
-            )
-
-        if isinstance(task, Mapping) and isinstance(task.get("environment"), Mapping):
+            base = self.lease_spec
+        elif isinstance(task, Mapping) and isinstance(task.get("environment"), Mapping):
             env_block = task["environment"]
             if isinstance(env_block.get("lease"), Mapping):
-                derived = LeaseSpec.from_task_spec(task)
-                return replace(
-                    derived,
-                    nodes=int(nodes),
-                    gpus_per_node=int(gpus_per_node),
-                    wall_time=wall_hms,
-                    job_name=job_name,
-                    spool=derived.spool or spool_dir,
-                )
+                base = LeaseSpec.from_task_spec(task)
         elif task is not None and getattr(task, "environment", None) is not None:
             env_obj = getattr(task, "environment", None)
             if getattr(env_obj, "lease", None) is not None:
-                derived = LeaseSpec.from_task_spec(task)
-                return replace(
-                    derived,
-                    nodes=int(nodes),
-                    gpus_per_node=int(gpus_per_node),
-                    wall_time=wall_hms,
-                    job_name=job_name,
-                    spool=derived.spool or spool_dir,
+                base = LeaseSpec.from_task_spec(task)
+
+        if base is not None:
+            configured_wall_s = _parse_duration_seconds(base.wall_time)
+            eff_wall_s = (
+                max(configured_wall_s, wall_secs)
+                if configured_wall_s is not None
+                else max(
+                    wall_secs + _FALLBACK_MULTISTEP_WALL_BUFFER_S,
+                    _DEFAULT_FALLBACK_MULTISTEP_WALL_S,
                 )
+            )
+            return replace(
+                base,
+                nodes=int(nodes),
+                gpus_per_node=int(gpus_per_node),
+                wall_time=_format_slurm_wall_time(eff_wall_s),
+                job_name=job_name,
+                spool=base.spool or spool_dir,
+            )
+
+        configured_wall_s = _extract_max_lease_wall_s(task, self.config)
+        eff_wall_s = (
+            max(configured_wall_s, wall_secs)
+            if configured_wall_s is not None
+            else max(
+                wall_secs + _FALLBACK_MULTISTEP_WALL_BUFFER_S,
+                _DEFAULT_FALLBACK_MULTISTEP_WALL_S,
+            )
+        )
 
         return LeaseSpec(
             spool=spool_dir,
             nodes=int(nodes),
             gpus_per_node=int(gpus_per_node),
-            wall_time=wall_hms,
+            wall_time=_format_slurm_wall_time(eff_wall_s),
             container_image=container_image,
             mounts=tuple(mounts),
             container_workdir=workdir,
@@ -5800,6 +5923,7 @@ class _BaseRemoteSpoolExecutor:
         wall_s: int | float | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         concurrency: int | None = None,
+        max_concurrency: int | None = None,
         run_l1_logits: bool = False,
         num_points: int = 1,
         apply_bench_duration_floor: bool = True,
@@ -5930,6 +6054,8 @@ class _BaseRemoteSpoolExecutor:
                 num_points=num_points,
                 apply_bench_duration_floor=apply_bench_duration_floor,
                 est_minutes_scale=est_minutes_scale,
+                deployment=deployment,
+                max_concurrency=max_concurrency if max_concurrency is not None else concurrency,
             )
         )
         eff_lease_spec = self._resolve_multistep_lease_spec(
@@ -6083,6 +6209,8 @@ class _BaseRemoteSpoolExecutor:
         num_points: int = 1,
         apply_bench_duration_floor: bool = True,
         est_minutes_scale: float = 1.0,
+        deployment: str = "",
+        max_concurrency: int | None = None,
     ) -> dict[str, Any]:
         safe_id = self._task_slug(task, job_prefix)
         local_out = Path(out_dir)
@@ -6140,6 +6268,8 @@ class _BaseRemoteSpoolExecutor:
                 num_points=num_points,
                 apply_bench_duration_floor=apply_bench_duration_floor,
                 est_minutes_scale=est_minutes_scale,
+                deployment=deployment,
+                max_concurrency=max_concurrency,
             )
         )
 
@@ -6515,6 +6645,7 @@ class _BaseRemoteSpoolExecutor:
             src_remote_dir=staged_src_remote_dir,
             gpus=req_gpus,
             wall_s=wall_s,
+            deployment=eff_deployment or "agg",
         )
 
     def collect_profile_capture(
@@ -6599,6 +6730,7 @@ class _BaseRemoteSpoolExecutor:
             sweep_points=sweep_points,
             base_config_yaml=base_cfg_bytes.decode("utf-8", errors="replace"),
         )
+        sweep_max_conc = _extract_max_concurrency(sweep_points)
         route = self._resolve_multi_node_route(
             req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg
         )
@@ -6631,6 +6763,7 @@ class _BaseRemoteSpoolExecutor:
                 src_remote_dir=staged_src_remote_dir,
                 wall_s=wall_s,
                 ready_timeout_s=ready_timeout_s,
+                max_concurrency=sweep_max_conc,
                 num_points=len(sweep_points),
                 est_minutes_scale=est_minutes_scale,
             )
@@ -6668,6 +6801,8 @@ class _BaseRemoteSpoolExecutor:
             wall_s=wall_s,
             num_points=len(sweep_points),
             est_minutes_scale=est_minutes_scale,
+            deployment=eff_deployment or "agg",
+            max_concurrency=sweep_max_conc,
         )
 
     def submit_sweep_plan(
@@ -6773,12 +6908,22 @@ class _BaseRemoteSpoolExecutor:
         lease_rem = self._resolve_lease_remaining_s(task)
         total_pts = len(sweep_points)
         if total_pts > 1 and lease_rem is not None:
+            sweep_eff_dep, _, _ = self._resolve_deployment_and_gpus(
+                task,
+                deployment=deployment,
+                disagg_spec=disagg_spec,
+                gpus=gpus,
+                sweep_points=sweep_points,
+            )
+            sweep_max_conc = _extract_max_concurrency(sweep_points)
             full_wall = _resolve_job_wall_s(
                 task,
                 wall_s,
                 config=self.config,
                 num_points=total_pts,
                 lease_remaining_s=lease_rem,
+                deployment=sweep_eff_dep,
+                max_concurrency=sweep_max_conc,
             )
             single_wall = _resolve_job_wall_s(
                 task,
@@ -6787,6 +6932,8 @@ class _BaseRemoteSpoolExecutor:
                 num_points=1,
                 lease_remaining_s=lease_rem,
                 est_minutes_scale=1.0 / total_pts,
+                deployment=sweep_eff_dep,
+                max_concurrency=sweep_max_conc,
             )
             full_s = _parse_duration_seconds(full_wall)
             single_s = _parse_duration_seconds(single_wall)
@@ -6805,6 +6952,8 @@ class _BaseRemoteSpoolExecutor:
                                 num_points=k,
                                 lease_remaining_s=lease_rem,
                                 est_minutes_scale=k / total_pts,
+                                deployment=sweep_eff_dep,
+                                max_concurrency=sweep_max_conc,
                             )
                         )
                         or full_s
@@ -6974,6 +7123,7 @@ class _BaseRemoteSpoolExecutor:
                 wall_s=wall_s,
                 ready_timeout_s=ready_timeout_s,
                 concurrency=resolved_concurrency,
+                max_concurrency=resolved_concurrency,
                 run_l1_logits=run_l1_logits,
             )
         else:
@@ -7013,6 +7163,8 @@ class _BaseRemoteSpoolExecutor:
                 src_remote_dir=staged_src_remote_dir,
                 gpus=req_gpus,
                 wall_s=wall_s,
+                deployment=eff_deployment or "agg",
+                max_concurrency=resolved_concurrency,
             )
         if resolved_concurrency is not None:
             meta["concurrency"] = resolved_concurrency
