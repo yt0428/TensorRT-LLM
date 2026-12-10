@@ -63,8 +63,10 @@ ENV_IDLE_EXIT_S: str = "PERFOPT_IDLE_EXIT_S"
 DEFAULT_IDLE_EXIT_MULTINODE_S: float = 420.0
 DEFAULT_IDLE_EXIT_SINGLENODE_S: float = 720.0
 
+#: Environment variable enabling cold-spool ``spoolctl launch`` queuing for auto-lease pools.
+ENV_ALLOW_COLD_SPOOL: str = "PERFOPT_ALLOW_COLD_SPOOL"
+
 _COMPUTE_RUNTIME_FILES: tuple[tuple[str, int], ...] = (
-    ("spoolctl.py", 0o755),
     ("provenance.py", 0o644),
     ("rebuild.py", 0o755),
     ("steps.py", 0o644),
@@ -122,12 +124,25 @@ DEFAULT_IDLE_EXIT_SINGLENODE_S = 720.0
 _IDLE_EXIT_DISABLE_TOKENS = frozenset({"0", "0s", "off", "false", "no", "none", "disabled"})
 
 
+def _has_deferred_stage_artifact(tree_path: Path) -> bool:
+    """Return True when ``tree_path`` has a sibling deferred stage archive awaiting compute unpack."""
+    parent = tree_path.parent
+    name = tree_path.name
+    if not name or not parent.is_dir():
+        return False
+    return (
+        (parent / f"delta-{name}.json").is_file()
+        or (parent / f"src-{name}.manifest.json").is_file()
+        or (parent / f"src-{name}.tar.gz").is_file()
+    )
+
+
 def __getattr__(name: str) -> Any:
     return getattr(_base_scheduler, name)
 
 
 class PerfOptScheduler(_base_scheduler.Scheduler):
-    """Spool scheduler with multi-node 1N admission guard and idle self-exit."""
+    """Spool scheduler with multi-node 1N admission guard, deferred stage tree support, and idle self-exit."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -137,6 +152,110 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
         self._all_idle_since: float | None = None
         self._should_idle_exit: bool = False
         self._idle_exit_reason: str = ""
+
+    def _classify(self, spec: JobSpec) -> JobSpec:
+        classified = super()._classify(spec)
+        if classified.tree and not Path(classified.tree).is_dir():
+            tree_path = Path(classified.tree)
+            if _has_deferred_stage_artifact(tree_path):
+                missing_msg = f"tree {classified.tree} is not a directory this watcher can see"
+                classified.errors = [err for err in classified.errors if err != missing_msg]
+        return classified
+
+    def _launch(
+        self,
+        spec: JobSpec,
+        running: Path,
+        devices: tuple[str, ...],
+        now: float,
+        *,
+        gang: dict[str, Any] | None = None,
+    ) -> None:
+        if not (
+            spec.tree
+            and not Path(spec.tree).is_dir()
+            and _has_deferred_stage_artifact(Path(spec.tree))
+        ):
+            super()._launch(spec, running, devices, now, gang=gang)
+            return
+
+        log_path = self.paths.log(spec.name)
+        env = self._job_environment(spec, devices)
+        if gang is not None:
+            env.update(
+                {
+                    "MV2FLOW_JOB_NODES": str(gang["nodes"]),
+                    "MV2FLOW_JOB_NODE_RANK": str(gang["rank"]),
+                    "MV2FLOW_JOB_HOSTS": ",".join(gang["hosts"]),
+                    "MV2FLOW_JOB_MASTER": gang["hosts"][0],
+                }
+            )
+        header = (
+            f"=== start {utc_iso(now)} on {self.host} job={spec.name} "
+            f"gpus={spec.describe_gpus()} devices={','.join(devices) or '-'} "
+            f"wall={int(spec.wall_s or 0)}s watcher={self.watcher_id} ===\n"
+        )
+        if gang is not None:
+            header += (
+                f"=== node {gang['rank']} of {gang['nodes']} of {gang['name']}: "
+                f"{','.join(gang['hosts'])} ===\n"
+            )
+        if spec.tree:
+            header += (
+                f"=== tree {spec.tree} (deferred compute-node unpack; "
+                "working directory and first PYTHONPATH entry) ===\n"
+            )
+        parent_dir = Path(spec.tree).parent
+        launch_cwd = str(parent_dir) if parent_dir.is_dir() else None
+        try:
+            with log_path.open("w", encoding="utf-8") as log:
+                log.write(header + "\n")
+            log_handle = log_path.open("ab")
+            try:
+                proc = _base_scheduler.subprocess.Popen(
+                    ["bash", str(running)],
+                    stdin=_base_scheduler.subprocess.DEVNULL,
+                    stdout=log_handle,
+                    stderr=_base_scheduler.subprocess.STDOUT,
+                    cwd=launch_cwd,
+                    env=env,
+                    start_new_session=True,
+                    preexec_fn=_base_scheduler._disable_core_dumps,
+                )
+            finally:
+                log_handle.close()
+        except OSError as exc:
+            self._finalize_unstarted(
+                spec, _base_scheduler.RC_LAUNCH_FAILED, "launch_failed", str(exc)
+            )
+            return
+        job = _base_scheduler.RunningJob(
+            spec=spec, proc=proc, devices=devices, started=now, log_path=log_path, gang=gang
+        )
+        job.log_size = len(header.encode("utf-8")) + 1
+        job.last_progress = now
+        self.jobs[spec.name] = job
+        if gang is not None and gang["rank"] > 0:
+            return
+        _base_scheduler.write_json_atomic(
+            self.paths.running / f"{spec.name}.json",
+            {
+                "name": spec.name,
+                "watcher": self.watcher_id,
+                "host": self.host,
+                "pid": proc.pid,
+                "devices": list(devices),
+                "gpus": spec.describe_gpus(),
+                "started": utc_iso(now),
+                "started_epoch": now,
+                "wall_s": job.wall_s,
+                "owner": spec.owner,
+                "token": spec.token,
+                "slurm_job": self.slurm_job,
+                "restart": self.restart,
+                "session": self.config.session,
+            },
+        )
 
     def _env_lease_nodes(self) -> int:
         for key in ("SLURM_JOB_NUM_NODES", "SLURM_NNODES"):
@@ -506,6 +625,183 @@ if __name__ == "__main__":
     sys.exit(main())
 '''
 
+_PERFOPT_SPOOLCTL_WRAPPER = r'''#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Self-contained perf_optimize_v2 ``spoolctl`` wrapper over ``_base_spoolctl``.
+
+Supports cold-spool asynchronous submission when ``PERFOPT_ALLOW_COLD_SPOOL=1`` (or CLI flag
+``--allow-cold``) is set, allowing ``spoolctl launch`` to enqueue ``<spool>/pending/<job>.sh``
+even when 0 live watchers exist so an external ``LeaseSupervisor`` can provision a fresh Slurm
+lease on demand instead of failing with ``exit 70``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import uuid
+from pathlib import Path
+from typing import Any, Mapping
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import _base_spoolctl  # noqa: E402
+from _base_spoolctl import *  # noqa: E402, F403
+from _base_spoolctl import (  # noqa: E402
+    EXIT_NO_SESSION,
+    EXIT_REFUSED,
+    WATCHER_STALE_S,
+    SpoolError,
+    cancel_job,
+    format_status,
+    job_header,
+    render_job,
+    status,
+)
+
+ENV_ALLOW_COLD_SPOOL = "PERFOPT_ALLOW_COLD_SPOOL"
+_ALLOW_COLD_TRUE_TOKENS = frozenset({"1", "true", "yes", "on", "y"})
+
+
+def __getattr__(name: str) -> Any:
+    return getattr(_base_spoolctl, name)
+
+
+def _allow_cold_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    raw = str(env.get(ENV_ALLOW_COLD_SPOOL, "")).strip().lower()
+    return raw in _ALLOW_COLD_TRUE_TOKENS
+
+
+def _has_deferred_stage_artifact(tree_path: Path) -> bool:
+    parent = tree_path.parent
+    name = tree_path.name
+    if not name or not parent.is_dir():
+        return False
+    return (
+        (parent / f"delta-{name}.json").is_file()
+        or (parent / f"src-{name}.manifest.json").is_file()
+        or (parent / f"src-{name}.tar.gz").is_file()
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = _base_spoolctl.build_parser()
+    parser.add_argument(
+        "--allow-cold",
+        action="store_true",
+        default=False,
+        help="Allow queueing into a cold spool with 0 live watchers (or set PERFOPT_ALLOW_COLD_SPOOL=1).",
+    )
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sub_name in ("launch", "submit"):
+                sub_parser = action.choices.get(sub_name)
+                if sub_parser is not None:
+                    sub_parser.add_argument(
+                        "--allow-cold",
+                        action="store_true",
+                        default=argparse.SUPPRESS,
+                        help="Allow queueing into a cold spool with 0 live watchers.",
+                    )
+    return parser
+
+
+def queue_job(
+    spool: str | Path,
+    name: str,
+    script: str,
+    *,
+    owner: str | None = None,
+    require_watcher: bool | None = None,
+) -> None:
+    eff_require = (
+        not _allow_cold_from_env() if require_watcher is None else bool(require_watcher)
+    )
+    _base_spoolctl.queue_job(
+        spool,
+        name,
+        script,
+        owner=owner,
+        require_watcher=eff_require,
+    )
+
+
+def _submit(args: argparse.Namespace, *, wait: bool) -> int:
+    allow_cold = bool(getattr(args, "allow_cold", False)) or _allow_cold_from_env()
+    if not allow_cold:
+        return _base_spoolctl._submit(args, wait=wait)
+
+    spool = _base_spoolctl._spool_from(args)
+    command = " ".join(arg for arg in args.command if arg != "--").strip()
+    if not command:
+        raise SpoolError("nothing to run: give a command after the job name")
+    owner = args.owner or os.environ.get("MV2FLOW_JOB_PREFIX") or None
+    token = uuid.uuid4().hex
+    if (
+        args.tree
+        and not os.path.isdir(args.tree)
+        and not _has_deferred_stage_artifact(Path(args.tree))
+    ):
+        raise SpoolError(f"--tree {args.tree} is not a directory")
+    cwd = (
+        (os.path.abspath(args.tree) if args.tree else None)
+        or os.environ.get("MV2FLOW_REPO")
+        or os.getcwd()
+    )
+    script = render_job(command, header=job_header(args, owner, token), cwd=cwd)
+    _base_spoolctl.queue_job(spool, args.name, script, owner=owner, require_watcher=False)
+    paths = _base_spoolctl._sched.SpoolPaths(spool)
+    if not wait:
+        print(
+            f"queued {args.name}; log at {paths.log(args.name)}, rc at {paths.receipt(args.name)}"
+        )
+        return 0
+    record = _base_spoolctl._wait(spool, args.name, token, None, args.session_wait)
+    log = paths.log(args.name)
+    if log.exists():
+        sys.stdout.write(log.read_text(encoding="utf-8", errors="replace"))
+    rc = int(record.get("rc", 1))
+    reason = record.get("reason", "exit")
+    detail = f" ({record['detail']})" if record.get("detail") else ""
+    reruns = f" after {record['reruns']} re-run(s)" if record.get("reruns") else ""
+    print(f"--- {args.name} rc={rc} reason={reason}{detail}{reruns}")
+    return rc if 0 <= rc <= 255 else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.action in ("submit", "launch"):
+            return _submit(args, wait=args.action == "submit")
+        spool = _base_spoolctl._spool_from(args)
+        if args.action == "wait":
+            record = _base_spoolctl._wait(
+                spool, args.name, args.token, args.timeout, args.session_wait
+            )
+            print(json.dumps(record, indent=2, sort_keys=True))
+            return int(record.get("rc", 1)) if 0 <= int(record.get("rc", 1)) <= 255 else 1
+        if args.action == "status":
+            data = status(spool)
+            print(json.dumps(data, indent=2, sort_keys=True) if args.json else format_status(data))
+            return 0
+        cancel_job(spool, args.name)
+        print(f"cancel requested for {args.name}; the scheduler stops it under the safe-kill rule")
+        return 0
+    except SpoolError as exc:
+        print(f"spoolctl: {exc}", file=sys.stderr)
+        return exc.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
 _SPOOL_SESSION_KEYS: tuple[str, ...] = (
     "name",
     "spool",
@@ -601,6 +897,14 @@ def stage_compute_runtime(spool_local_dir: str | Path) -> Path:
         target_dir / "_base_scheduler.py", base_scheduler_src.read_bytes(), mode=0o644
     )
     _write_executable_atomic(target_dir / "scheduler.py", _PERFOPT_SCHEDULER_WRAPPER)
+
+    base_spoolctl_src = compute_src / "spoolctl.py"
+    if not base_spoolctl_src.is_file():
+        raise FileNotFoundError(f"missing compute runtime module: {base_spoolctl_src}")
+    _write_bytes_atomic(
+        target_dir / "_base_spoolctl.py", base_spoolctl_src.read_bytes(), mode=0o644
+    )
+    _write_executable_atomic(target_dir / "spoolctl.py", _PERFOPT_SPOOLCTL_WRAPPER)
 
     for rel_name, mode in _COMPUTE_RUNTIME_FILES:
         src = compute_src / rel_name
@@ -997,6 +1301,8 @@ def describe_compute_environment(
     env_cfg: Any,
     *,
     spoolctl_path: str | Path | None = None,
+    enable_auto_lease: bool | None = None,
+    preferred_spool: str | Path | None = None,
 ) -> str:
     """Format the System Prompt environment section for ``perf_optimize_v2`` agents.
 
@@ -1011,6 +1317,11 @@ def describe_compute_environment(
     cache_env = build_cache_env(env_block)
     spoolctl = str(spoolctl_path or default_spoolctl_path())
     sessions = [s for s in env_block.get("sessions") or () if isinstance(s, Mapping)]
+    auto_lease = (
+        bool(enable_auto_lease)
+        if enable_auto_lease is not None
+        else bool(isinstance(env_block.get("lease"), Mapping))
+    )
 
     lines = [
         "## Compute Environment & GPU Submission Protocol",
@@ -1073,8 +1384,17 @@ def describe_compute_environment(
         lines.append(f"- `default` (`pool=any`): `SPOOL={env_block['spool']}`")
 
     example_spool = (
-        str(sessions[0]["spool"]) if sessions else str(env_block.get("spool") or "<spool>")
+        str(preferred_spool).strip().rstrip("/")
+        if preferred_spool is not None and str(preferred_spool).strip()
+        else (str(sessions[0]["spool"]) if sessions else str(env_block.get("spool") or "<spool>"))
     )
+    launch_prefix = f"{ENV_ALLOW_COLD_SPOOL}=1 " if auto_lease else ""
+    staged_spoolctl = (
+        f"{example_spool}/{COMPUTE_RUNTIME_DIRNAME}/spoolctl.py"
+        if auto_lease and spoolctl_path is None and example_spool != "<spool>"
+        else spoolctl
+    )
+    allow_cold_flag = " --allow-cold" if auto_lease else ""
     lines.extend(
         [
             "",
@@ -1084,14 +1404,25 @@ def describe_compute_environment(
             "",
             "```bash",
             "# 0-token asynchronous launch (bench/profile/eval/tests; then return WAITING_JOB):",
-            f"SPOOL={example_spool} python3 {spoolctl} launch --gpus <N|all> --wall 2h "
-            "--tree <worktree> <job_name> '<command>'",
+            f"{launch_prefix}SPOOL={example_spool} python3 {staged_spoolctl} launch{allow_cold_flag} "
+            "--gpus <N|all> --wall 2h --tree <worktree> <job_name> '<command>'",
             "",
             "# Inspect spool state, wait on a launched job when needed, or cancel it:",
-            f"SPOOL={example_spool} python3 {spoolctl} status",
-            f"SPOOL={example_spool} python3 {spoolctl} wait <job_name>",
-            f"SPOOL={example_spool} python3 {spoolctl} cancel <job_name>",
+            f"SPOOL={example_spool} python3 {staged_spoolctl} status",
+            f"SPOOL={example_spool} python3 {staged_spoolctl} wait <job_name>",
+            f"SPOOL={example_spool} python3 {staged_spoolctl} cancel <job_name>",
             "```",
+            *(
+                [
+                    "",
+                    f"- Auto-lease cold spools: set `{ENV_ALLOW_COLD_SPOOL}=1` (or pass "
+                    f"`--allow-cold`) with `<spool>/{COMPUTE_RUNTIME_DIRNAME}/spoolctl.py` so "
+                    "queuing onto a cold spool with 0 live watchers succeeds with exit `0` and "
+                    "triggers automatic lease provisioning instead of failing with `exit 70`.",
+                ]
+                if auto_lease
+                else []
+            ),
             "",
             "### Hard Rules",
             "",
@@ -1744,6 +2075,7 @@ __all__ = [
     "DEFAULT_IDLE_EXIT_MULTINODE_S",
     "DEFAULT_IDLE_EXIT_SINGLENODE_S",
     "DEFAULT_WATCHER_STALE_S",
+    "ENV_ALLOW_COLD_SPOOL",
     "ENV_IDLE_EXIT_S",
     "POOL_TO_SPOOL_ROLE",
     "SESSION_LOSS_REASONS",

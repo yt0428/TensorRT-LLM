@@ -37,12 +37,19 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Collection, Literal, Mapping, Sequence
+from typing import Any, Callable, Collection, Iterator, Literal, Mapping, Sequence
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import yaml
 
@@ -1253,13 +1260,36 @@ def _mounts_cover_writable_any_target(entries: Sequence[str], path: str) -> bool
     return False
 
 
-def _is_sshfs_path(path: Path) -> bool:
-    """Return True when ``path`` resides on an ``sshfs`` FUSE mount according to ``/proc/mounts``."""
+_NETWORK_OR_FUSE_FSTYPES: frozenset[str] = frozenset(
+    {
+        "9p",
+        "ceph",
+        "cifs",
+        "fuse.ceph",
+        "fuse.gcsfuse",
+        "fuse.glusterfs",
+        "fuse.rclone",
+        "fuse.s3fs",
+        "fuse.sshfs",
+        "glusterfs",
+        "gpfs",
+        "lustre",
+        "nfs",
+        "nfs4",
+        "smb3",
+        "smbfs",
+        "sshfs",
+    }
+)
+
+
+def _mount_fstype_for_path(path: Path) -> str:
+    """Return the lowercased filesystem type for ``path`` from ``/proc/mounts`` (or ``""``)."""
     try:
         resolved = str(path.resolve())
         proc_mounts = Path("/proc/mounts")
         if not proc_mounts.is_file():
-            return False
+            return ""
         best_len = -1
         best_fstype = ""
         for raw_line in proc_mounts.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -1271,9 +1301,22 @@ def _is_sshfs_path(path: Path) -> bool:
             if _is_under_prefix(resolved, mnt) and len(mnt) > best_len:
                 best_len = len(mnt)
                 best_fstype = fstype
-        return "sshfs" in best_fstype
+        return best_fstype
     except OSError:
+        return ""
+
+
+def _is_sshfs_path(path: Path) -> bool:
+    """Return True when ``path`` resides on an ``sshfs`` FUSE mount according to ``/proc/mounts``."""
+    return "sshfs" in _mount_fstype_for_path(path)
+
+
+def _is_network_or_fuse_mount(path: Path) -> bool:
+    """Return True when ``path`` resides on a FUSE or network/shared filesystem mount."""
+    fstype = _mount_fstype_for_path(path)
+    if not fstype:
         return False
+    return fstype in _NETWORK_OR_FUSE_FSTYPES or fstype.startswith("fuse.") or "sshfs" in fstype
 
 
 _BASELINE_COMPILED_ARTIFACT_DIRS: tuple[str, ...] = (
@@ -1288,6 +1331,574 @@ _BASELINE_COMPILED_ARTIFACT_DIRS: tuple[str, ...] = (
     "3rdparty/nccl_extensions",
     "cpp/build",
 )
+
+_DELTA_MAX_CHANGED_FILES: int = 200
+_STALE_STAGE_TMP_MAX_AGE_S: float = 600.0
+_STAGE_LOCKS_GUARD = threading.Lock()
+_STAGE_LOCKS: dict[str, threading.Lock] = {}
+_STAGE_TMP_ENTRY_RE = re.compile(r"^\.(?:(?:src|delta|old)-)?([0-9a-fA-F]{7,40})\..+")
+
+
+def _get_stage_lock(stage_dir: Path, short_sha: str) -> threading.Lock:
+    """Return the process-wide threading lock keyed by ``(realpath(stage_dir), short_sha)``."""
+    try:
+        root_key = os.path.realpath(str(stage_dir))
+    except OSError:
+        root_key = os.path.abspath(str(stage_dir))
+    key = f"{root_key}:{short_sha}"
+    with _STAGE_LOCKS_GUARD:
+        lock = _STAGE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _STAGE_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _acquire_stage_commit_lock(local_stage_dir: Path, short_sha: str) -> Iterator[None]:
+    """Acquire both in-process and cross-process locks for ``(local_stage_dir, short_sha)``."""
+    thread_lock = _get_stage_lock(local_stage_dir, short_sha)
+    with thread_lock:
+        local_stage_dir.mkdir(parents=True, exist_ok=True)
+        if fcntl is None:
+            yield
+            return
+        lock_file = local_stage_dir / f".lock-{short_sha}"
+        fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _cleanup_stale_stage_tmp_entries(
+    local_stage_dir: Path,
+    *,
+    short_sha: str | None = None,
+    max_age_s: float = _STALE_STAGE_TMP_MAX_AGE_S,
+    holding_lock_for_sha: str | None = None,
+    now: float | None = None,
+) -> list[Path]:
+    """Safely remove stale temporary staging entries when their per-commit lock is not held."""
+    if not local_stage_dir.is_dir():
+        return []
+    now_ts = time.time() if now is None else float(now)
+    removed: list[Path] = []
+    try:
+        entries = list(local_stage_dir.iterdir())
+    except OSError:
+        return []
+
+    for entry in entries:
+        name = entry.name
+        if not name.startswith(".") or name.startswith(".lock-") or name.startswith(".unpack-"):
+            continue
+        match = _STAGE_TMP_ENTRY_RE.match(name)
+        if not match:
+            continue
+        entry_sha = match.group(1)
+        if short_sha is not None and entry_sha != short_sha:
+            continue
+        if not (name.endswith(".tmp") or name.startswith(".old-")):
+            continue
+        try:
+            age = now_ts - entry.stat(follow_symlinks=False).st_mtime
+        except OSError:
+            continue
+        if age < max_age_s:
+            continue
+
+        lock_fd: int | None = None
+        if holding_lock_for_sha != entry_sha and fcntl is not None:
+            lock_file = local_stage_dir / f".lock-{entry_sha}"
+            try:
+                lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o644)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+                continue
+        try:
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink(missing_ok=True)
+            elif entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            if not entry.exists() and not entry.is_symlink():
+                removed.append(entry)
+        except OSError:
+            pass
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+    return removed
+
+
+def _read_local_base_commit_sha(base_local: Path) -> str:
+    """Read a baseline commit SHA from ``.staged_commit_sha`` or ``.git/HEAD`` using tiny reads."""
+    marker = base_local / ".staged_commit_sha"
+    try:
+        if marker.is_file():
+            val = marker.read_text(encoding="utf-8", errors="replace").strip()
+            if val:
+                return val
+    except OSError:
+        pass
+    git_head = base_local / ".git" / "HEAD"
+    try:
+        if git_head.is_file():
+            head_text = git_head.read_text(encoding="utf-8", errors="replace").strip()
+            if head_text.startswith("ref: "):
+                ref_rel = head_text[len("ref: ") :].strip()
+                ref_file = base_local / ".git" / ref_rel
+                if ref_file.is_file():
+                    ref_val = ref_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if re.fullmatch(r"[0-9a-fA-F]{40}", ref_val):
+                        return ref_val
+            elif re.fullmatch(r"[0-9a-fA-F]{40}", head_text):
+                return head_text
+    except OSError:
+        pass
+    return ""
+
+
+def _copy_file_atomic_stream(src: Path, dst: Path, *, chunk_size: int = 1 << 20) -> None:
+    """Stream-copy ``src`` into ``dst`` via an atomic temp file in ``dst.parent``."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with src.open("rb") as src_h, tmp.open("wb") as dst_h:
+            while True:
+                buf = src_h.read(chunk_size)
+                if not buf:
+                    break
+                dst_h.write(buf)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _compute_git_delta_files(
+    repo: Path,
+    base_sha: str,
+    full_sha: str,
+    *,
+    max_changed_files: int = _DELTA_MAX_CHANGED_FILES,
+) -> tuple[list[str], list[str]] | None:
+    """Return ``(changed_files, deleted_files)`` if ``base_sha`` is a valid ancestor with small diff."""
+    clean_base = base_sha.strip()
+    if not clean_base:
+        return None
+    ancestor_proc = subprocess.run(
+        [
+            "git",
+            "--no-optional-locks",
+            "-C",
+            str(repo),
+            "merge-base",
+            "--is-ancestor",
+            clean_base,
+            full_sha,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ancestor_proc.returncode != 0:
+        return None
+
+    diff_proc = subprocess.run(
+        [
+            "git",
+            "--no-optional-locks",
+            "-C",
+            str(repo),
+            "diff",
+            "--name-status",
+            "--no-renames",
+            "-z",
+            clean_base,
+            full_sha,
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if diff_proc.returncode != 0:
+        return None
+
+    raw_tokens = [tok for tok in diff_proc.stdout.split(b"\x00") if tok]
+    if len(raw_tokens) % 2 != 0:
+        return None
+
+    changed_files: list[str] = []
+    deleted_files: list[str] = []
+    for idx in range(0, len(raw_tokens), 2):
+        status = raw_tokens[idx].decode("utf-8", errors="replace").strip()
+        rel_path = raw_tokens[idx + 1].decode("utf-8", errors="replace").strip()
+        if not rel_path or rel_path.startswith("/") or ".." in Path(rel_path).parts:
+            return None
+        if status == "D":
+            deleted_files.append(rel_path)
+        elif status in ("A", "M", "T"):
+            changed_files.append(rel_path)
+        else:
+            return None
+
+    if len(changed_files) + len(deleted_files) > max_changed_files:
+        return None
+    return changed_files, deleted_files
+
+
+_COMPUTE_STAGE_UNPACK_PY = """\
+import fcntl, hashlib, json, os, shutil, socket, subprocess, sys, tarfile, uuid
+from pathlib import Path
+
+stage_dir = Path(sys.argv[1])
+target_dir = Path(sys.argv[2])
+commit_sha = sys.argv[3].strip()
+default_base_dir = sys.argv[4].strip()
+link_baseline = sys.argv[5] == "1"
+baseline_dirs = [d for d in sys.argv[6].split(",") if d]
+short_sha = commit_sha[:12] if commit_sha else target_dir.name
+
+
+def _marker_matches(path: Path) -> bool:
+    marker = path / ".staged_commit_sha"
+    if not marker.is_file():
+        return False
+    try:
+        val = marker.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    if not commit_sha:
+        return bool(val)
+    return val == commit_sha or val.startswith(commit_sha) or commit_sha.startswith(val)
+
+
+if target_dir.is_dir() and _marker_matches(target_dir):
+    sys.exit(0)
+
+stage_dir.mkdir(parents=True, exist_ok=True)
+lock_path = stage_dir / f".unpack-{short_sha}.lock"
+lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    if target_dir.is_dir() and _marker_matches(target_dir):
+        sys.exit(0)
+
+    def _sha256_file(p: Path) -> str:
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _safe_extract(archive: Path, dest: Path, *, use_tar_cli: bool = False) -> None:
+        if use_tar_cli:
+            try:
+                proc = subprocess.run(
+                    ["tar", "-xzf", str(archive), "-C", str(dest)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    return
+            except FileNotFoundError:
+                pass
+        dest_real = dest.resolve()
+        with tarfile.open(archive, "r:gz") as tf:
+            for m in tf.getmembers():
+                name = m.name[2:] if m.name.startswith("./") else m.name
+                if not name or name == ".":
+                    continue
+                rel_p = Path(name)
+                if rel_p.is_absolute() or ".." in rel_p.parts:
+                    raise RuntimeError(f"unsafe archive member path: {m.name!r}")
+                out_p = dest / rel_p
+                if not m.isdir() and (out_p.exists() or out_p.is_symlink()):
+                    if out_p.is_dir() and not out_p.is_symlink():
+                        shutil.rmtree(out_p)
+                    else:
+                        out_p.unlink()
+                if m.isdir():
+                    out_p.mkdir(parents=True, exist_ok=True)
+                elif m.issym():
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(m.linkname, out_p)
+                elif m.islnk():
+                    lnk_name = m.linkname[2:] if m.linkname.startswith("./") else m.linkname
+                    target_lnk = (dest / Path(lnk_name)).resolve()
+                    if target_lnk != dest_real and dest_real not in target_lnk.parents:
+                        raise RuntimeError(f"unsafe hardlink in archive: {m.linkname!r}")
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(target_lnk, out_p)
+                elif m.isfile():
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    src_f = tf.extractfile(m)
+                    if src_f is not None:
+                        with src_f, out_p.open("wb") as dst_f:
+                            shutil.copyfileobj(src_f, dst_f)
+                        os.chmod(out_p, m.mode & 0o777)
+
+    def _link_artifacts(dst_root: Path, base_root: Path) -> None:
+        if not link_baseline or not base_root.is_dir():
+            return
+        try:
+            if base_root.resolve() == dst_root.resolve():
+                return
+        except OSError:
+            pass
+
+        def _ensure_link(rel_posix: str) -> None:
+            dst = dst_root / rel_posix
+            if dst.exists() or dst.is_symlink():
+                return
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(str(base_root / rel_posix), dst)
+
+        def _merge_dir(rel_dir: str) -> None:
+            sdir = base_root / rel_dir
+            if not (sdir.exists() or sdir.is_symlink()):
+                return
+            ddir = dst_root / rel_dir
+            if not (ddir.exists() or ddir.is_symlink()):
+                _ensure_link(rel_dir)
+                return
+            if not sdir.is_dir() or not ddir.is_dir() or ddir.is_symlink():
+                return
+            for entry in sorted(sdir.iterdir(), key=lambda p: p.name):
+                en = entry.name
+                if en in ("__pycache__", ".git") or en.endswith((".pyc", ".pyo")):
+                    continue
+                child_rel = f"{rel_dir}/{en}"
+                child_dst = dst_root / child_rel
+                if not (child_dst.exists() or child_dst.is_symlink()):
+                    _ensure_link(child_rel)
+                elif (
+                    entry.is_dir()
+                    and not entry.is_symlink()
+                    and child_dst.is_dir()
+                    and not child_dst.is_symlink()
+                ):
+                    _merge_dir(child_rel)
+
+        for rdir in baseline_dirs:
+            _merge_dir(rdir)
+        bpkg = base_root / "tensorrt_llm"
+        if bpkg.is_dir():
+            for entry in sorted(bpkg.iterdir(), key=lambda p: p.name):
+                en = entry.name
+                if entry.is_dir() and not entry.is_symlink():
+                    continue
+                if en.endswith((".so", ".pyi")) or ".so." in en:
+                    _ensure_link(f"tensorrt_llm/{en}")
+
+    host_tag = (
+        "".join(c if c.isalnum() or c in ".-_" else "_" for c in socket.gethostname())[:32]
+        or "node"
+    )
+    tmp_dir = stage_dir / f".{short_sha}.tmp.{host_tag}.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    published = False
+    try:
+        delta_meta_path = stage_dir / f"delta-{short_sha}.json"
+        delta_tar_path = stage_dir / f"delta-{short_sha}.tar.gz"
+        full_meta_path = stage_dir / f"src-{short_sha}.manifest.json"
+        full_tar_path = stage_dir / f"src-{short_sha}.tar.gz"
+
+        delta_meta = None
+        if delta_meta_path.is_file() and delta_tar_path.is_file():
+            try:
+                loaded = json.loads(delta_meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    m_sha = str(loaded.get("commit_sha") or "").strip()
+                    if (
+                        not commit_sha
+                        or m_sha == commit_sha
+                        or m_sha.startswith(commit_sha)
+                        or commit_sha.startswith(m_sha)
+                    ):
+                        delta_meta = loaded
+            except (OSError, ValueError):
+                delta_meta = None
+
+        delta_base_str = (
+            str(delta_meta.get("base_container_dir") or "").strip()
+            if delta_meta is not None
+            else ""
+        ) or default_base_dir
+        delta_base = Path(delta_base_str) if delta_base_str else None
+
+        if delta_meta is not None and delta_base is not None and delta_base.is_dir():
+            exp_hash = str(delta_meta.get("archive_sha256") or "").strip()
+            if exp_hash and _sha256_file(delta_tar_path) != exp_hash:
+                raise RuntimeError(f"sha256 mismatch for {delta_tar_path}")
+            changed = [
+                str(p).strip().lstrip("./")
+                for p in (delta_meta.get("changed_files") or ())
+                if str(p).strip()
+            ]
+            deleted = [
+                str(p).strip().lstrip("./")
+                for p in (delta_meta.get("deleted_files") or ())
+                if str(p).strip()
+            ]
+            changed_set = set(changed)
+            deleted_set = set(deleted) - changed_set
+            materialize = {""}
+            if (delta_base / "tensorrt_llm").is_dir():
+                materialize.add("tensorrt_llm")
+            for rel in changed_set | deleted_set:
+                parts = [p for p in rel.split("/") if p]
+                for idx in range(1, len(parts)):
+                    materialize.add("/".join(parts[:idx]))
+            for rel_dir in sorted(
+                materialize, key=lambda s: (s.count("/") + (1 if s else 0), s)
+            ):
+                dst_d = tmp_dir if not rel_dir else (tmp_dir / rel_dir)
+                dst_d.mkdir(parents=True, exist_ok=True)
+                src_d = delta_base if not rel_dir else (delta_base / rel_dir)
+                if not src_d.is_dir():
+                    continue
+                for entry in sorted(src_d.iterdir(), key=lambda p: p.name):
+                    en = entry.name
+                    if en in (".git", "__pycache__", ".staged_commit_sha") or en.endswith(
+                        (".pyc", ".pyo")
+                    ):
+                        continue
+                    child_rel = en if not rel_dir else f"{rel_dir}/{en}"
+                    if child_rel in deleted_set or child_rel in changed_set:
+                        continue
+                    if child_rel in materialize:
+                        (tmp_dir / child_rel).mkdir(parents=True, exist_ok=True)
+                        continue
+                    dst_child = tmp_dir / child_rel
+                    if dst_child.exists() or dst_child.is_symlink():
+                        continue
+                    if child_rel == "tensorrt_llm/__init__.py" and entry.is_file():
+                        shutil.copy2(entry, dst_child)
+                    else:
+                        os.symlink(str(entry), dst_child)
+            _safe_extract(delta_tar_path, tmp_dir, use_tar_cli=False)
+            for del_rel in deleted_set:
+                dp = tmp_dir / del_rel
+                if dp.is_symlink() or dp.is_file():
+                    dp.unlink(missing_ok=True)
+                elif dp.is_dir():
+                    shutil.rmtree(dp, ignore_errors=True)
+                parent = dp.parent
+                while parent != tmp_dir:
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
+            _link_artifacts(tmp_dir, delta_base)
+            eff_sha = str(delta_meta.get("commit_sha") or commit_sha).strip()
+        elif full_tar_path.is_file():
+            full_meta = {}
+            if full_meta_path.is_file():
+                try:
+                    loaded_f = json.loads(full_meta_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_f, dict):
+                        full_meta = loaded_f
+                except (OSError, ValueError):
+                    full_meta = {}
+            exp_hash = str(full_meta.get("archive_sha256") or "").strip()
+            if exp_hash and _sha256_file(full_tar_path) != exp_hash:
+                raise RuntimeError(f"sha256 mismatch for {full_tar_path}")
+            _safe_extract(full_tar_path, tmp_dir, use_tar_cli=True)
+            base_str = (
+                str(full_meta.get("base_container_dir") or "").strip() or default_base_dir
+            )
+            if base_str:
+                _link_artifacts(tmp_dir, Path(base_str))
+            eff_sha = str(full_meta.get("commit_sha") or commit_sha).strip()
+        else:
+            raise RuntimeError(
+                f"no unpackable stage archive found in {stage_dir} for {short_sha} "
+                f"(delta_base={delta_base_str!r})"
+            )
+
+        (tmp_dir / ".staged_commit_sha").write_text(f"{eff_sha}\\n", encoding="utf-8")
+        if target_dir.is_dir() and _marker_matches(target_dir):
+            sys.exit(0)
+        old_dir = None
+        if target_dir.exists() or target_dir.is_symlink():
+            old_dir = stage_dir / f".old-{short_sha}.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+            os.rename(target_dir, old_dir)
+        os.rename(tmp_dir, target_dir)
+        published = True
+        if old_dir is not None:
+            if old_dir.is_symlink() or old_dir.is_file():
+                old_dir.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(old_dir, ignore_errors=True)
+    finally:
+        if not published and tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+finally:
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+"""
+
+
+def _render_compute_stage_unpack_lines(
+    *,
+    stage_dir: str,
+    target_dir: str,
+    commit_sha: str,
+    base_container_dir: str = DEFAULT_REMOTE_WORKDIR,
+    python_bin: str = "python3",
+    link_baseline_artifacts: bool = True,
+) -> list[str]:
+    """Render idempotent, flock-protected compute-node stage unpack lines run before ``cd``."""
+    clean_stage = stage_dir.rstrip("/")
+    clean_target = target_dir.rstrip("/")
+    clean_sha = commit_sha.strip()
+    clean_base = base_container_dir.strip() or DEFAULT_REMOTE_WORKDIR
+    clean_py = python_bin.strip() or "python3"
+    link_flag = "1" if link_baseline_artifacts else "0"
+    baseline_dirs_csv = ",".join(_BASELINE_COMPILED_ARTIFACT_DIRS)
+    marker_path = f"{clean_target}/.staged_commit_sha"
+
+    if clean_sha:
+        check_cond = f'[ -z "$_PERFOPT_STAGED_SHA" ] || [ "$_PERFOPT_STAGED_SHA" != {shlex.quote(clean_sha)} ]'
+    else:
+        check_cond = '[ -z "$_PERFOPT_STAGED_SHA" ]'
+
+    return [
+        f"_PERFOPT_STAGE_MARKER={shlex.quote(marker_path)}",
+        '_PERFOPT_STAGED_SHA=""',
+        'if [ -f "$_PERFOPT_STAGE_MARKER" ]; then',
+        '  _PERFOPT_STAGED_SHA="$(cat "$_PERFOPT_STAGE_MARKER" 2>/dev/null | tr -d \'[:space:]\' || true)"',
+        "fi",
+        f"if {check_cond}; then",
+        f"  _PERFOPT_UNPACK_PY={shlex.quote(clean_py)}",
+        '  command -v "$_PERFOPT_UNPACK_PY" >/dev/null 2>&1 || _PERFOPT_UNPACK_PY=python3',
+        (
+            f'  "$_PERFOPT_UNPACK_PY" -c {shlex.quote(_COMPUTE_STAGE_UNPACK_PY)} '
+            f"{shlex.quote(clean_stage)} {shlex.quote(clean_target)} {shlex.quote(clean_sha)} "
+            f"{shlex.quote(clean_base)} {shlex.quote(link_flag)} {shlex.quote(baseline_dirs_csv)}"
+        ),
+        "fi",
+    ]
 
 
 def _root_from_subdir_path(path: str, markers: Sequence[str]) -> str:
@@ -3179,6 +3790,8 @@ def build_multinode_or_disagg_steps(
     unset_forced_al: bool = False,
     profile_mode: bool = False,
     setup: Sequence[str] = (),
+    stage_unpack_lines: Sequence[str] = (),
+    step_container_workdir: str | None = None,
 ) -> MultiStepTopologyPlan:
     """Build a multi-step container plan for multi-node Agg (2..4N) or Disagg ``xPyD`` (3..8N).
 
@@ -3217,6 +3830,12 @@ def build_multinode_or_disagg_steps(
     out_dir = container_out_dir.rstrip("/")
     spool_dir = container_spool_dir.rstrip("/")
     workdir = container_workdir.strip() or DEFAULT_REMOTE_WORKDIR
+    unpack_lines = [str(line) for line in stage_unpack_lines if str(line).strip()]
+    eff_step_workdir = (
+        step_container_workdir.strip()
+        if step_container_workdir and step_container_workdir.strip()
+        else (DEFAULT_REMOTE_WORKDIR if unpack_lines else workdir)
+    )
     ckpt = checkpoint_path.strip() or DEFAULT_CHECKPOINT_MOUNT
     setup_lines = [str(line) for line in setup if str(line).strip()]
     base_env: dict[str, str] = {str(k): str(v) for k, v in (env or {}).items()}
@@ -3328,6 +3947,7 @@ def build_multinode_or_disagg_steps(
                 service_status_dir=service_status_dir,
                 step_name="agg_server",
             ),
+            *unpack_lines,
             f"cd {shlex.quote(workdir)} || exit 1",
             *agg_base_env_lines,
             *setup_lines,
@@ -3368,6 +3988,7 @@ def build_multinode_or_disagg_steps(
         base_url_expr = f"http://${{HEAD_NODE}}:{port}"
         main_lines: list[str] = [
             "set -euo pipefail",
+            *unpack_lines,
             f"cd {shlex.quote(workdir)} || exit 1",
             *agg_base_env_lines,
             *setup_lines,
@@ -3416,7 +4037,7 @@ def build_multinode_or_disagg_steps(
             image=img,
             container_name=_sanitize_broker_name(f"{safe_id}-agg-srv"),
             mounts=mounts_tuple,
-            container_workdir=workdir,
+            container_workdir=eff_step_workdir,
             overlap=False,
             relative=0,
             nodes=nodes,
@@ -3429,7 +4050,7 @@ def build_multinode_or_disagg_steps(
             image=img,
             container_name=_sanitize_broker_name(f"{safe_id}-agg-main"),
             mounts=mounts_tuple,
-            container_workdir=workdir,
+            container_workdir=eff_step_workdir,
             overlap=True,
             relative=0,
             nodes=1,
@@ -3599,6 +4220,7 @@ def build_multinode_or_disagg_steps(
                 service_status_dir=service_status_dir,
                 step_name=ctx_step_name,
             ),
+            *unpack_lines,
             f"cd {shlex.quote(workdir)} || exit 1",
             *ctx_base_env_lines,
             *setup_lines,
@@ -3648,7 +4270,7 @@ def build_multinode_or_disagg_steps(
                 image=img,
                 container_name=_sanitize_broker_name(f"{safe_id}-ctx-{p_idx}"),
                 mounts=mounts_tuple,
-                container_workdir=workdir,
+                container_workdir=eff_step_workdir,
                 overlap=False,
                 relative=node_offset,
                 nodes=p_nodes,
@@ -3722,6 +4344,7 @@ def build_multinode_or_disagg_steps(
                 service_status_dir=service_status_dir,
                 step_name=gen_step_name,
             ),
+            *unpack_lines,
             f"cd {shlex.quote(workdir)} || exit 1",
             *gen_base_env_lines,
             *setup_lines,
@@ -3762,7 +4385,7 @@ def build_multinode_or_disagg_steps(
                 image=img,
                 container_name=_sanitize_broker_name(f"{safe_id}-gen-{d_idx}"),
                 mounts=mounts_tuple,
-                container_workdir=workdir,
+                container_workdir=eff_step_workdir,
                 overlap=False,
                 relative=node_offset,
                 nodes=d_nodes,
@@ -3806,6 +4429,7 @@ def build_multinode_or_disagg_steps(
 
     main_lines = [
         "set -euo pipefail",
+        *unpack_lines,
         f"cd {shlex.quote(workdir)} || exit 1",
         *proxy_base_env_lines,
         *setup_lines,
@@ -3882,7 +4506,7 @@ def build_multinode_or_disagg_steps(
             image=img,
             container_name=_sanitize_broker_name(f"{safe_id}-disagg-main"),
             mounts=mounts_tuple,
-            container_workdir=workdir,
+            container_workdir=eff_step_workdir,
             overlap=True,
             relative=0,
             nodes=1,
@@ -4090,6 +4714,7 @@ def build_gang_job_script(
     setup: Sequence[str] = (),
     py_rsh_port: int | None = None,
     py_rsh_token: str | None = None,
+    stage_unpack_lines: Sequence[str] = (),
 ) -> GangTopologyPlan:
     """Build a unified NVL72 Gang spool script for multi-node Agg (2..8N) or arbitrary Disagg ``xPyD``.
 
@@ -4122,6 +4747,7 @@ def build_gang_job_script(
     spool_dir = container_spool_dir.rstrip("/")
     workdir = container_workdir.strip() or DEFAULT_REMOTE_WORKDIR
     staged_tree = tree.strip() or workdir
+    unpack_lines = [str(line) for line in stage_unpack_lines if str(line).strip()]
     ckpt = checkpoint_path.strip() or DEFAULT_CHECKPOINT_MOUNT
     setup_lines = [str(line) for line in setup if str(line).strip()]
     base_env: dict[str, str] = {str(k): str(v) for k, v in (env or {}).items()}
@@ -4218,6 +4844,7 @@ def build_gang_job_script(
             "# SPDX-License-Identifier: Apache-2.0",
             _build_spool_header(num_nodes),
             "set -euo pipefail",
+            *unpack_lines,
             f"cd {shlex.quote(workdir)} || exit 1",
             "",
             'NODE_RANK="${MV2FLOW_JOB_NODE_RANK:-0}"',
@@ -5697,6 +6324,10 @@ class _BaseRemoteSpoolExecutor:
             )
         )
 
+        stage_unpack_lines = self._compute_stage_unpack_lines_for(
+            effective_src_remote_dir,
+            commit_sha=commit_sha,
+        )
         plan = build_gang_job_script(
             job_id=safe_id,
             container_workdir=repo_workdir,
@@ -5724,6 +6355,7 @@ class _BaseRemoteSpoolExecutor:
             unset_forced_al=unset_forced_al,
             profile_mode=profile_mode,
             setup=self.config.setup,
+            stage_unpack_lines=stage_unpack_lines,
         )
 
         merged_extra_files: dict[str, bytes] = dict(extra_files or {})
@@ -5979,6 +6611,14 @@ class _BaseRemoteSpoolExecutor:
                 "multi-step execution requires container_image in RemoteSpoolConfig or LeaseSpec"
             )
 
+        stage_unpack_lines: list[str] = (
+            self._compute_stage_unpack_lines_for(
+                effective_src_remote_dir,
+                commit_sha=commit_sha,
+            )
+            if isinstance(self, MountedSharedSpoolExecutor)
+            else []
+        )
         container_repo_path = self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR
         mount_src_dir = effective_src_remote_dir
         extra_step_mounts: list[str] = []
@@ -5995,9 +6635,14 @@ class _BaseRemoteSpoolExecutor:
             )
             mount_src_dir = baseline_src_dir or None
             if not _mounts_cover_writable_any_target(self.config.mounts, effective_src_remote_dir):
-                extra_step_mounts.append(
-                    f"{effective_src_remote_dir.rstrip('/')}:{repo_workdir.rstrip('/')}"
-                )
+                if stage_unpack_lines:
+                    parent_remote = posixpath.dirname(effective_src_remote_dir.rstrip("/"))
+                    parent_container = posixpath.dirname(repo_workdir.rstrip("/"))
+                    extra_step_mounts.append(f"{parent_remote}:{parent_container}")
+                else:
+                    extra_step_mounts.append(
+                        f"{effective_src_remote_dir.rstrip('/')}:{repo_workdir.rstrip('/')}"
+                    )
 
         step_mounts = self.config.resolved_mounts(
             src_remote_dir=mount_src_dir,
@@ -6005,6 +6650,7 @@ class _BaseRemoteSpoolExecutor:
         )
         merged_env = self.config.effective_env(extra_env)
         token = uuid.uuid4().hex
+        step_container_workdir = container_repo_path if stage_unpack_lines else repo_workdir
 
         plan = build_multinode_or_disagg_steps(
             job_id=safe_id,
@@ -6033,6 +6679,8 @@ class _BaseRemoteSpoolExecutor:
             unset_forced_al=unset_forced_al,
             profile_mode=profile_mode,
             setup=self.config.setup,
+            stage_unpack_lines=stage_unpack_lines,
+            step_container_workdir=step_container_workdir,
         )
 
         merged_extra_files: dict[str, bytes] = dict(extra_files or {})
@@ -6273,6 +6921,17 @@ class _BaseRemoteSpoolExecutor:
             )
         )
 
+        submit_extra_kwargs: dict[str, Any] = {}
+        if isinstance(self, MountedSharedSpoolExecutor):
+            stage_unpack_lines = self._compute_stage_unpack_lines_for(
+                effective_src_remote_dir,
+                commit_sha=commit_sha,
+            )
+            if stage_unpack_lines:
+                submit_extra_kwargs["pre_cd_lines"] = stage_unpack_lines
+            if commit_sha.strip():
+                submit_extra_kwargs["commit_sha"] = commit_sha.strip()
+
         handle = self.submit_job(
             safe_id,
             full_command,
@@ -6281,6 +6940,7 @@ class _BaseRemoteSpoolExecutor:
             extra_env=extra_env,
             src_remote_dir=effective_src_remote_dir,
             wall_s=resolved_wall_s,
+            **submit_extra_kwargs,
         )
         token = ""
         job_tokens = getattr(self, "_job_tokens", None)
@@ -8758,6 +9418,8 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         lease_spec: LeaseSpec | None = None,
         broker_backend: BrokerLeaseBackend | None = None,
         slurm_runner: LeaseCommandRunner | None = None,
+        remote_unpack_on_fuse: bool = True,
+        defer_unpack_to_compute: bool | None = None,
     ) -> None:
         self.config = config
         if isinstance(mount_map, MountPathMapper):
@@ -8799,6 +9461,11 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         self.lease_spec = lease_spec
         self.broker_backend = broker_backend
         self.slurm_runner = slurm_runner
+        self.remote_unpack_on_fuse = bool(remote_unpack_on_fuse)
+        self._defer_unpack_to_compute = (
+            bool(defer_unpack_to_compute) if defer_unpack_to_compute is not None else None
+        )
+        self._deferred_staged_commits: dict[str, dict[str, Any]] = {}
         self._submitted_jobs: dict[str, RemoteJobHandle] = {}
         self._job_tokens: dict[str, str] = {}
         self._last_poll_results: dict[str, JobPollResult] = {}
@@ -8850,10 +9517,105 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         rel = norm_target[len(src.rstrip("/")) + 1 :]
         return f"{dst.rstrip('/')}/{rel}"
 
+    def _resolve_deferred_stage_meta(
+        self,
+        src_remote_dir: str | None,
+        *,
+        commit_sha: str = "",
+    ) -> dict[str, Any] | None:
+        if not src_remote_dir or not src_remote_dir.strip():
+            return None
+        norm_remote = _norm_posix(src_remote_dir)
+        cached = self._deferred_staged_commits.get(norm_remote)
+        if isinstance(cached, Mapping):
+            return dict(cached)
+        try:
+            local_src = self._to_local(norm_remote)
+        except (OSError, ValueError):
+            return None
+        stage_dir = local_src.parent
+        short_sha = local_src.name
+        if not short_sha or not stage_dir.is_dir():
+            return None
+        remote_stage_dir = posixpath.dirname(norm_remote)
+        default_base_remote = self.active_src_remote_dir.strip() or _derive_src_remote_dir(
+            self.config.mounts, self.config.container_repo_path
+        )
+        default_base_container = (
+            self._resolve_container_path(default_base_remote)
+            if default_base_remote
+            else (self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR)
+        )
+
+        for manifest_name, archive_name, mode in (
+            (f"delta-{short_sha}.json", f"delta-{short_sha}.tar.gz", "delta"),
+            (f"src-{short_sha}.manifest.json", f"src-{short_sha}.tar.gz", "full"),
+        ):
+            mpath = stage_dir / manifest_name
+            apath = stage_dir / archive_name
+            if mpath.is_file() and apath.is_file():
+                try:
+                    loaded = json.loads(mpath.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(loaded, dict):
+                    loaded.setdefault("mode", mode)
+                    loaded.setdefault("stage_remote_dir", remote_stage_dir)
+                    loaded.setdefault("target_remote_dir", norm_remote)
+                    loaded.setdefault("base_container_dir", default_base_container)
+                    loaded.setdefault("link_baseline_artifacts", True)
+                    return loaded
+
+        raw_tar = stage_dir / f"src-{short_sha}.tar.gz"
+        if raw_tar.is_file() and not local_src.is_dir():
+            return {
+                "mode": "full",
+                "commit_sha": commit_sha.strip(),
+                "short_sha": short_sha,
+                "stage_remote_dir": remote_stage_dir,
+                "target_remote_dir": norm_remote,
+                "base_container_dir": default_base_container,
+                "link_baseline_artifacts": True,
+            }
+        return None
+
+    def _compute_stage_unpack_lines_for(
+        self,
+        src_remote_dir: str | None,
+        *,
+        commit_sha: str = "",
+    ) -> list[str]:
+        meta = self._resolve_deferred_stage_meta(src_remote_dir, commit_sha=commit_sha)
+        if meta is None or not src_remote_dir:
+            return []
+        norm_remote = _norm_posix(src_remote_dir)
+        remote_stage_dir = str(meta.get("stage_remote_dir") or posixpath.dirname(norm_remote))
+        container_stage_dir = self._resolve_container_path(remote_stage_dir)
+        container_target_dir = self._resolve_container_path(norm_remote)
+        eff_sha = str(meta.get("commit_sha") or commit_sha or "").strip()
+        base_container_dir = str(meta.get("base_container_dir") or "").strip()
+        if not base_container_dir:
+            base_remote = self.active_src_remote_dir.strip() or _derive_src_remote_dir(
+                self.config.mounts, self.config.container_repo_path
+            )
+            base_container_dir = (
+                self._resolve_container_path(base_remote)
+                if base_remote
+                else (self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR)
+            )
+        return _render_compute_stage_unpack_lines(
+            stage_dir=container_stage_dir,
+            target_dir=container_target_dir,
+            commit_sha=eff_sha,
+            base_container_dir=base_container_dir,
+            python_bin=self.config.python,
+            link_baseline_artifacts=bool(meta.get("link_baseline_artifacts", True)),
+        )
+
     def _resolve_container_repo_workdir(self, src_remote_dir: str | None) -> str:
         if src_remote_dir and src_remote_dir.strip():
             local_src = self._to_local(src_remote_dir)
-            if local_src.is_dir():
+            if local_src.is_dir() or self._resolve_deferred_stage_meta(src_remote_dir) is not None:
                 return self._resolve_container_path(src_remote_dir)
         return self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR
 
@@ -9109,8 +9871,18 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         unpack_timeout_s: float | None = None,
         unpack_via_spool: bool | None = None,
         link_baseline_artifacts: bool = True,
+        defer_unpack_to_compute: bool | None = None,
+        defer_unpack: bool | None = None,
+        base_commit_sha: str | None = None,
     ) -> str:
-        """Archive ``commit_sha`` into ``<stage_remote_dir>/<sha12>`` and link compiled C++ artifacts."""
+        """Archive ``commit_sha`` into ``<stage_remote_dir>/<sha12>`` with locking and deferred unpack.
+
+        Uses both in-process and cross-process ``flock`` locking keyed by ``(stage_root, sha12)``
+        to eliminate concurrent duplicate staging. On FUSE / network mounts (or when
+        ``defer_unpack_to_compute=True``), writes only a single compact delta overlay archive (or
+        single full ``.tar.gz``) from the control host and defers fast unpacking to the compute
+        node via :func:`_render_compute_stage_unpack_lines`.
+        """
         del nfs_stage_dir
         repo = Path(local_repo)
         if not repo.is_dir():
@@ -9150,132 +9922,317 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         local_staged_dir = self._to_local(remote_staged_dir)
         local_stage_dir.mkdir(parents=True, exist_ok=True)
 
-        use_spool_unpack = (
-            bool(unpack_via_spool)
-            if unpack_via_spool is not None
-            else (_is_sshfs_path(local_stage_dir) and self._has_alive_watcher())
+        explicit_defer = (
+            defer_unpack_to_compute if defer_unpack_to_compute is not None else defer_unpack
         )
-
-        sha_marker = local_staged_dir / ".staged_commit_sha"
-        if (
-            unpack_via_spool is not True
-            and local_staged_dir.is_dir()
-            and sha_marker.is_file()
-            and sha_marker.read_text(encoding="utf-8", errors="replace").strip() == full_sha
-        ):
-            if link_baseline_artifacts:
-                self._link_baseline_compiled_artifacts(
-                    local_staged_dir,
-                    remote_staged_dir=remote_staged_dir,
-                )
-            return remote_staged_dir
-
-        tmp_tar = local_stage_dir / f".src-{short_sha}.{uuid.uuid4().hex[:8]}.tar.gz.tmp"
-        tmp_unpack_dir: Path | None = None
-        try:
-            arc_proc = subprocess.run(
-                [
-                    "git",
-                    "--no-optional-locks",
-                    "-C",
-                    str(repo),
-                    "archive",
-                    "--format=tar.gz",
-                    "-o",
-                    str(tmp_tar),
-                    full_sha,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+        if unpack_via_spool is True:
+            should_defer = False
+        elif explicit_defer is not None:
+            should_defer = bool(explicit_defer)
+        elif self._defer_unpack_to_compute is not None:
+            should_defer = bool(self._defer_unpack_to_compute)
+        else:
+            should_defer = bool(
+                self.remote_unpack_on_fuse and _is_network_or_fuse_mount(local_stage_dir)
             )
-            if arc_proc.returncode != 0 or not tmp_tar.is_file() or tmp_tar.stat().st_size == 0:
-                raise RuntimeError(
-                    f"git archive failed for {full_sha} in {repo}: {arc_proc.stderr.strip()}"
-                )
 
-            if use_spool_unpack:
-                local_tar = self._to_local(remote_tar)
-                os.replace(tmp_tar, local_tar)
-                tar_sha256 = _sha256_file(local_tar)
-                container_tar = self._resolve_container_path(remote_tar)
-                container_staged_dir = self._resolve_container_path(remote_staged_dir)
-                unpack_script = "\n".join(
-                    [
-                        "set -euo pipefail",
-                        f"echo {shlex.quote(f'{tar_sha256}  {container_tar}')} | sha256sum -c",
-                        f"rm -rf {shlex.quote(container_staged_dir)}",
-                        f"mkdir -p {shlex.quote(container_staged_dir)}",
-                        f"tar -xzf {shlex.quote(container_tar)} -C {shlex.quote(container_staged_dir)}",
-                        f"printf '%s\\n' {shlex.quote(full_sha)} > "
-                        f"{shlex.quote(container_staged_dir + '/.staged_commit_sha')}",
-                    ]
-                )
-                unpack_job_id = _validate_job_id(f"free-stage-{short_sha}-{uuid.uuid4().hex[:6]}")
-                eff_timeout = (
-                    min(self.job_timeout_s, 600.0)
-                    if unpack_timeout_s is None
-                    else float(unpack_timeout_s)
-                )
-                handle = self.submit_job(
-                    unpack_job_id,
-                    unpack_script,
-                    gpus=0,
-                    workdir="",
-                    wall_s=max(60, int(round(eff_timeout))),
-                )
-                polled = self._wait_for_handle(None, handle, timeout_s=eff_timeout)
-                if not polled.done or polled.rc != 0:
-                    log_tail = self._read_job_log(handle)[-400:]
-                    raise RuntimeError(
-                        f"failed to unpack {remote_tar} -> {remote_staged_dir} via spool job "
-                        f"{unpack_job_id} (rc={polled.rc}): {polled.detail}; {log_tail}"
-                    )
-                if link_baseline_artifacts:
+        use_spool_unpack = bool(unpack_via_spool is True)
+
+        with _acquire_stage_commit_lock(local_stage_dir, short_sha):
+            _cleanup_stale_stage_tmp_entries(
+                local_stage_dir,
+                short_sha=short_sha,
+                holding_lock_for_sha=short_sha,
+            )
+
+            sha_marker = local_staged_dir / ".staged_commit_sha"
+            if (
+                unpack_via_spool is not True
+                and local_staged_dir.is_dir()
+                and sha_marker.is_file()
+                and sha_marker.read_text(encoding="utf-8", errors="replace").strip() == full_sha
+            ):
+                if link_baseline_artifacts and not should_defer:
                     self._link_baseline_compiled_artifacts(
                         local_staged_dir,
                         remote_staged_dir=remote_staged_dir,
                     )
-            else:
-                tmp_unpack_dir = local_stage_dir / f".{short_sha}.{uuid.uuid4().hex[:8]}.tmp"
-                tmp_unpack_dir.mkdir(parents=True, exist_ok=True)
-                try:
-                    tar_proc = subprocess.run(
-                        ["tar", "-xzf", str(tmp_tar), "-C", str(tmp_unpack_dir)],
+                return remote_staged_dir
+
+            if should_defer:
+                norm_staged = _norm_posix(remote_staged_dir)
+                for manifest_name, archive_name, mode in (
+                    (f"delta-{short_sha}.json", f"delta-{short_sha}.tar.gz", "delta"),
+                    (f"src-{short_sha}.manifest.json", f"src-{short_sha}.tar.gz", "full"),
+                ):
+                    mpath = local_stage_dir / manifest_name
+                    apath = local_stage_dir / archive_name
+                    if mpath.is_file() and apath.is_file() and apath.stat().st_size > 0:
+                        try:
+                            existing_meta = json.loads(mpath.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            existing_meta = None
+                        if (
+                            isinstance(existing_meta, dict)
+                            and str(existing_meta.get("commit_sha") or "").strip() == full_sha
+                        ):
+                            existing_meta.setdefault("mode", mode)
+                            existing_meta.setdefault("stage_remote_dir", remote_stage_dir)
+                            existing_meta.setdefault("target_remote_dir", norm_staged)
+                            existing_meta.setdefault(
+                                "link_baseline_artifacts", bool(link_baseline_artifacts)
+                            )
+                            self._deferred_staged_commits[norm_staged] = existing_meta
+                            return remote_staged_dir
+
+                base_remote = self.active_src_remote_dir.strip() or _derive_src_remote_dir(
+                    self.config.mounts, self.config.container_repo_path
+                )
+                base_container_dir = (
+                    self._resolve_container_path(base_remote)
+                    if base_remote
+                    else (self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR)
+                )
+                resolved_base_sha = (base_commit_sha or "").strip()
+                if not resolved_base_sha and base_remote:
+                    try:
+                        base_local = self._to_local(base_remote)
+                        if base_local.is_dir():
+                            resolved_base_sha = _read_local_base_commit_sha(base_local)
+                    except (OSError, ValueError):
+                        resolved_base_sha = ""
+
+                delta_spec: tuple[list[str], list[str]] | None = None
+                if resolved_base_sha and base_remote and _norm_posix(base_remote) != norm_staged:
+                    delta_spec = _compute_git_delta_files(
+                        repo,
+                        resolved_base_sha,
+                        full_sha,
+                        max_changed_files=_DELTA_MAX_CHANGED_FILES,
+                    )
+
+                with tempfile.TemporaryDirectory(
+                    prefix=f"perfopt-stage-{short_sha}-"
+                ) as local_tmp_str:
+                    local_tmp_dir = Path(local_tmp_str)
+                    if delta_spec is not None:
+                        changed_files, deleted_files = delta_spec
+                        local_delta_tar = local_tmp_dir / f"delta-{short_sha}.tar.gz"
+                        delta_ok = False
+                        if changed_files:
+                            arc_delta = subprocess.run(
+                                [
+                                    "git",
+                                    "--no-optional-locks",
+                                    "-C",
+                                    str(repo),
+                                    "archive",
+                                    "--format=tar.gz",
+                                    "-o",
+                                    str(local_delta_tar),
+                                    full_sha,
+                                    "--",
+                                    *changed_files,
+                                ],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                            )
+                            delta_ok = (
+                                arc_delta.returncode == 0
+                                and local_delta_tar.is_file()
+                                and local_delta_tar.stat().st_size > 0
+                            )
+                        else:
+                            with tarfile.open(local_delta_tar, "w:gz"):
+                                pass
+                            delta_ok = (
+                                local_delta_tar.is_file() and local_delta_tar.stat().st_size > 0
+                            )
+
+                        if delta_ok:
+                            delta_sha256 = _sha256_file(local_delta_tar)
+                            remote_delta_tar = local_stage_dir / f"delta-{short_sha}.tar.gz"
+                            _copy_file_atomic_stream(local_delta_tar, remote_delta_tar)
+                            delta_manifest: dict[str, Any] = {
+                                "mode": "delta",
+                                "commit_sha": full_sha,
+                                "short_sha": short_sha,
+                                "base_commit_sha": resolved_base_sha,
+                                "base_container_dir": base_container_dir,
+                                "stage_remote_dir": remote_stage_dir,
+                                "target_remote_dir": norm_staged,
+                                "archive_name": f"delta-{short_sha}.tar.gz",
+                                "archive_sha256": delta_sha256,
+                                "changed_files": changed_files,
+                                "deleted_files": deleted_files,
+                                "link_baseline_artifacts": bool(link_baseline_artifacts),
+                            }
+                            _write_bytes_atomic_local(
+                                local_stage_dir / f"delta-{short_sha}.json",
+                                (
+                                    json.dumps(delta_manifest, indent=2, sort_keys=True) + "\n"
+                                ).encode("utf-8"),
+                            )
+                            self._deferred_staged_commits[norm_staged] = delta_manifest
+                            return remote_staged_dir
+
+                    local_full_tar = local_tmp_dir / f"src-{short_sha}.tar.gz"
+                    arc_full = subprocess.run(
+                        [
+                            "git",
+                            "--no-optional-locks",
+                            "-C",
+                            str(repo),
+                            "archive",
+                            "--format=tar.gz",
+                            "-o",
+                            str(local_full_tar),
+                            full_sha,
+                        ],
                         capture_output=True,
                         text=True,
                         check=False,
                     )
-                    if tar_proc.returncode != 0:
+                    if (
+                        arc_full.returncode != 0
+                        or not local_full_tar.is_file()
+                        or local_full_tar.stat().st_size == 0
+                    ):
                         raise RuntimeError(
-                            f"tar extraction failed for {full_sha}: {tar_proc.stderr.strip()}"
+                            f"git archive failed for {full_sha} in {repo}: {arc_full.stderr.strip()}"
                         )
-                except FileNotFoundError:
-                    _safe_extract_tar_gz(tmp_tar, tmp_unpack_dir)
-                _write_bytes_atomic_local(
-                    tmp_unpack_dir / ".staged_commit_sha",
-                    f"{full_sha}\n".encode("utf-8"),
-                )
-                if link_baseline_artifacts:
-                    self._link_baseline_compiled_artifacts(
-                        tmp_unpack_dir,
-                        remote_staged_dir=remote_staged_dir,
+                    full_sha256 = _sha256_file(local_full_tar)
+                    local_tar_dst = self._to_local(remote_tar)
+                    _copy_file_atomic_stream(local_full_tar, local_tar_dst)
+                    full_manifest: dict[str, Any] = {
+                        "mode": "full",
+                        "commit_sha": full_sha,
+                        "short_sha": short_sha,
+                        "base_container_dir": base_container_dir,
+                        "stage_remote_dir": remote_stage_dir,
+                        "target_remote_dir": norm_staged,
+                        "archive_name": f"src-{short_sha}.tar.gz",
+                        "archive_sha256": full_sha256,
+                        "link_baseline_artifacts": bool(link_baseline_artifacts),
+                    }
+                    _write_bytes_atomic_local(
+                        local_stage_dir / f"src-{short_sha}.manifest.json",
+                        (json.dumps(full_manifest, indent=2, sort_keys=True) + "\n").encode(
+                            "utf-8"
+                        ),
                     )
-                backup_dir: Path | None = None
-                if local_staged_dir.exists() or local_staged_dir.is_symlink():
-                    backup_dir = local_stage_dir / f".old-{short_sha}.{uuid.uuid4().hex[:8]}"
-                    os.replace(local_staged_dir, backup_dir)
-                os.replace(tmp_unpack_dir, local_staged_dir)
-                tmp_unpack_dir = None
-                if backup_dir is not None:
-                    if backup_dir.is_symlink() or backup_dir.is_file():
-                        backup_dir.unlink(missing_ok=True)
-                    else:
-                        shutil.rmtree(backup_dir, ignore_errors=True)
-        finally:
-            tmp_tar.unlink(missing_ok=True)
-            if tmp_unpack_dir is not None and tmp_unpack_dir.exists():
-                shutil.rmtree(tmp_unpack_dir, ignore_errors=True)
+                    self._deferred_staged_commits[norm_staged] = full_manifest
+                    return remote_staged_dir
+
+            tmp_tar = local_stage_dir / f".src-{short_sha}.{uuid.uuid4().hex[:8]}.tar.gz.tmp"
+            tmp_unpack_dir: Path | None = None
+            try:
+                arc_proc = subprocess.run(
+                    [
+                        "git",
+                        "--no-optional-locks",
+                        "-C",
+                        str(repo),
+                        "archive",
+                        "--format=tar.gz",
+                        "-o",
+                        str(tmp_tar),
+                        full_sha,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if arc_proc.returncode != 0 or not tmp_tar.is_file() or tmp_tar.stat().st_size == 0:
+                    raise RuntimeError(
+                        f"git archive failed for {full_sha} in {repo}: {arc_proc.stderr.strip()}"
+                    )
+
+                if use_spool_unpack:
+                    local_tar = self._to_local(remote_tar)
+                    os.replace(tmp_tar, local_tar)
+                    tar_sha256 = _sha256_file(local_tar)
+                    container_tar = self._resolve_container_path(remote_tar)
+                    container_staged_dir = self._resolve_container_path(remote_staged_dir)
+                    unpack_script = "\n".join(
+                        [
+                            "set -euo pipefail",
+                            f"echo {shlex.quote(f'{tar_sha256}  {container_tar}')} | sha256sum -c",
+                            f"rm -rf {shlex.quote(container_staged_dir)}",
+                            f"mkdir -p {shlex.quote(container_staged_dir)}",
+                            f"tar -xzf {shlex.quote(container_tar)} -C {shlex.quote(container_staged_dir)}",
+                            f"printf '%s\\n' {shlex.quote(full_sha)} > "
+                            f"{shlex.quote(container_staged_dir + '/.staged_commit_sha')}",
+                        ]
+                    )
+                    unpack_job_id = _validate_job_id(
+                        f"free-stage-{short_sha}-{uuid.uuid4().hex[:6]}"
+                    )
+                    eff_timeout = (
+                        min(self.job_timeout_s, 600.0)
+                        if unpack_timeout_s is None
+                        else float(unpack_timeout_s)
+                    )
+                    handle = self.submit_job(
+                        unpack_job_id,
+                        unpack_script,
+                        gpus=0,
+                        workdir="",
+                        wall_s=max(60, int(round(eff_timeout))),
+                    )
+                    polled = self._wait_for_handle(None, handle, timeout_s=eff_timeout)
+                    if not polled.done or polled.rc != 0:
+                        log_tail = self._read_job_log(handle)[-400:]
+                        raise RuntimeError(
+                            f"failed to unpack {remote_tar} -> {remote_staged_dir} via spool job "
+                            f"{unpack_job_id} (rc={polled.rc}): {polled.detail}; {log_tail}"
+                        )
+                    if link_baseline_artifacts:
+                        self._link_baseline_compiled_artifacts(
+                            local_staged_dir,
+                            remote_staged_dir=remote_staged_dir,
+                        )
+                else:
+                    tmp_unpack_dir = local_stage_dir / f".{short_sha}.{uuid.uuid4().hex[:8]}.tmp"
+                    tmp_unpack_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        tar_proc = subprocess.run(
+                            ["tar", "-xzf", str(tmp_tar), "-C", str(tmp_unpack_dir)],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if tar_proc.returncode != 0:
+                            raise RuntimeError(
+                                f"tar extraction failed for {full_sha}: {tar_proc.stderr.strip()}"
+                            )
+                    except FileNotFoundError:
+                        _safe_extract_tar_gz(tmp_tar, tmp_unpack_dir)
+                    _write_bytes_atomic_local(
+                        tmp_unpack_dir / ".staged_commit_sha",
+                        f"{full_sha}\n".encode("utf-8"),
+                    )
+                    if link_baseline_artifacts:
+                        self._link_baseline_compiled_artifacts(
+                            tmp_unpack_dir,
+                            remote_staged_dir=remote_staged_dir,
+                        )
+                    backup_dir: Path | None = None
+                    if local_staged_dir.exists() or local_staged_dir.is_symlink():
+                        backup_dir = local_stage_dir / f".old-{short_sha}.{uuid.uuid4().hex[:8]}"
+                        os.replace(local_staged_dir, backup_dir)
+                    os.replace(tmp_unpack_dir, local_staged_dir)
+                    tmp_unpack_dir = None
+                    if backup_dir is not None:
+                        if backup_dir.is_symlink() or backup_dir.is_file():
+                            backup_dir.unlink(missing_ok=True)
+                        else:
+                            shutil.rmtree(backup_dir, ignore_errors=True)
+            finally:
+                tmp_tar.unlink(missing_ok=True)
+                if tmp_unpack_dir is not None and tmp_unpack_dir.exists():
+                    shutil.rmtree(tmp_unpack_dir, ignore_errors=True)
 
         return remote_staged_dir
 
@@ -9433,6 +10390,8 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         extra_mounts: Sequence[str] = (),
         wall_s: float | str | None = None,
         priority: int = 0,
+        pre_cd_lines: Sequence[str] = (),
+        commit_sha: str = "",
     ) -> RemoteJobHandle:
         """Atomically enqueue ``<local_spool>/pending/<job_id>.sh`` via local POSIX mount."""
         del extra_mounts
@@ -9464,6 +10423,12 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
             if src_remote_dir and src_remote_dir.strip()
             else self.active_src_remote_dir
         ) or None
+        resolved_pre_cd = [str(line) for line in pre_cd_lines if str(line).strip()]
+        if not resolved_pre_cd and effective_src:
+            resolved_pre_cd = self._compute_stage_unpack_lines_for(
+                effective_src,
+                commit_sha=commit_sha,
+            )
         merged_env = self.config.effective_env(extra_env)
         env_lines = _render_env_exports_with_pythonpath(
             merged_env,
@@ -9487,6 +10452,8 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
             "set -u",
             "#spool: " + " ".join(header_tokens),
         ]
+        if resolved_pre_cd:
+            script_lines.extend(resolved_pre_cd)
         if workdir.strip():
             script_lines.append(f"cd {shlex.quote(workdir.strip())} || exit 1")
         script_lines.extend(env_lines)

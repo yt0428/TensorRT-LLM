@@ -1796,10 +1796,55 @@ class MultiSiteSpoolExecutor:
             ):
                 ep.spool_executor.lease_spec = ep.lease_spec
 
+    def preferred_healthy_site(self, *, now: float | None = None) -> SiteEndpoint:
+        """Return the preferred healthy site endpoint, avoiding circuit-broken/maintenance sites."""
+        now_ts = float(self.router._clock()) if now is None else float(now)
+        healthy_candidates: list[tuple[tuple[int, int, int, int], SiteEndpoint]] = []
+        non_maint_candidates: list[tuple[tuple[int, int, int, int], SiteEndpoint]] = []
+
+        for idx, ep in enumerate(self.router.endpoints):
+            if self.router.is_site_unavailable(ep.site_id, now=now_ts):
+                continue
+            snap = self.router.cached_snapshot(ep.site_id)
+            if snap is not None and snap.maintenance_blocked:
+                continue
+            if not ep.resolve_spool_dir():
+                continue
+            has_live = 1 if (snap is not None and snap.alive_watchers > 0) else 0
+            is_pref = (
+                1
+                if (self.default_preferred_site and ep.site_id == self.default_preferred_site)
+                else 0
+            )
+            rank = (has_live, is_pref, ep.priority, -idx)
+            non_maint_candidates.append((rank, ep))
+            if snap is None or snap.healthy:
+                healthy_candidates.append((rank, ep))
+
+        if healthy_candidates:
+            return max(healthy_candidates, key=lambda item: item[0])[1]
+        if non_maint_candidates:
+            return max(non_maint_candidates, key=lambda item: item[0])[1]
+        return self.router.endpoints[0]
+
+    def preferred_healthy_spool_dir(
+        self,
+        *,
+        now: float | None = None,
+        local: bool = False,
+    ) -> str:
+        """Return the spool directory of a healthy non-maintenance site (fallback: primary site)."""
+        endpoint = self.preferred_healthy_site(now=now)
+        if local:
+            local_path = endpoint.resolve_local_spool_dir()
+            if local_path is not None:
+                return str(local_path)
+        return endpoint.resolve_spool_dir()
+
     @property
     def default_spool_dir(self) -> str:
-        """Primary site's spool directory (used by workflow recovery helpers)."""
-        return self.router.endpoints[0].resolve_spool_dir()
+        """Preferred healthy site's spool directory (used by workflow recovery and prompts)."""
+        return self.preferred_healthy_spool_dir()
 
     def free_gpus(self) -> int:
         """Report aggregate schedulable GPU capacity summed across healthy sites."""
@@ -1829,9 +1874,16 @@ class MultiSiteSpoolExecutor:
 
     def resource_snapshot(self) -> dict[str, Any]:
         """Return a multi-site resource snapshot for ``PerfOptimizeV2Workflow``."""
+        now_ts = float(self.router._clock())
         sites_info: dict[str, Any] = {}
+        unavailable_sites: list[str] = []
         for ep in self.router.endpoints:
             snap = self.router.cached_snapshot(ep.site_id)
+            is_unavail = self.router.is_site_unavailable(ep.site_id, now=now_ts) or bool(
+                snap is not None and snap.maintenance_blocked
+            )
+            if is_unavail:
+                unavailable_sites.append(ep.site_id)
             sites_info[ep.site_id] = {
                 "interconnect_class": ep.interconnect_class,
                 "gpus_per_node": ep.gpus_per_node,
@@ -1839,12 +1891,18 @@ class MultiSiteSpoolExecutor:
                 "max_wall_s": ep.max_wall_s,
                 "priority": ep.priority,
                 "spool_dir": ep.resolve_spool_dir(),
+                "unavailable": is_unavail,
                 "snapshot": snap.to_dict() if snap is not None else None,
             }
+        healthy_ep = self.preferred_healthy_site(now=now_ts)
+        healthy_spool = healthy_ep.resolve_spool_dir()
         return {
             "executor": "multi_site_spool",
             "free_gpus": self.free_gpus(),
-            "default_spool_dir": self.default_spool_dir,
+            "default_spool_dir": healthy_spool,
+            "preferred_healthy_site": healthy_ep.site_id,
+            "preferred_healthy_spool_dir": healthy_spool,
+            "unavailable_sites": unavailable_sites,
             "sites": sites_info,
         }
 

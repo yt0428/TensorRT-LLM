@@ -5986,3 +5986,444 @@ def test_done_receipt_written_on_bench_ok_survives_teardown_sigterm(tmp_path: Pa
     assert gang_done["rc"] == 0
     assert gang_done["reason"] == "exit"
     assert gang_done["execution_mode"] == "gang"
+
+
+def test_stage_source_commit_concurrent_dedup_and_stale_tmp_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4 concurrent threads staging the same commit trigger exactly 1 git archive and 0 duplicates."""
+    from agent_flow.workflows.perf_optimize_v2.execution import remote_spool as rs_mod
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    base_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    (repo / "tensorrt_llm" / "feature.py").write_text("VALUE = 42\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "feat"], check=True)
+    cand_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    short_sha = cand_sha[:12]
+
+    local_mount = tmp_path / "mnt"
+    remote_prefix = "/cluster/shared/acct"
+    remote_root = f"{remote_prefix}/perf-opt-v2"
+    remote_spool = f"{remote_root}/spools/bench"
+    remote_base = f"{remote_prefix}/TensorRT-LLM"
+    remote_stage = f"{remote_root}/stage"
+
+    local_base = local_mount / "TensorRT-LLM"
+    (local_base / "tensorrt_llm").mkdir(parents=True)
+    (local_base / ".staged_commit_sha").write_text(f"{base_sha}\n", encoding="utf-8")
+
+    local_stage = local_mount / "perf-opt-v2" / "stage"
+    local_stage.mkdir(parents=True)
+
+    # Plant one stale (>600s old) tmp dir and one fresh tmp dir for cand_sha.
+    stale_tmp = local_stage / f".src-{short_sha}.stale001.tmp"
+    stale_tmp.mkdir()
+    (stale_tmp / "junk.txt").write_text("stale\n", encoding="utf-8")
+    old_ts = time.time() - 3600.0
+    os.utime(stale_tmp, (old_ts, old_ts))
+
+    fresh_tmp = local_stage / f".src-{short_sha}.fresh001.tmp"
+    fresh_tmp.mkdir()
+
+    cfg = RemoteSpoolConfig(
+        lease_job_id="770091",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        storage_mode="shared_fs",
+        mounts=(
+            f"{remote_base}:/workspace/TensorRT-LLM",
+            f"{remote_stage}:/mnt/stage",
+            f"{remote_spool}:{remote_spool}",
+        ),
+        active_src_remote_dir=remote_base,
+        mount_map={remote_prefix: str(local_mount)},
+    )
+    executor = MountedSharedSpoolExecutor(cfg)
+
+    archive_calls = 0
+    tar_calls = 0
+    count_lock = threading.Lock()
+    real_run = subprocess.run
+
+    def _counting_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal archive_calls, tar_calls
+        if isinstance(cmd, (list, tuple)) and cmd:
+            if str(cmd[0]) == "git" and "archive" in [str(x) for x in cmd]:
+                with count_lock:
+                    archive_calls += 1
+                time.sleep(0.05)
+            elif str(cmd[0]) == "tar":
+                with count_lock:
+                    tar_calls += 1
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(rs_mod.subprocess, "run", _counting_run)
+
+    # 1. Concurrent 4-thread deferred staging: exactly 1 git archive, 0 tar -xzf, stale tmp removed.
+    barrier = threading.Barrier(4)
+    results: list[str] = []
+    errors: list[BaseException] = []
+
+    def _worker_deferred() -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            res = executor.stage_source_commit(repo, cand_sha, defer_unpack_to_compute=True)
+            results.append(res)
+        except BaseException as exc:  # pragma: no cover - diagnostic capture
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker_deferred) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert not errors
+    assert len(results) == 4
+    assert set(results) == {f"{remote_stage}/{short_sha}"}
+    assert archive_calls == 1
+    assert tar_calls == 0
+    assert not (local_stage / short_sha).exists()
+    assert (local_stage / f"delta-{short_sha}.tar.gz").is_file()
+    assert (local_stage / f"delta-{short_sha}.json").is_file()
+    assert not stale_tmp.exists()
+    assert fresh_tmp.exists()
+
+    # 2. Concurrent 4-thread immediate local unpack on a fresh commit: exactly 1 archive + 1 tar.
+    (repo / "tensorrt_llm" / "feature2.py").write_text("VALUE = 99\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "feat2"], check=True)
+    cand_sha_2 = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    archive_calls = 0
+    tar_calls = 0
+    results_local: list[str] = []
+    barrier2 = threading.Barrier(4)
+
+    def _worker_local() -> None:
+        try:
+            barrier2.wait(timeout=5.0)
+            res = executor.stage_source_commit(repo, cand_sha_2, defer_unpack_to_compute=False)
+            results_local.append(res)
+        except BaseException as exc:  # pragma: no cover - diagnostic capture
+            errors.append(exc)
+
+    threads2 = [threading.Thread(target=_worker_local) for _ in range(4)]
+    for t in threads2:
+        t.start()
+    for t in threads2:
+        t.join(timeout=15.0)
+
+    assert not errors
+    assert len(results_local) == 4
+    assert set(results_local) == {f"{remote_stage}/{cand_sha_2[:12]}"}
+    assert archive_calls == 1
+    assert tar_calls <= 1
+    assert (local_stage / cand_sha_2[:12] / ".staged_commit_sha").read_text(
+        encoding="utf-8"
+    ).strip() == cand_sha_2
+
+
+def test_stage_source_commit_deferred_delta_and_full_compute_node_unpack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify deferred delta overlay + full archive VM staging and real compute-node unpack + provenance."""
+    from agent_flow.workflows.perf_optimize_v2.execution import remote_spool as rs_mod
+
+    # 1. Build a local git repo with baseline commit + candidate commit (add, modify, delete).
+    repo = tmp_path / "cand_repo"
+    _init_git_repo(repo)
+    (repo / "tensorrt_llm" / "__init__.py").write_text(
+        'SOURCE_TAG = "baseline_init"\n', encoding="utf-8"
+    )
+    (repo / "tensorrt_llm" / "keep_mod.py").write_text("VAL = 'base'\n", encoding="utf-8")
+    (repo / "tensorrt_llm" / "obsolete_mod.py").write_text("LEGACY = True\n", encoding="utf-8")
+    (repo / "tensorrt_llm" / "untouched.py").write_text("UNTOUCHED = 123\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "baseline"], check=True)
+    base_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    # Candidate edits keep_mod.py, adds new_pkg/fast_op.py, deletes obsolete_mod.py,
+    # while leaving tensorrt_llm/__init__.py untouched!
+    (repo / "tensorrt_llm" / "keep_mod.py").write_text("VAL = 'optimized'\n", encoding="utf-8")
+    (repo / "tensorrt_llm" / "new_pkg").mkdir(parents=True)
+    (repo / "tensorrt_llm" / "new_pkg" / "fast_op.py").write_text("FAST = 7\n", encoding="utf-8")
+    (repo / "tensorrt_llm" / "obsolete_mod.py").unlink()
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "candidate"], check=True)
+    cand_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    short_sha = cand_sha[:12]
+
+    # 2. Build a realistic compiled baseline directory matching base_sha (host-direct for real execution).
+    host_root = tmp_path / "cluster_root"
+    base_dir = host_root / "TensorRT-LLM"
+    (base_dir / "tensorrt_llm" / "libs").mkdir(parents=True)
+    (base_dir / "tensorrt_llm" / "__init__.py").write_text(
+        'SOURCE_TAG = "baseline_init"\n', encoding="utf-8"
+    )
+    (base_dir / "tensorrt_llm" / "keep_mod.py").write_text("VAL = 'base'\n", encoding="utf-8")
+    (base_dir / "tensorrt_llm" / "obsolete_mod.py").write_text("LEGACY = True\n", encoding="utf-8")
+    (base_dir / "tensorrt_llm" / "untouched.py").write_text("UNTOUCHED = 123\n", encoding="utf-8")
+    (base_dir / "tensorrt_llm" / "libs" / "libtensorrt_llm.so").write_bytes(b"ELF-LIB-DELTA")
+    (base_dir / "tensorrt_llm" / "bindings.cpython-312-x86_64-linux-gnu.so").write_bytes(
+        b"ELF-BIND-DELTA"
+    )
+    (base_dir / ".staged_commit_sha").write_text(f"{base_sha}\n", encoding="utf-8")
+
+    work_root = host_root / "perf-opt-v2"
+    spool_dir = work_root / "spools" / "bench"
+    stage_dir = work_root / "stage"
+
+    cfg = RemoteSpoolConfig(
+        lease_job_id="770092",
+        remote_root=str(work_root),
+        spool_dir=str(spool_dir),
+        storage_mode="shared_fs",
+        python=sys.executable,
+        container_image="docker://nvcr.io/nvidia/tensorrt-llm/release:latest",
+        active_src_remote_dir=str(base_dir),
+        mounts=(),
+    )
+    executor = MountedSharedSpoolExecutor(cfg)
+
+    # Simulate FUSE/SSHFS mount detection with 0 watchers -> must auto-defer without VM tar -xzf!
+    monkeypatch.setattr(rs_mod, "_is_network_or_fuse_mount", lambda _p: True)
+
+    staged_dir = executor.stage_source_commit(repo, cand_sha)
+    assert staged_dir == str(stage_dir / short_sha)
+    target_path = Path(staged_dir)
+    assert not target_path.exists()  # Never unpacked on VM!
+    assert (stage_dir / f"delta-{short_sha}.tar.gz").is_file()
+    assert not (stage_dir / f"src-{short_sha}.tar.gz").exists()
+    delta_meta = json.loads((stage_dir / f"delta-{short_sha}.json").read_text(encoding="utf-8"))
+    assert delta_meta["mode"] == "delta"
+    assert delta_meta["commit_sha"] == cand_sha
+    assert delta_meta["base_commit_sha"] == base_sha
+    assert sorted(delta_meta["changed_files"]) == [
+        "tensorrt_llm/keep_mod.py",
+        "tensorrt_llm/new_pkg/fast_op.py",
+    ]
+    assert delta_meta["deleted_files"] == ["tensorrt_llm/obsolete_mod.py"]
+    assert executor._resolve_container_repo_workdir(staged_dir) == staged_dir
+
+    # Verify standard, gang, and multistep scripts inject compute-node unpack BEFORE `cd <target>`.
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    for name in ("launch_server.sh", "run_bench.sh", "run_accuracy.sh", "run_profile.sh"):
+        p = runner_dir / name
+        p.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        p.chmod(0o755)
+    base_cfg_file = tmp_path / "base_cfg.yaml"
+    base_cfg_file.write_text("tensor_parallel_size: 4\n", encoding="utf-8")
+
+    std_meta = executor.submit_bench_candidate(
+        {"id": "delta-std"},
+        commit_sha=cand_sha,
+        runner_dir=runner_dir,
+        base_config_path=base_cfg_file,
+        out_dir=tmp_path / "std_out",
+        repo_path=repo,
+    )
+    std_script = (spool_dir / "pending" / f"{std_meta['job_id']}.sh").read_text(encoding="utf-8")
+    _check_shell_syntax(std_script, tmp_path, "deferred_std.sh")
+    assert "_PERFOPT_STAGE_MARKER=" in std_script
+    assert std_script.index("_PERFOPT_STAGE_MARKER=") < std_script.index(
+        f"cd {shlex.quote(staged_dir)} || exit 1"
+    )
+
+    unpack_lines = executor._compute_stage_unpack_lines_for(staged_dir, commit_sha=cand_sha)
+    assert unpack_lines
+    gang_plan = build_gang_job_script(
+        job_id="delta-gang",
+        container_workdir=staged_dir,
+        container_run_dir=str(work_root / "runs" / "delta-gang"),
+        container_out_dir=str(work_root / "runs" / "delta-gang" / "out"),
+        container_spool_dir=str(spool_dir),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml="tensor_parallel_size: 8\n",
+        python_bin=sys.executable,
+        commit_sha=cand_sha,
+        stage_unpack_lines=unpack_lines,
+    )
+    _check_shell_syntax(gang_plan.script, tmp_path, "deferred_gang.sh")
+    assert gang_plan.script.index("_PERFOPT_STAGE_MARKER=") < gang_plan.script.index(
+        f"cd {shlex.quote(staged_dir)} || exit 1"
+    )
+
+    ms_plan = build_multinode_or_disagg_steps(
+        job_id="delta-ms",
+        container_image="docker://nvcr.io/nvidia/tensorrt-llm/release:latest",
+        mounts=(),
+        container_workdir=staged_dir,
+        container_run_dir=str(work_root / "runs" / "delta-ms"),
+        container_out_dir=str(work_root / "runs" / "delta-ms" / "out"),
+        container_spool_dir=str(spool_dir),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml="tensor_parallel_size: 8\n",
+        python_bin=sys.executable,
+        commit_sha=cand_sha,
+        stage_unpack_lines=unpack_lines,
+        step_container_workdir=str(base_dir),
+    )
+    for step in ms_plan.steps:
+        assert step.container_workdir == str(base_dir)
+        step_script = step.command[2]
+        assert step_script.index("_PERFOPT_STAGE_MARKER=") < step_script.index(
+            f"cd {shlex.quote(staged_dir)} || exit 1"
+        )
+
+    # 3. Execute _render_compute_stage_unpack_lines() + provenance probe in a real bash subprocess!
+    probe_out = tmp_path / "delta_probe_out"
+    probe_cmd = executor._provenance_probe_command(
+        str(probe_out),
+        commit_sha=cand_sha,
+        repo_dir=staged_dir,
+    )
+    env_exports = _render_env_exports_with_pythonpath(
+        {"PYTHONPATH": str(base_dir)},
+        prepend_pythonpath=staged_dir,
+    )
+    verify_py = (
+        "import os, pathlib, tensorrt_llm; "
+        "import tensorrt_llm.keep_mod as km; "
+        "import tensorrt_llm.new_pkg.fast_op as fast_mod; "
+        "import tensorrt_llm.untouched as ut; "
+        "assert km.VAL == 'optimized'; "
+        "assert fast_mod.FAST == 7; "
+        "assert ut.UNTOUCHED == 123; "
+        f"assert os.path.realpath(tensorrt_llm.__file__).startswith(os.path.realpath({staged_dir!r})); "
+        "so = pathlib.Path(tensorrt_llm.__file__).parent / 'libs' / 'libtensorrt_llm.so'; "
+        "assert so.read_bytes() == b'ELF-LIB-DELTA'; "
+        "bind = pathlib.Path(tensorrt_llm.__file__).parent / 'bindings.cpython-312-x86_64-linux-gnu.so'; "
+        "assert bind.read_bytes() == b'ELF-BIND-DELTA'"
+    )
+    compute_script = "\n".join(
+        [
+            "set -euo pipefail",
+            *unpack_lines,
+            f"cd {shlex.quote(staged_dir)} || exit 1",
+            *env_exports,
+            probe_cmd,
+            f"{shlex.quote(sys.executable)} -c {shlex.quote(verify_py)}",
+        ]
+    )
+    run_proc = subprocess.run(
+        ["bash", "-c", compute_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run_proc.returncode == 0, f"delta compute unpack failed: {run_proc.stderr}"
+
+    assert target_path.is_dir()
+    assert (target_path / ".staged_commit_sha").read_text(encoding="utf-8").strip() == cand_sha
+    assert not (target_path / "tensorrt_llm" / "obsolete_mod.py").exists()
+    assert not (target_path / "tensorrt_llm" / "__init__.py").is_symlink()
+    assert (target_path / "tensorrt_llm" / "libs").is_symlink()
+    assert (target_path / "tensorrt_llm" / "untouched.py").is_symlink()
+    prov = json.loads((probe_out / "provenance.json").read_text(encoding="utf-8"))
+    assert prov["ok"] is True
+    assert prov["staged_commit_sha"] == cand_sha
+    assert prov["origin"].startswith(os.path.realpath(staged_dir))
+
+    # Idempotent 0s skip: deleting delta tar and re-running unpack lines still exits 0!
+    (stage_dir / f"delta-{short_sha}.tar.gz").unlink()
+    recheck = subprocess.run(
+        ["bash", "-c", "\n".join(["set -euo pipefail", *unpack_lines])],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert recheck.returncode == 0, recheck.stderr
+
+    # 4. Full single-file archive fallback (when baseline commit is unknown).
+    (base_dir / ".staged_commit_sha").unlink()
+    (repo / "tensorrt_llm" / "keep_mod.py").write_text("VAL = 'full_tarball'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "cand_full"], check=True)
+    full_cand_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    full_short = full_cand_sha[:12]
+
+    staged_full = executor.stage_source_commit(repo, full_cand_sha, defer_unpack_to_compute=True)
+    assert staged_full == str(stage_dir / full_short)
+    assert not Path(staged_full).exists()
+    assert (stage_dir / f"src-{full_short}.tar.gz").is_file()
+    assert (stage_dir / f"src-{full_short}.manifest.json").is_file()
+    assert not (stage_dir / f"delta-{full_short}.tar.gz").exists()
+
+    full_unpack_lines = executor._compute_stage_unpack_lines_for(
+        staged_full,
+        commit_sha=full_cand_sha,
+    )
+    full_probe_out = tmp_path / "full_probe_out"
+    full_compute_script = "\n".join(
+        [
+            "set -euo pipefail",
+            *full_unpack_lines,
+            f"cd {shlex.quote(staged_full)} || exit 1",
+            *_render_env_exports_with_pythonpath(
+                {"PYTHONPATH": str(base_dir)},
+                prepend_pythonpath=staged_full,
+            ),
+            executor._provenance_probe_command(
+                str(full_probe_out),
+                commit_sha=full_cand_sha,
+                repo_dir=staged_full,
+            ),
+        ]
+    )
+    full_proc = subprocess.run(
+        ["bash", "-c", full_compute_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert full_proc.returncode == 0, f"full compute unpack failed: {full_proc.stderr}"
+    assert (Path(staged_full) / ".staged_commit_sha").read_text(
+        encoding="utf-8"
+    ).strip() == full_cand_sha
+    assert "full_tarball" in (Path(staged_full) / "tensorrt_llm" / "keep_mod.py").read_text(
+        encoding="utf-8"
+    )
+    assert (Path(staged_full) / "tensorrt_llm" / "libs").is_symlink()
+    full_prov = json.loads((full_probe_out / "provenance.json").read_text(encoding="utf-8"))
+    assert full_prov["ok"] is True
+    assert full_prov["staged_commit_sha"] == full_cand_sha
