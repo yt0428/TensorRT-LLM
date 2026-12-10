@@ -5123,3 +5123,206 @@ def test_three_tier_explicit_config_resolution_zero_seed_configs(tmp_path: Path)
     )
     assert scout_cfg["tensor_parallel_size"] == 8
     assert scout_cfg["max_batch_size"] == 8
+
+
+def test_frontier_scout_forwards_latest_integrated_head_and_repo_path(tmp_path: Path) -> None:
+    """Verify frontier_scout forwards current integrated HEAD commit_sha and repo_path to submit_sweep_plan."""
+    repo = _make_signed_repo(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    ws = tmp_path / "ws_head_sweep"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    recorded: list[dict[str, Any]] = []
+
+    class _HeadRecordingSpool:
+        def submit_sweep_plan(
+            self,
+            task: Any,
+            *,
+            sweep_points: Any,
+            runner_dir: Path,
+            out_dir: Path,
+            base_config_path: Path | str | None = None,
+            gpus: int | None = None,
+            deployment: str | None = None,
+            disagg_spec: dict[str, Any] | None = None,
+            commit_sha: str = "",
+            repo_path: Path | str | None = None,
+        ) -> dict[str, Any]:
+            recorded.append(
+                {
+                    "task_id": task.id,
+                    "commit_sha": commit_sha,
+                    "repo_path": Path(repo_path) if repo_path is not None else None,
+                    "gpus": gpus,
+                    "deployment": deployment,
+                }
+            )
+            return {"job_id": f"sweep-{task.id}", "spool": str(spool)}
+
+        def collect_sweep_plan(
+            self, _meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            return {"ok": rc == 0, "rc": rc, "raw_result_paths": []}
+
+        def poll_job(self, *_args: Any, **_kwargs: Any) -> JobPollResult:
+            return JobPollResult(done=False, detail="running")
+
+    def _analyst_agent(_meta: dict[str, Any], prompt: str) -> str:
+        dec_path = _extract_decision_path(prompt)
+        dec_path.write_text(
+            yaml.safe_dump(
+                {
+                    "decision": "ANALYSIS_READY",
+                    "summary": "scout latest head",
+                    "sweep_plan": {
+                        "deployment": "agg",
+                        "points": [
+                            {
+                                "point_id": "agg_tp8_c4",
+                                "concurrency": 4,
+                                "serving_config": {
+                                    "tensor_parallel_size": 8,
+                                    "pipeline_parallel_size": 1,
+                                },
+                            }
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return "ready"
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_analyst_agent),
+        spool_executor=_HeadRecordingSpool(),
+        enable_challenger=False,
+        skip_access_check=True,
+    )
+    wf.preflight()
+
+    # Advance repository HEAD by 1 commit after preflight (simulating integrated optimization).
+    (repo / "models" / "fast_op.py").write_text("def run_op(x):\n    return x * 9\n")
+    _git(repo, "add", "models/fast_op.py")
+    _git(repo, "commit", "-s", "-m", "integrated optimization commit")
+    latest_head = _git(repo, "rev-parse", "HEAD")
+
+    out = wf._run_analyst_task(
+        PerfTask(id="scout-after-land", kind="frontier_scout", goal="Scout on latest HEAD"),
+        resume_context=None,
+    )
+    assert out.decision == "WAITING_JOB"
+    assert len(recorded) == 1
+    assert recorded[0]["commit_sha"] == latest_head
+    assert recorded[0]["repo_path"] == repo
+    assert recorded[0]["gpus"] == 8
+
+
+def test_frontier_scout_zero_valid_outputs_returns_blocked_environment(tmp_path: Path) -> None:
+    """Verify frontier_scout returns BLOCKED(environment) when sweep produces 0 valid outputs even if rc=0."""
+    repo = _make_signed_repo(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    ws = tmp_path / "ws_zero_outputs"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    class _EmptyOutputSpool:
+        def submit_sweep_plan(
+            self,
+            task: Any,
+            *,
+            sweep_points: Any,
+            runner_dir: Path,
+            out_dir: Path,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            return {"job_id": f"sweep-{task.id}", "spool": str(spool)}
+
+        def collect_sweep_plan(
+            self, _meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            return {
+                "ok": rc == 0,
+                "rc": rc,
+                "raw_result_paths": [],
+                "detail": "remote job finished rc=0 without benchmark outputs",
+            }
+
+        def poll_job(self, *_args: Any, **_kwargs: Any) -> JobPollResult:
+            return JobPollResult(done=True, rc=0)
+
+    def _analyst_agent(_meta: dict[str, Any], prompt: str) -> str:
+        dec_path = _extract_decision_path(prompt)
+        dec_path.write_text(
+            yaml.safe_dump(
+                {
+                    "decision": "ANALYSIS_READY",
+                    "summary": "scout tp8 baseline",
+                    "sweep_plan": {
+                        "deployment": "agg",
+                        "points": [
+                            {
+                                "point_id": "agg_tp8_c4",
+                                "concurrency": 4,
+                                "serving_config": {
+                                    "tensor_parallel_size": 8,
+                                    "pipeline_parallel_size": 1,
+                                },
+                            }
+                        ],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return "ready"
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_analyst_agent),
+        spool_executor=_EmptyOutputSpool(),
+        enable_challenger=False,
+        skip_access_check=True,
+    )
+    wf.preflight()
+
+    scout_task = PerfTask(id="scout-empty-rc0", kind="frontier_scout", goal="Scout TP8 baseline")
+    submit_out = wf._run_analyst_task(scout_task, resume_context=None)
+    assert submit_out.decision == "WAITING_JOB"
+
+    # 1. Async resume with rc=0 but empty raw_result_paths MUST return BLOCKED(environment), NOT done!
+    resume_out = wf._run_analyst_task(
+        scout_task,
+        resume_context={"job_rc": 0, "resume_hint": "async_collect:frontier_scout"},
+    )
+    assert resume_out.decision == "BLOCKED"
+    assert resume_out.blocked_reason == "environment"
+    assert resume_out.payload["blocked_reason"] == "environment"
+    assert "0 valid benchmark outputs" in resume_out.summary
+    receipt = wf._read_task_receipt(scout_task.id)
+    assert receipt is not None
+    assert receipt["decision"] == "BLOCKED"
+    assert "0 valid benchmark outputs" in receipt["summary"]
+    assert wf.blackboard.load_frontier().points == []
+
+    # 2. Unparsable/corrupt raw JSON file yielding 0 parsed samples also returns BLOCKED(environment).
+    corrupt_json = tmp_path / "corrupt_bench.json"
+    corrupt_json.write_text("{not valid json", encoding="utf-8")
+    corrupt_out = wf._finalize_frontier_scout_sweep(
+        PerfTask(id="scout-corrupt-rc0", kind="frontier_scout", goal="Scout corrupt"),
+        decision="ANALYSIS_READY",
+        summary="scout corrupt",
+        payload={"decision": "ANALYSIS_READY", "summary": "scout corrupt"},
+        sweep_points=[{"point_id": "agg_tp8_c4", "concurrency": 4}],
+        sweep_raw={"ok": True, "rc": 0, "raw_result_paths": [str(corrupt_json)]},
+    )
+    assert corrupt_out.decision == "BLOCKED"
+    assert corrupt_out.blocked_reason == "environment"
+    assert "0 valid benchmark outputs" in corrupt_out.summary

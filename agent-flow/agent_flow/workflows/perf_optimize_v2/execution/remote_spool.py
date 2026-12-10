@@ -2275,18 +2275,59 @@ def _gpus_from_serving_config(cfg: Mapping[str, Any]) -> int | None:
     return None
 
 
-def _derive_parallel_sizes(cfg: Mapping[str, Any], fallback_gpus: int) -> tuple[int, int, int]:
+_STANDARD_SYSTEM_BIN_DIRS: frozenset[str] = frozenset(
+    {"/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin"}
+)
+
+
+def _escape_bash_double_quoted(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+
+
+def _render_python_bin_path_lines(python_bin: str) -> list[str]:
+    """Prepend the directory containing ``python_bin`` onto ``PATH`` inside container steps."""
+    cleaned = str(python_bin or "").strip()
+    if "/" not in cleaned:
+        return []
+    bin_dir = posixpath.dirname(cleaned)
+    if not bin_dir or bin_dir == ".":
+        return []
+    escaped = _escape_bash_double_quoted(bin_dir)
+    if bin_dir in _STANDARD_SYSTEM_BIN_DIRS:
+        return [
+            'case ":${PATH:-}:" in',
+            f'  *":{escaped}:"*) ;;',
+            f'  *) export PATH="{escaped}:${{PATH:-}}" ;;',
+            "esac",
+        ]
+    return [f'export PATH="{escaped}:${{PATH:-}}"']
+
+
+def _derive_parallel_sizes(
+    cfg: Mapping[str, Any],
+    fallback_gpus: int,
+) -> tuple[int, int | None, int]:
+    """Derive ``(tp_size, ep_size, pp_size)`` without clobbering DEP/YAML EP with ``ep_size=1``."""
     tp = _positive_int(cfg.get("tensor_parallel_size") or cfg.get("tp_size") or cfg.get("tp"))
     pp = (
         _positive_int(cfg.get("pipeline_parallel_size") or cfg.get("pp_size") or cfg.get("pp")) or 1
     )
-    ep = (
-        _positive_int(cfg.get("moe_expert_parallel_size") or cfg.get("ep_size") or cfg.get("ep"))
-        or 1
-    )
+    ep = _positive_int(cfg.get("moe_expert_parallel_size") or cfg.get("ep_size") or cfg.get("ep"))
     if tp is None:
         tp = max(1, int(fallback_gpus) // max(1, pp))
+    if ep is None:
+        moe_tp = _positive_int(cfg.get("moe_tensor_parallel_size") or cfg.get("moe_tp_size"))
+        if moe_tp is not None and tp % moe_tp == 0:
+            ep = tp // moe_tp
     return tp, ep, pp
+
+
+def _format_serve_parallel_flags(tp_size: int, ep_size: int | None, pp_size: int) -> str:
+    parts = [f"--tp_size {int(tp_size)}"]
+    if ep_size is not None and int(ep_size) > 0:
+        parts.append(f"--ep_size {int(ep_size)}")
+    parts.append(f"--pp_size {int(pp_size)}")
+    return " ".join(parts)
 
 
 def _parse_disagg_role_instances(
@@ -2734,6 +2775,86 @@ def _render_provenance_probe_cmd(
     )
 
 
+def _render_service_status_trap_lines(
+    *,
+    service_status_dir: str,
+    step_name: str,
+) -> list[str]:
+    status_file = f"{service_status_dir.rstrip('/')}/{step_name}.rc"
+    return [
+        f"_PERFOPT_SVC_STATUS_DIR={shlex.quote(service_status_dir.rstrip('/'))}",
+        f"_PERFOPT_SVC_RC_FILE={shlex.quote(status_file)}",
+        'mkdir -p "$_PERFOPT_SVC_STATUS_DIR"',
+        '_PERFOPT_SVC_PID=""',
+        "_PERFOPT_SVC_RECORDED=0",
+        "_write_service_rc() {",
+        '  local _rc="${1:-$?}"',
+        '  if [[ "$_PERFOPT_SVC_RECORDED" -eq 0 ]]; then',
+        "    _PERFOPT_SVC_RECORDED=1",
+        '    mkdir -p "$_PERFOPT_SVC_STATUS_DIR" 2>/dev/null || true',
+        '    if [[ "$_rc" -ne 0 || ! -s "$_PERFOPT_SVC_RC_FILE" ]]; then',
+        '      local _tmp="${_PERFOPT_SVC_RC_FILE}.tmp.${SLURM_PROCID:-0}.$$"',
+        '      printf \'%s\\n\' "$_rc" > "$_tmp" 2>/dev/null '
+        '&& mv -f "$_tmp" "$_PERFOPT_SVC_RC_FILE" 2>/dev/null || true',
+        "    fi",
+        "  fi",
+        "}",
+        "_cleanup_service() {",
+        '  local _rc="${1:-$?}"',
+        "  trap - EXIT INT TERM",
+        '  if [[ -n "${_PERFOPT_SVC_PID:-}" ]] && kill -0 "${_PERFOPT_SVC_PID}" 2>/dev/null; then',
+        '    kill -TERM "${_PERFOPT_SVC_PID}" 2>/dev/null || true',
+        "    for _ in 1 2 3 4 5; do",
+        '      kill -0 "${_PERFOPT_SVC_PID}" 2>/dev/null || break',
+        "      sleep 1",
+        "    done",
+        '    kill -KILL "${_PERFOPT_SVC_PID}" 2>/dev/null || true',
+        '    wait "${_PERFOPT_SVC_PID}" 2>/dev/null || true',
+        "  fi",
+        '  _write_service_rc "$_rc"',
+        '  exit "$_rc"',
+        "}",
+        "trap '_cleanup_service \"$?\"' EXIT",
+        "trap '_cleanup_service 130' INT",
+        "trap '_cleanup_service 143' TERM",
+    ]
+
+
+def _render_service_launch_lines(launch_cmd: str) -> list[str]:
+    return [
+        "set +e",
+        f"{launch_cmd} &",
+        "_PERFOPT_SVC_PID=$!",
+        'wait "$_PERFOPT_SVC_PID"',
+        "_PERFOPT_SVC_EXIT=$?",
+        '_PERFOPT_SVC_PID=""',
+        'exit "$_PERFOPT_SVC_EXIT"',
+    ]
+
+
+def _render_service_status_check_lines(service_status_dir: str) -> list[str]:
+    return [
+        f"SERVICE_STATUS_DIR={shlex.quote(service_status_dir.rstrip('/'))}",
+        'mkdir -p "$SERVICE_STATUS_DIR"',
+        "_check_service_failures() {",
+        "  local _rc_file _svc_name _svc_rc",
+        '  for _rc_file in "$SERVICE_STATUS_DIR"/*.rc; do',
+        '    [[ -e "$_rc_file" ]] || continue',
+        '    if [[ -s "$_rc_file" ]]; then',
+        '      _svc_name="$(basename "$_rc_file" .rc)"',
+        '      _svc_rc="$(head -n 1 "$_rc_file" | tr -d \'[:space:]\')"',
+        '      echo "multistep: service step ${_svc_name} exited prematurely '
+        '(rc=${_svc_rc:-unknown}, status_file=${_rc_file})" >&2',
+        '      if [[ "$_svc_rc" =~ ^[1-9][0-9]*$ && "$_svc_rc" -le 255 ]]; then',
+        '        exit "$_svc_rc"',
+        "      fi",
+        "      exit 1",
+        "    fi",
+        "  done",
+        "}",
+    ]
+
+
 def _render_health_wait_lines(
     url_var: str,
     *,
@@ -2741,18 +2862,38 @@ def _render_health_wait_lines(
     ready_timeout_s: int,
     pid_var: str = "",
     log_hint: str = "",
+    check_service_failures: bool = False,
+    endpoint_file: str = "",
+    endpoint_host_var: str = "",
+    endpoint_port: int | None = None,
 ) -> list[str]:
     lines = [
         f"READY_TIMEOUT={max(1, int(ready_timeout_s))}",
         "START_TS=$(date +%s)",
         "while true; do",
     ]
+    if check_service_failures:
+        lines.append("  _check_service_failures")
     if pid_var:
         lines.extend(
             [
                 f'  if [[ -n "${{{pid_var}:-}}" ]] && ! kill -0 "${{{pid_var}}}" 2>/dev/null; then',
                 f'    echo "multistep: process {pid_var} exited prematurely ({log_hint})" >&2',
                 "    exit 1",
+                "  fi",
+            ]
+        )
+    if endpoint_file and endpoint_host_var and endpoint_port is not None:
+        lines.extend(
+            [
+                f"  if [[ -s {shlex.quote(endpoint_file)} ]]; then",
+                f'    _ep_raw="$(cat {shlex.quote(endpoint_file)})"',
+                '    _ep_host="${_ep_raw%%:*}"',
+                '    if [[ -n "$_ep_host" ]]; then',
+                f'      {endpoint_host_var}="$_ep_host"',
+                f"      export {endpoint_host_var}",
+                f'      {url_var}="http://${{{endpoint_host_var}}}:{int(endpoint_port)}/health"',
+                "    fi",
                 "  fi",
             ]
         )
@@ -2796,9 +2937,13 @@ def _render_done_receipt_trap_lines(
         f"DONE_RC={shlex.quote(done_rc)}",
         'mkdir -p "$DONE_DIR"',
         "_PERFOPT_DONE_WRITTEN=0",
+        "BENCH_OK=0",
         "cleanup_main() {",
-        "  local rc=$?",
+        '  local rc="${1:-$?}"',
         "  trap - EXIT INT TERM",
+        '  if [[ "$rc" -eq 0 && "${BENCH_OK:-0}" -ne 1 ]]; then',
+        "    rc=143",
+        "  fi",
     ]
     if proxy_pid_var:
         lines.extend(
@@ -2827,7 +2972,9 @@ def _render_done_receipt_trap_lines(
             "  fi",
             '  exit "$rc"',
             "}",
-            "trap cleanup_main EXIT INT TERM",
+            "trap 'cleanup_main \"$?\"' EXIT",
+            "trap 'exit 130' INT",
+            "trap 'exit 143' TERM",
         ]
     )
     return lines
@@ -2852,6 +2999,8 @@ class MultiStepTopologyPlan:
     proxy_port: int = DEFAULT_MULTISTEP_SERVER_PORT
     server_port: int = DEFAULT_MULTISTEP_SERVER_PORT
     head_node_env: str = DEFAULT_HEAD_NODE_ENV
+    service_status_dir: str = ""
+    service_step_names: tuple[str, ...] = ()
     staged_files: dict[str, bytes] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -2873,6 +3022,8 @@ class MultiStepTopologyPlan:
             "proxy_port": self.proxy_port,
             "server_port": self.server_port,
             "head_node_env": self.head_node_env,
+            "service_status_dir": self.service_status_dir,
+            "service_step_names": list(self.service_step_names),
         }
 
 
@@ -2986,6 +3137,8 @@ def build_multinode_or_disagg_steps(
         return cmds
 
     staged_files: dict[str, bytes] = {}
+    service_status_dir = f"{run_dir}/service_status"
+    python_path_lines = _render_python_bin_path_lines(python_bin)
 
     if eff_deployment == "agg":
         base_cfg = _load_yaml_mapping(base_config_yaml)
@@ -3014,6 +3167,7 @@ def build_multinode_or_disagg_steps(
             )
 
         tp_size, ep_size, pp_size = _derive_parallel_sizes(base_cfg, inferred_gpus)
+        parallel_flags = _format_serve_parallel_flags(tp_size, ep_size, pp_size)
         if bool(base_cfg.get("enable_attention_dp")):
             topology_label = f"dep{inferred_gpus}"
         elif pp_size > 1:
@@ -3028,23 +3182,28 @@ def build_multinode_or_disagg_steps(
         srv_env_lines = _render_env_exports_with_pythonpath(merged_env, prepend_pythonpath=workdir)
         serve_args = (
             f"trtllm-llmapi-launch trtllm-serve {shlex.quote(ckpt)} "
-            f'--host "${{HEAD_NODE}}" --port {port} '
-            f"--tp_size {tp_size} --ep_size {ep_size} --pp_size {pp_size} "
+            f'--host "$STEP_HOST" --port {port} '
+            f"{parallel_flags} "
             f"--extra_llm_api_options {shlex.quote(merged_cfg_path)}"
         )
         if profile_mode:
-            launch_line = (
-                f"exec bash {shlex.quote(run_dir + '/runner/run_profile.sh')} "
+            launch_cmd = (
+                f"bash {shlex.quote(run_dir + '/runner/run_profile.sh')} "
                 f'--out-dir "{out_dir}/profile/rank-${{SLURM_PROCID:-0}}" -- '
                 f"{serve_args}"
             )
         else:
-            launch_line = f"exec {serve_args}"
+            launch_cmd = serve_args
 
         srv_lines: list[str] = [
             "set -euo pipefail",
+            *_render_service_status_trap_lines(
+                service_status_dir=service_status_dir,
+                step_name="agg_server",
+            ),
             f"cd {shlex.quote(workdir)} || exit 1",
             *srv_env_lines,
+            *python_path_lines,
             *setup_lines,
             *(
                 ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
@@ -3057,6 +3216,8 @@ def build_multinode_or_disagg_steps(
             'export RANK="$_RANK" LOCAL_RANK="$_LOCAL_RANK" WORLD_SIZE="$_WORLD_SIZE"',
             *_render_autotuner_rank_lines(),
             *_render_head_node_lines(eff_head_env, python_bin=python_bin),
+            'STEP_HOST="$(hostname -f 2>/dev/null || hostname)"',
+            'if [[ -z "$STEP_HOST" ]]; then STEP_HOST="$HEAD_NODE"; fi',
             'if [[ "$_RANK" == "0" ]]; then',
             f"  mkdir -p {shlex.quote(out_dir + '/server')} {shlex.quote(run_dir + '/endpoints')}",
             "  "
@@ -3066,10 +3227,10 @@ def build_multinode_or_disagg_steps(
                 repo_dir=workdir,
                 commit_sha=commit_sha,
             ),
-            f"  printf '%s:%s\\n' \"$HEAD_NODE\" {port} > {shlex.quote(agg_ep_file)}.tmp.$$",
+            f"  printf '%s:%s\\n' \"$STEP_HOST\" {port} > {shlex.quote(agg_ep_file)}.tmp.$$",
             f"  mv -f {shlex.quote(agg_ep_file)}.tmp.$$ {shlex.quote(agg_ep_file)}",
             "fi",
-            launch_line,
+            *_render_service_launch_lines(launch_cmd),
         ]
         srv_script = "\n".join(srv_lines) + "\n"
         staged_files["steps/step_0_agg_server.sh"] = srv_script.encode("utf-8")
@@ -3080,6 +3241,7 @@ def build_multinode_or_disagg_steps(
             "set -euo pipefail",
             f"cd {shlex.quote(workdir)} || exit 1",
             *main_env_lines,
+            *python_path_lines,
             *setup_lines,
             *(
                 ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
@@ -3095,6 +3257,7 @@ def build_multinode_or_disagg_steps(
                 nodes=nodes,
                 total_gpus=inferred_gpus,
             ),
+            *_render_service_status_check_lines(service_status_dir),
             f"mkdir -p {shlex.quote(out_dir)}",
             *_render_head_node_lines(
                 eff_head_env,
@@ -3106,8 +3269,13 @@ def build_multinode_or_disagg_steps(
                 "HEALTH_URL",
                 python_bin=python_bin,
                 ready_timeout_s=ready_timeout_s,
+                check_service_failures=True,
+                endpoint_file=agg_ep_file,
+                endpoint_host_var="HEAD_NODE",
+                endpoint_port=port,
             ),
             *_default_bench_cmds(base_url_expr),
+            "BENCH_OK=1",
         ]
         main_script = "\n".join(main_lines) + "\n"
         staged_files["steps/step_1_agg_main.sh"] = main_script.encode("utf-8")
@@ -3147,6 +3315,8 @@ def build_multinode_or_disagg_steps(
             server_port=port,
             proxy_port=port,
             head_node_env=eff_head_env,
+            service_status_dir=service_status_dir,
+            service_step_names=("agg_server",),
             staged_files=staged_files,
         )
 
@@ -3238,6 +3408,7 @@ def build_multinode_or_disagg_steps(
     endpoints_dir = f"{run_dir}/endpoints"
 
     steps_list: list[BrokerStepSpec] = []
+    service_step_names: list[str] = []
     ctx_endpoint_files: list[str] = []
     gen_endpoint_files: list[str] = []
     node_offset = 0
@@ -3249,6 +3420,8 @@ def build_multinode_or_disagg_steps(
         p_port = ctx_base_port + p_idx
         ep_file = f"{endpoints_dir}/ctx_{p_idx}.endpoint"
         ctx_endpoint_files.append(ep_file)
+        ctx_step_name = f"ctx_{p_idx}"
+        service_step_names.append(ctx_step_name)
 
         ctx_env = dict(base_env)
         ctx_env.update(ctx_env_extra)
@@ -3257,10 +3430,22 @@ def build_multinode_or_disagg_steps(
         ctx_env_lines = _render_env_exports_with_pythonpath(ctx_env, prepend_pythonpath=workdir)
 
         ctx_tp, ctx_ep, ctx_pp = _derive_parallel_sizes(ctx_cfg, p_gpus)
+        ctx_parallel_flags = _format_serve_parallel_flags(ctx_tp, ctx_ep, ctx_pp)
+        ctx_serve_cmd = (
+            f"trtllm-llmapi-launch trtllm-serve {shlex.quote(ckpt)} "
+            f'--host "$STEP_HOST" --port {p_port} '
+            f"{ctx_parallel_flags} "
+            f"--extra_llm_api_options {shlex.quote(ctx_cfg_path)}"
+        )
         ctx_lines: list[str] = [
             "set -euo pipefail",
+            *_render_service_status_trap_lines(
+                service_status_dir=service_status_dir,
+                step_name=ctx_step_name,
+            ),
             f"cd {shlex.quote(workdir)} || exit 1",
             *ctx_env_lines,
+            *python_path_lines,
             *setup_lines,
             "export CUDA_DEVICE_MAX_CONNECTIONS=32",
             "unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true",
@@ -3295,12 +3480,7 @@ def build_multinode_or_disagg_steps(
             f"  printf '%s:%s\\n' \"$STEP_HOST\" {p_port} > {shlex.quote(ep_file)}.tmp.$$",
             f"  mv -f {shlex.quote(ep_file)}.tmp.$$ {shlex.quote(ep_file)}",
             "fi",
-            (
-                f"exec trtllm-llmapi-launch trtllm-serve {shlex.quote(ckpt)} "
-                f'--host "$STEP_HOST" --port {p_port} '
-                f"--tp_size {ctx_tp} --ep_size {ctx_ep} --pp_size {ctx_pp} "
-                f"--config {shlex.quote(ctx_cfg_path)}"
-            ),
+            *_render_service_launch_lines(ctx_serve_cmd),
         ]
         ctx_script = "\n".join(ctx_lines) + "\n"
         staged_files[f"steps/step_{len(steps_list)}_ctx_{p_idx}.sh"] = ctx_script.encode("utf-8")
@@ -3329,6 +3509,8 @@ def build_multinode_or_disagg_steps(
         d_port = gen_base_port + d_idx
         ep_file = f"{endpoints_dir}/gen_{d_idx}.endpoint"
         gen_endpoint_files.append(ep_file)
+        gen_step_name = f"gen_{d_idx}"
+        service_step_names.append(gen_step_name)
 
         gen_env = dict(base_env)
         gen_env.update(gen_env_extra)
@@ -3347,25 +3529,31 @@ def build_multinode_or_disagg_steps(
         gen_env_lines = _render_env_exports_with_pythonpath(gen_env, prepend_pythonpath=workdir)
 
         gen_tp, gen_ep, gen_pp = _derive_parallel_sizes(gen_cfg, d_gpus)
+        gen_parallel_flags = _format_serve_parallel_flags(gen_tp, gen_ep, gen_pp)
         gen_serve_cmd = (
             f"trtllm-llmapi-launch trtllm-serve {shlex.quote(ckpt)} "
             f'--host "$STEP_HOST" --port {d_port} '
-            f"--tp_size {gen_tp} --ep_size {gen_ep} --pp_size {gen_pp} "
-            f"--config {shlex.quote(gen_cfg_path)}"
+            f"{gen_parallel_flags} "
+            f"--extra_llm_api_options {shlex.quote(gen_cfg_path)}"
         )
         if profile_mode:
-            gen_launch_line = (
-                f"exec bash {shlex.quote(run_dir + '/runner/run_profile.sh')} "
+            gen_launch_cmd = (
+                f"bash {shlex.quote(run_dir + '/runner/run_profile.sh')} "
                 f'--out-dir "{out_dir}/profile/gen-{d_idx}-rank-${{SLURM_PROCID:-0}}" -- '
                 f"{gen_serve_cmd}"
             )
         else:
-            gen_launch_line = f"exec {gen_serve_cmd}"
+            gen_launch_cmd = gen_serve_cmd
 
         gen_lines: list[str] = [
             "set -euo pipefail",
+            *_render_service_status_trap_lines(
+                service_status_dir=service_status_dir,
+                step_name=gen_step_name,
+            ),
             f"cd {shlex.quote(workdir)} || exit 1",
             *gen_env_lines,
+            *python_path_lines,
             *setup_lines,
             f"export CUDA_DEVICE_MAX_CONNECTIONS={shlex.quote(gen_env['CUDA_DEVICE_MAX_CONNECTIONS'])}",
             *(
@@ -3391,7 +3579,7 @@ def build_multinode_or_disagg_steps(
             f"  printf '%s:%s\\n' \"$STEP_HOST\" {d_port} > {shlex.quote(ep_file)}.tmp.$$",
             f"  mv -f {shlex.quote(ep_file)}.tmp.$$ {shlex.quote(ep_file)}",
             "fi",
-            gen_launch_line,
+            *_render_service_launch_lines(gen_launch_cmd),
         ]
         gen_script = "\n".join(gen_lines) + "\n"
         staged_files[f"steps/step_{len(steps_list)}_gen_{d_idx}.sh"] = gen_script.encode("utf-8")
@@ -3431,13 +3619,14 @@ def build_multinode_or_disagg_steps(
         "internal_request_auth_key": auth_key,
     }
     all_ep_quoted = " ".join(shlex.quote(p) for p in (*ctx_endpoint_files, *gen_endpoint_files))
-    proxy_base_url = "http://${HEAD_NODE}:${PROXY_PORT}"
+    proxy_base_url = "http://${PROXY_HOST}:${PROXY_PORT}"
     proxy_log = f"{out_dir}/disagg_proxy.log"
 
     main_lines = [
         "set -euo pipefail",
         f"cd {shlex.quote(workdir)} || exit 1",
         *proxy_env_lines,
+        *python_path_lines,
         *setup_lines,
         'PROXY_PID=""',
         *_render_done_receipt_trap_lines(
@@ -3450,13 +3639,18 @@ def build_multinode_or_disagg_steps(
             total_gpus=resolved_total_gpus,
             proxy_pid_var="PROXY_PID",
         ),
+        *_render_service_status_check_lines(service_status_dir),
         f"mkdir -p {shlex.quote(out_dir)} {shlex.quote(endpoints_dir)}",
         *_render_head_node_lines(eff_head_env, python_bin=python_bin),
+        'PROXY_HOST="$(hostname -f 2>/dev/null || hostname)"',
+        'if [[ -z "$PROXY_HOST" ]]; then PROXY_HOST="$HEAD_NODE"; fi',
+        "export PROXY_HOST",
         f"PROXY_PORT={proxy_port}",
         f"EP_WAIT_TIMEOUT={max(1, int(ready_timeout_s))}",
         "EP_START_TS=$(date +%s)",
         f"REQUIRED_ENDPOINTS=({all_ep_quoted})",
         "while true; do",
+        "  _check_service_failures",
         "  _all_ready=1",
         '  for _ep in "${REQUIRED_ENDPOINTS[@]}"; do',
         '    if [[ ! -s "$_ep" ]]; then _all_ready=0; break; fi',
@@ -3468,10 +3662,11 @@ def build_multinode_or_disagg_steps(
         "  fi",
         "  sleep 2",
         "done",
+        "_check_service_failures",
         (
             f"{shlex.quote(python_bin)} -c {shlex.quote(_DISAGG_CONFIG_RENDER_PY)} "
             f"{shlex.quote(disagg_cfg_path)} {shlex.quote(out_dir + '/disagg_server_config.yaml')} "
-            '"$HEAD_NODE" "$PROXY_PORT" '
+            '"$PROXY_HOST" "$PROXY_PORT" '
             f"{shlex.quote(json.dumps(disagg_render_spec, sort_keys=True))}"
         ),
         (
@@ -3487,9 +3682,11 @@ def build_multinode_or_disagg_steps(
             ready_timeout_s=ready_timeout_s,
             pid_var="PROXY_PID",
             log_hint=proxy_log,
+            check_service_failures=True,
         ),
         "export AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true",
         *_default_bench_cmds(proxy_base_url),
+        "BENCH_OK=1",
     ]
     main_script = "\n".join(main_lines) + "\n"
     staged_files[f"steps/step_{len(steps_list)}_disagg_main.sh"] = main_script.encode("utf-8")
@@ -3524,6 +3721,8 @@ def build_multinode_or_disagg_steps(
         proxy_port=proxy_port,
         server_port=proxy_port,
         head_node_env=eff_head_env,
+        service_status_dir=service_status_dir,
+        service_step_names=tuple(service_step_names),
         staged_files=staged_files,
     )
 
@@ -4157,7 +4356,30 @@ class _BaseRemoteSpoolExecutor:
                 "multi-step execution requires container_image in RemoteSpoolConfig or LeaseSpec"
             )
 
-        step_mounts = self.config.resolved_mounts(src_remote_dir=effective_src_remote_dir)
+        container_repo_path = self.config.container_repo_path.strip() or DEFAULT_REMOTE_WORKDIR
+        mount_src_dir = effective_src_remote_dir
+        extra_step_mounts: list[str] = []
+        if (
+            isinstance(self, MountedSharedSpoolExecutor)
+            and effective_src_remote_dir
+            and _norm_posix(repo_workdir) != _norm_posix(container_repo_path)
+        ):
+            # Keep the container repo mount pointed at the compiled baseline tree so
+            # symlinks inside staged commits (e.g. tensorrt_llm/libs -> /workspace/TensorRT-LLM/...)
+            # resolve cleanly instead of creating an ELOOP self-reference.
+            baseline_src_dir = self.active_src_remote_dir.strip() or _derive_src_remote_dir(
+                self.config.mounts, container_repo_path
+            )
+            mount_src_dir = baseline_src_dir or None
+            if not _mounts_cover_writable_any_target(self.config.mounts, effective_src_remote_dir):
+                extra_step_mounts.append(
+                    f"{effective_src_remote_dir.rstrip('/')}:{repo_workdir.rstrip('/')}"
+                )
+
+        step_mounts = self.config.resolved_mounts(
+            src_remote_dir=mount_src_dir,
+            extra_mounts=tuple(extra_step_mounts),
+        )
         merged_env = self.config.effective_env(extra_env)
         token = uuid.uuid4().hex
 
@@ -4228,6 +4450,11 @@ class _BaseRemoteSpoolExecutor:
                 plan.steps,
                 job_name=safe_id,
                 head_node_env=plan.head_node_env,
+                service_status_dir=f"{remote_run_dir}/service_status",
+                service_step_names=plan.service_step_names,
+                done_rc_path=f"{spool_dir}/done/{safe_id}.rc",
+                done_json_path=f"{spool_dir}/done/{safe_id}.json",
+                done_token=token,
             )
             merged_extra_files["multistep.sbatch"] = sbatch_text.encode("utf-8")
 
@@ -4249,6 +4476,10 @@ class _BaseRemoteSpoolExecutor:
                 (local_spool / subdir).mkdir(parents=True, exist_ok=True)
             (local_spool / "done" / f"{safe_id}.rc").unlink(missing_ok=True)
             (local_spool / "done" / f"{safe_id}.json").unlink(missing_ok=True)
+            local_svc_status = Path(to_local(f"{remote_run_dir}/service_status"))
+            if local_svc_status.is_dir():
+                for stale_rc in local_svc_status.glob("*.rc"):
+                    stale_rc.unlink(missing_ok=True)
 
         if self.broker_backend is not None:
             local_steps_file = local_out / "steps.json"
@@ -4643,6 +4874,64 @@ class _BaseRemoteSpoolExecutor:
         rc = 124 if polled.rc is None else int(polled.rc)
         return self._collect_standard_remote_job(meta, rc=rc)
 
+    def _maybe_stage_source_commit(
+        self,
+        *,
+        repo_path: Path | str | None,
+        commit_sha: str,
+        out_dir: Path,
+    ) -> str | None:
+        """Stage ``commit_sha`` from ``repo_path`` unless the active baseline already matches."""
+        ref = str(commit_sha or "").strip()
+        if repo_path is None or not str(repo_path).strip() or not ref:
+            return None
+        repo_dir = Path(repo_path)
+        if isinstance(self, MountedSharedSpoolExecutor):
+            base_remote = self.active_src_remote_dir.strip() or _derive_src_remote_dir(
+                self.config.mounts, self.config.container_repo_path
+            )
+            if base_remote:
+                try:
+                    base_local = self._to_local(base_remote)
+                    sha_marker = base_local / ".staged_commit_sha"
+                    if sha_marker.is_file():
+                        base_sha = sha_marker.read_text(encoding="utf-8", errors="replace").strip()
+                        if base_sha:
+                            resolved_ref = ref
+                            if repo_dir.is_dir():
+                                rev_proc = subprocess.run(
+                                    [
+                                        "git",
+                                        "--no-optional-locks",
+                                        "-C",
+                                        str(repo_dir),
+                                        "rev-parse",
+                                        "--verify",
+                                        f"{ref}^{{commit}}",
+                                    ],
+                                    capture_output=True,
+                                    text=True,
+                                    check=False,
+                                )
+                                if rev_proc.returncode == 0 and rev_proc.stdout.strip():
+                                    resolved_ref = rev_proc.stdout.strip()
+                            if (
+                                base_sha == resolved_ref
+                                or base_sha.startswith(resolved_ref)
+                                or resolved_ref.startswith(base_sha)
+                            ):
+                                return base_remote
+                except (OSError, ValueError):
+                    pass
+            return self.stage_source_commit(repo_dir, ref)
+        if self.config.storage_mode == "node_local":
+            return self.stage_source_commit(
+                repo_dir,
+                ref,
+                nfs_stage_dir=Path(out_dir) / ".stage",
+            )
+        return self.stage_source_commit(repo_dir, ref)
+
     def submit_profile_capture(
         self,
         task: Any,
@@ -4656,8 +4945,15 @@ class _BaseRemoteSpoolExecutor:
         deployment: str = "",
         disagg_spec: Mapping[str, Any] | None = None,
         gpus: int | None = None,
+        commit_sha: str = "",
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Non-blocking submit for ``run_profile.sh`` wrapping ``launch_server.sh``."""
+        staged_src_remote_dir = self._maybe_stage_source_commit(
+            repo_path=repo_path,
+            commit_sha=commit_sha,
+            out_dir=out_dir,
+        )
         base_cfg_bytes = self._resolve_base_config_bytes(base_config_path=base_config_path)
         eff_deployment, eff_disagg, req_gpus = self._resolve_deployment_and_gpus(
             task,
@@ -4683,6 +4979,8 @@ class _BaseRemoteSpoolExecutor:
                 total_gpus=req_gpus,
                 base_config_bytes=base_cfg_bytes,
                 extra_env=extra_env,
+                commit_sha=commit_sha,
+                src_remote_dir=staged_src_remote_dir,
                 wall_s=wall_s,
                 ready_timeout_s=ready_timeout_s,
                 profile_mode=True,
@@ -4709,6 +5007,8 @@ class _BaseRemoteSpoolExecutor:
             out_dir=out_dir,
             base_config_bytes=base_cfg_bytes,
             extra_env=extra_env,
+            commit_sha=commit_sha,
+            src_remote_dir=staged_src_remote_dir,
             gpus=req_gpus,
             wall_s=wall_s,
         )
@@ -4735,6 +5035,8 @@ class _BaseRemoteSpoolExecutor:
         deployment: str = "",
         disagg_spec: Mapping[str, Any] | None = None,
         gpus: int | None = None,
+        commit_sha: str = "",
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Execute ``run_profile.sh`` wrapping ``launch_server.sh`` and collect server-side traces."""
         meta = self.submit_profile_capture(
@@ -4748,6 +5050,8 @@ class _BaseRemoteSpoolExecutor:
             deployment=deployment,
             disagg_spec=disagg_spec,
             gpus=gpus,
+            commit_sha=commit_sha,
+            repo_path=repo_path,
         )
         polled = self.wait_for_job(task, meta)
         rc = 124 if polled.rc is None else int(polled.rc)
@@ -4768,9 +5072,16 @@ class _BaseRemoteSpoolExecutor:
         deployment: str = "",
         disagg_spec: Mapping[str, Any] | None = None,
         gpus: int | None = None,
+        commit_sha: str = "",
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         if not sweep_points:
             raise ValueError("sweep_points must be non-empty")
+        staged_src_remote_dir = self._maybe_stage_source_commit(
+            repo_path=repo_path,
+            commit_sha=commit_sha,
+            out_dir=out_dir,
+        )
         serialized_plan = json.dumps([dict(pt) for pt in sweep_points], indent=2, sort_keys=True)
         base_cfg_bytes = self._resolve_base_config_bytes(
             base_config_path=base_config_path,
@@ -4808,6 +5119,8 @@ class _BaseRemoteSpoolExecutor:
                 total_gpus=req_gpus,
                 base_config_bytes=base_cfg_bytes,
                 extra_files={"sweep_plan.json": (serialized_plan + "\n").encode("utf-8")},
+                commit_sha=commit_sha,
+                src_remote_dir=staged_src_remote_dir,
                 wall_s=wall_s,
                 ready_timeout_s=ready_timeout_s,
                 num_points=len(sweep_points),
@@ -4841,6 +5154,8 @@ class _BaseRemoteSpoolExecutor:
             out_dir=out_dir,
             base_config_bytes=base_cfg_bytes,
             extra_files={"sweep_plan.json": (serialized_plan + "\n").encode("utf-8")},
+            commit_sha=commit_sha,
+            src_remote_dir=staged_src_remote_dir,
             gpus=req_gpus,
             wall_s=wall_s,
             num_points=len(sweep_points),
@@ -4860,6 +5175,8 @@ class _BaseRemoteSpoolExecutor:
         deployment: str = "",
         disagg_spec: Mapping[str, Any] | None = None,
         gpus: int | None = None,
+        commit_sha: str = "",
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Non-blocking submit for a frontier sweep plan across ``sweep_points``."""
         return self._submit_sweep_batch(
@@ -4874,6 +5191,8 @@ class _BaseRemoteSpoolExecutor:
             deployment=deployment,
             disagg_spec=disagg_spec,
             gpus=gpus,
+            commit_sha=commit_sha,
+            repo_path=repo_path,
         )
 
     def collect_sweep_plan(
@@ -4900,6 +5219,8 @@ class _BaseRemoteSpoolExecutor:
         deployment: str = "",
         disagg_spec: Mapping[str, Any] | None = None,
         gpus: int | None = None,
+        commit_sha: str = "",
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         meta = self._submit_sweep_batch(
             task,
@@ -4914,6 +5235,8 @@ class _BaseRemoteSpoolExecutor:
             deployment=deployment,
             disagg_spec=disagg_spec,
             gpus=gpus,
+            commit_sha=commit_sha,
+            repo_path=repo_path,
         )
         polled = self.wait_for_job(task, meta)
         rc = 124 if polled.rc is None else int(polled.rc)
@@ -4932,6 +5255,8 @@ class _BaseRemoteSpoolExecutor:
         deployment: str = "",
         disagg_spec: Mapping[str, Any] | None = None,
         gpus: int | None = None,
+        commit_sha: str = "",
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Execute a frontier sweep plan remotely across ``sweep_points`` and collect results."""
         if not sweep_points:
@@ -5010,6 +5335,8 @@ class _BaseRemoteSpoolExecutor:
                             deployment=deployment,
                             disagg_spec=disagg_spec,
                             gpus=gpus,
+                            commit_sha=commit_sha,
+                            repo_path=repo_path,
                         )
                         merged_raw.extend(res.get("raw_result_paths") or ())
                         if logits_path is None and res.get("logits_result_path"):
@@ -5045,6 +5372,8 @@ class _BaseRemoteSpoolExecutor:
             deployment=deployment,
             disagg_spec=disagg_spec,
             gpus=gpus,
+            commit_sha=commit_sha,
+            repo_path=repo_path,
         )
         polled = self.wait_for_job(task, meta)
         rc = 124 if polled.rc is None else int(polled.rc)
@@ -5250,8 +5579,14 @@ class _BaseRemoteSpoolExecutor:
         deployment: str = "",
         disagg_spec: Mapping[str, Any] | None = None,
         gpus: int | None = None,
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Non-blocking submit for an uncontaminated L2 accuracy + E2E milestone reconciliation."""
+        staged_src_remote_dir = self._maybe_stage_source_commit(
+            repo_path=repo_path,
+            commit_sha=commit_sha,
+            out_dir=out_dir,
+        )
         base_cfg_bytes = self._resolve_base_config_bytes(base_config_path=base_config_path)
         eff_deployment, eff_disagg, req_gpus = self._resolve_deployment_and_gpus(
             task,
@@ -5277,6 +5612,7 @@ class _BaseRemoteSpoolExecutor:
                 total_gpus=req_gpus,
                 base_config_bytes=base_cfg_bytes,
                 commit_sha=commit_sha,
+                src_remote_dir=staged_src_remote_dir,
                 wall_s=wall_s,
                 ready_timeout_s=ready_timeout_s,
                 apply_bench_duration_floor=False,
@@ -5305,6 +5641,7 @@ class _BaseRemoteSpoolExecutor:
             out_dir=out_dir,
             base_config_bytes=base_cfg_bytes,
             commit_sha=commit_sha,
+            src_remote_dir=staged_src_remote_dir,
             gpus=req_gpus,
             wall_s=wall_s,
             apply_bench_duration_floor=False,
@@ -5332,6 +5669,7 @@ class _BaseRemoteSpoolExecutor:
         deployment: str = "",
         disagg_spec: Mapping[str, Any] | None = None,
         gpus: int | None = None,
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Run an uncontaminated L2 accuracy + E2E milestone reconciliation remotely."""
         meta = self.submit_milestone_reconcile(
@@ -5345,6 +5683,7 @@ class _BaseRemoteSpoolExecutor:
             deployment=deployment,
             disagg_spec=disagg_spec,
             gpus=gpus,
+            repo_path=repo_path,
         )
         polled = self.wait_for_job(task, meta)
         rc = 124 if polled.rc is None else int(polled.rc)

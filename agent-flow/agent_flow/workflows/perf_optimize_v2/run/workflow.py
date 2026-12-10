@@ -5006,6 +5006,34 @@ class PerfOptimizeV2Workflow:
                 note=rej_summary,
                 payload={**updated_payload, "sweep_result": sweep_res},
             )
+        if sweep_points and recorded_points == 0:
+            raw_count = len(list(sweep_res.get("raw_result_paths") or ()))
+            detail = str(
+                sweep_res.get("detail") or sweep_res.get("error") or sweep_res.get("summary") or ""
+            ).strip()
+            empty_summary = (
+                f"frontier_scout sweep produced 0 valid benchmark outputs for {task.id} "
+                f"(planned_points={len(sweep_points)}, raw_result_paths={raw_count}, "
+                f"rc={sweep_res.get('rc')})"
+            )
+            if detail:
+                empty_summary = f"{empty_summary}: {detail}"
+            updated_payload["blocked_reason"] = "environment"
+            self._write_task_receipt(
+                task,
+                decision="BLOCKED",
+                summary=empty_summary,
+                payload=updated_payload,
+                decision_file=decision_path,
+                turn_dir=turn_dir,
+            )
+            return WorkerOutcome(
+                decision="BLOCKED",
+                blocked_reason="environment",
+                summary=empty_summary,
+                note=empty_summary,
+                payload={**updated_payload, "sweep_result": sweep_res},
+            )
         final_summary = summary
         if rejected_submission_reasons:
             final_summary = (
@@ -5258,6 +5286,8 @@ class PerfOptimizeV2Workflow:
                         tree=Path(self.task_spec.identity.trtllm_repo_path),
                     )
 
+            sweep_head_sha = self._current_head()
+            sweep_repo_path = Path(self.task_spec.identity.trtllm_repo_path)
             sweep_invoke_kwargs: dict[str, Any] = {
                 "task": task,
                 "sweep_plan": payload["sweep_plan"],
@@ -5267,7 +5297,10 @@ class PerfOptimizeV2Workflow:
                 "workspace": self.workspace,
                 "runner_dir": self.workspace / RUNNER_DIRNAME,
                 "out_dir": sweep_out_dir,
+                "repo_path": sweep_repo_path,
             }
+            if sweep_head_sha:
+                sweep_invoke_kwargs["commit_sha"] = sweep_head_sha
             if sweep_base_config_path is not None:
                 sweep_invoke_kwargs["base_config_path"] = sweep_base_config_path
             if sweep_gpus is not None:
@@ -5602,6 +5635,7 @@ class PerfOptimizeV2Workflow:
                     workflow=self,
                     workspace=self.workspace,
                     commit_sha=self._current_head(),
+                    repo_path=Path(self.task_spec.identity.trtllm_repo_path),
                     runner_dir=self.workspace / RUNNER_DIRNAME,
                     out_dir=ms_out_dir,
                 )
@@ -5625,6 +5659,7 @@ class PerfOptimizeV2Workflow:
                     workflow=self,
                     workspace=self.workspace,
                     commit_sha=self._current_head(),
+                    repo_path=Path(self.task_spec.identity.trtllm_repo_path),
                     runner_dir=self.workspace / RUNNER_DIRNAME,
                     out_dir=ms_out_dir,
                 )
@@ -5932,7 +5967,8 @@ class PerfOptimizeV2Workflow:
                 "wf": self,
                 "workflow": self,
                 "workspace": self.workspace,
-                "commit_sha": self._current_head(),
+                "commit_sha": _git_stdout(tree, "rev-parse", "HEAD") or self._current_head(),
+                "repo_path": tree,
                 "runner_dir": self.workspace / RUNNER_DIRNAME,
                 "out_dir": profile_out_dir,
             }

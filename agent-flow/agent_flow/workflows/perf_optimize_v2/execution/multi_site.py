@@ -1963,8 +1963,22 @@ class MultiSiteSpoolExecutor:
         disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
+        commit_sha: str = "",
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Select the best site and submit a non-blocking frontier sweep plan."""
+        delegate_kwargs: dict[str, Any] = {
+            "sweep_points": sweep_points,
+            "runner_dir": runner_dir,
+            "out_dir": out_dir,
+            "base_config_path": base_config_path,
+            "ready_timeout_s": ready_timeout_s,
+            "wall_s": wall_s,
+        }
+        if str(commit_sha or "").strip():
+            delegate_kwargs["commit_sha"] = str(commit_sha).strip()
+        if repo_path is not None:
+            delegate_kwargs["repo_path"] = repo_path
         return self._submit_via_router(
             "submit_sweep_plan",
             task,
@@ -1976,14 +1990,7 @@ class MultiSiteSpoolExecutor:
             base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
-            delegate_kwargs={
-                "sweep_points": sweep_points,
-                "runner_dir": runner_dir,
-                "out_dir": out_dir,
-                "base_config_path": base_config_path,
-                "ready_timeout_s": ready_timeout_s,
-                "wall_s": wall_s,
-            },
+            delegate_kwargs=delegate_kwargs,
         )
 
     def collect_sweep_plan(
@@ -2010,8 +2017,22 @@ class MultiSiteSpoolExecutor:
         disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
+        commit_sha: str = "",
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Select the best site and synchronously run a frontier sweep plan."""
+        delegate_kwargs: dict[str, Any] = {
+            "sweep_points": sweep_points,
+            "runner_dir": runner_dir,
+            "out_dir": out_dir,
+            "base_config_path": base_config_path,
+            "ready_timeout_s": ready_timeout_s,
+            "wall_s": wall_s,
+        }
+        if str(commit_sha or "").strip():
+            delegate_kwargs["commit_sha"] = str(commit_sha).strip()
+        if repo_path is not None:
+            delegate_kwargs["repo_path"] = repo_path
         return self._run_via_router(
             "run_sweep_plan",
             "submit_sweep_plan",
@@ -2025,14 +2046,7 @@ class MultiSiteSpoolExecutor:
             base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
-            delegate_kwargs={
-                "sweep_points": sweep_points,
-                "runner_dir": runner_dir,
-                "out_dir": out_dir,
-                "base_config_path": base_config_path,
-                "ready_timeout_s": ready_timeout_s,
-                "wall_s": wall_s,
-            },
+            delegate_kwargs=delegate_kwargs,
         )
 
     # ---------------------------------------------------------- bench candidate
@@ -2165,8 +2179,22 @@ class MultiSiteSpoolExecutor:
         disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
+        commit_sha: str = "",
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Select the best site and submit a non-blocking profiler capture job."""
+        delegate_kwargs: dict[str, Any] = {
+            "runner_dir": runner_dir,
+            "out_dir": out_dir,
+            "extra_env": extra_env,
+            "base_config_path": base_config_path,
+            "ready_timeout_s": ready_timeout_s,
+            "wall_s": wall_s,
+        }
+        if str(commit_sha or "").strip():
+            delegate_kwargs["commit_sha"] = str(commit_sha).strip()
+        if repo_path is not None:
+            delegate_kwargs["repo_path"] = repo_path
         return self._submit_via_router(
             "submit_profile_capture",
             task,
@@ -2177,14 +2205,7 @@ class MultiSiteSpoolExecutor:
             base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
-            delegate_kwargs={
-                "runner_dir": runner_dir,
-                "out_dir": out_dir,
-                "extra_env": extra_env,
-                "base_config_path": base_config_path,
-                "ready_timeout_s": ready_timeout_s,
-                "wall_s": wall_s,
-            },
+            delegate_kwargs=delegate_kwargs,
         )
 
     def collect_profile_capture(
@@ -2211,8 +2232,22 @@ class MultiSiteSpoolExecutor:
         disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
+        commit_sha: str = "",
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Select the best site and synchronously run a profiler capture job."""
+        delegate_kwargs: dict[str, Any] = {
+            "runner_dir": runner_dir,
+            "out_dir": out_dir,
+            "extra_env": extra_env,
+            "base_config_path": base_config_path,
+            "ready_timeout_s": ready_timeout_s,
+            "wall_s": wall_s,
+        }
+        if str(commit_sha or "").strip():
+            delegate_kwargs["commit_sha"] = str(commit_sha).strip()
+        if repo_path is not None:
+            delegate_kwargs["repo_path"] = repo_path
         return self._run_via_router(
             "run_profile_capture",
             "submit_profile_capture",
@@ -2225,14 +2260,7 @@ class MultiSiteSpoolExecutor:
             base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
-            delegate_kwargs={
-                "runner_dir": runner_dir,
-                "out_dir": out_dir,
-                "extra_env": extra_env,
-                "base_config_path": base_config_path,
-                "ready_timeout_s": ready_timeout_s,
-                "wall_s": wall_s,
-            },
+            delegate_kwargs=delegate_kwargs,
         )
 
     # ------------------------------------------------------ milestone reconcile
@@ -2251,8 +2279,19 @@ class MultiSiteSpoolExecutor:
         disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Select the best site and submit a non-blocking L2 milestone reconcile job."""
+        delegate_kwargs: dict[str, Any] = {
+            "commit_sha": commit_sha,
+            "runner_dir": runner_dir,
+            "out_dir": out_dir,
+            "base_config_path": base_config_path,
+            "ready_timeout_s": ready_timeout_s,
+            "wall_s": wall_s,
+        }
+        if repo_path is not None:
+            delegate_kwargs["repo_path"] = repo_path
         return self._submit_via_router(
             "submit_milestone_reconcile",
             task,
@@ -2263,14 +2302,7 @@ class MultiSiteSpoolExecutor:
             base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
-            delegate_kwargs={
-                "commit_sha": commit_sha,
-                "runner_dir": runner_dir,
-                "out_dir": out_dir,
-                "base_config_path": base_config_path,
-                "ready_timeout_s": ready_timeout_s,
-                "wall_s": wall_s,
-            },
+            delegate_kwargs=delegate_kwargs,
         )
 
     def collect_milestone_reconcile(
@@ -2297,8 +2329,19 @@ class MultiSiteSpoolExecutor:
         disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
+        repo_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Select the best site and synchronously run an L2 milestone reconcile job."""
+        delegate_kwargs: dict[str, Any] = {
+            "commit_sha": commit_sha,
+            "runner_dir": runner_dir,
+            "out_dir": out_dir,
+            "base_config_path": base_config_path,
+            "ready_timeout_s": ready_timeout_s,
+            "wall_s": wall_s,
+        }
+        if repo_path is not None:
+            delegate_kwargs["repo_path"] = repo_path
         return self._run_via_router(
             "run_milestone_reconcile",
             "submit_milestone_reconcile",
@@ -2311,14 +2354,7 @@ class MultiSiteSpoolExecutor:
             base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
-            delegate_kwargs={
-                "commit_sha": commit_sha,
-                "runner_dir": runner_dir,
-                "out_dir": out_dir,
-                "base_config_path": base_config_path,
-                "ready_timeout_s": ready_timeout_s,
-                "wall_s": wall_s,
-            },
+            delegate_kwargs=delegate_kwargs,
         )
 
     # ---------------------------------------------------- poll / wait / cleanup

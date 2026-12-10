@@ -4015,3 +4015,528 @@ def test_multistep_inline_helpers_nodelist_and_atomic_done_receipt(tmp_path: Pat
     assert payload["deployment"] == "disagg"
     assert payload["nodes"] == 4
     assert payload["total_gpus"] == 16
+
+
+def test_multistep_venv_path_cli_flags_proxy_host_and_bash_syntax(tmp_path: Path) -> None:
+    """Verify every multistep script exports venv bin PATH, uses --extra_llm_api_options, and passes bash -n."""
+    venv_bin = "/opt/custom-venv/bin"
+    python_bin = f"{venv_bin}/python"
+    expected_path_export = f'export PATH="{venv_bin}:${{PATH:-}}"'
+
+    # 1. Multi-node Agg DEP8 without explicit moe_expert_parallel_size must NOT clobber with --ep_size 1.
+    agg_plan = build_multinode_or_disagg_steps(
+        job_id="agg-dep8-venv",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=("/shared:/shared",),
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/agg-dep8-venv",
+        container_out_dir="/shared/runs/agg-dep8-venv/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="agg",
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump(
+            {
+                "tensor_parallel_size": 8,
+                "pipeline_parallel_size": 1,
+                "enable_attention_dp": True,
+                "moe_tensor_parallel_size": 1,
+            }
+        ),
+        python_bin=python_bin,
+    )
+    assert len(agg_plan.steps) == 2
+    assert agg_plan.service_step_names == ("agg_server",)
+    assert agg_plan.service_status_dir == "/shared/runs/agg-dep8-venv/service_status"
+
+    agg_srv_script = agg_plan.steps[0].command[-1]
+    agg_main_script = agg_plan.steps[1].command[-1]
+    _check_shell_syntax(agg_srv_script, tmp_path, "agg_dep8_srv.sh")
+    _check_shell_syntax(agg_main_script, tmp_path, "agg_dep8_main.sh")
+    assert expected_path_export in agg_srv_script
+    assert expected_path_export in agg_main_script
+    assert "--extra_llm_api_options " in agg_srv_script
+    assert "--config " not in agg_srv_script
+    assert "--tp_size 8 --ep_size 8 --pp_size 1" in agg_srv_script
+    assert "--ep_size 1" not in agg_srv_script
+
+    # Also verify DEP8 omitting both moe_expert_parallel_size and moe_tensor_parallel_size omits --ep_size.
+    agg_no_ep_plan = build_multinode_or_disagg_steps(
+        job_id="agg-dep8-no-ep",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=("/shared:/shared",),
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/agg-dep8-no-ep",
+        container_out_dir="/shared/runs/agg-dep8-no-ep/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="agg",
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump(
+            {"tensor_parallel_size": 8, "pipeline_parallel_size": 1, "enable_attention_dp": True}
+        ),
+        python_bin=python_bin,
+    )
+    assert "--ep_size" not in agg_no_ep_plan.steps[0].command[-1]
+
+    # 2. Disagg 1P2D: every CTX, GEN, and Proxy/Main script exports venv PATH and avoids --config on workers.
+    disagg_plan = build_multinode_or_disagg_steps(
+        job_id="disagg-1p2d-venv",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=("/shared:/shared",),
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/disagg-1p2d-venv",
+        container_out_dir="/shared/runs/disagg-1p2d-venv/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={
+            "ctx_instances": 1,
+            "gen_instances": 2,
+            "ctx_config": {
+                "tensor_parallel_size": 4,
+                "moe_expert_parallel_size": 4,
+                "enable_attention_dp": True,
+            },
+            "gen_config": {
+                "tensor_parallel_size": 4,
+                "moe_expert_parallel_size": 1,
+                "moe_tensor_parallel_size": 4,
+            },
+        },
+        python_bin=python_bin,
+    )
+    assert len(disagg_plan.steps) == 4
+    assert disagg_plan.service_step_names == ("ctx_0", "gen_0", "gen_1")
+    for idx, step in enumerate(disagg_plan.steps):
+        script = step.command[-1]
+        _check_shell_syntax(script, tmp_path, f"disagg_1p2d_step_{idx}.sh")
+        assert expected_path_export in script
+        assert "--config " not in script
+        if idx < 3:
+            assert "--extra_llm_api_options " in script
+    assert "--tp_size 4 --ep_size 4 --pp_size 1" in disagg_plan.steps[0].command[-1]
+    assert "--tp_size 4 --ep_size 1 --pp_size 1" in disagg_plan.steps[1].command[-1]
+    proxy_script = disagg_plan.steps[3].command[-1]
+    assert "trtllm-serve disaggregated -c " in proxy_script
+    assert 'PROXY_HOST="$(hostname -f 2>/dev/null || hostname)"' in proxy_script
+    assert '"$PROXY_HOST" "$PROXY_PORT"' in proxy_script
+    assert 'HEALTH_URL="http://${PROXY_HOST}:${PROXY_PORT}/health"' in proxy_script
+
+
+def test_multistep_service_fail_fast_and_sigterm_receipt(tmp_path: Path) -> None:
+    """Verify early service-step crash fails main step within seconds and SIGTERM writes non-zero rc."""
+    import signal
+    import time as _time
+
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    spool_dir = tmp_path / "spool"
+    (spool_dir / "done").mkdir(parents=True)
+
+    # 1. Agg server step exits 127 (missing trtllm-llmapi-launch) -> writes service_status/agg_server.rc,
+    #    and Agg main step (with ready_timeout_s=1800) fails fast in <5s instead of waiting 1800s!
+    agg_run = tmp_path / "run-agg"
+    agg_out = agg_run / "out"
+    agg_plan = build_multinode_or_disagg_steps(
+        job_id="agg-failfast-1",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=(),
+        container_workdir=str(workdir),
+        container_run_dir=str(agg_run),
+        container_out_dir=str(agg_out),
+        container_spool_dir=str(spool_dir),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        ready_timeout_s=1800,
+        python_bin=sys.executable,
+        token="tok-agg-ff",
+        env={},
+    )
+    clean_env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+    srv_proc = subprocess.run(
+        ["bash", "-c", agg_plan.steps[0].command[-1]],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert srv_proc.returncode == 127
+    svc_rc_file = agg_run / "service_status" / "agg_server.rc"
+    assert svc_rc_file.is_file()
+    assert svc_rc_file.read_text(encoding="utf-8").strip() == "127"
+
+    t0 = _time.monotonic()
+    main_proc = subprocess.run(
+        ["bash", "-c", agg_plan.steps[1].command[-1]],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    elapsed = _time.monotonic() - t0
+    assert main_proc.returncode == 127
+    assert elapsed < 5.0, f"expected fail-fast <5s, took {elapsed:.2f}s"
+    assert "service step agg_server exited prematurely" in main_proc.stderr
+    assert (spool_dir / "done" / "agg-failfast-1.rc").read_text(encoding="utf-8").strip() == "127"
+    agg_done = json.loads((spool_dir / "done" / "agg-failfast-1.json").read_text(encoding="utf-8"))
+    assert agg_done["rc"] == 127
+    assert agg_done["reason"] == "error"
+    assert agg_done["token"] == "tok-agg-ff"
+
+    # 2a. Disagg main fails fast in <5s when a service step crashes BEFORE endpoints appear.
+    disagg_run_a = tmp_path / "run-disagg-a"
+    disagg_plan_a = build_multinode_or_disagg_steps(
+        job_id="disagg-failfast-a",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=(),
+        container_workdir=str(workdir),
+        container_run_dir=str(disagg_run_a),
+        container_out_dir=str(disagg_run_a / "out"),
+        container_spool_dir=str(spool_dir),
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={"ctx_instances": 1, "gen_instances": 1},
+        ready_timeout_s=1800,
+        python_bin=sys.executable,
+        token="tok-disagg-a",
+        env={},
+    )
+    (disagg_run_a / "service_status").mkdir(parents=True, exist_ok=True)
+    (disagg_run_a / "service_status" / "ctx_0.rc").write_text("1\n", encoding="utf-8")
+    t0 = _time.monotonic()
+    disagg_proc_a = subprocess.run(
+        ["bash", "-c", disagg_plan_a.steps[-1].command[-1]],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert disagg_proc_a.returncode == 1
+    assert _time.monotonic() - t0 < 5.0
+    assert "service step ctx_0 exited prematurely" in disagg_proc_a.stderr
+    assert (spool_dir / "done" / "disagg-failfast-a.rc").read_text(encoding="utf-8").strip() == "1"
+
+    # 2b. Disagg main also fails fast when endpoints exist but a GEN worker already exited 137.
+    disagg_run_b = tmp_path / "run-disagg-b"
+    disagg_plan_b = build_multinode_or_disagg_steps(
+        job_id="disagg-failfast-b",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=(),
+        container_workdir=str(workdir),
+        container_run_dir=str(disagg_run_b),
+        container_out_dir=str(disagg_run_b / "out"),
+        container_spool_dir=str(spool_dir),
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={"ctx_instances": 1, "gen_instances": 1},
+        ready_timeout_s=1800,
+        python_bin=sys.executable,
+        token="tok-disagg-b",
+        env={},
+    )
+    (disagg_run_b / "endpoints").mkdir(parents=True, exist_ok=True)
+    (disagg_run_b / "endpoints" / "ctx_0.endpoint").write_text("node-01:8100\n", encoding="utf-8")
+    (disagg_run_b / "endpoints" / "gen_0.endpoint").write_text("node-02:8200\n", encoding="utf-8")
+    (disagg_run_b / "service_status").mkdir(parents=True, exist_ok=True)
+    (disagg_run_b / "service_status" / "gen_0.rc").write_text("137\n", encoding="utf-8")
+    t0 = _time.monotonic()
+    disagg_proc_b = subprocess.run(
+        ["bash", "-c", disagg_plan_b.steps[-1].command[-1]],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert disagg_proc_b.returncode == 137
+    assert _time.monotonic() - t0 < 5.0
+    assert "service step gen_0 exited prematurely" in disagg_proc_b.stderr
+    assert (spool_dir / "done" / "disagg-failfast-b.rc").read_text(
+        encoding="utf-8"
+    ).strip() == "137"
+
+    # 3. SIGTERM to a waiting main step MUST write rc=143 (reason=error), NEVER rc=0 (reason=exit).
+    sig_run = tmp_path / "run-sigterm"
+    sig_plan = build_multinode_or_disagg_steps(
+        job_id="agg-sigterm-1",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=(),
+        container_workdir=str(workdir),
+        container_run_dir=str(sig_run),
+        container_out_dir=str(sig_run / "out"),
+        container_spool_dir=str(spool_dir),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        server_port=1,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        ready_timeout_s=1800,
+        python_bin=sys.executable,
+        token="tok-sigterm",
+        env={},
+    )
+    proc = subprocess.Popen(
+        ["bash", "-c", sig_plan.steps[1].command[-1]],
+        env={**clean_env, "PERFOPT_HEAD_NODE": "127.0.0.1"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _time.sleep(0.5)
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    assert proc.returncode == 143
+    assert (spool_dir / "done" / "agg-sigterm-1.rc").read_text(encoding="utf-8").strip() == "143"
+    sig_done = json.loads((spool_dir / "done" / "agg-sigterm-1.json").read_text(encoding="utf-8"))
+    assert sig_done["rc"] == 143
+    assert sig_done["reason"] == "error"
+
+    # 4. BENCH_OK=0/1 guard & explicit TERM/INT traps present in both Agg and Disagg main steps.
+    for script_text in (sig_plan.steps[1].command[-1], disagg_plan_a.steps[-1].command[-1]):
+        assert "BENCH_OK=0" in script_text
+        assert "BENCH_OK=1" in script_text
+        assert "trap 'exit 130' INT" in script_text
+        assert "trap 'exit 143' TERM" in script_text
+        assert 'if [[ "$rc" -eq 0 && "${BENCH_OK:-0}" -ne 1 ]]; then' in script_text
+
+    # 5. Premature `exit 0` before BENCH_OK=1 MUST NOT write rc=0 (forces rc=143, reason=error).
+    early_run = tmp_path / "run-early-exit"
+    early_plan = build_multinode_or_disagg_steps(
+        job_id="agg-early-exit0",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=(),
+        container_workdir=str(workdir),
+        container_run_dir=str(early_run),
+        container_out_dir=str(early_run / "out"),
+        container_spool_dir=str(spool_dir),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        ready_timeout_s=1800,
+        python_bin=sys.executable,
+        token="tok-early0",
+        env={},
+    )
+    early_script = (
+        early_plan.steps[1]
+        .command[-1]
+        .replace(
+            "while true; do",
+            "exit 0\nwhile true; do",
+            1,
+        )
+    )
+    early_proc = subprocess.run(
+        ["bash", "-c", early_script],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert early_proc.returncode == 143
+    assert (spool_dir / "done" / "agg-early-exit0.rc").read_text(encoding="utf-8").strip() == "143"
+    early_done = json.loads(
+        (spool_dir / "done" / "agg-early-exit0.json").read_text(encoding="utf-8")
+    )
+    assert early_done["rc"] == 143
+    assert early_done["reason"] == "error"
+
+    # 6. Only real completion reaching BENCH_OK=1 writes rc=0 (reason=exit).
+    ok_run = tmp_path / "run-bench-ok"
+    ok_plan = build_multinode_or_disagg_steps(
+        job_id="agg-bench-ok",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=(),
+        container_workdir=str(workdir),
+        container_run_dir=str(ok_run),
+        container_out_dir=str(ok_run / "out"),
+        container_spool_dir=str(spool_dir),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        bench_commands=["true"],
+        ready_timeout_s=30,
+        python_bin=sys.executable,
+        token="tok-bench-ok",
+        env={},
+    )
+    ok_script = (
+        ok_plan.steps[1]
+        .command[-1]
+        .replace(
+            "while true; do",
+            "while true; do\n  break",
+            1,
+        )
+    )
+    ok_proc = subprocess.run(
+        ["bash", "-c", ok_script],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert ok_proc.returncode == 0
+    assert (spool_dir / "done" / "agg-bench-ok.rc").read_text(encoding="utf-8").strip() == "0"
+    ok_done = json.loads((spool_dir / "done" / "agg-bench-ok.json").read_text(encoding="utf-8"))
+    assert ok_done["rc"] == 0
+    assert ok_done["reason"] == "exit"
+
+
+def test_submit_sweep_plan_stages_head_commit_without_eloop_mounts(tmp_path: Path) -> None:
+    """Verify multistep submit_sweep_plan stages HEAD commit, links .so, and avoids ELOOP mounts."""
+    repo = tmp_path / "trtllm-repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Dev")
+    (repo / "tensorrt_llm").mkdir()
+    (repo / "tensorrt_llm" / "__init__.py").write_text('VERSION = "base"\n', encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base commit")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "tensorrt_llm" / "__init__.py").write_text('VERSION = "head_v2"\n', encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "head optimization commit")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    local_root = tmp_path / "mnt-site"
+    remote_root = "/shared/site/perf-opt-v2"
+    remote_spool = f"{remote_root}/spools/main"
+    remote_base_src = f"{remote_root}/src/base-src"
+    local_base_src = local_root / "src" / "base-src"
+    (local_base_src / "tensorrt_llm" / "libs").mkdir(parents=True)
+    (local_base_src / "tensorrt_llm" / "libs" / "libtensorrt_llm.so").write_bytes(b"ELF")
+    (local_base_src / ".staged_commit_sha").write_text(f"{base_sha}\n", encoding="utf-8")
+    for sub in ("pending", "running", "done", "logs", "cancel", "watchers", "lease-logs"):
+        (local_root / "spools" / "main" / sub).mkdir(parents=True, exist_ok=True)
+    (local_root / "runs").mkdir(parents=True, exist_ok=True)
+
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    for name in ("launch_server.sh", "run_bench.sh", "run_accuracy.sh", "run_profile.sh"):
+        p = runner_dir / name
+        p.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    sbatch_calls: list[tuple[str, ...]] = []
+
+    def _sbatch_runner(argv: Sequence[str]) -> CommandOutput:
+        sbatch_calls.append(tuple(str(a) for a in argv))
+        return CommandOutput(0, stdout="910001\n")
+
+    cfg = RemoteSpoolConfig(
+        lease_job_id="880001",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        container_image="/shared/images/trtllm.sqsh",
+        gpus_per_node=4,
+        max_nodes=8,
+        storage_mode="shared_fs",
+        use_gres=False,
+        python="/opt/formal-venv/bin/python",
+        active_src_remote_dir=remote_base_src,
+        mounts=(
+            f"{remote_base_src}:/workspace/TensorRT-LLM",
+            f"{remote_root}/spools:{remote_root}/spools:rw",
+            f"{remote_root}/runs:{remote_root}/runs:rw",
+            "/shared/models/ckpt:/mnt/checkpoint:ro",
+        ),
+        mount_map={remote_root: str(local_root)},
+    )
+    lease_spec = LeaseSpec(
+        cluster="site-a",
+        role="bench",
+        spool=remote_spool,
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="04:00:00",
+        container_image=cfg.container_image,
+        mounts=cfg.mounts,
+        use_gres=False,
+        storage_mode="shared_fs",
+    )
+    executor = MountedSharedSpoolExecutor(
+        cfg,
+        mount_map=MountPathMapper(((remote_root, str(local_root)),)),
+        spool_dir=remote_spool,
+        lease_spec=lease_spec,
+        slurm_runner=_sbatch_runner,
+    )
+
+    # 1. Passing HEAD ahead of baseline auto-stages HEAD into _stage/<head_sha[:12]>,
+    #    symlinks compiled libs -> /workspace/TensorRT-LLM/..., and keeps /workspace/TensorRT-LLM
+    #    mounted to remote_base_src (preventing ELOOP!).
+    meta_head = executor.submit_sweep_plan(
+        {"id": "scout-disagg-head"},
+        sweep_points=[{"point_id": "1p2d_c64", "concurrency": 64}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-head",
+        deployment="disagg",
+        disagg_spec={"ctx_instances": 1, "gen_instances": 2},
+        commit_sha=head_sha,
+        repo_path=repo,
+    )
+    expected_staged = f"{remote_spool}/_stage/{head_sha[:12]}"
+    assert meta_head["execution_mode"] == "multistep"
+    assert meta_head["commit_sha"] == head_sha
+    assert meta_head["src_remote_dir"] == expected_staged
+    assert meta_head["workdir"] == expected_staged
+
+    local_staged = executor._to_local(expected_staged)
+    assert (local_staged / ".staged_commit_sha").read_text(encoding="utf-8").strip() == head_sha
+    assert os.readlink(local_staged / "tensorrt_llm" / "libs") == (
+        "/workspace/TensorRT-LLM/tensorrt_llm/libs"
+    )
+
+    plan_json = json.loads(
+        (executor._to_local(meta_head["remote_run_dir"]) / "multistep_plan.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    step0_mounts = plan_json["steps"][0]["mounts"]
+    assert f"{remote_base_src}:/workspace/TensorRT-LLM" in step0_mounts
+    assert f"{expected_staged}:/workspace/TensorRT-LLM" not in step0_mounts
+    assert f"{remote_root}/spools:{remote_root}/spools:rw" in step0_mounts
+    step0_script = plan_json["steps"][0]["command"][-1]
+    assert f"cd {expected_staged} || exit 1" in step0_script
+    assert 'export PATH="/opt/formal-venv/bin:${PATH:-}"' in step0_script
+    assert head_sha in step0_script
+
+    sbatch_text = (tmp_path / "out-head" / "multistep.sbatch").read_text(encoding="utf-8")
+    assert "SERVICE_STATUS_DIR=" in sbatch_text
+    assert "ctx_0.rc" in sbatch_text
+    assert "gen_0.rc" in sbatch_text
+    assert "gen_1.rc" in sbatch_text
+    _check_shell_syntax(sbatch_text, tmp_path, "disagg_head_multistep.sbatch")
+
+    # 2. Passing base_sha matching baseline .staged_commit_sha reuses baseline without extra staging.
+    meta_base = executor.submit_sweep_plan(
+        {"id": "scout-disagg-base"},
+        sweep_points=[{"point_id": "1p2d_c64", "concurrency": 64}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-base",
+        deployment="disagg",
+        disagg_spec={"ctx_instances": 1, "gen_instances": 2},
+        commit_sha=base_sha,
+        repo_path=repo,
+    )
+    assert meta_base["src_remote_dir"] == remote_base_src
+    assert meta_base["workdir"] == "/workspace/TensorRT-LLM"
+    assert not (local_root / "spools" / "main" / "_stage" / base_sha[:12]).exists()

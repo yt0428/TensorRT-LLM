@@ -2168,3 +2168,99 @@ def test_render_multistep_sbatch_pmix_cleanup_and_bash_syntax(tmp_path: Path) ->
         render_multistep_sbatch(spec, [steps[0]], job_name="too-few")
     with pytest.raises(ValueError, match="head_node_env"):
         render_multistep_sbatch(spec, steps, job_name="bad-env", head_node_env="123-bad")
+
+
+def test_render_multistep_sbatch_service_status_and_fallback_done(tmp_path: Path) -> None:
+    """Verify service_status_dir rc recording and fallback done receipt in render_multistep_sbatch."""
+    spec = _sample_lease_spec(tmp_path, nodes=3, role="bench")
+    steps = [
+        BrokerStepSpec(
+            command=("bash", "-c", "exit 127"),
+            image="/raid/images/trtllm.sqsh",
+            container_name="ctx-0",
+            nodes=1,
+            ntasks=4,
+            ntasks_per_node=4,
+            gpus_per_node=4,
+            relative=0,
+        ),
+        BrokerStepSpec(
+            command=("bash", "-c", "exit 1"),
+            image="/raid/images/trtllm.sqsh",
+            container_name="gen-0",
+            nodes=1,
+            ntasks=4,
+            ntasks_per_node=4,
+            gpus_per_node=4,
+            relative=1,
+        ),
+        BrokerStepSpec(
+            command=("bash", "-c", "exit 1"),
+            image="/raid/images/trtllm.sqsh",
+            container_name="disagg-main",
+            overlap=True,
+            nodes=1,
+            ntasks=1,
+            ntasks_per_node=1,
+            relative=0,
+        ),
+    ]
+    svc_status_dir = tmp_path / "run" / "service_status"
+    done_rc = tmp_path / "spool" / "done" / "job-ms-ff.rc"
+    done_json = tmp_path / "spool" / "done" / "job-ms-ff.json"
+
+    sbatch = render_multistep_sbatch(
+        spec,
+        steps,
+        job_name="job-ms-ff",
+        service_status_dir=str(svc_status_dir),
+        service_step_names=("ctx_0", "gen_0"),
+        done_rc_path=str(done_rc),
+        done_json_path=str(done_json),
+        done_token="tok-sbatch-1",
+    )
+    assert f"SERVICE_STATUS_DIR={svc_status_dir}" in sbatch
+    assert "ctx_0.rc" in sbatch
+    assert "gen_0.rc" in sbatch
+    assert sbatch.count("SERVICE_PIDS+=($!)") == 2
+    assert "trap cleanup EXIT INT TERM" in sbatch
+    assert "_MAIN_DONE=1" in sbatch
+
+    sbatch_file = tmp_path / "multistep_ff.sbatch"
+    sbatch_file.write_text(sbatch, encoding="utf-8")
+    syntax = subprocess.run(["bash", "-n", str(sbatch_file)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+    # Execute sbatch with a fake srun on PATH that fails service steps with 127 and main step with 127.
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_srun = fake_bin / "srun"
+    fake_srun.write_text("#!/usr/bin/env bash\nexit 127\n", encoding="utf-8")
+    fake_srun.chmod(0o755)
+    run_res = subprocess.run(
+        ["bash", str(sbatch_file)],
+        env={"PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert run_res.returncode == 127
+    assert (svc_status_dir / "ctx_0.rc").read_text(encoding="utf-8").strip() == "127"
+    assert (svc_status_dir / "gen_0.rc").read_text(encoding="utf-8").strip() == "127"
+    assert done_rc.read_text(encoding="utf-8").strip() == "127"
+    done_payload = json.loads(done_json.read_text(encoding="utf-8"))
+    assert done_payload["job_id"] == "job-ms-ff"
+    assert done_payload["rc"] == 127
+    assert done_payload["reason"] == "error"
+    assert done_payload["token"] == "tok-sbatch-1"
+    assert done_payload["execution_mode"] == "multistep"
+
+    with pytest.raises(ValueError, match="service_step_names length"):
+        render_multistep_sbatch(
+            spec,
+            steps,
+            job_name="bad-svc-names",
+            service_status_dir=str(svc_status_dir),
+            service_step_names=("only_one",),
+        )
