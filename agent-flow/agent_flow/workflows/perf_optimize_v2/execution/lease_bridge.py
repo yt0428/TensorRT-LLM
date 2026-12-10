@@ -1558,6 +1558,11 @@ def render_multistep_sbatch(
         tokens = ["srun"]
         if is_service or (step.ntasks is not None and step.ntasks > 1):
             tokens.append("--mpi=pmix")
+        if is_service and not any(
+            arg == "--kill-on-bad-exit" or arg.startswith("--kill-on-bad-exit=")
+            for arg in extra_step_args
+        ):
+            tokens.append("--kill-on-bad-exit=1")
         tokens.append("--input=none")
         if step.nodes is not None:
             tokens.append(f"--nodes={step.nodes}")
@@ -1615,16 +1620,22 @@ def render_multistep_sbatch(
         "    rc=143",
         "  fi",
         '  for pid in "${SERVICE_PIDS[@]+"${SERVICE_PIDS[@]}"}"; do',
-        '    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then',
-        '      kill -TERM "$pid" 2>/dev/null || true',
+        '    if [[ -n "$pid" ]]; then',
+        '      kill -TERM -- "-$pid" 2>/dev/null || true',
+        '      if kill -0 "$pid" 2>/dev/null; then',
+        '        kill -TERM "$pid" 2>/dev/null || true',
+        "      fi",
         "    fi",
         "  done",
         "  if [[ ${#SERVICE_PIDS[@]} -gt 0 ]]; then",
         "    sleep 2",
         "  fi",
         '  for pid in "${SERVICE_PIDS[@]+"${SERVICE_PIDS[@]}"}"; do',
-        '    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then',
-        '      kill -KILL "$pid" 2>/dev/null || true',
+        '    if [[ -n "$pid" ]]; then',
+        '      kill -KILL -- "-$pid" 2>/dev/null || true',
+        '      if kill -0 "$pid" 2>/dev/null; then',
+        '        kill -KILL "$pid" 2>/dev/null || true',
+        "      fi",
         "    fi",
         "  done",
         "  wait 2>/dev/null || true",
@@ -1684,6 +1695,8 @@ def render_multistep_sbatch(
             ]
         )
 
+    body.append("set -m")
+    body.append("")
     for idx, step in enumerate(normalized_steps[:-1]):
         step_cmd = " ".join(
             shlex.quote(tok) for tok in _build_step_srun_tokens(step, is_service=True)
@@ -1695,12 +1708,16 @@ def render_multistep_sbatch(
                 [
                     f"# Service step {idx} ({step_name})",
                     "(",
+                    "  set +m",
                     '  _srun_pid=""',
                     "  _fwd_sig() {",
                     '    local _sig_rc="$1"',
                     "    trap - INT TERM",
-                    '    if [[ -n "$_srun_pid" ]] && kill -0 "$_srun_pid" 2>/dev/null; then',
-                    '      kill -TERM "$_srun_pid" 2>/dev/null || true',
+                    '    if [[ -n "$_srun_pid" ]]; then',
+                    '      kill -TERM -- "-$_srun_pid" 2>/dev/null || true',
+                    '      if kill -0 "$_srun_pid" 2>/dev/null; then',
+                    '        kill -TERM "$_srun_pid" 2>/dev/null || true',
+                    "      fi",
                     '      wait "$_srun_pid" 2>/dev/null || true',
                     "    fi",
                     '    exit "$_sig_rc"',
@@ -1728,6 +1745,8 @@ def render_multistep_sbatch(
             body.append(f"{step_cmd} </dev/null &")
             body.append("SERVICE_PIDS+=($!)")
             body.append("")
+    body.append("set +m")
+    body.append("")
 
     if svc_status_dir:
         body.append("sleep 1")

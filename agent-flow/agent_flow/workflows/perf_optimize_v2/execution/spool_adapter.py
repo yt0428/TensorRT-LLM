@@ -875,10 +875,11 @@ def stage_compute_runtime(spool_local_dir: str | Path) -> Path:
     """Copy the stdlib-only compute runtime into ``<spool_local_dir>/_compute/``.
 
     Stages ``scheduler.py``, ``spoolctl.py``, ``provenance.py``, ``rebuild.py``,
-    ``steps.py``, ``files.py``, ``py_rsh.py``, and ``resolvehook/`` atomically
-    without importing ``trtllm_modeling_v2``, so compute nodes on any shared
-    filesystem can launch ``session_entry.sh`` and cross-node ``py_rsh`` with
-    zero control-host path dependencies.
+    ``steps.py``, ``files.py``, ``py_rsh.py``, ``harness_driver.py``, and
+    ``resolvehook/`` atomically without importing ``trtllm_modeling_v2``, so
+    compute nodes on any shared filesystem can launch ``session_entry.sh``,
+    cross-node ``py_rsh``, and the stdlib Python ``harness_driver`` with zero
+    control-host path dependencies.
     """
     infra_dir = Path(__file__).resolve().parents[2] / "trtllm_modeling_v2" / "infra"
     compute_src = infra_dir / "compute"
@@ -912,10 +913,11 @@ def stage_compute_runtime(spool_local_dir: str | Path) -> Path:
             raise FileNotFoundError(f"missing compute runtime module: {src}")
         _write_bytes_atomic(target_dir / rel_name, src.read_bytes(), mode=mode)
 
-    py_rsh_src = Path(__file__).resolve().parent / "py_rsh.py"
-    if not py_rsh_src.is_file():
-        raise FileNotFoundError(f"missing compute runtime module: {py_rsh_src}")
-    _write_bytes_atomic(target_dir / "py_rsh.py", py_rsh_src.read_bytes(), mode=0o755)
+    for local_name in ("py_rsh.py", "harness_driver.py"):
+        local_src = Path(__file__).resolve().parent / local_name
+        if not local_src.is_file():
+            raise FileNotFoundError(f"missing compute runtime module: {local_src}")
+        _write_bytes_atomic(target_dir / local_name, local_src.read_bytes(), mode=0o755)
 
     hook_src_dir = compute_src / "resolvehook"
     hook_dst_dir = target_dir / "resolvehook"

@@ -105,6 +105,7 @@ from .spool_adapter import (
     poll_spool_job,
     stage_compute_runtime,
 )
+from .topology import WorldSpec, plan_world_layout
 
 logger = logging.getLogger(__name__)
 
@@ -3497,12 +3498,16 @@ def _render_service_status_trap_lines(
         "_cleanup_service() {",
         '  local _rc="${1:-$?}"',
         "  trap - EXIT INT TERM",
-        '  if [[ -n "${_PERFOPT_SVC_PID:-}" ]] && kill -0 "${_PERFOPT_SVC_PID}" 2>/dev/null; then',
-        '    kill -TERM "${_PERFOPT_SVC_PID}" 2>/dev/null || true',
+        '  if [[ -n "${_PERFOPT_SVC_PID:-}" ]]; then',
+        '    kill -TERM -- "-${_PERFOPT_SVC_PID}" 2>/dev/null || true',
+        '    if kill -0 "${_PERFOPT_SVC_PID}" 2>/dev/null; then',
+        '      kill -TERM "${_PERFOPT_SVC_PID}" 2>/dev/null || true',
+        "    fi",
         "    for _ in 1 2 3 4 5; do",
         '      kill -0 "${_PERFOPT_SVC_PID}" 2>/dev/null || break',
         "      sleep 1",
         "    done",
+        '    kill -KILL -- "-${_PERFOPT_SVC_PID}" 2>/dev/null || true',
         '    kill -KILL "${_PERFOPT_SVC_PID}" 2>/dev/null || true',
         '    wait "${_PERFOPT_SVC_PID}" 2>/dev/null || true',
         "  fi",
@@ -3521,8 +3526,10 @@ def _render_service_status_trap_lines(
 def _render_service_launch_lines(launch_cmd: str) -> list[str]:
     return [
         "set +e",
+        "set -m",
         f"{launch_cmd} &",
         "_PERFOPT_SVC_PID=$!",
+        "set +m",
         'wait "$_PERFOPT_SVC_PID"',
         "_PERFOPT_SVC_EXIT=$?",
         '_PERFOPT_SVC_PID=""',
@@ -3693,8 +3700,10 @@ def _render_done_receipt_trap_lines(
         lines.extend(
             [
                 f'  if [[ -n "${{{proxy_pid_var}:-}}" ]] && kill -0 "${{{proxy_pid_var}}}" 2>/dev/null; then',
+                f'    kill -TERM -- "-${{{proxy_pid_var}}}" 2>/dev/null || true',
                 f'    kill -TERM "${{{proxy_pid_var}}}" 2>/dev/null || true',
                 "    sleep 2",
+                f'    kill -KILL -- "-${{{proxy_pid_var}}}" 2>/dev/null || true',
                 f'    kill -KILL "${{{proxy_pid_var}}}" 2>/dev/null || true',
                 f'    wait "${{{proxy_pid_var}}}" 2>/dev/null || true',
                 "  fi",
@@ -3711,6 +3720,95 @@ def _render_done_receipt_trap_lines(
         ]
     )
     return lines
+
+
+def _render_harness_driver_dispatch_lines(
+    *,
+    python_bin: str,
+    driver_path: str,
+    spec_path: str,
+    mode: Literal["agg", "disagg"],
+    host_var: str = "",
+    port_var: str = "",
+    server_pid_var: str = "",
+    indent: str = "",
+    exec_driver: bool = False,
+    require_driver: bool = False,
+) -> list[str]:
+    cmd_parts = [
+        shlex.quote(python_bin),
+        '"$_HARNESS_DRIVER"',
+        "--mode",
+        shlex.quote(mode),
+        "--spec-json",
+        '"$_HARNESS_SPEC"',
+    ]
+    if mode == "agg":
+        if host_var:
+            cmd_parts.extend(["--server-host", f'"${{{host_var}:-}}"'])
+    else:
+        if host_var:
+            cmd_parts.extend(["--proxy-host", f'"${{{host_var}:-}}"'])
+        if port_var:
+            cmd_parts.extend(["--proxy-port", f'"${{{port_var}:-0}}"'])
+    if server_pid_var:
+        cmd_parts.extend(["--server-pid", f'"${{{server_pid_var}:-0}}"'])
+    cmd_str = " ".join(cmd_parts)
+    if exec_driver:
+        return [
+            f"{indent}_HARNESS_DRIVER={shlex.quote(driver_path)}",
+            f"{indent}_HARNESS_SPEC={shlex.quote(spec_path)}",
+            f"{indent}exec {cmd_str}",
+        ]
+    if require_driver:
+        return [
+            f"{indent}_HARNESS_DRIVER={shlex.quote(driver_path)}",
+            f"{indent}_HARNESS_SPEC={shlex.quote(spec_path)}",
+            f"{indent}_DRV_RC=0",
+            f"{indent}{cmd_str} || _DRV_RC=$?",
+            f'{indent}if [[ "$_DRV_RC" -eq 0 ]]; then',
+            f"{indent}  BENCH_OK=1",
+            f"{indent}fi",
+            f'{indent}if [[ -s "$DONE_RC" ]]; then',
+            f"{indent}  _DONE_RECEIPT_WRITTEN=1",
+            f"{indent}fi",
+            f'{indent}exit "$_DRV_RC"',
+        ]
+    return [
+        f"{indent}_HARNESS_DRIVER={shlex.quote(driver_path)}",
+        f"{indent}_HARNESS_SPEC={shlex.quote(spec_path)}",
+        f'{indent}if [[ -f "$_HARNESS_DRIVER" && -f "$_HARNESS_SPEC" ]]; then',
+        f"{indent}  _DRV_RC=0",
+        f"{indent}  {cmd_str} || _DRV_RC=$?",
+        f'{indent}  if [[ "$_DRV_RC" -eq 0 ]]; then',
+        f"{indent}    BENCH_OK=1",
+        f"{indent}  fi",
+        f'{indent}  if [[ -s "$DONE_RC" ]]; then',
+        f"{indent}    _DONE_RECEIPT_WRITTEN=1",
+        f"{indent}  fi",
+        f'{indent}  exit "$_DRV_RC"',
+        f"{indent}fi",
+    ]
+
+
+def _render_subnode_cuda_visible_devices_lines(devices: Sequence[int]) -> list[str]:
+    """Slice inherited ``CUDA_VISIBLE_DEVICES`` to the subset of indices in ``devices``."""
+    indices = " ".join(str(int(d)) for d in devices)
+    fallback = ",".join(str(int(d)) for d in devices)
+    return [
+        'if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then',
+        '  IFS="," read -r -a _PERFOPT_NODE_DEVS <<< "$CUDA_VISIBLE_DEVICES"',
+        '  _PERFOPT_SLICE=""',
+        f"  for _di in {indices}; do",
+        '    _dev="${_PERFOPT_NODE_DEVS[$_di]:-$_di}"',
+        '    _PERFOPT_SLICE="${_PERFOPT_SLICE:+${_PERFOPT_SLICE},}${_dev}"',
+        "  done",
+        '  export CUDA_VISIBLE_DEVICES="$_PERFOPT_SLICE"',
+        "  unset _PERFOPT_NODE_DEVS _PERFOPT_SLICE _di _dev",
+        "else",
+        f"  export CUDA_VISIBLE_DEVICES={shlex.quote(fallback)}",
+        "fi",
+    ]
 
 
 @dataclass(frozen=True)
@@ -3734,6 +3832,7 @@ class MultiStepTopologyPlan:
     head_node_env: str = DEFAULT_HEAD_NODE_ENV
     service_status_dir: str = ""
     service_step_names: tuple[str, ...] = ()
+    worlds: tuple[WorldSpec, ...] = ()
     staged_files: dict[str, bytes] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -3757,6 +3856,7 @@ class MultiStepTopologyPlan:
             "head_node_env": self.head_node_env,
             "service_status_dir": self.service_status_dir,
             "service_step_names": list(self.service_step_names),
+            "worlds": [world.to_dict() for world in self.worlds],
         }
 
 
@@ -3792,6 +3892,7 @@ def build_multinode_or_disagg_steps(
     setup: Sequence[str] = (),
     stage_unpack_lines: Sequence[str] = (),
     step_container_workdir: str | None = None,
+    use_harness_driver: bool | None = None,
 ) -> MultiStepTopologyPlan:
     """Build a multi-step container plan for multi-node Agg (2..4N) or Disagg ``xPyD`` (3..8N).
 
@@ -3880,6 +3981,8 @@ def build_multinode_or_disagg_steps(
 
     staged_files: dict[str, bytes] = {}
     service_status_dir = f"{run_dir}/service_status"
+    harness_driver_path = f"{spool_dir}/{COMPUTE_RUNTIME_DIRNAME}/harness_driver.py"
+    harness_spec_path = f"{run_dir}/config/harness_driver_spec.json"
     python_path_lines = _render_python_bin_path_lines(python_bin)
 
     if eff_deployment == "agg":
@@ -3896,12 +3999,16 @@ def build_multinode_or_disagg_steps(
             raise ValueError(
                 "multi-node Agg plan requires total_gpus or tensor_parallel_size in base config"
             )
-        nodes = math.ceil(inferred_gpus / gpn)
+        nodes, agg_layout = plan_world_layout(
+            [("agg_server", "agg", inferred_gpus)],
+            gpus_per_node=gpn,
+        )
         if nodes < 2:
             raise ValueError(
                 f"multi-node Agg plan requires nodes >= 2 (total_gpus={inferred_gpus}, "
                 f"gpus_per_node={gpn} yields nodes={nodes})"
             )
+        agg_slot = agg_layout["agg_server"]
 
         tp_size, ep_size, pp_size = _derive_parallel_sizes(base_cfg, inferred_gpus)
         parallel_flags = _format_serve_parallel_flags(tp_size, ep_size, pp_size)
@@ -3915,6 +4022,16 @@ def build_multinode_or_disagg_steps(
         merged_cfg_path = f"{run_dir}/config/merged_serving_config.yaml"
         agg_ep_file = f"{run_dir}/endpoints/agg_server.endpoint"
         port = int(server_port)
+        agg_world = WorldSpec(
+            name="agg_server",
+            role="agg",
+            ranks=inferred_gpus,
+            node=agg_slot.node,
+            nodes=agg_slot.nodes,
+            devices=agg_slot.devices,
+            config_path=merged_cfg_path,
+            env=dict(agg_overlay_env),
+        )
 
         agg_base_env = dict(base_env)
         if unset_forced_al:
@@ -3985,50 +4102,111 @@ def build_multinode_or_disagg_steps(
         srv_script = "\n".join(srv_lines) + "\n"
         staged_files["steps/step_0_agg_server.sh"] = srv_script.encode("utf-8")
 
+        agg_driver_spec = {
+            "mode": "agg",
+            "job_id": safe_id,
+            "token": token,
+            "execution_mode": "multistep",
+            "nodes": nodes,
+            "total_gpus": inferred_gpus,
+            "spool_dir": spool_dir,
+            "run_dir": run_dir,
+            "out_dir": out_dir,
+            "service_status_dir": service_status_dir,
+            "endpoint_file": agg_ep_file,
+            "server_port": port,
+            "ready_timeout_s": int(ready_timeout_s),
+            "bench_commands": _default_bench_cmds("__BASE_URL__"),
+        }
+        staged_files["config/harness_driver_spec.json"] = (
+            json.dumps(agg_driver_spec, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+
         base_url_expr = f"http://${{HEAD_NODE}}:{port}"
-        main_lines: list[str] = [
-            "set -euo pipefail",
-            *unpack_lines,
-            f"cd {shlex.quote(workdir)} || exit 1",
-            *agg_base_env_lines,
-            *setup_lines,
-            *agg_role_env_lines,
-            *python_path_lines,
-            *(
-                ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
-                if unset_forced_al
-                else []
-            ),
-            *_render_done_receipt_trap_lines(
-                python_bin=python_bin,
-                spool_dir=spool_dir,
-                job_id=safe_id,
-                token=token,
-                deployment="agg",
-                nodes=nodes,
-                total_gpus=inferred_gpus,
-            ),
-            *_render_service_status_check_lines(service_status_dir),
-            f"mkdir -p {shlex.quote(out_dir)}",
-            *_render_head_node_lines(
-                eff_head_env,
-                python_bin=python_bin,
-                endpoint_file=agg_ep_file,
-            ),
-            f'HEALTH_URL="{base_url_expr}/health"',
-            *_render_health_wait_lines(
-                "HEALTH_URL",
-                python_bin=python_bin,
-                ready_timeout_s=ready_timeout_s,
-                check_service_failures=True,
-                endpoint_file=agg_ep_file,
-                endpoint_host_var="HEAD_NODE",
-                endpoint_port=port,
-            ),
-            *_default_bench_cmds(base_url_expr),
-            "BENCH_OK=1",
-            "write_done_receipt 0",
-        ]
+        if use_harness_driver is True:
+            main_lines = [
+                "set -euo pipefail",
+                *unpack_lines,
+                f"cd {shlex.quote(workdir)} || exit 1",
+                *agg_base_env_lines,
+                *setup_lines,
+                *agg_role_env_lines,
+                *python_path_lines,
+                *(
+                    ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+                    if unset_forced_al
+                    else []
+                ),
+                f"mkdir -p {shlex.quote(out_dir)}",
+                *_render_head_node_lines(
+                    eff_head_env,
+                    python_bin=python_bin,
+                    endpoint_file=agg_ep_file,
+                ),
+                *_render_harness_driver_dispatch_lines(
+                    python_bin=python_bin,
+                    driver_path=harness_driver_path,
+                    spec_path=harness_spec_path,
+                    mode="agg",
+                    host_var="HEAD_NODE",
+                    exec_driver=True,
+                ),
+            ]
+        else:
+            main_lines = [
+                "set -euo pipefail",
+                *unpack_lines,
+                f"cd {shlex.quote(workdir)} || exit 1",
+                *agg_base_env_lines,
+                *setup_lines,
+                *agg_role_env_lines,
+                *python_path_lines,
+                *(
+                    ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+                    if unset_forced_al
+                    else []
+                ),
+                *_render_done_receipt_trap_lines(
+                    python_bin=python_bin,
+                    spool_dir=spool_dir,
+                    job_id=safe_id,
+                    token=token,
+                    deployment="agg",
+                    nodes=nodes,
+                    total_gpus=inferred_gpus,
+                ),
+                *_render_service_status_check_lines(service_status_dir),
+                f"mkdir -p {shlex.quote(out_dir)}",
+                *_render_head_node_lines(
+                    eff_head_env,
+                    python_bin=python_bin,
+                    endpoint_file=agg_ep_file,
+                ),
+                *(
+                    _render_harness_driver_dispatch_lines(
+                        python_bin=python_bin,
+                        driver_path=harness_driver_path,
+                        spec_path=harness_spec_path,
+                        mode="agg",
+                        host_var="HEAD_NODE",
+                    )
+                    if use_harness_driver is None
+                    else []
+                ),
+                f'HEALTH_URL="{base_url_expr}/health"',
+                *_render_health_wait_lines(
+                    "HEALTH_URL",
+                    python_bin=python_bin,
+                    ready_timeout_s=ready_timeout_s,
+                    check_service_failures=True,
+                    endpoint_file=agg_ep_file,
+                    endpoint_host_var="HEAD_NODE",
+                    endpoint_port=port,
+                ),
+                *_default_bench_cmds(base_url_expr),
+                "BENCH_OK=1",
+                "write_done_receipt 0",
+            ]
         main_script = "\n".join(main_lines) + "\n"
         staged_files["steps/step_1_agg_main.sh"] = main_script.encode("utf-8")
 
@@ -4039,11 +4217,11 @@ def build_multinode_or_disagg_steps(
             mounts=mounts_tuple,
             container_workdir=eff_step_workdir,
             overlap=False,
-            relative=0,
-            nodes=nodes,
-            ntasks=inferred_gpus,
-            ntasks_per_node=gpn,
-            gpus_per_node=gpn,
+            relative=agg_slot.node,
+            nodes=agg_slot.nodes,
+            ntasks=agg_slot.ranks,
+            ntasks_per_node=len(agg_slot.devices),
+            gpus_per_node=len(agg_slot.devices),
         )
         step1 = BrokerStepSpec(
             command=("bash", "-c", main_script),
@@ -4069,6 +4247,7 @@ def build_multinode_or_disagg_steps(
             head_node_env=eff_head_env,
             service_status_dir=service_status_dir,
             service_step_names=("agg_server",),
+            worlds=(agg_world,),
             staged_files=staged_files,
         )
 
@@ -4076,14 +4255,14 @@ def build_multinode_or_disagg_steps(
     if not isinstance(disagg_spec, Mapping):
         raise ValueError("disagg deployment requires a disagg_spec mapping")
 
-    ctx_nodes_tuple, ctx_gpus_tuple, ctx_cfg, ctx_env_extra = _parse_disagg_role_instances(
+    _, ctx_gpus_tuple, ctx_cfg, ctx_env_extra = _parse_disagg_role_instances(
         disagg_spec, role="ctx", gpus_per_node=gpn
     )
-    gen_nodes_tuple, gen_gpus_tuple, gen_cfg, gen_env_extra = _parse_disagg_role_instances(
+    _, gen_gpus_tuple, gen_cfg, gen_env_extra = _parse_disagg_role_instances(
         disagg_spec, role="gen", gpus_per_node=gpn
     )
-    num_ctx = len(ctx_nodes_tuple)
-    num_gen = len(gen_nodes_tuple)
+    num_ctx = len(ctx_gpus_tuple)
+    num_gen = len(gen_gpus_tuple)
     total_steps = num_ctx + num_gen + 1
     if total_steps < MIN_BROKER_STEPS or total_steps > MAX_BROKER_STEPS:
         raise ValueError(
@@ -4092,7 +4271,16 @@ def build_multinode_or_disagg_steps(
             f"[{MIN_BROKER_STEPS}, {MAX_BROKER_STEPS}]"
         )
 
-    total_nodes = sum(ctx_nodes_tuple) + sum(gen_nodes_tuple)
+    disagg_world_entries: list[tuple[str, str, int]] = [
+        *((f"ctx_{p_idx}", "ctx", int(ctx_gpus_tuple[p_idx])) for p_idx in range(num_ctx)),
+        *((f"gen_{d_idx}", "gen", int(gen_gpus_tuple[d_idx])) for d_idx in range(num_gen)),
+    ]
+    total_nodes, disagg_layout = plan_world_layout(disagg_world_entries, gpus_per_node=gpn)
+    ctx_nodes_tuple = tuple(disagg_layout[f"ctx_{p_idx}"].nodes for p_idx in range(num_ctx))
+    gen_nodes_tuple = tuple(disagg_layout[f"gen_{d_idx}"].nodes for d_idx in range(num_gen))
+    node_world_counts: dict[int, int] = {}
+    for slot in disagg_layout.values():
+        node_world_counts[slot.node] = node_world_counts.get(slot.node, 0) + 1
     resolved_total_gpus = sum(ctx_gpus_tuple) + sum(gen_gpus_tuple)
     topology_label = f"{num_ctx}P{num_gen}D"
 
@@ -4179,19 +4367,20 @@ def build_multinode_or_disagg_steps(
     endpoints_dir = f"{run_dir}/endpoints"
 
     steps_list: list[BrokerStepSpec] = []
+    worlds_list: list[WorldSpec] = []
     service_step_names: list[str] = []
     ctx_endpoint_files: list[str] = []
     gen_endpoint_files: list[str] = []
-    node_offset = 0
 
     for p_idx in range(num_ctx):
-        p_nodes = ctx_nodes_tuple[p_idx]
-        p_gpus = ctx_gpus_tuple[p_idx]
-        p_gpn = min(gpn, p_gpus) if p_nodes == 1 else gpn
+        ctx_step_name = f"ctx_{p_idx}"
+        slot = disagg_layout[ctx_step_name]
+        p_nodes = slot.nodes
+        p_gpus = slot.ranks
+        p_gpn = len(slot.devices)
         p_port = ctx_base_port + p_idx
         ep_file = f"{endpoints_dir}/ctx_{p_idx}.endpoint"
         ctx_endpoint_files.append(ep_file)
-        ctx_step_name = f"ctx_{p_idx}"
         service_step_names.append(ctx_step_name)
 
         ctx_base_env = dict(base_env)
@@ -4199,6 +4388,18 @@ def build_multinode_or_disagg_steps(
         ctx_role_env = dict(ctx_env_extra)
         ctx_role_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
         ctx_role_env["CUDA_DEVICE_MAX_CONNECTIONS"] = "32"
+        worlds_list.append(
+            WorldSpec(
+                name=ctx_step_name,
+                role="ctx",
+                ranks=p_gpus,
+                node=slot.node,
+                nodes=slot.nodes,
+                devices=slot.devices,
+                config_path=ctx_cfg_path,
+                env=dict(ctx_role_env),
+            )
+        )
         ctx_base_env_lines = _render_env_exports_with_pythonpath(
             ctx_base_env, prepend_pythonpath=""
         )
@@ -4271,25 +4472,25 @@ def build_multinode_or_disagg_steps(
                 container_name=_sanitize_broker_name(f"{safe_id}-ctx-{p_idx}"),
                 mounts=mounts_tuple,
                 container_workdir=eff_step_workdir,
-                overlap=False,
-                relative=node_offset,
+                overlap=node_world_counts.get(slot.node, 1) > 1,
+                relative=slot.node,
                 nodes=p_nodes,
                 ntasks=p_gpus,
                 ntasks_per_node=p_gpn,
                 gpus_per_node=p_gpn,
             )
         )
-        node_offset += p_nodes
 
     forced_al = disagg_spec.get("forced_acceptance_length")
     for d_idx in range(num_gen):
-        d_nodes = gen_nodes_tuple[d_idx]
-        d_gpus = gen_gpus_tuple[d_idx]
-        d_gpn = min(gpn, d_gpus) if d_nodes == 1 else gpn
+        gen_step_name = f"gen_{d_idx}"
+        slot = disagg_layout[gen_step_name]
+        d_nodes = slot.nodes
+        d_gpus = slot.ranks
+        d_gpn = len(slot.devices)
         d_port = gen_base_port + d_idx
         ep_file = f"{endpoints_dir}/gen_{d_idx}.endpoint"
         gen_endpoint_files.append(ep_file)
-        gen_step_name = f"gen_{d_idx}"
         service_step_names.append(gen_step_name)
 
         gen_base_env = dict(base_env)
@@ -4314,6 +4515,18 @@ def build_multinode_or_disagg_steps(
         if unset_forced_al:
             gen_base_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
             gen_role_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+        worlds_list.append(
+            WorldSpec(
+                name=gen_step_name,
+                role="gen",
+                ranks=d_gpus,
+                node=slot.node,
+                nodes=slot.nodes,
+                devices=slot.devices,
+                config_path=gen_cfg_path,
+                env=dict(gen_role_env),
+            )
+        )
         gen_base_env_lines = _render_env_exports_with_pythonpath(
             gen_base_env, prepend_pythonpath=""
         )
@@ -4386,15 +4599,14 @@ def build_multinode_or_disagg_steps(
                 container_name=_sanitize_broker_name(f"{safe_id}-gen-{d_idx}"),
                 mounts=mounts_tuple,
                 container_workdir=eff_step_workdir,
-                overlap=False,
-                relative=node_offset,
+                overlap=node_world_counts.get(slot.node, 1) > 1,
+                relative=slot.node,
                 nodes=d_nodes,
                 ntasks=d_gpus,
                 ntasks_per_node=d_gpn,
                 gpus_per_node=d_gpn,
             )
         )
-        node_offset += d_nodes
 
     proxy_base_env = dict(base_env)
     proxy_role_env: dict[str, str] = {}
@@ -4427,77 +4639,160 @@ def build_multinode_or_disagg_steps(
     proxy_base_url = "http://${PROXY_HOST}:${PROXY_PORT}"
     proxy_log = f"{out_dir}/disagg_proxy.log"
 
-    main_lines = [
-        "set -euo pipefail",
-        *unpack_lines,
-        f"cd {shlex.quote(workdir)} || exit 1",
-        *proxy_base_env_lines,
-        *setup_lines,
-        *proxy_role_env_lines,
-        *python_path_lines,
-        *(["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"] if unset_forced_al else []),
-        'PROXY_PID=""',
-        *_render_done_receipt_trap_lines(
-            python_bin=python_bin,
-            spool_dir=spool_dir,
-            job_id=safe_id,
-            token=token,
-            deployment="disagg",
-            nodes=total_nodes,
-            total_gpus=resolved_total_gpus,
-            proxy_pid_var="PROXY_PID",
-        ),
-        *_render_service_status_check_lines(service_status_dir),
-        f"mkdir -p {shlex.quote(out_dir)} {shlex.quote(endpoints_dir)}",
-        *_render_head_node_lines(eff_head_env, python_bin=python_bin),
-        'PROXY_HOST="$(hostname -f 2>/dev/null || hostname)"',
-        'if [[ -z "$PROXY_HOST" ]]; then PROXY_HOST="$HEAD_NODE"; fi',
-        "export PROXY_HOST",
-        f"PROXY_PORT={proxy_port}",
-        f"EP_WAIT_TIMEOUT={max(1, int(ready_timeout_s))}",
-        "EP_START_TS=$(date +%s)",
-        f"REQUIRED_ENDPOINTS=({all_ep_quoted})",
-        "while true; do",
-        "  _check_service_failures",
-        "  _all_ready=1",
-        '  for _ep in "${REQUIRED_ENDPOINTS[@]}"; do',
-        '    if [[ ! -s "$_ep" ]]; then _all_ready=0; break; fi',
-        "  done",
-        '  if [[ "$_all_ready" -eq 1 ]]; then break; fi',
-        "  if (( $(date +%s) - EP_START_TS >= EP_WAIT_TIMEOUT )); then",
-        '    echo "multistep: timed out waiting for disagg worker endpoints" >&2',
-        "    exit 124",
-        "  fi",
-        "  sleep 2",
-        "done",
-        "_check_service_failures",
-        (
-            f"{shlex.quote(python_bin)} -c {shlex.quote(_DISAGG_CONFIG_RENDER_PY)} "
-            f"{shlex.quote(disagg_cfg_path)} {shlex.quote(out_dir + '/disagg_server_config.yaml')} "
-            '"$PROXY_HOST" "$PROXY_PORT" '
-            f"{shlex.quote(json.dumps(disagg_render_spec, sort_keys=True))}"
-        ),
-        (
-            f"trtllm-serve disaggregated -c {shlex.quote(disagg_cfg_path)} "
-            f"--server_start_timeout {server_start_timeout} "
-            f"--request_timeout {request_timeout} "
-            f">{shlex.quote(proxy_log)} 2>&1 &"
-        ),
-        "PROXY_PID=$!",
-        f'HEALTH_URL="{proxy_base_url}/health"',
-        *_render_health_wait_lines(
-            "HEALTH_URL",
-            python_bin=python_bin,
-            ready_timeout_s=ready_timeout_s,
-            pid_var="PROXY_PID",
-            log_hint=proxy_log,
-            check_service_failures=True,
-        ),
-        "export AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true",
-        *_default_bench_cmds(proxy_base_url),
-        "BENCH_OK=1",
-        "write_done_receipt 0",
-    ]
+    disagg_driver_spec = {
+        "mode": "disagg",
+        "job_id": safe_id,
+        "token": token,
+        "execution_mode": "multistep",
+        "nodes": total_nodes,
+        "total_gpus": resolved_total_gpus,
+        "spool_dir": spool_dir,
+        "run_dir": run_dir,
+        "out_dir": out_dir,
+        "service_status_dir": service_status_dir,
+        "ctx_endpoint_files": ctx_endpoint_files,
+        "gen_endpoint_files": gen_endpoint_files,
+        "disagg_config_path": disagg_cfg_path,
+        "disagg_config_copy_path": f"{out_dir}/disagg_server_config.yaml",
+        "proxy_log": proxy_log,
+        "proxy_port": proxy_port,
+        "proxy_env": proxy_role_env,
+        "ctx_router_config": ctx_router_cfg,
+        "gen_router_config": gen_router_cfg,
+        "gen_strip_message_history": gen_strip_msg,
+        "gen_tokids_ctxbytes": gen_tokids_ctxbytes,
+        "conversation_affinity_header_for_subagents": subagent_header,
+        "server_keep_alive_timeout": keep_alive_timeout,
+        "internal_request_auth_key": auth_key,
+        "server_start_timeout": server_start_timeout,
+        "request_timeout": request_timeout,
+        "ready_timeout_s": int(ready_timeout_s),
+        "bench_commands": _default_bench_cmds("__BASE_URL__"),
+    }
+    staged_files["config/harness_driver_spec.json"] = (
+        json.dumps(disagg_driver_spec, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+
+    if use_harness_driver is True:
+        main_lines = [
+            "set -euo pipefail",
+            *unpack_lines,
+            f"cd {shlex.quote(workdir)} || exit 1",
+            *proxy_base_env_lines,
+            *setup_lines,
+            *proxy_role_env_lines,
+            *python_path_lines,
+            *(
+                ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+                if unset_forced_al
+                else []
+            ),
+            f"mkdir -p {shlex.quote(out_dir)} {shlex.quote(endpoints_dir)}",
+            *_render_head_node_lines(eff_head_env, python_bin=python_bin),
+            'PROXY_HOST="$(hostname -f 2>/dev/null || hostname)"',
+            'if [[ -z "$PROXY_HOST" ]]; then PROXY_HOST="$HEAD_NODE"; fi',
+            "export PROXY_HOST",
+            f"PROXY_PORT={proxy_port}",
+            *_render_harness_driver_dispatch_lines(
+                python_bin=python_bin,
+                driver_path=harness_driver_path,
+                spec_path=harness_spec_path,
+                mode="disagg",
+                host_var="PROXY_HOST",
+                port_var="PROXY_PORT",
+                exec_driver=True,
+            ),
+        ]
+    else:
+        main_lines = [
+            "set -euo pipefail",
+            *unpack_lines,
+            f"cd {shlex.quote(workdir)} || exit 1",
+            *proxy_base_env_lines,
+            *setup_lines,
+            *proxy_role_env_lines,
+            *python_path_lines,
+            *(
+                ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+                if unset_forced_al
+                else []
+            ),
+            'PROXY_PID=""',
+            *_render_done_receipt_trap_lines(
+                python_bin=python_bin,
+                spool_dir=spool_dir,
+                job_id=safe_id,
+                token=token,
+                deployment="disagg",
+                nodes=total_nodes,
+                total_gpus=resolved_total_gpus,
+                proxy_pid_var="PROXY_PID",
+            ),
+            *_render_service_status_check_lines(service_status_dir),
+            f"mkdir -p {shlex.quote(out_dir)} {shlex.quote(endpoints_dir)}",
+            *_render_head_node_lines(eff_head_env, python_bin=python_bin),
+            'PROXY_HOST="$(hostname -f 2>/dev/null || hostname)"',
+            'if [[ -z "$PROXY_HOST" ]]; then PROXY_HOST="$HEAD_NODE"; fi',
+            "export PROXY_HOST",
+            f"PROXY_PORT={proxy_port}",
+            *(
+                _render_harness_driver_dispatch_lines(
+                    python_bin=python_bin,
+                    driver_path=harness_driver_path,
+                    spec_path=harness_spec_path,
+                    mode="disagg",
+                    host_var="PROXY_HOST",
+                    port_var="PROXY_PORT",
+                )
+                if use_harness_driver is None
+                else []
+            ),
+            f"EP_WAIT_TIMEOUT={max(1, int(ready_timeout_s))}",
+            "EP_START_TS=$(date +%s)",
+            f"REQUIRED_ENDPOINTS=({all_ep_quoted})",
+            "while true; do",
+            "  _check_service_failures",
+            "  _all_ready=1",
+            '  for _ep in "${REQUIRED_ENDPOINTS[@]}"; do',
+            '    if [[ ! -s "$_ep" ]]; then _all_ready=0; break; fi',
+            "  done",
+            '  if [[ "$_all_ready" -eq 1 ]]; then break; fi',
+            "  if (( $(date +%s) - EP_START_TS >= EP_WAIT_TIMEOUT )); then",
+            '    echo "multistep: timed out waiting for disagg worker endpoints" >&2',
+            "    exit 124",
+            "  fi",
+            "  sleep 2",
+            "done",
+            "_check_service_failures",
+            (
+                f"{shlex.quote(python_bin)} -c {shlex.quote(_DISAGG_CONFIG_RENDER_PY)} "
+                f"{shlex.quote(disagg_cfg_path)} {shlex.quote(out_dir + '/disagg_server_config.yaml')} "
+                '"$PROXY_HOST" "$PROXY_PORT" '
+                f"{shlex.quote(json.dumps(disagg_render_spec, sort_keys=True))}"
+            ),
+            "set -m",
+            (
+                f"trtllm-serve disaggregated -c {shlex.quote(disagg_cfg_path)} "
+                f"--server_start_timeout {server_start_timeout} "
+                f"--request_timeout {request_timeout} "
+                f">{shlex.quote(proxy_log)} 2>&1 &"
+            ),
+            "PROXY_PID=$!",
+            "set +m",
+            f'HEALTH_URL="{proxy_base_url}/health"',
+            *_render_health_wait_lines(
+                "HEALTH_URL",
+                python_bin=python_bin,
+                ready_timeout_s=ready_timeout_s,
+                pid_var="PROXY_PID",
+                log_hint=proxy_log,
+                check_service_failures=True,
+            ),
+            "export AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true",
+            *_default_bench_cmds(proxy_base_url),
+            "BENCH_OK=1",
+            "write_done_receipt 0",
+        ]
     main_script = "\n".join(main_lines) + "\n"
     staged_files[f"steps/step_{len(steps_list)}_disagg_main.sh"] = main_script.encode("utf-8")
     steps_list.append(
@@ -4533,6 +4828,7 @@ def build_multinode_or_disagg_steps(
         head_node_env=eff_head_env,
         service_status_dir=service_status_dir,
         service_step_names=tuple(service_step_names),
+        worlds=tuple(worlds_list),
         staged_files=staged_files,
     )
 
@@ -4589,13 +4885,22 @@ def _render_gang_instance_launch_subshell(
     service_status_dir: str,
     gang_done_file: str,
     pre_launch_hooks: Sequence[str] = (),
+    devices: Sequence[int] | None = None,
+    role_env_lines: Sequence[str] = (),
 ) -> str:
     """Render the ``setsid bash -c`` command launching one Agg or Disagg instance via ``mpirun``."""
     rank_shim = _render_gang_rank_cache_shim(triton_tag=triton_tag, gpus_per_node=gpus_per_node)
     status_file = f"{service_status_dir.rstrip('/')}/{inst_name}.rc"
+    device_lines = (
+        _render_subnode_cuda_visible_devices_lines(devices)
+        if devices is not None and 0 < len(devices) < max(1, int(gpus_per_node))
+        else []
+    )
     lines: list[str] = [
         "set -uo pipefail",
         *render_strip_outer_scheduler_env_lines(),
+        *role_env_lines,
+        *device_lines,
         *pre_launch_hooks,
         'export PERFOPT_MASTER_ADDR="${INST_MASTER_ADDR:-127.0.0.1}"',
         f"export PERFOPT_MASTER_PORT={int(master_port)}",
@@ -4656,6 +4961,7 @@ class GangTopologyPlan:
     server_port: int = DEFAULT_MULTISTEP_SERVER_PORT
     service_status_dir: str = ""
     service_instance_names: tuple[str, ...] = ()
+    worlds: tuple[WorldSpec, ...] = ()
     staged_files: dict[str, bytes] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -4679,6 +4985,7 @@ class GangTopologyPlan:
             "server_port": self.server_port,
             "service_status_dir": self.service_status_dir,
             "service_instance_names": list(self.service_instance_names),
+            "worlds": [world.to_dict() for world in self.worlds],
         }
 
 
@@ -4715,6 +5022,7 @@ def build_gang_job_script(
     py_rsh_port: int | None = None,
     py_rsh_token: str | None = None,
     stage_unpack_lines: Sequence[str] = (),
+    use_harness_driver: bool | None = None,
 ) -> GangTopologyPlan:
     """Build a unified NVL72 Gang spool script for multi-node Agg (2..8N) or arbitrary Disagg ``xPyD``.
 
@@ -4801,6 +5109,8 @@ def build_gang_job_script(
         return cmds
 
     py_rsh_path = f"{spool_dir}/{COMPUTE_RUNTIME_DIRNAME}/py_rsh.py"
+    harness_driver_path = f"{spool_dir}/{COMPUTE_RUNTIME_DIRNAME}/harness_driver.py"
+    harness_spec_path = f"{run_dir}/config/harness_driver_spec.json"
     py_rsh_token_file = f"{run_dir}/py_rsh.token"
     gang_ready_dir = f"{run_dir}/gang_ready"
     gang_done_file = f"{run_dir}/gang_done"
@@ -4876,6 +5186,8 @@ def build_gang_job_script(
             'CTX0_PGID=""',
             'PROXY_PID=""',
             'PROXY_PGID=""',
+            "EXTRA_SVC_PIDS=()",
+            "EXTRA_SVC_PGIDS=()",
             "",
             *_render_write_done_receipt_fn_lines(
                 python_bin=python_bin,
@@ -4945,6 +5257,9 @@ def build_gang_job_script(
             '  _kill_pgid "${PROXY_PID:-}" "${PROXY_PGID:-}"',
             '  _kill_pgid "${SERVER_PID:-}" "${SERVER_PGID:-}"',
             '  _kill_pgid "${CTX0_PID:-}" "${CTX0_PGID:-}"',
+            '  for _eidx in "${!EXTRA_SVC_PIDS[@]}"; do',
+            '    _kill_pgid "${EXTRA_SVC_PIDS[$_eidx]:-}" "${EXTRA_SVC_PGIDS[$_eidx]:-}"',
+            "  done",
             "  if declare -F cleanup_py_rsh >/dev/null 2>&1; then",
             "    cleanup_py_rsh",
             "  fi",
@@ -5022,12 +5337,16 @@ def build_gang_job_script(
             raise ValueError(
                 "gang Agg plan requires total_gpus or tensor_parallel_size in base config"
             )
-        nodes = math.ceil(inferred_gpus / gpn)
+        nodes, agg_layout = plan_world_layout(
+            [("agg_server", "agg", inferred_gpus)],
+            gpus_per_node=gpn,
+        )
         if nodes < 2:
             raise ValueError(
                 f"gang Agg plan requires nodes >= 2 (total_gpus={inferred_gpus}, "
                 f"gpus_per_node={gpn} yields nodes={nodes})"
             )
+        agg_slot = agg_layout["agg_server"]
 
         tp_size, ep_size, pp_size = _derive_parallel_sizes(base_cfg, inferred_gpus)
         parallel_flags = _format_serve_parallel_flags(tp_size, ep_size, pp_size)
@@ -5042,6 +5361,16 @@ def build_gang_job_script(
         agg_ep_file = f"{endpoints_dir}/agg_server.endpoint"
         agg_log = f"{out_dir}/server/agg_server.log"
         port = int(server_port)
+        agg_world = WorldSpec(
+            name="agg_server",
+            role="agg",
+            ranks=inferred_gpus,
+            node=agg_slot.node,
+            nodes=agg_slot.nodes,
+            devices=agg_slot.devices,
+            config_path=merged_cfg_path,
+            env=dict(agg_overlay_env),
+        )
 
         agg_base_env = dict(base_env)
         if unset_forced_al:
@@ -5081,7 +5410,71 @@ def build_gang_job_script(
             gang_done_file=gang_done_file,
             pre_launch_hooks=agg_pre_launch_hooks,
         )
+        agg_driver_spec = {
+            "mode": "agg",
+            "job_id": safe_id,
+            "token": eff_token,
+            "execution_mode": "gang",
+            "nodes": nodes,
+            "total_gpus": inferred_gpus,
+            "spool_dir": spool_dir,
+            "run_dir": run_dir,
+            "out_dir": out_dir,
+            "service_status_dir": service_status_dir,
+            "endpoint_file": agg_ep_file,
+            "server_port": port,
+            "ready_timeout_s": int(ready_timeout_s),
+            "gang_done_file": gang_done_file,
+            "bench_commands": _default_bench_cmds("__BASE_URL__"),
+        }
+        staged_files["config/harness_driver_spec.json"] = (
+            json.dumps(agg_driver_spec, indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+
         base_url_expr = f"http://${{SELF_HOST}}:{port}"
+        if use_harness_driver is True:
+            agg_rank0_driver_lines = _render_harness_driver_dispatch_lines(
+                python_bin=python_bin,
+                driver_path=harness_driver_path,
+                spec_path=harness_spec_path,
+                mode="agg",
+                host_var="SELF_HOST",
+                server_pid_var="SERVER_PID",
+                indent="  ",
+                require_driver=True,
+            )
+            agg_rank0_fallback_lines: list[str] = []
+        else:
+            agg_rank0_driver_lines = (
+                _render_harness_driver_dispatch_lines(
+                    python_bin=python_bin,
+                    driver_path=harness_driver_path,
+                    spec_path=harness_spec_path,
+                    mode="agg",
+                    host_var="SELF_HOST",
+                    server_pid_var="SERVER_PID",
+                    indent="  ",
+                )
+                if use_harness_driver is None
+                else []
+            )
+            agg_rank0_fallback_lines = [
+                f'  HEALTH_URL="{base_url_expr}/health"',
+                *(
+                    f"  {line}"
+                    for line in _render_health_wait_lines(
+                        "HEALTH_URL",
+                        python_bin=python_bin,
+                        ready_timeout_s=ready_timeout_s,
+                        pid_var="SERVER_PID",
+                        log_hint=agg_log,
+                        check_service_failures=True,
+                    )
+                ),
+                *(f"  {cmd}" for cmd in _default_bench_cmds(base_url_expr)),
+                "  BENCH_OK=1",
+                "  write_done_receipt 0",
+            ]
 
         lines: list[str] = [
             *_build_common_preamble(num_nodes=nodes, dep="agg", resolved_gpus=inferred_gpus),
@@ -5122,21 +5515,8 @@ def build_gang_job_script(
             f"  _launch_bg_cmd {shlex.quote(agg_subshell_cmd)} {shlex.quote(agg_log)}",
             '  SERVER_PID="$_BG_PID"',
             '  SERVER_PGID="$_BG_PGID"',
-            f'  HEALTH_URL="{base_url_expr}/health"',
-            *(
-                f"  {line}"
-                for line in _render_health_wait_lines(
-                    "HEALTH_URL",
-                    python_bin=python_bin,
-                    ready_timeout_s=ready_timeout_s,
-                    pid_var="SERVER_PID",
-                    log_hint=agg_log,
-                    check_service_failures=True,
-                )
-            ),
-            *(f"  {cmd}" for cmd in _default_bench_cmds(base_url_expr)),
-            "  BENCH_OK=1",
-            "  write_done_receipt 0",
+            *agg_rank0_driver_lines,
+            *agg_rank0_fallback_lines,
             "else",
             '  while [[ ! -f "$GANG_DONE_FILE" ]]; do',
             '    if [[ -n "${_PERFOPT_PY_RSH_PID:-}" ]] && ! kill -0 "$_PERFOPT_PY_RSH_PID" 2>/dev/null; then',
@@ -5162,6 +5542,7 @@ def build_gang_job_script(
             proxy_port=port,
             service_status_dir=service_status_dir,
             service_instance_names=("agg_server",),
+            worlds=(agg_world,),
             staged_files=staged_files,
         )
 
@@ -5169,17 +5550,25 @@ def build_gang_job_script(
     if not isinstance(disagg_spec, Mapping):
         raise ValueError("disagg gang deployment requires a disagg_spec mapping")
 
-    ctx_nodes_tuple, ctx_gpus_tuple, ctx_cfg, ctx_env_extra = _parse_disagg_role_instances(
+    _, ctx_gpus_tuple, ctx_cfg, ctx_env_extra = _parse_disagg_role_instances(
         disagg_spec, role="ctx", gpus_per_node=gpn
     )
-    gen_nodes_tuple, gen_gpus_tuple, gen_cfg, gen_env_extra = _parse_disagg_role_instances(
+    _, gen_gpus_tuple, gen_cfg, gen_env_extra = _parse_disagg_role_instances(
         disagg_spec, role="gen", gpus_per_node=gpn
     )
-    num_ctx = len(ctx_nodes_tuple)
-    num_gen = len(gen_nodes_tuple)
+    num_ctx = len(ctx_gpus_tuple)
+    num_gen = len(gen_gpus_tuple)
+    disagg_world_entries: list[tuple[str, str, int]] = [
+        *((f"ctx_{p_idx}", "ctx", int(ctx_gpus_tuple[p_idx])) for p_idx in range(num_ctx)),
+        *((f"gen_{d_idx}", "gen", int(gen_gpus_tuple[d_idx])) for d_idx in range(num_gen)),
+    ]
+    total_nodes, disagg_layout = plan_world_layout(disagg_world_entries, gpus_per_node=gpn)
+    ctx_nodes_tuple = tuple(disagg_layout[f"ctx_{p_idx}"].nodes for p_idx in range(num_ctx))
+    gen_nodes_tuple = tuple(disagg_layout[f"gen_{d_idx}"].nodes for d_idx in range(num_gen))
+    has_subnode_packing = any(
+        slot.nodes == 1 and len(slot.devices) < gpn for slot in disagg_layout.values()
+    )
     ctx_total_nodes = sum(ctx_nodes_tuple)
-    gen_total_nodes = sum(gen_nodes_tuple)
-    total_nodes = ctx_total_nodes + gen_total_nodes
     resolved_total_gpus = sum(ctx_gpus_tuple) + sum(gen_gpus_tuple)
     topology_label = f"{num_ctx}P{num_gen}D"
 
@@ -5315,20 +5704,51 @@ def build_gang_job_script(
     )
 
     instance_specs: list[dict[str, Any]] = []
+    worlds_list: list[WorldSpec] = []
     service_instance_names: list[str] = []
     ctx_endpoint_files: list[str] = []
     gen_endpoint_files: list[str] = []
-    node_offset = 0
     master_port_cursor = 29500
 
+    ctx_subshell_env_lines = (
+        [*ctx_role_env_lines, "unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+        if has_subnode_packing
+        else []
+    )
+    gen_subshell_env_lines = (
+        [
+            *gen_role_env_lines,
+            *(
+                ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+                if unset_forced_al
+                else []
+            ),
+        ]
+        if has_subnode_packing
+        else []
+    )
+
     for p_idx in range(num_ctx):
-        p_nodes = ctx_nodes_tuple[p_idx]
-        p_gpus = ctx_gpus_tuple[p_idx]
-        p_port = ctx_base_port + p_idx
         inst_name = f"ctx_{p_idx}"
+        slot = disagg_layout[inst_name]
+        p_nodes = slot.nodes
+        p_gpus = slot.ranks
+        p_port = ctx_base_port + p_idx
         ep_file = f"{endpoints_dir}/{inst_name}.endpoint"
         ctx_endpoint_files.append(ep_file)
         service_instance_names.append(inst_name)
+        worlds_list.append(
+            WorldSpec(
+                name=inst_name,
+                role="ctx",
+                ranks=p_gpus,
+                node=slot.node,
+                nodes=slot.nodes,
+                devices=slot.devices,
+                config_path=ctx_cfg_path,
+                env=dict(ctx_role_env),
+            )
+        )
         ctx_tp, ctx_ep, ctx_pp = _derive_parallel_sizes(ctx_cfg, p_gpus)
         ctx_parallel_flags = _format_serve_parallel_flags(ctx_tp, ctx_ep, ctx_pp)
         ctx_serve_cmd = (
@@ -5342,9 +5762,10 @@ def build_gang_job_script(
                 "name": inst_name,
                 "role": "ctx",
                 "idx": p_idx,
-                "start_rank": node_offset,
+                "start_rank": slot.node,
                 "nodes": p_nodes,
                 "gpus": p_gpus,
+                "devices": slot.devices,
                 "port": p_port,
                 "master_port": master_port_cursor,
                 "ep_file": ep_file,
@@ -5362,20 +5783,34 @@ def build_gang_job_script(
                     service_status_dir=service_status_dir,
                     gang_done_file=gang_done_file,
                     pre_launch_hooks=ctx_pre_launch_hooks,
+                    devices=slot.devices,
+                    role_env_lines=ctx_subshell_env_lines,
                 ),
             }
         )
-        node_offset += p_nodes
         master_port_cursor += 1
 
     for d_idx in range(num_gen):
-        d_nodes = gen_nodes_tuple[d_idx]
-        d_gpus = gen_gpus_tuple[d_idx]
-        d_port = gen_base_port + d_idx
         inst_name = f"gen_{d_idx}"
+        slot = disagg_layout[inst_name]
+        d_nodes = slot.nodes
+        d_gpus = slot.ranks
+        d_port = gen_base_port + d_idx
         ep_file = f"{endpoints_dir}/{inst_name}.endpoint"
         gen_endpoint_files.append(ep_file)
         service_instance_names.append(inst_name)
+        worlds_list.append(
+            WorldSpec(
+                name=inst_name,
+                role="gen",
+                ranks=d_gpus,
+                node=slot.node,
+                nodes=slot.nodes,
+                devices=slot.devices,
+                config_path=gen_cfg_path,
+                env=dict(gen_role_env),
+            )
+        )
         gen_tp, gen_ep, gen_pp = _derive_parallel_sizes(gen_cfg, d_gpus)
         gen_parallel_flags = _format_serve_parallel_flags(gen_tp, gen_ep, gen_pp)
         gen_serve_cmd = (
@@ -5397,9 +5832,10 @@ def build_gang_job_script(
                 "name": inst_name,
                 "role": "gen",
                 "idx": d_idx,
-                "start_rank": node_offset,
+                "start_rank": slot.node,
                 "nodes": d_nodes,
                 "gpus": d_gpus,
+                "devices": slot.devices,
                 "port": d_port,
                 "master_port": master_port_cursor,
                 "ep_file": ep_file,
@@ -5417,10 +5853,11 @@ def build_gang_job_script(
                     service_status_dir=service_status_dir,
                     gang_done_file=gang_done_file,
                     pre_launch_hooks=gen_pre_launch_hooks,
+                    devices=slot.devices,
+                    role_env_lines=gen_subshell_env_lines,
                 ),
             }
         )
-        node_offset += d_nodes
         master_port_cursor += 1
 
     def _render_start_instance_lines(
@@ -5498,8 +5935,167 @@ def build_gang_job_script(
     proxy_base_url = "http://${PROXY_HOST}:${PROXY_PORT}"
     proxy_log = f"{out_dir}/disagg_proxy.log"
 
-    rank0_inst = instance_specs[0]
-    peer_lead_specs = [inst for inst in instance_specs[1:]]
+    disagg_driver_spec = {
+        "mode": "disagg",
+        "job_id": safe_id,
+        "token": eff_token,
+        "execution_mode": "gang",
+        "nodes": total_nodes,
+        "total_gpus": resolved_total_gpus,
+        "spool_dir": spool_dir,
+        "run_dir": run_dir,
+        "out_dir": out_dir,
+        "service_status_dir": service_status_dir,
+        "ctx_endpoint_files": ctx_endpoint_files,
+        "gen_endpoint_files": gen_endpoint_files,
+        "disagg_config_path": disagg_cfg_path,
+        "disagg_config_copy_path": f"{out_dir}/disagg_server_config.yaml",
+        "proxy_log": proxy_log,
+        "proxy_port": proxy_port,
+        "proxy_env": proxy_role_env,
+        "ctx_router_config": ctx_router_cfg,
+        "gen_router_config": gen_router_cfg,
+        "gen_strip_message_history": gen_strip_msg,
+        "gen_tokids_ctxbytes": gen_tokids_ctxbytes,
+        "conversation_affinity_header_for_subagents": subagent_header,
+        "server_keep_alive_timeout": keep_alive_timeout,
+        "internal_request_auth_key": auth_key,
+        "server_start_timeout": server_start_timeout,
+        "request_timeout": request_timeout,
+        "ready_timeout_s": int(ready_timeout_s),
+        "gang_done_file": gang_done_file,
+        "bench_commands": _default_bench_cmds("__BASE_URL__"),
+    }
+    staged_files["config/harness_driver_spec.json"] = (
+        json.dumps(disagg_driver_spec, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+
+    specs_by_node: dict[int, list[dict[str, Any]]] = {}
+    for inst in instance_specs:
+        specs_by_node.setdefault(int(inst["start_rank"]), []).append(inst)
+
+    rank0_specs = specs_by_node.get(0, [])
+    rank0_inst = rank0_specs[0]
+    rank0_extra_specs = rank0_specs[1:]
+    peer_nodes_ordered = sorted(r for r in specs_by_node if r > 0)
+
+    def _render_extra_instance_lines(inst: Mapping[str, Any], *, indent: str) -> list[str]:
+        return [
+            *_render_start_instance_lines(
+                inst, pid_var="_EXTRA_PID", pgid_var="_EXTRA_PGID", indent=indent
+            ),
+            f'{indent}EXTRA_SVC_PIDS+=("$_EXTRA_PID")',
+            f'{indent}EXTRA_SVC_PGIDS+=("$_EXTRA_PGID")',
+        ]
+
+    if use_harness_driver is True:
+        disagg_rank0_driver_lines = _render_harness_driver_dispatch_lines(
+            python_bin=python_bin,
+            driver_path=harness_driver_path,
+            spec_path=harness_spec_path,
+            mode="disagg",
+            host_var="PROXY_HOST",
+            port_var="PROXY_PORT",
+            server_pid_var="CTX0_PID",
+            indent="    ",
+            require_driver=True,
+        )
+        disagg_rank0_fallback_lines: list[str] = []
+    else:
+        disagg_rank0_driver_lines = (
+            _render_harness_driver_dispatch_lines(
+                python_bin=python_bin,
+                driver_path=harness_driver_path,
+                spec_path=harness_spec_path,
+                mode="disagg",
+                host_var="PROXY_HOST",
+                port_var="PROXY_PORT",
+                server_pid_var="CTX0_PID",
+                indent="    ",
+            )
+            if use_harness_driver is None
+            else []
+        )
+        disagg_rank0_fallback_lines = [
+            f"    EP_WAIT_TIMEOUT={max(1, int(ready_timeout_s))}",
+            "    EP_START_TS=$(date +%s)",
+            f"    REQUIRED_ENDPOINTS=({all_ep_quoted})",
+            "    while true; do",
+            "      _check_service_failures",
+            "      _all_ready=1",
+            '      for _ep in "${REQUIRED_ENDPOINTS[@]}"; do',
+            '        if [[ ! -s "$_ep" ]]; then _all_ready=0; break; fi',
+            "      done",
+            '      if [[ "$_all_ready" -eq 1 ]]; then break; fi',
+            "      if (( $(date +%s) - EP_START_TS >= EP_WAIT_TIMEOUT )); then",
+            '        echo "gang: timed out waiting for disagg worker endpoints" >&2',
+            "        exit 124",
+            "      fi",
+            "      sleep 2",
+            "    done",
+            "    _check_service_failures",
+            (
+                f"    {shlex.quote(python_bin)} -c {shlex.quote(_DISAGG_CONFIG_RENDER_PY)} "
+                f"{shlex.quote(disagg_cfg_path)} {shlex.quote(out_dir + '/disagg_server_config.yaml')} "
+                '"$PROXY_HOST" "$PROXY_PORT" '
+                f"{shlex.quote(json.dumps(disagg_render_spec, sort_keys=True))}"
+            ),
+            "    if command -v setsid >/dev/null 2>&1; then",
+            (
+                f"      setsid trtllm-serve disaggregated -c {shlex.quote(disagg_cfg_path)} "
+                f"--server_start_timeout {server_start_timeout} "
+                f"--request_timeout {request_timeout} "
+                f">{shlex.quote(proxy_log)} 2>&1 &"
+            ),
+            "      PROXY_PID=$!",
+            "      PROXY_PGID=$PROXY_PID",
+            "    else",
+            "      set -m",
+            (
+                f"      trtllm-serve disaggregated -c {shlex.quote(disagg_cfg_path)} "
+                f"--server_start_timeout {server_start_timeout} "
+                f"--request_timeout {request_timeout} "
+                f">{shlex.quote(proxy_log)} 2>&1 &"
+            ),
+            "      PROXY_PID=$!",
+            "      PROXY_PGID=$PROXY_PID",
+            "      set +m",
+            "    fi",
+            f'    HEALTH_URL="{proxy_base_url}/health"',
+            *(
+                f"    {line}"
+                for line in _render_health_wait_lines(
+                    "HEALTH_URL",
+                    python_bin=python_bin,
+                    ready_timeout_s=ready_timeout_s,
+                    pid_var="PROXY_PID",
+                    log_hint=proxy_log,
+                    check_service_failures=True,
+                )
+            ),
+            "    export AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true",
+            *(f"    {cmd}" for cmd in _default_bench_cmds(proxy_base_url)),
+            "    BENCH_OK=1",
+            "    write_done_receipt 0",
+        ]
+
+    role_env_branch_lines: list[str] = (
+        []
+        if has_subnode_packing
+        else [
+            f"if (( NODE_RANK < {int(ctx_total_nodes)} )); then",
+            *(f"  {line}" for line in ctx_role_env_lines),
+            "  unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true",
+            "else",
+            *(f"  {line}" for line in gen_role_env_lines),
+            *(
+                ["  unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+                if unset_forced_al
+                else []
+            ),
+            "fi",
+        ]
+    )
 
     lines = [
         *_build_common_preamble(
@@ -5507,17 +6103,7 @@ def build_gang_job_script(
         ),
         *disagg_base_env_lines,
         *setup_lines,
-        f"if (( NODE_RANK < {int(ctx_total_nodes)} )); then",
-        *(f"  {line}" for line in ctx_role_env_lines),
-        "  unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true",
-        "else",
-        *(f"  {line}" for line in gen_role_env_lines),
-        *(
-            ["  unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
-            if unset_forced_al
-            else []
-        ),
-        "fi",
+        *role_env_branch_lines,
         *python_path_lines,
         *render_triton_local_cache_lines(triton_job_tag, rank_expr="$NODE_RANK"),
         *render_unified_autotuner_cache_lines(rank_expr="$NODE_RANK"),
@@ -5528,6 +6114,11 @@ def build_gang_job_script(
         *_render_start_instance_lines(
             rank0_inst, pid_var="CTX0_PID", pgid_var="CTX0_PGID", indent="    "
         ),
+        *(
+            line
+            for extra_inst in rank0_extra_specs
+            for line in _render_extra_instance_lines(extra_inst, indent="    ")
+        ),
         *(f"    {line}" for line in proxy_role_env_lines),
         *(
             ["    unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
@@ -5537,76 +6128,25 @@ def build_gang_job_script(
         '    PROXY_HOST="$SELF_HOST"',
         "    export PROXY_HOST",
         f"    PROXY_PORT={proxy_port}",
-        f"    EP_WAIT_TIMEOUT={max(1, int(ready_timeout_s))}",
-        "    EP_START_TS=$(date +%s)",
-        f"    REQUIRED_ENDPOINTS=({all_ep_quoted})",
-        "    while true; do",
-        "      _check_service_failures",
-        "      _all_ready=1",
-        '      for _ep in "${REQUIRED_ENDPOINTS[@]}"; do',
-        '        if [[ ! -s "$_ep" ]]; then _all_ready=0; break; fi',
-        "      done",
-        '      if [[ "$_all_ready" -eq 1 ]]; then break; fi',
-        "      if (( $(date +%s) - EP_START_TS >= EP_WAIT_TIMEOUT )); then",
-        '        echo "gang: timed out waiting for disagg worker endpoints" >&2',
-        "        exit 124",
-        "      fi",
-        "      sleep 2",
-        "    done",
-        "    _check_service_failures",
-        (
-            f"    {shlex.quote(python_bin)} -c {shlex.quote(_DISAGG_CONFIG_RENDER_PY)} "
-            f"{shlex.quote(disagg_cfg_path)} {shlex.quote(out_dir + '/disagg_server_config.yaml')} "
-            '"$PROXY_HOST" "$PROXY_PORT" '
-            f"{shlex.quote(json.dumps(disagg_render_spec, sort_keys=True))}"
-        ),
-        "    if command -v setsid >/dev/null 2>&1; then",
-        (
-            f"      setsid trtllm-serve disaggregated -c {shlex.quote(disagg_cfg_path)} "
-            f"--server_start_timeout {server_start_timeout} "
-            f"--request_timeout {request_timeout} "
-            f">{shlex.quote(proxy_log)} 2>&1 &"
-        ),
-        "      PROXY_PID=$!",
-        "      PROXY_PGID=$PROXY_PID",
-        "    else",
-        "      set -m",
-        (
-            f"      trtllm-serve disaggregated -c {shlex.quote(disagg_cfg_path)} "
-            f"--server_start_timeout {server_start_timeout} "
-            f"--request_timeout {request_timeout} "
-            f">{shlex.quote(proxy_log)} 2>&1 &"
-        ),
-        "      PROXY_PID=$!",
-        "      PROXY_PGID=$PROXY_PID",
-        "      set +m",
-        "    fi",
-        f'    HEALTH_URL="{proxy_base_url}/health"',
-        *(
-            f"    {line}"
-            for line in _render_health_wait_lines(
-                "HEALTH_URL",
-                python_bin=python_bin,
-                ready_timeout_s=ready_timeout_s,
-                pid_var="PROXY_PID",
-                log_hint=proxy_log,
-                check_service_failures=True,
-            )
-        ),
-        "    export AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true",
-        *(f"    {cmd}" for cmd in _default_bench_cmds(proxy_base_url)),
-        "    BENCH_OK=1",
-        "    write_done_receipt 0",
+        *disagg_rank0_driver_lines,
+        *disagg_rank0_fallback_lines,
         "    ;;",
     ]
 
-    for inst in peer_lead_specs:
-        i_start = int(inst["start_rank"])
+    for peer_rank in peer_nodes_ordered:
+        peer_list = specs_by_node[peer_rank]
+        primary_peer = peer_list[0]
+        extra_peers = peer_list[1:]
         lines.extend(
             [
-                f"  {i_start})",
+                f"  {peer_rank})",
                 *_render_start_instance_lines(
-                    inst, pid_var="SERVER_PID", pgid_var="SERVER_PGID", indent="    "
+                    primary_peer, pid_var="SERVER_PID", pgid_var="SERVER_PGID", indent="    "
+                ),
+                *(
+                    line
+                    for extra_inst in extra_peers
+                    for line in _render_extra_instance_lines(extra_inst, indent="    ")
                 ),
                 '    while [[ ! -f "$GANG_DONE_FILE" ]]; do',
                 '      if ! kill -0 "$SERVER_PID" 2>/dev/null; then',
@@ -5665,6 +6205,7 @@ def build_gang_job_script(
         server_port=proxy_port,
         service_status_dir=service_status_dir,
         service_instance_names=tuple(service_instance_names),
+        worlds=tuple(worlds_list),
         staged_files=staged_files,
     )
 
@@ -6189,13 +6730,18 @@ class _BaseRemoteSpoolExecutor:
         gpn = max(1, int(self.config.gpus_per_node))
         if isinstance(disagg_spec, Mapping):
             disagg_gpn = _positive_int(disagg_spec.get("gpus_per_node")) or gpn
-            ctx_nodes, _, _, _ = _parse_disagg_role_instances(
+            _, ctx_gpus, _, _ = _parse_disagg_role_instances(
                 disagg_spec, role="ctx", gpus_per_node=disagg_gpn
             )
-            gen_nodes, _, _, _ = _parse_disagg_role_instances(
+            _, gen_gpus, _, _ = _parse_disagg_role_instances(
                 disagg_spec, role="gen", gpus_per_node=disagg_gpn
             )
-            return max(1, sum(ctx_nodes) + sum(gen_nodes))
+            world_entries = [
+                *((f"ctx_{idx}", "ctx", int(gpus)) for idx, gpus in enumerate(ctx_gpus)),
+                *((f"gen_{idx}", "gen", int(gpus)) for idx, gpus in enumerate(gen_gpus)),
+            ]
+            total_nodes, _ = plan_world_layout(world_entries, gpus_per_node=disagg_gpn)
+            return max(1, total_nodes)
         return max(1, math.ceil(max(1, int(req_gpus)) / gpn))
 
     def _resolve_multi_node_route(
@@ -6378,7 +6924,11 @@ class _BaseRemoteSpoolExecutor:
         local_spool = self._to_local(spool_dir)
         for subdir in ("pending", "running", "done", "logs", "cancel", "gangs"):
             (local_spool / subdir).mkdir(parents=True, exist_ok=True)
-        if not (local_spool / COMPUTE_RUNTIME_DIRNAME / "py_rsh.py").is_file():
+        compute_dir = local_spool / COMPUTE_RUNTIME_DIRNAME
+        if (
+            not (compute_dir / "py_rsh.py").is_file()
+            or not (compute_dir / "harness_driver.py").is_file()
+        ):
             stage_compute_runtime(local_spool)
         (local_spool / "done" / f"{safe_id}.rc").unlink(missing_ok=True)
         (local_spool / "done" / f"{safe_id}.json").unlink(missing_ok=True)
@@ -6748,6 +7298,11 @@ class _BaseRemoteSpoolExecutor:
             local_spool = Path(to_local(spool_dir))
             for subdir in ("done", "logs", "lease-logs"):
                 (local_spool / subdir).mkdir(parents=True, exist_ok=True)
+            driver_dst = local_spool / COMPUTE_RUNTIME_DIRNAME / "harness_driver.py"
+            if not driver_dst.is_file():
+                driver_src = Path(__file__).resolve().parent / "harness_driver.py"
+                if driver_src.is_file():
+                    _write_bytes_atomic_local(driver_dst, driver_src.read_bytes(), mode=0o755)
             (local_spool / "done" / f"{safe_id}.rc").unlink(missing_ok=True)
             (local_spool / "done" / f"{safe_id}.json").unlink(missing_ok=True)
             local_svc_status = Path(to_local(f"{remote_run_dir}/service_status"))

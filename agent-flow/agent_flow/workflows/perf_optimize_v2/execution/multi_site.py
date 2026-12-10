@@ -581,6 +581,12 @@ class SiteQueueSnapshot:
     probed_at: float = 0.0
     detail: str = ""
     maintenance_blocked: bool = False
+    in_handover: bool = False
+
+    @property
+    def pickable(self) -> bool:
+        """Return True when this site is healthy, not maintenance-blocked, and not handing over."""
+        return self.healthy and not self.maintenance_blocked and not self.in_handover
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this snapshot to a JSON-compatible dictionary."""
@@ -597,6 +603,8 @@ class SiteQueueSnapshot:
             "probed_at": self.probed_at,
             "detail": self.detail,
             "maintenance_blocked": self.maintenance_blocked,
+            "in_handover": self.in_handover,
+            "pickable": self.pickable,
         }
 
 
@@ -763,6 +771,37 @@ class SiteSelection:
 
 
 @dataclass(frozen=True)
+class _LocalAllocationView:
+    idle_nodes: int
+    free_gpus: int
+    remaining_s: float
+    in_handover: bool = False
+
+    def is_pickable(
+        self,
+        *,
+        req_gpus: int,
+        req_nodes: int,
+        min_remaining_s: float,
+    ) -> bool:
+        """Return True when this allocation is pickable for immediate Tier 1 dispatch.
+
+        Mirrors ``placement.SpoolView.pickable``: allocations already inside a handover
+        window (``in_handover=True``) are passed over so jobs prefer healthy sites/leases
+        with full remaining lifetime.
+        """
+        if self.in_handover:
+            return False
+        if self.remaining_s < min_remaining_s:
+            return False
+        if req_nodes >= 2:
+            return self.idle_nodes >= req_nodes and self.free_gpus >= req_gpus
+        if req_gpus <= 0:
+            return True
+        return self.free_gpus >= req_gpus
+
+
+@dataclass(frozen=True)
 class _LocalWatcherSummary:
     found_records: bool
     alive_watchers: int
@@ -770,6 +809,8 @@ class _LocalWatcherSummary:
     alive_max_remaining_s: float
     allocations: tuple[tuple[int, float], ...] = ()
     gang_allocations: tuple[tuple[int, int, float], ...] = ()
+    allocation_views: tuple[_LocalAllocationView, ...] = ()
+    in_handover: bool = False
 
 
 def _inspect_local_watchers(
@@ -848,7 +889,9 @@ def _inspect_local_watchers(
         else:
             w_total = 0
 
-        handover = rec.get("handover") if isinstance(rec.get("handover"), Mapping) else {}
+        raw_handover = rec.get("handover")
+        handover = raw_handover if isinstance(raw_handover, Mapping) else {}
+        w_in_handover = bool(handover) if isinstance(raw_handover, Mapping) else bool(raw_handover)
         if handover.get("successor"):
             # Dying watcher already has a live successor draining this spool.
             w_free = 0
@@ -884,10 +927,12 @@ def _inspect_local_watchers(
                 "free_gpus": w_free,
                 "idle_nodes": 1 if w_is_idle_node else 0,
                 "remaining_s": rem_s,
+                "in_handover": w_in_handover,
             }
         else:
             entry["free_gpus"] = int(entry["free_gpus"]) + w_free
             entry["idle_nodes"] = int(entry["idle_nodes"]) + (1 if w_is_idle_node else 0)
+            entry["in_handover"] = bool(entry["in_handover"]) or w_in_handover
             if rem_s is not None:
                 prev_rem = entry["remaining_s"]
                 entry["remaining_s"] = rem_s if prev_rem is None else min(float(prev_rem), rem_s)
@@ -897,22 +942,42 @@ def _inspect_local_watchers(
 
     allocations: list[tuple[int, float]] = []
     gang_allocations: list[tuple[int, int, float]] = []
+    allocation_views: list[_LocalAllocationView] = []
     for entry in grouped.values():
         eff_rem = (
             float(default_remaining_s)
             if entry["remaining_s"] is None
             else round(float(entry["remaining_s"]), 1)
         )
-        allocations.append((int(entry["free_gpus"]), eff_rem))
-        gang_allocations.append((int(entry["idle_nodes"]), int(entry["free_gpus"]), eff_rem))
+        free_gpus = int(entry["free_gpus"])
+        idle_nodes = int(entry["idle_nodes"])
+        alloc_handover = bool(entry["in_handover"])
+        allocation_views.append(
+            _LocalAllocationView(
+                idle_nodes=idle_nodes,
+                free_gpus=free_gpus,
+                remaining_s=eff_rem,
+                in_handover=alloc_handover,
+            )
+        )
+        if not alloc_handover:
+            allocations.append((free_gpus, eff_rem))
+            gang_allocations.append((idle_nodes, free_gpus, eff_rem))
 
-    free_allocs = [pair for pair in allocations if pair[0] > 0]
-    if free_allocs:
-        alive_free_gpus = max(pair[0] for pair in free_allocs)
-        alive_max_remaining_s = max(pair[1] for pair in free_allocs)
+    pickable_free = [v for v in allocation_views if not v.in_handover and v.free_gpus > 0]
+    if pickable_free:
+        alive_free_gpus = max(v.free_gpus for v in pickable_free)
+        alive_max_remaining_s = max(v.remaining_s for v in pickable_free)
+        summary_in_handover = False
     else:
         alive_free_gpus = 0
-        alive_max_remaining_s = max((pair[1] for pair in allocations), default=0.0)
+        non_handover_views = [v for v in allocation_views if not v.in_handover]
+        if non_handover_views:
+            alive_max_remaining_s = max(v.remaining_s for v in non_handover_views)
+            summary_in_handover = False
+        else:
+            alive_max_remaining_s = max((v.remaining_s for v in allocation_views), default=0.0)
+            summary_in_handover = any(v.in_handover for v in allocation_views)
 
     return _LocalWatcherSummary(
         found_records=True,
@@ -921,6 +986,8 @@ def _inspect_local_watchers(
         alive_max_remaining_s=alive_max_remaining_s,
         allocations=tuple(allocations),
         gang_allocations=tuple(gang_allocations),
+        allocation_views=tuple(allocation_views),
+        in_handover=summary_in_handover,
     )
 
 
@@ -934,6 +1001,7 @@ class _SiteProbeState:
     last_merged_snapshot: SiteQueueSnapshot | None = None
     last_local_allocations: tuple[tuple[int, float], ...] = ()
     last_local_gang_allocations: tuple[tuple[int, int, float], ...] = ()
+    last_local_allocation_views: tuple[_LocalAllocationView, ...] = ()
     unavailable_until: float | None = None
     unavailable_reason: str = ""
 
@@ -1036,6 +1104,7 @@ class AdaptiveSiteRouter:
             state.last_error = eff_reason
             state.last_local_allocations = ()
             state.last_local_gang_allocations = ()
+            state.last_local_allocation_views = ()
         logger.warning(
             "marked site %s unavailable for %.0fs: %s",
             endpoint.site_id,
@@ -1193,10 +1262,12 @@ class AdaptiveSiteRouter:
                     alive_watchers=local_summary.alive_watchers,
                     alive_free_gpus=local_summary.alive_free_gpus,
                     alive_max_remaining_s=local_summary.alive_max_remaining_s,
+                    in_handover=local_summary.in_handover,
                     probed_at=base.probed_at or now_ts,
                 )
                 local_allocs = local_summary.allocations
                 local_gang_allocs = local_summary.gang_allocations
+                local_views = local_summary.allocation_views
             else:
                 merged = replace(
                     base,
@@ -1205,12 +1276,14 @@ class AdaptiveSiteRouter:
                 )
                 local_allocs = ()
                 local_gang_allocs = ()
+                local_views = ()
 
             with self._lock:
                 state = self._cache[endpoint.site_id]
                 state.last_merged_snapshot = merged
                 state.last_local_allocations = local_allocs
                 state.last_local_gang_allocations = local_gang_allocs
+                state.last_local_allocation_views = local_views
 
             return merged
 
@@ -1311,8 +1384,21 @@ class AdaptiveSiteRouter:
         with self._lock:
             local_allocs = self._cache[site_id].last_local_allocations
             local_gang_allocs = self._cache[site_id].last_local_gang_allocations
+            local_views = self._cache[site_id].last_local_allocation_views
         ep = self._endpoints[site_id]
         req_nodes = max(1, math.ceil(req_gpus / max(1, ep.gpus_per_node))) if req_gpus > 0 else 1
+
+        if local_views:
+            eligible_rems = [
+                view.remaining_s
+                for view in local_views
+                if view.is_pickable(
+                    req_gpus=req_gpus,
+                    req_nodes=req_nodes,
+                    min_remaining_s=min_remaining_s,
+                )
+            ]
+            return max(eligible_rems) if eligible_rems else None
 
         if req_nodes >= 2 and local_gang_allocs:
             eligible_rems = [
@@ -1333,6 +1419,8 @@ class AdaptiveSiteRouter:
                 ]
             return max(eligible_rems) if eligible_rems else None
 
+        if not snap.pickable:
+            return None
         has_watcher = snap.alive_watchers > 0 or (req_gpus > 0 and snap.alive_free_gpus > 0)
         if not has_watcher:
             return None
@@ -1371,10 +1459,12 @@ class AdaptiveSiteRouter:
                 alive_watchers=local_summary.alive_watchers,
                 alive_free_gpus=local_summary.alive_free_gpus,
                 alive_max_remaining_s=local_summary.alive_max_remaining_s,
+                in_handover=local_summary.in_handover,
                 probed_at=base.probed_at or now_ts,
             )
             local_allocs = local_summary.allocations
             local_gang_allocs = local_summary.gang_allocations
+            local_views = local_summary.allocation_views
         else:
             merged = replace(
                 base,
@@ -1383,12 +1473,14 @@ class AdaptiveSiteRouter:
             )
             local_allocs = ()
             local_gang_allocs = ()
+            local_views = ()
 
         with self._lock:
             state = self._cache[endpoint.site_id]
             state.last_merged_snapshot = merged
             state.last_local_allocations = local_allocs
             state.last_local_gang_allocations = local_gang_allocs
+            state.last_local_allocation_views = local_views
 
         return merged, local_summary
 
@@ -1535,7 +1627,7 @@ class AdaptiveSiteRouter:
                 has_local = local_summary.found_records
             else:
                 with self._lock:
-                    has_local = bool(self._cache[sid].last_local_allocations)
+                    has_local = bool(self._cache[sid].last_local_allocation_views)
             if local_snap.healthy and not local_snap.maintenance_blocked and has_local:
                 rem_s = self._instant_watcher_remaining_s(
                     sid, local_snap, eff_gpus, min_remaining_s
