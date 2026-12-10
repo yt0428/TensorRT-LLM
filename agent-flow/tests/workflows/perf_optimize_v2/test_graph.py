@@ -18,10 +18,12 @@ from agent_flow.workflows.perf_optimize_v2.run.graph import (
     PerfGraph,
     PerfTask,
     apply_revision,
+    compute_blocker_summary,
     find_cycle,
     next_to_start,
     ready_tasks,
     tasks_conflict,
+    unmet_soft_deps_count,
     validate_graph,
 )
 from agent_flow.workflows.perf_optimize_v2.run.integration import (
@@ -111,12 +113,15 @@ def test_hard_soft_dependencies_and_cycle_detection(tmp_path: Path) -> None:
     graph = PerfGraph(tasks=[scout, opt, soft])
 
     assert validate_graph(graph) == []
-    assert [t.id for t in ready_tasks(graph)] == ["scout"]
+    # Hard dep blocks opt1 while scout is pending; depends_on_soft does NOT block opt2,
+    # and scout (0 unmet soft deps) ranks ahead of opt2 (1 unmet soft dep).
+    assert [t.id for t in ready_tasks(graph)] == ["scout", "opt2"]
 
     scout.status = "done"
-    assert [t.id for t in ready_tasks(graph)] == ["opt1"]
+    # Once scout is done, opt1 (0 unmet soft deps) ranks ahead of opt2 (1 unmet soft dep).
+    assert [t.id for t in ready_tasks(graph)] == ["opt1", "opt2"]
 
-    # Soft dependent starts as soon as opt1 enters running or waiting_job.
+    # Once opt1 starts (waiting_job), opt2 remains ready.
     opt.status = "waiting_job"
     opt.waiting_job_id = "j-1"
     assert [t.id for t in ready_tasks(graph)] == ["opt2"]
@@ -128,7 +133,7 @@ def test_hard_soft_dependencies_and_cycle_detection(tmp_path: Path) -> None:
     assert reloaded.by_id()["opt1"].status == "waiting_job"
     assert reloaded.by_id()["opt1"].waiting_job_id == "j-1"
 
-    # Cycle across hard + soft dependencies is rejected.
+    # Cycle across hard + soft dependencies is rejected, as is hard+soft overlap or unknown soft dep.
     cyclic = PerfGraph(
         tasks=[
             PerfTask(id="a", kind="optimize", goal="a", depends_on=["b"]),
@@ -138,6 +143,153 @@ def test_hard_soft_dependencies_and_cycle_detection(tmp_path: Path) -> None:
     assert find_cycle(cyclic.by_id()) != []
     errors = validate_graph(cyclic)
     assert any("dependency cycle" in e for e in errors)
+
+    overlap = PerfGraph(
+        tasks=[
+            PerfTask(id="a", kind="optimize", goal="a"),
+            PerfTask(
+                id="b",
+                kind="optimize",
+                goal="b",
+                depends_on=["a"],
+                depends_on_soft=["a", "missing"],
+            ),
+        ]
+    )
+    overlap_errors = validate_graph(overlap)
+    assert any("both 'depends_on' and 'depends_on_soft'" in e for e in overlap_errors)
+    assert any("unknown task 'missing'" in e for e in overlap_errors)
+
+
+def test_depends_on_soft_nonblocking_priority_and_parallel_dispatch() -> None:
+    """depends_on_soft never blocks pending tasks, ranks fewer unmet soft deps first, and dispatches in parallel."""
+    root = PerfTask(id="root", kind="frontier_scout", goal="root", status="running", gpus=1)
+    blocked_parent = PerfTask(
+        id="parent", kind="optimize", goal="hard blocked", depends_on=["root"], gpus=1
+    )
+    # Listed first with much larger est_minutes, yet has 1 unmet pending soft dep.
+    soft_heavy = PerfTask(
+        id="soft-heavy",
+        kind="optimize",
+        goal="prefers parent",
+        depends_on_soft=["parent"],
+        est_minutes=120,
+        gpus=1,
+    )
+    soft_running = PerfTask(
+        id="soft-running",
+        kind="optimize",
+        goal="prefers running root",
+        depends_on_soft=["root"],
+        est_minutes=90,
+        gpus=1,
+    )
+    indep_light = PerfTask(
+        id="indep-light",
+        kind="optimize",
+        goal="independent work",
+        est_minutes=10,
+        gpus=1,
+    )
+    graph = PerfGraph(tasks=[root, blocked_parent, soft_heavy, soft_running, indep_light])
+    tasks_by_id = graph.by_id()
+
+    assert unmet_soft_deps_count(indep_light, tasks_by_id) == 0
+    assert unmet_soft_deps_count(soft_running, tasks_by_id) == 1
+    assert unmet_soft_deps_count(soft_heavy, tasks_by_id) == 1
+
+    # All three hard-ready tasks are eligible; ordering favors 0 unmet -> started soft dep -> pending soft dep.
+    assert [t.id for t in ready_tasks(graph)] == ["indep-light", "soft-running", "soft-heavy"]
+
+    # Tight capacity (1 free GPU): independent task with 0 unmet soft deps runs first.
+    assert [t.id for t in next_to_start(graph, free_gpus=1)] == ["indep-light"]
+
+    # Ample capacity (3 free GPUs): all three dispatch concurrently in priority order.
+    assert [t.id for t in next_to_start(graph, free_gpus=3)] == [
+        "indep-light",
+        "soft-running",
+        "soft-heavy",
+    ]
+
+    # Once root finishes, parent unblocks (path=150) and soft-running drops to 0 unmet soft deps
+    # (est_minutes=90), both outranking indep-light (est_minutes=10).
+    root.status = "done"
+    assert unmet_soft_deps_count(soft_running, graph.by_id()) == 0
+    assert [t.id for t in next_to_start(graph, free_gpus=2)] == ["parent", "soft-running"]
+
+    # Once parent finishes too, soft-heavy drops to 0 unmet soft deps and ranks first (est_minutes=120).
+    blocked_parent.status = "done"
+    assert unmet_soft_deps_count(soft_heavy, graph.by_id()) == 0
+    assert [t.id for t in next_to_start(graph, free_gpus=1)] == ["soft-heavy"]
+
+
+def test_compute_blocker_summary_counts_direct_transitive_diamond_and_ignores_soft() -> None:
+    """compute_blocker_summary accurately counts unique direct + transitive pending dependents."""
+    graph = PerfGraph(
+        tasks=[
+            PerfTask(id="done-base", kind="frontier_scout", goal="done", status="done"),
+            PerfTask(
+                id="blocker-root",
+                kind="profile_capture",
+                goal="active root",
+                status="running",
+                depends_on=["done-base"],
+            ),
+            PerfTask(id="solo-active", kind="optimize", goal="no dependents", status="running"),
+            PerfTask(
+                id="mid-a",
+                kind="optimize",
+                goal="mid a",
+                depends_on=["blocker-root"],
+            ),
+            PerfTask(
+                id="mid-b",
+                kind="optimize",
+                goal="mid b",
+                depends_on=["blocker-root"],
+            ),
+            PerfTask(
+                id="diamond-leaf",
+                kind="verify_and_land",
+                goal="joins mid-a and mid-b",
+                depends_on=["mid-a", "mid-b"],
+            ),
+            PerfTask(
+                id="tail-a",
+                kind="postmortem",
+                goal="follows mid-a",
+                depends_on=["mid-a"],
+            ),
+            PerfTask(
+                id="soft-only",
+                kind="optimize",
+                goal="non-blocking soft dependent",
+                depends_on_soft=["blocker-root"],
+            ),
+        ]
+    )
+
+    summary = compute_blocker_summary(graph)
+    assert summary == [
+        {
+            "blocker_id": "blocker-root",
+            "status": "running",
+            "direct_blocked": ["mid-a", "mid-b"],
+            "total_blocked": 4,
+        },
+        {
+            "blocker_id": "mid-a",
+            "status": "pending",
+            "direct_blocked": ["diamond-leaf", "tail-a"],
+            "total_blocked": 2,
+        },
+        {
+            "blocker_id": "mid-b",
+            "status": "pending",
+            "direct_blocked": ["diamond-leaf"],
+            "total_blocked": 1,
+        },
+    ]
 
 
 def test_apply_revision_protects_running_waiting_job_and_attempt_cap() -> None:

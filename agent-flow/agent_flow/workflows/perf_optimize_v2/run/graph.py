@@ -84,7 +84,7 @@ class PerfTask:
     kind: str
     goal: str
     depends_on: list[str] = field(default_factory=list)
-    #: Soft dependencies: task may start once soft deps have started (non-pending).
+    #: Non-blocking scheduling preference hints: tasks with fewer unmet soft deps rank first.
     depends_on_soft: list[str] = field(default_factory=list)
     #: Soft hint of files/dirs this task expects to edit (NOT a parallel lock).
     touches: list[str] = field(default_factory=list)
@@ -377,20 +377,111 @@ def critical_path_minutes(graph: PerfGraph) -> dict[str, int]:
     return {tid: length(tid) for tid in tasks}
 
 
+_UNMET_SOFT_STATUSES: frozenset[str] = frozenset(
+    {"pending", "running", "waiting_job", "waiting_approval"}
+)
+
+
+def _unstarted_soft_deps_count(task: PerfTask, tasks: Mapping[str, PerfTask]) -> int:
+    return sum(1 for dep in task.depends_on_soft if dep in tasks and tasks[dep].status == "pending")
+
+
+def unmet_soft_deps_count(task: PerfTask, tasks: Mapping[str, PerfTask]) -> int:
+    """Count soft dependencies in ``task.depends_on_soft`` that are not yet terminal."""
+    return sum(
+        1
+        for dep in task.depends_on_soft
+        if dep in tasks and tasks[dep].status in _UNMET_SOFT_STATUSES
+    )
+
+
 def ready_tasks(graph: PerfGraph) -> list[PerfTask]:
-    """Pending tasks whose hard deps are ``done`` and soft deps have started (non-pending)."""
+    """Pending tasks whose hard ``depends_on`` dependencies are all ``done``.
+
+    ``depends_on_soft`` acts as a non-blocking scheduling priority hint: tasks
+    with fewer unmet soft dependencies are ordered first, while all hard-ready
+    tasks remain eligible for concurrent dispatch when slots are available.
+    """
     tasks = graph.by_id()
-    return [
+    ready = [
         t
         for t in graph.tasks
         if t.status == "pending"
         and all(d in tasks and tasks[d].status == "done" for d in t.depends_on)
-        and all(d not in tasks or tasks[d].status != "pending" for d in t.depends_on_soft)
     ]
+    return sorted(
+        ready,
+        key=lambda t: (
+            _unstarted_soft_deps_count(t, tasks),
+            unmet_soft_deps_count(t, tasks),
+        ),
+    )
 
 
 def _id_order(tid: str) -> tuple[str | int, ...]:
     return tuple(int(part) if idx % 2 else part for idx, part in enumerate(re.split(r"(\d+)", tid)))
+
+
+def compute_blocker_summary(graph: PerfGraph) -> list[dict[str, Any]]:
+    """Rank non-done tasks by direct and transitive ``pending`` tasks they hard-block.
+
+    Returns entries sorted by ``total_blocked`` descending (ties broken by
+    direct blocked count descending, then natural task ID order):
+    ``[{"blocker_id": str, "status": str, "direct_blocked": list[str], "total_blocked": int}]``.
+    Only tasks blocking at least one ``pending`` downstream task are included.
+    """
+    tasks = graph.by_id()
+    hard_dependents: dict[str, list[str]] = {tid: [] for tid in tasks}
+    for task in graph.tasks:
+        for dep in task.depends_on:
+            if dep in hard_dependents and dep != task.id:
+                hard_dependents[dep].append(task.id)
+
+    summary: list[dict[str, Any]] = []
+    for task in graph.tasks:
+        if task.status == "done":
+            continue
+        direct = sorted(
+            {
+                child_id
+                for child_id in hard_dependents.get(task.id, ())
+                if tasks[child_id].status == "pending"
+            },
+            key=_id_order,
+        )
+        visited: set[str] = {task.id}
+        stack: list[str] = list(hard_dependents.get(task.id, ()))
+        blocked_pending: set[str] = set()
+        while stack:
+            curr = stack.pop()
+            if curr in visited:
+                continue
+            visited.add(curr)
+            curr_task = tasks[curr]
+            if curr_task.status == "done":
+                continue
+            if curr_task.status == "pending":
+                blocked_pending.add(curr)
+            stack.extend(hard_dependents.get(curr, ()))
+
+        if blocked_pending:
+            summary.append(
+                {
+                    "blocker_id": task.id,
+                    "status": task.status,
+                    "direct_blocked": direct,
+                    "total_blocked": len(blocked_pending),
+                }
+            )
+
+    summary.sort(
+        key=lambda item: (
+            -int(item["total_blocked"]),
+            -len(item["direct_blocked"]),
+            _id_order(str(item["blocker_id"])),
+        )
+    )
+    return summary
 
 
 def next_to_start(
@@ -405,13 +496,15 @@ def next_to_start(
     """Select ready tasks to dispatch now given ``free_gpus`` available devices.
 
     Priority order: resumed tasks first, then ``required`` ahead of
-    ``nice_to_have``, then longest critical path plus waiting minutes, then
-    natural ID order. Parallel tasks touching the same files are allowed; only
-    ``exclusive=True`` tasks serialize execution.
+    ``nice_to_have``, then fewer unmet ``depends_on_soft`` hints, then longest
+    critical path plus waiting minutes, then natural ID order. Parallel tasks
+    touching the same files are allowed; only ``exclusive=True`` tasks serialize
+    execution.
     """
     first = set(resumed)
     waiting = set(held_back)
-    if find_cycle(graph.by_id()):
+    tasks = graph.by_id()
+    if find_cycle(tasks):
         return []
 
     path = critical_path_minutes(graph)
@@ -422,6 +515,8 @@ def next_to_start(
         key=lambda t: (
             t.id not in first,
             t.priority != "required",
+            _unstarted_soft_deps_count(t, tasks),
+            unmet_soft_deps_count(t, tasks),
             -(path.get(t.id, 0) + aged.get(t.id, 0.0)),
             _id_order(t.id),
         ),
@@ -559,11 +654,13 @@ __all__ = [
     "TASK_STATUSES",
     "VALID_TAGS",
     "apply_revision",
+    "compute_blocker_summary",
     "critical_path_minutes",
     "find_cycle",
     "next_to_start",
     "ready_tasks",
     "stalled",
     "tasks_conflict",
+    "unmet_soft_deps_count",
     "validate_graph",
 ]

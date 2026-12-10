@@ -36,6 +36,7 @@ from typing import Any, Callable, Collection, Literal, Mapping, Sequence
 
 from ..run.orchestrator import JobPollResult
 from .lease_bridge import ensure_capacity_for_pending as lease_ensure_capacity_for_pending
+from .lease_bridge import reclaim_idle_leases as lease_reclaim_idle_leases
 from .remote_spool import (
     DEFAULT_SERVER_READY_TIMEOUT_S,
     DEFAULT_STANDARD_JOB_WALL_S,
@@ -65,8 +66,9 @@ NON_SCHEDULABLE_PENDING_REASONS: frozenset[str] = frozenset(
 )
 
 _LEASE_ACTION_PRIORITY: dict[str, int] = {
-    "PROVISIONED": 3,
-    "EXCEEDS_MAX_WALL": 2,
+    "PROVISIONED": 4,
+    "EXCEEDS_MAX_WALL": 3,
+    "RECLAIMED": 2,
     "ALREADY_PENDING": 1,
     "NOOP": 0,
 }
@@ -1471,6 +1473,7 @@ class MultiSiteSpoolExecutor:
         self._lock = threading.RLock()
         self._job_site_map: dict[str, str] = {}
         self._spool_site_map: dict[str, set[str]] = {}
+        self._site_idle_since: dict[str, dict[str, float]] = {}
         for ep in self.router.endpoints:
             if (
                 ep.broker_backend is not None
@@ -2498,12 +2501,52 @@ class MultiSiteSpoolExecutor:
                     cancelled.append(jid)
         return cancelled
 
+    def reclaim_idle_leases(
+        self,
+        *,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Reclaim idle leases across all configured sites and return normalized events."""
+        reclaimed_events: list[dict[str, Any]] = []
+        for ep in self.router.endpoints:
+            exec_reclaim = getattr(ep.spool_executor, "reclaim_idle_leases", None)
+            if callable(exec_reclaim):
+                try:
+                    raw_list = _call_filtered(exec_reclaim, now=now)
+                except Exception as exc:
+                    logger.warning("reclaim_idle_leases failed on site %s: %s", ep.site_id, exc)
+                    continue
+                if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
+                    for item in raw_list:
+                        reclaimed_events.append(_normalize_lease_decision(item, ep))
+                continue
+
+            if ep.lease_spec is None:
+                continue
+            local_spool = ep.resolve_local_spool_dir()
+            if local_spool is None:
+                continue
+            try:
+                site_reclaimed = lease_reclaim_idle_leases(
+                    ep.lease_spec,
+                    local_spool,
+                    idle_since=self._site_idle_since.setdefault(ep.site_id, {}),
+                    broker_backend=ep.broker_backend,
+                    now=now,
+                )
+            except Exception as exc:
+                logger.warning("reclaim_idle_leases failed on site %s: %s", ep.site_id, exc)
+                continue
+            for item in site_reclaimed:
+                reclaimed_events.append(_normalize_lease_decision(item, ep))
+        return reclaimed_events
+
     def ensure_capacity_for_all_sites(
         self,
         *,
         now: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Invoke demand-driven lease provisioning on every site and return all site decisions."""
+        """Invoke idle lease reclaim and demand-driven provisioning on every site."""
         decisions: list[dict[str, Any]] = []
         for ep in self.router.endpoints:
             exec_ensure = getattr(ep.spool_executor, "ensure_capacity_for_pending", None)
@@ -2555,6 +2598,7 @@ class MultiSiteSpoolExecutor:
                     max_wall_s=ep.max_wall_s,
                     max_nodes=ep.max_nodes,
                     max_concurrent_leases=ep.max_concurrent_leases,
+                    idle_since=self._site_idle_since.setdefault(ep.site_id, {}),
                     now=now,
                 )
                 decisions.append(_normalize_lease_decision(raw, ep))
@@ -2576,12 +2620,13 @@ class MultiSiteSpoolExecutor:
         *,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """Run lease capacity checks across all sites and return the highest-priority event.
+        """Run lease reclaim and capacity checks across all sites and return the top event.
 
         Returns a dict directly compatible with ``PerfGraphOrchestrator`` ``on_lease_tick``
-        (prioritizing ``PROVISIONED`` > ``EXCEEDS_MAX_WALL`` > ``ALREADY_PENDING`` > ``NOOP``
-        with ``site_id`` and ``interconnect_class`` attached for ``milestones.jsonl``), while
-        preserving every site's decision under ``site_decisions``.
+        (prioritizing ``PROVISIONED`` > ``EXCEEDS_MAX_WALL`` > ``RECLAIMED`` >
+        ``ALREADY_PENDING`` > ``NOOP`` with ``site_id`` and ``interconnect_class`` attached
+        for ``milestones.jsonl``), while preserving every site's decision under
+        ``site_decisions``.
         """
         decisions = self.ensure_capacity_for_all_sites(now=now)
         if not decisions:

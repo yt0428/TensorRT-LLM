@@ -1442,10 +1442,11 @@ def _normalize_lease_decision_payload(
             ic = str(getattr(decision, "interconnect_class", "") or "").strip()
             if ic:
                 payload["interconnect_class"] = ic
-    if (
-        str(payload.get("action") or "").strip().upper() == "PROVISIONED"
-        and not str(payload.get("reason") or "").strip()
-    ):
+            reclaimed_items = getattr(decision, "reclaimed", None)
+            if reclaimed_items:
+                payload["reclaimed"] = list(reclaimed_items)
+    act_upper = str(payload.get("action") or "").strip().upper()
+    if act_upper == "PROVISIONED" and not str(payload.get("reason") or "").strip():
         site_suffix = (
             f" on site {payload['site_id']}" if str(payload.get("site_id") or "").strip() else ""
         )
@@ -1453,6 +1454,14 @@ def _normalize_lease_decision_payload(
             f"provisioned {payload.get('nodes') or default_nodes or 1}-node lease "
             f"{payload.get('job_id') or 'unknown'}{site_suffix} "
             f"(wall={payload.get('wall_time') or default_wall_time})"
+        )
+    elif act_upper == "RECLAIMED" and not str(payload.get("reason") or "").strip():
+        site_suffix = (
+            f" on site {payload['site_id']}" if str(payload.get("site_id") or "").strip() else ""
+        )
+        payload["reason"] = (
+            f"reclaimed idle {payload.get('nodes') or default_nodes or 1}-node lease "
+            f"{payload.get('job_id') or 'unknown'}{site_suffix}"
         )
     return payload
 
@@ -6580,6 +6589,60 @@ class PerfOptimizeV2Workflow:
         except Exception as exc:
             self.log(f"[recovery] reconcile_orphaned_pending_jobs failed (ignored): {exc}")
 
+    def _record_lease_reclaimed_milestone(
+        self,
+        item: Mapping[str, Any],
+        *,
+        site_id: str = "",
+        interconnect_class: str = "",
+    ) -> None:
+        job_id = str(item.get("job_id") or "").strip()
+        nodes = item.get("nodes")
+        eff_site = str(item.get("site_id") or site_id or "").strip()
+        eff_ic = str(item.get("interconnect_class") or interconnect_class or "").strip()
+        reason = (
+            str(item.get("reason") or "").strip()
+            or f"reclaimed idle {nodes or 1}-node lease {job_id or 'unknown'}"
+        )
+        extra: dict[str, Any] = {"action": "RECLAIMED"}
+        for key, val in item.items():
+            key_str = str(key)
+            if key_str in ("event", "at", "reason", "site_decisions", "reclaimed"):
+                continue
+            if val is not None and val != "":
+                extra[key_str] = val
+        if eff_site:
+            extra.setdefault("site_id", eff_site)
+        if eff_ic:
+            extra.setdefault("interconnect_class", eff_ic)
+        self.log(
+            f"[lease] LEASE_RECLAIMED (job_id={job_id or '-'}, nodes={nodes}, "
+            f"site={eff_site or '-'}): {reason}"
+        )
+        try:
+            append_campaign_milestone(
+                self.workspace,
+                "LEASE_RECLAIMED",
+                reason=reason,
+                extra=extra,
+            )
+        except OSError:
+            pass
+
+    def _record_nested_reclaimed_milestones(self, item: Mapping[str, Any]) -> None:
+        nested = item.get("reclaimed")
+        if not isinstance(nested, Sequence) or isinstance(nested, (str, bytes)):
+            return
+        parent_site = str(item.get("site_id") or "").strip()
+        parent_ic = str(item.get("interconnect_class") or "").strip()
+        for rec in nested:
+            if isinstance(rec, Mapping):
+                self._record_lease_reclaimed_milestone(
+                    rec,
+                    site_id=parent_site,
+                    interconnect_class=parent_ic,
+                )
+
     def _build_lease_tick_fn(
         self,
         *,
@@ -6616,6 +6679,15 @@ class PerfOptimizeV2Workflow:
                         if not isinstance(item, Mapping):
                             continue
                         act = str(item.get("action") or "").strip().upper()
+                        if act == "RECLAIMED":
+                            if isinstance(item.get("reclaimed"), Sequence) and not isinstance(
+                                item.get("reclaimed"), (str, bytes)
+                            ):
+                                self._record_nested_reclaimed_milestones(item)
+                            else:
+                                self._record_lease_reclaimed_milestone(item)
+                            continue
+                        self._record_nested_reclaimed_milestones(item)
                         if act not in ("PROVISIONED", "EXCEEDS_MAX_WALL"):
                             continue
                         item_key = (
@@ -6651,6 +6723,17 @@ class PerfOptimizeV2Workflow:
                             )
                         except OSError:
                             pass
+                else:
+                    act_single = str(payload.get("action") or "").strip().upper()
+                    if act_single == "RECLAIMED":
+                        if isinstance(payload.get("reclaimed"), Sequence) and not isinstance(
+                            payload.get("reclaimed"), (str, bytes)
+                        ):
+                            self._record_nested_reclaimed_milestones(payload)
+                        else:
+                            self._record_lease_reclaimed_milestone(payload)
+                    else:
+                        self._record_nested_reclaimed_milestones(payload)
                 return payload
 
             return _delegated_lease_tick
@@ -6701,12 +6784,16 @@ class PerfOptimizeV2Workflow:
                 )
                 return None
 
+        lease_idle_since: dict[str, float] = {}
+
         def _lease_tick() -> dict[str, Any] | None:
             call_kwargs: dict[str, Any] = {}
             if _fn_accepts_param(ensure_fn, "broker_backend"):
                 call_kwargs["broker_backend"] = broker_backend
             if _fn_accepts_param(ensure_fn, "session_entry_script"):
                 call_kwargs["session_entry_script"] = session_entry_script
+            if _fn_accepts_param(ensure_fn, "idle_since"):
+                call_kwargs["idle_since"] = lease_idle_since
             if env_spec.lease is not None:
                 if env_spec.lease.max_nodes is not None and _fn_accepts_param(
                     ensure_fn, "max_nodes"
@@ -6717,11 +6804,23 @@ class PerfOptimizeV2Workflow:
                 ):
                     call_kwargs["max_concurrent_leases"] = env_spec.lease.max_concurrent_leases
             decision = ensure_fn(lease_spec, spool_local_dir, **call_kwargs)
-            return _normalize_lease_decision_payload(
+            payload = _normalize_lease_decision_payload(
                 decision,
                 default_nodes=lease_spec.nodes,
                 default_wall_time=lease_spec.wall_time,
             )
+            if payload:
+                act_upper = str(payload.get("action") or "").strip().upper()
+                if act_upper == "RECLAIMED":
+                    if isinstance(payload.get("reclaimed"), Sequence) and not isinstance(
+                        payload.get("reclaimed"), (str, bytes)
+                    ):
+                        self._record_nested_reclaimed_milestones(payload)
+                    else:
+                        self._record_lease_reclaimed_milestone(payload)
+                else:
+                    self._record_nested_reclaimed_milestones(payload)
+            return payload
 
         return _lease_tick
 

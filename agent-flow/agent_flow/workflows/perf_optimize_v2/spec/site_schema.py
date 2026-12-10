@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import difflib
+import math
 import re
 import shlex
 from dataclasses import dataclass, field, replace
@@ -33,6 +34,8 @@ DEFAULT_CONTAINER_REPO_PATH: str = "/workspace/TensorRT-LLM"
 DEFAULT_ACCESS_POLL_INTERVAL_S: float = 15.0
 DEFAULT_ACCESS_TRANSIENT_RETRIES: int = 3
 DEFAULT_MAX_CONCURRENT_LEASES: int = 4
+DEFAULT_IDLE_RELEASE_MULTINODE_S: float = 300.0
+DEFAULT_IDLE_RELEASE_SINGLENODE_S: float = 600.0
 LEASE_PROVIDERS: tuple[str, ...] = ("native_slurm", "slurm_ssh", "custom")
 LEASE_PROVIDER_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 AGENT_BACKENDS: tuple[str, ...] = ("devin", "claude-code", "codex")
@@ -115,6 +118,8 @@ LEASE_KEYS: tuple[str, ...] = (
     "helper_extra_args",
     "storage_mode",
     "multi_node_mode",
+    "idle_release_multinode_s",
+    "idle_release_singlenode_s",
 )
 AGENTS_TOP_KEYS: tuple[str, ...] = ("defaults", "roles")
 AGENT_ENTRY_KEYS: tuple[str, ...] = (
@@ -315,6 +320,8 @@ class LeaseSpec:
     helper_extra_args: tuple[str, ...] = ()
     storage_mode: StorageMode = "node_local"
     multi_node_mode: MultiNodeMode = "auto"
+    idle_release_multinode_s: float = DEFAULT_IDLE_RELEASE_MULTINODE_S
+    idle_release_singlenode_s: float = DEFAULT_IDLE_RELEASE_SINGLENODE_S
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -324,6 +331,8 @@ class LeaseSpec:
             "use_gres": self.use_gres,
             "storage_mode": self.storage_mode,
             "multi_node_mode": self.multi_node_mode,
+            "idle_release_multinode_s": self.idle_release_multinode_s,
+            "idle_release_singlenode_s": self.idle_release_singlenode_s,
         }
         if self.partition:
             out["partition"] = self.partition
@@ -841,6 +850,38 @@ def _validate_lease(block: Any, errors: list[str], *, where: str) -> LeaseSpec |
     else:
         multi_node_mode = raw_multi_node_mode.strip()  # type: ignore[assignment]
 
+    raw_idle_multi = block.get("idle_release_multinode_s", DEFAULT_IDLE_RELEASE_MULTINODE_S)
+    if raw_idle_multi is None:
+        idle_release_multinode_s = DEFAULT_IDLE_RELEASE_MULTINODE_S
+    elif (
+        not _is_number(raw_idle_multi)
+        or not math.isfinite(float(raw_idle_multi))
+        or float(raw_idle_multi) < 0.0
+    ):
+        errors.append(
+            f"'{where}.idle_release_multinode_s' must be a non-negative finite number "
+            "(0 disables idle release)"
+        )
+        idle_release_multinode_s = DEFAULT_IDLE_RELEASE_MULTINODE_S
+    else:
+        idle_release_multinode_s = float(raw_idle_multi)
+
+    raw_idle_single = block.get("idle_release_singlenode_s", DEFAULT_IDLE_RELEASE_SINGLENODE_S)
+    if raw_idle_single is None:
+        idle_release_singlenode_s = DEFAULT_IDLE_RELEASE_SINGLENODE_S
+    elif (
+        not _is_number(raw_idle_single)
+        or not math.isfinite(float(raw_idle_single))
+        or float(raw_idle_single) < 0.0
+    ):
+        errors.append(
+            f"'{where}.idle_release_singlenode_s' must be a non-negative finite number "
+            "(0 disables idle release)"
+        )
+        idle_release_singlenode_s = DEFAULT_IDLE_RELEASE_SINGLENODE_S
+    else:
+        idle_release_singlenode_s = float(raw_idle_single)
+
     if not provider_str:
         return None
     return LeaseSpec(
@@ -860,6 +901,8 @@ def _validate_lease(block: Any, errors: list[str], *, where: str) -> LeaseSpec |
         helper_extra_args=helper_extra_args,
         storage_mode=storage_mode,
         multi_node_mode=multi_node_mode,
+        idle_release_multinode_s=idle_release_multinode_s,
+        idle_release_singlenode_s=idle_release_singlenode_s,
     )
 
 
@@ -1323,6 +1366,8 @@ __all__ = [
     "DEFAULT_ACCESS_POLL_INTERVAL_S",
     "DEFAULT_ACCESS_TRANSIENT_RETRIES",
     "DEFAULT_CONTAINER_REPO_PATH",
+    "DEFAULT_IDLE_RELEASE_MULTINODE_S",
+    "DEFAULT_IDLE_RELEASE_SINGLENODE_S",
     "DEFAULT_MAX_CONCURRENT_LEASES",
     "DEVICE_KEYS",
     "DeviceSpec",

@@ -247,15 +247,16 @@ def test_build_planner_prompt_pins_operator_inbox_and_renders_full_state(tmp_pat
         inbox_messages=["keep max_seq_len locked"],
     )
 
-    # Operator messages MUST be pinned above refusals, events, frontier, ledger, and graph!
+    # Operator messages MUST be pinned above refusals, events, telemetry, frontier, ledger, and graph!
     op_idx = prompt.index("## Operator Messages")
     ref_idx = prompt.index("## Previous Graph Revision Refused")
     ev_idx = prompt.index("## Events Since Last Planner Turn")
     res_idx = prompt.index("## Live Resource Watermark")
+    conc_idx = prompt.index("## Concurrency & Bottleneck Telemetry")
     fr_idx = prompt.index("## Latest Frontier")
     led_idx = prompt.index("## Attribution Ledger")
     gr_idx = prompt.index("## Current Task Graph")
-    assert op_idx < ref_idx < ev_idx < res_idx < fr_idx < led_idx < gr_idx
+    assert op_idx < ref_idx < ev_idx < res_idx < conc_idx < fr_idx < led_idx < gr_idx
 
     assert "keep max_seq_len locked" in prompt
     assert "prioritize ULL c=1" in prompt
@@ -425,3 +426,86 @@ def test_build_optimizer_and_challenger_prompts(tmp_path: Path) -> None:
     assert "moe_fp8_kernel.cu" in ch_prompt
     assert "BenchReceipt tier1_fast PASS" in ch_prompt
     assert "challenger-a1-001.yaml" in ch_prompt
+
+
+def test_planner_concurrency_telemetry_top_blockers_and_hard_causality_policy(
+    tmp_path: Path,
+) -> None:
+    """build_planner_prompt surfaces concurrency telemetry + top blockers; planner.md.j2 states 3 causality rules."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ws = tmp_path / "ws"
+    spec = _make_task_spec(repo)
+
+    # 1. Planner system prompt defines the 3 strict hard-causality criteria and parallel defaults.
+    planner_sys = render_role_system_prompt("planner", spec, ws)
+    assert "## Dependency & Parallelism Policy" in planner_sys
+    assert "Code / API dependency" in planner_sys
+    assert "Artifact read dependency" in planner_sys
+    assert "Logical / strategic causality gate" in planner_sys
+    assert "depends_on: []" in planner_sys
+    assert "frontier_scout" in planner_sys
+    assert "`depends_on_soft` is non-blocking" in planner_sys
+    assert "active + ready" in planner_sys
+
+    # 2. Starved graph renders telemetry, top blockers, and explicit starvation warning.
+    starved_graph = PerfGraph(
+        tasks=[
+            PerfTask(id="scout-1", kind="frontier_scout", goal="map baseline", status="running"),
+            PerfTask(id="opt-1", kind="optimize", goal="opt 1", depends_on=["scout-1"]),
+            PerfTask(id="opt-2", kind="optimize", goal="opt 2", depends_on=["scout-1"]),
+            PerfTask(
+                id="land-1",
+                kind="verify_and_land",
+                goal="land opt-1",
+                depends_on=["opt-1"],
+            ),
+        ]
+    )
+    starved_turn = PlannerTurn(
+        events=[],
+        graph=starved_graph,
+        frontier=FrontierState(),
+        resources={"free_gpus": 8},
+        max_parallel=6,
+        free_gpus=8,
+    )
+    starved_prompt = build_planner_prompt(
+        starved_turn,
+        workspace=ws,
+        decision_path=ws / "tasks" / "planner" / "decisions" / "planner-a1-001.yaml",
+        proposed_graph_path=ws / "tasks" / "planner" / "proposed" / "graph-001.yaml",
+    )
+    assert "## Concurrency & Bottleneck Telemetry" in starved_prompt
+    assert "`1/6`" in starved_prompt
+    assert "`ready=0`, `pending=3`" in starved_prompt
+    assert "Available `free_gpus`: `8`" in starved_prompt
+    assert "WARNING (Concurrency Starvation)" in starved_prompt
+    assert "`scout-1` (running): blocking 3 pending task(s) -> [`opt-1`, `opt-2`]" in starved_prompt
+    assert "`opt-1` (pending): blocking 1 pending task(s) -> [`land-1`]" in starved_prompt
+
+    # 3. Non-starved graph (ready > 0) omits the starvation warning.
+    healthy_graph = PerfGraph(
+        tasks=[
+            PerfTask(id="scout-a", kind="frontier_scout", goal="agg", status="running"),
+            PerfTask(id="scout-b", kind="frontier_scout", goal="disagg", status="pending"),
+            PerfTask(id="opt-a", kind="optimize", goal="independent opt", status="pending"),
+        ]
+    )
+    healthy_turn = PlannerTurn(
+        events=[],
+        graph=healthy_graph,
+        frontier=FrontierState(),
+        resources={"free_gpus": 8},
+        max_parallel=6,
+        free_gpus=8,
+    )
+    healthy_prompt = build_planner_prompt(
+        healthy_turn,
+        workspace=ws,
+        decision_path=ws / "tasks" / "planner" / "decisions" / "planner-a1-002.yaml",
+        proposed_graph_path=ws / "tasks" / "planner" / "proposed" / "graph-002.yaml",
+    )
+    assert "## Concurrency & Bottleneck Telemetry" in healthy_prompt
+    assert "`ready=2`, `pending=2`" in healthy_prompt
+    assert "WARNING (Concurrency Starvation)" not in healthy_prompt
