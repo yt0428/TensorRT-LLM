@@ -12,6 +12,9 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tp import (  # noqa: E501
     modeling as M,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
+    build as build_ds_mla_decode,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_ctx import (  # noqa: E501
     flash_mla_sparse_ctx as op,
 )
@@ -55,6 +58,7 @@ def test_flash_mla_sparse_ctx_cells(cell, certifying) -> None:  # noqa: F811
     certifying(op)
     spec = cell.spec
     heads, contexts, held = spec["heads"], spec["contexts"], spec["held"]
+    direct_decode = bool(spec.get("direct_decode", False))
     dev = torch.device("cuda")
     g = torch.Generator(device=dev).manual_seed(cell.seed_base())
     kv_lens = [c + n for c, n in contexts]
@@ -75,7 +79,8 @@ def test_flash_mla_sparse_ctx_cells(cell, certifying) -> None:  # noqa: F811
     )
     pos = torch.cat([torch.arange(c, c + n, device=dev) for c, n in contexts])
     tc = pos.numel()
-    q = torch.zeros(tc, _FLASH_HEADS, _LAT_DIM, dtype=torch.bfloat16, device=dev)
+    q_heads = heads if direct_decode else _FLASH_HEADS
+    q = torch.zeros(tc, q_heads, _LAT_DIM, dtype=torch.bfloat16, device=dev)
     q[:, :heads] = (torch.randn(tc, heads, _LAT_DIM, generator=g, device=dev) * 0.1).to(
         torch.bfloat16
     )
@@ -91,10 +96,15 @@ def test_flash_mla_sparse_ctx_cells(cell, certifying) -> None:  # noqa: F811
         cu_ctx_kv=cu_kv,
         host_cu_ctx_kv=cu_kv.cpu().tolist(),
     )
+    mla_decode = (
+        build_ds_mla_decode(torch.cuda.current_device(), num_heads=heads) if direct_decode else None
+    )
     target = M.PrefillTarget.__new__(M.PrefillTarget)
-    target.core = SimpleNamespace(ctx_workspace_rows=held, lat_dim=_LAT_DIM)
+    target.core = SimpleNamespace(ctx_workspace_rows=held, lat_dim=_LAT_DIM, _mla_decode=mla_decode)
     target._ws_buf = None
     ctx = target._ctx_workspace(step, tc, dev)
+    if direct_decode:
+        assert ctx.ws_buf is None
 
     got = op(
         q,
@@ -112,6 +122,7 @@ def test_flash_mla_sparse_ctx_cells(cell, certifying) -> None:  # noqa: F811
         tokens_per_block=_TPB,
         stride_factor=_OWNERS * _TPB,
         idx_topk=_TOPK,
+        mla_decode=mla_decode,
     )
     assert got is lat_out
     sample = torch.randperm(tc, generator=g, device=dev)[:64]
@@ -131,8 +142,69 @@ def test_flash_mla_sparse_ctx_cells(cell, certifying) -> None:  # noqa: F811
         tokens_per_block=_TPB,
         stride_factor=_OWNERS * _TPB,
         idx_topk=_TOPK,
+        mla_decode=mla_decode,
     )
     rel = float((got[sample].float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-12))
+    assert rel < 1e-2, rel
+
+
+def test_flash_mla_sparse_ctx_direct_causal_mask() -> None:
+    """Verify direct paged-FP8 context path respects -1 causal holes and all-(-1) rows."""
+    dev = torch.device("cuda")
+    heads, tc, kv_len = 16, 64, 128
+    g = torch.Generator(device=dev).manual_seed(1234)
+    pages = -(-kv_len // _TPB)
+    blocks = pages + 2
+    pool = torch.full((blocks, _OWNERS, _TPB, _ROW_BYTES), 0xFF, dtype=torch.uint8, device=dev)
+    pool[:, 1] = _dev_rows(blocks * _TPB, g).view(blocks, _TPB, _ROW_BYTES)
+    latent_kv = pool.view(-1, _TPB, 1, _ROW_BYTES)
+    table = torch.arange(pages, dtype=torch.int32, device=dev).unsqueeze(0)
+    req_idx = torch.zeros(tc, dtype=torch.int32, device=dev)
+    pos = torch.arange(tc, dtype=torch.int32, device=dev)
+    sel = _selections(pos, g)
+    sel[0].fill_(-1)
+    q = (torch.randn(tc, heads, _LAT_DIM, generator=g, device=dev) * 0.1).to(torch.bfloat16)
+    lat_out = torch.empty(tc, heads, _NOPE, dtype=torch.bfloat16, device=dev)
+    mla_decode = build_ds_mla_decode(torch.cuda.current_device(), num_heads=heads)
+    ctx = SimpleNamespace(ws_buf=None, sub_batches=[(0, tc)], sched={})
+    got = op(
+        q,
+        pool,
+        latent_kv,
+        table,
+        req_idx,
+        sel,
+        _SCALE,
+        lat_out,
+        ctx=ctx,
+        kv_source=1,
+        shared_source=False,
+        pool_row=1,
+        tokens_per_block=_TPB,
+        stride_factor=_OWNERS * _TPB,
+        idx_topk=_TOPK,
+        mla_decode=mla_decode,
+    )
+    assert float(got[0].abs().max()) == 0.0
+    ref = op.reference(
+        q[1:],
+        pool,
+        latent_kv,
+        table,
+        req_idx[1:],
+        sel[1:],
+        _SCALE,
+        lat_out[1:],
+        ctx=ctx,
+        kv_source=1,
+        shared_source=False,
+        pool_row=1,
+        tokens_per_block=_TPB,
+        stride_factor=_OWNERS * _TPB,
+        idx_topk=_TOPK,
+        mla_decode=mla_decode,
+    )
+    rel = float((got[1:].float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-12))
     assert rel < 1e-2, rel
 
 

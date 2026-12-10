@@ -192,6 +192,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ..common import (
     _CTX_DECODE_ROWS,
+    _CTX_WORKSPACE_ROWS,
     _FLASH_MLA_HEADS,
     _LATENT_LAYOUT,
     _MOE_ACT_SWIGLU,
@@ -200,9 +201,9 @@ from ..common import (
     _NVFP4_SF_VEC,
     _ctx_host_offsets,
     _ctx_kv_offsets,
-    _ctx_workspace_rows,
     _indexer_blocks,
     _moe_scalars,
+    _most_ctx_kv,
     _prefill_logits_budget,
     _rope_tables,
     _step_common,
@@ -239,6 +240,29 @@ _TARGET_LOGITS_SLOT = 0
 _DRAFT_LOGITS_SLOT = 1
 # Maximum decode tokens per step served by the persistent CuTe DSL MoE engine.
 _ML4_MOE_ENGINE_MAX_TOKENS = 8
+# Upper context workspace ceiling (1.125 GiB): holds one 1M-context request whole and keeps
+# layer 35's shared NoPE latent cached across all 9 sharer layers up to 512K context KV.
+_CTX_WORKSPACE_MAX_ROWS = 1 << 20
+# Small-context query-row crossover below which unpadded paged-FP8 `cute_dsl_ds_mla_sparse_decode`
+# beats `ds_mla_dequant_gather_tiled` + 64-head `flash_mla_sparse_prefill`.
+_CTX_SMALL_DECODE_BASE_ROWS = 256
+_CTX_SMALL_DECODE_MAX_ROWS = 1024
+# Minimum context query rows and total indexer logit work (tc * n_k) for model-side TP query-split.
+_IX_QSPLIT_MIN_ROWS = 64
+_IX_QSPLIT_MIN_WORK = 60_000_000
+
+
+def _ctx_workspace_rows(md) -> int:
+    """Held context workspace rows: up to `max_seq_len` clamped to `[2**19, 2**20]`."""
+    if md.max_num_tokens <= _CTX_SMALL_DECODE_BASE_ROWS:
+        return 0
+    ceiling = min(max(md.max_seq_len, _CTX_WORKSPACE_ROWS), _CTX_WORKSPACE_MAX_ROWS)
+    return min(2 * _most_ctx_kv(md), ceiling)
+
+
+def _ctx_small_decode_threshold(n_kv: int) -> int:
+    """Query-row crossover below which direct paged-FP8 decode beats workspace prefill."""
+    return min(_CTX_SMALL_DECODE_MAX_ROWS, _CTX_SMALL_DECODE_BASE_ROWS + (n_kv >> 10))
 
 
 def _build_moe_engines(
@@ -913,11 +937,71 @@ class PrefillTarget:
         flashinfer_rmsnorm(kv, L.kv_norm, core.eps, out=nope_lat[:, : core.kv_lora])
         return nope_lat
 
+    def _ctx_q_split(self, step, tc: int) -> SimpleNamespace | None:
+        """TP query-split plan for context indexer rows, cached once per step on host ints.
+
+        Reuses the engine's ``indexer_prefill_q_split`` when set (switching to uniform allgather
+        when per-rank counts are equal). Below the engine threshold, splits context rows across TP
+        ranks with a uniform tail-padded allgather once both row count and total logit work exceed
+        the empirical GB300 crossover.
+        """
+        if "ctx_q_split" in step:
+            return step["ctx_q_split"]
+        core = self.core
+        q_split = step["indexer_prefill_q_split"]
+        if q_split is not None:
+            q_begin, q_end, q_sizes = q_split
+            uniform = bool(q_sizes) and all(s == q_sizes[0] for s in q_sizes)
+            res = SimpleNamespace(
+                q_begin=q_begin,
+                q_end=q_end,
+                q_sizes=None if uniform else q_sizes,
+                per=q_sizes[0] if uniform else 0,
+                local_split=False,
+            )
+            step["ctx_q_split"] = res
+            return res
+        if core.tp_size > 1 and tc >= _IX_QSPLIT_MIN_ROWS:
+            total_work = sum(
+                (b.token_end - b.token_start) * max(0, b.k_token_end - b.k_token_start)
+                for b in step["indexer_blocks"]
+            )
+            if total_work >= _IX_QSPLIT_MIN_WORK:
+                per = (tc + core.tp_size - 1) // core.tp_size
+                q_begin = min(core.tp_rank * per, tc)
+                q_end = min(q_begin + per, tc)
+                res = SimpleNamespace(
+                    q_begin=q_begin,
+                    q_end=q_end,
+                    q_sizes=None,
+                    per=per,
+                    local_split=True,
+                )
+                step["ctx_q_split"] = res
+                return res
+        step["ctx_q_split"] = None
+        return None
+
+    def _indexer_q_side(
+        self, x: torch.Tensor, pos: torch.Tensor, kw_w: torch.Tensor, L, table: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """LayerNorm + FP8 wq_b + fused SSMax/RoPE/FP8 quant + head-weight folding for a slice."""
+        core = self.core
+        ix = L.indexer
+        n = x.shape[0]
+        qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
+        q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [n, core.idx_heads, -1])
+        q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
+        weights = torch.empty([n, core.idx_heads], dtype=torch.float32, device=x.device)
+        return ssmax_indexer_q_side_fused(
+            q, pos, ix.ssmax_s, ix.ssmax_b, table, kw_w, core.idx_weight_scale, q_fp8, weights
+        )
+
     def _indexer(self, step, x, pos, L, topk_buf, tc: int, skip_ctx: bool, skip_gen: bool):
         """Append this step's keys to the layer's key pool; select `index_topk` positions per
-        row into `topk_buf` for the rows whose phase the engine did not skip. Under the
-        engine's query split this rank selects for its share of the context rows, and the
-        shares are gathered into rows [0, tc) before any layer reads them."""
+        row into `topk_buf` for the rows whose phase the engine did not skip. Under query split
+        (engine-driven or model-side TP split), each rank computes Q-side and selects for its
+        share of context rows only, then allgathers the selections into rows [0, tc)."""
         core = self.core
         ix = L.indexer
         rows = x.shape[0]
@@ -933,40 +1017,73 @@ class PrefillTarget:
             validate=not core._ix_k_checked,
         )  # fmt: skip
         core._ix_k_checked = True
-        if skip_ctx and skip_gen:
-            return
-        qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
-        q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
-        q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
-        weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
-        # SSMax, rope, e4m3 and the head weights (read in place out of `kw`) in one launch.
-        q_fp8, weights = ssmax_indexer_q_side_fused(
-            q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
-            core.idx_weight_scale, q_fp8, weights,
-        )  # fmt: skip
-        if tc and not skip_ctx:
-            self._select_ctx(step, k_pool, q_fp8, weights, topk_buf)
-            q_split = step["indexer_prefill_q_split"]
-            if q_split is not None:
-                # The chunks covered this rank's share only. The split depends on the step's
-                # counts alone, so every rank of the group makes this gather once per selecting
-                # layer, in layer order, at the same sizes: the communicator pairs calls by
-                # position.
-                q_begin, q_end, q_sizes = q_split
-                topk_buf[:tc].copy_(
-                    allgather(topk_buf[q_begin:q_end], q_sizes, core.tp_group, core.tp_pg)
-                )
+        ctx_active = bool(tc and not skip_ctx)
         gen = rows - tc
-        if gen and not skip_gen:
+        gen_active = bool(gen and not skip_gen)
+        if not ctx_active and not gen_active:
+            return
+        ctx_q_split = self._ctx_q_split(step, tc) if ctx_active else None
+        if ctx_active and gen_active and ctx_q_split is None:
+            q_fp8, weights = self._indexer_q_side(x, pos, kw[:, core.idx_dim :], L, table)
+            q_fp8_ctx, weights_ctx = q_fp8[:tc], weights[:tc]
+            q_fp8_gen, weights_gen = q_fp8[tc:], weights[tc:]
+        else:
+            q_fp8_ctx = weights_ctx = q_fp8_gen = weights_gen = None
+            if ctx_active:
+                q_begin = ctx_q_split.q_begin if ctx_q_split is not None else 0
+                q_end = ctx_q_split.q_end if ctx_q_split is not None else tc
+                if q_end > q_begin:
+                    q_fp8_ctx, weights_ctx = self._indexer_q_side(
+                        x[q_begin:q_end],
+                        pos[q_begin:q_end],
+                        kw[q_begin:q_end, core.idx_dim :],
+                        L,
+                        table,
+                    )
+            if gen_active:
+                q_fp8_gen, weights_gen = self._indexer_q_side(
+                    x[tc:], pos[tc:], kw[tc:, core.idx_dim :], L, table
+                )
+        if ctx_active:
+            self._select_ctx(
+                step, k_pool, q_fp8_ctx, weights_ctx, topk_buf, ctx_q_split=ctx_q_split
+            )
+            if ctx_q_split is not None:
+                q_begin, q_end = ctx_q_split.q_begin, ctx_q_split.q_end
+                if ctx_q_split.local_split:
+                    per = ctx_q_split.per
+                    if tc == core.tp_size * per:
+                        topk_buf[:tc].copy_(
+                            allgather(topk_buf[q_begin:q_end], None, core.tp_group, core.tp_pg)
+                        )
+                    else:
+                        local_pad = step.get("ix_qsplit_pad")
+                        if local_pad is None:
+                            local_pad = step["ix_qsplit_pad"] = torch.empty(
+                                [per, core.idx_topk], dtype=torch.int32, device=topk_buf.device
+                            )
+                        local_n = q_end - q_begin
+                        if local_n > 0:
+                            local_pad[:local_n].copy_(topk_buf[q_begin:q_end])
+                        topk_buf[:tc].copy_(
+                            allgather(local_pad, None, core.tp_group, core.tp_pg)[:tc]
+                        )
+                else:
+                    topk_buf[:tc].copy_(
+                        allgather(
+                            topk_buf[q_begin:q_end], ctx_q_split.q_sizes, core.tp_group, core.tp_pg
+                        )
+                    )
+        if gen_active:
             ctx = step["num_contexts"]
             num_gens = step["num_seqs"] - ctx
             assert gen % num_gens == 0, (gen, num_gens)
             next_n = gen // num_gens
             kv_lens = step["kv_lens_cuda"][ctx : ctx + num_gens]
             logits = cute_dsl_fp8_paged_mqa_logits(
-                torch.reshape(q_fp8[tc:], [num_gens, next_n, core.idx_heads, core.idx_dim]),
+                torch.reshape(q_fp8_gen, [num_gens, next_n, core.idx_heads, core.idx_dim]),
                 k_pool,
-                weights[tc:],
+                weights_gen,
                 kv_lens,
                 step["indexer_k_cache_block_offsets"][ctx : ctx + num_gens],
                 step["scheduler_metadata_buffer"],
@@ -978,27 +1095,30 @@ class PrefillTarget:
                 selector=core._ix_topk_selector,
             )  # fmt: skip
 
-    def _ix_plan(self, step) -> list[SimpleNamespace]:
+    def _ix_plan(self, step, ctx_q_split: SimpleNamespace | None = None) -> list[SimpleNamespace]:
         """The step's indexer scoring plan, the same for each of its indexer layers."""
         core = self.core
+        local_split = ctx_q_split is not None and ctx_q_split.local_split
         plan = []
         for block in step["indexer_blocks"]:
-            n_k = block.k_token_end - block.k_token_start
-            if block.token_end <= block.token_start:
+            b_lo = max(block.token_start, ctx_q_split.q_begin) if local_split else block.token_start
+            b_hi = min(block.token_end, ctx_q_split.q_end) if local_split else block.token_end
+            if b_hi <= b_lo:
                 continue
+            n_k = block.k_token_end - block.k_token_start
             tiles = []
             if n_k > 0:
                 tile = max(1, core.prefill_logits_budget // n_k)
-                for lo in range(block.token_start, block.token_end, tile):
-                    hi = min(lo + tile, block.token_end)
+                for lo in range(b_lo, b_hi, tile):
+                    hi = min(lo + tile, b_hi)
                     # The windows are the block's own, indexed from its first row.
                     ks = block.cu_seqlen_ks[lo - block.token_start : hi - block.token_start]
                     ke = block.cu_seqlen_ke[lo - block.token_start : hi - block.token_start]
                     tiles.append((lo, hi, ks, ke))
             plan.append(
                 SimpleNamespace(
-                    token_start=block.token_start,
-                    token_end=block.token_end,
+                    token_start=b_lo,
+                    token_end=b_hi,
                     k_token_start=block.k_token_start,
                     n_k=n_k,
                     tiles=tiles,
@@ -1006,27 +1126,37 @@ class PrefillTarget:
             )
         return plan
 
-    def _select_ctx(self, step, k_pool, q_fp8, weights, topk_buf) -> None:
+    def _select_ctx(
+        self,
+        step,
+        k_pool,
+        q_fp8,
+        weights,
+        topk_buf,
+        *,
+        ctx_q_split: SimpleNamespace | None = None,
+    ) -> None:
         """Select `index_topk` positions, window-local, for each context row this rank scores."""
         core = self.core
         plan = step.get("ix_plan")
         if plan is None:
-            plan = step["ix_plan"] = self._ix_plan(step)
+            plan = step["ix_plan"] = self._ix_plan(step, ctx_q_split)
         if self._gvr_ws is None:
             # On the first context step, which the KV-capacity estimate's profiling forward
             # is: the pool is sized with the top-k's scratch held, and every top-k launch this
             # engine's tiles reach compiles here rather than on a served step (each tile holds
             # at most the logits budget, one block at most max_seq_len keys).
-            self._gvr_ws = gvr_workspace(q_fp8.device)
+            self._gvr_ws = gvr_workspace(topk_buf.device)
             t0 = time.monotonic()
             calls = gvr_warmup(
-                core.idx_topk, core._max_ctx_len, core.prefill_logits_budget, q_fp8.device,
+                core.idx_topk, core._max_ctx_len, core.prefill_logits_budget, topk_buf.device,
                 self._gvr_ws,
             )  # fmt: skip
             logger.info(
                 f"modeling_v2 Mistral Large 4 NVFP4: indexer prefill top-k compiled for this "
                 f"engine's tiles ({calls} warm calls, {time.monotonic() - t0:.1f} s)"
             )
+        q_offset = ctx_q_split.q_begin if ctx_q_split is not None else 0
         for block in plan:
             if block.n_k <= 0:
                 # No key to select from: every slot of the block's rows is empty.
@@ -1038,8 +1168,10 @@ class PrefillTarget:
             )  # fmt: skip
             cs = torch.reshape(cs, [-1])
             for lo, hi, ks, ke in block.tiles:
+                q_lo = lo - q_offset
+                q_hi = hi - q_offset
                 logits = cute_dsl_fp8_mqa_logits(
-                    q_fp8[lo:hi], (ck, cs), weights[lo:hi], ks, ke, compiled=core._ix_logits
+                    q_fp8[q_lo:q_hi], (ck, cs), weights[q_lo:q_hi], ks, ke, compiled=core._ix_logits
                 )
                 cute_dsl_gvr_topk_prefill(
                     logits, ks, ke, topk_buf[lo:hi], core.idx_topk, self._gvr_ws
@@ -1068,6 +1200,7 @@ class PrefillTarget:
             tokens_per_block=step["tokens_per_block"],
             stride_factor=core._stride_factor,
             idx_topk=core.idx_topk,
+            mla_decode=core._mla_decode,
         )
 
     def _mlp(self, o, L):
@@ -1140,8 +1273,9 @@ class PrefillTarget:
         pos = torch.reshape(position_ids, [-1])
         req_idx = step["req_idx_per_token"][:rows]
         topk_buf = self._topk_buf(step, rows, tc, skip_ctx, skip_gen)
-        scratch = self._scratch(rows, h.dtype, dev)
         ctx = self._ctx_workspace(step, tc, dev) if tc else None
+        pad_heads = ctx is not None and (ctx.ws_buf is not None or core._mla_decode is None)
+        scratch = self._scratch(rows, h.dtype, dev, pad_heads=pad_heads)
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
         residual = h
@@ -1162,47 +1296,46 @@ class PrefillTarget:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
 
-    def _scratch(self, rows: int, dtype, dev) -> SimpleNamespace:
+    def _scratch(self, rows: int, dtype, dev, *, pad_heads: bool = True) -> SimpleNamespace:
         """Per-step scratch every layer rewrites in turn: the attention output, the absorbed
-        query at the prefill kernel's 64 heads (this rank's first, the rest zero for the step),
-        the latent attention output, a NoPE owner's 576-wide latent rows (the rope key zero for
-        the step), and, under `gen_attn_flash_mla`, the generation rows' FlashMLA scheduler,
-        filled by the step's first decode call and shared by the rest."""
+        query (padded to 64 heads with zero tail for workspace prefill, or unpadded at this
+        rank's heads for direct paged-FP8 decode), the latent attention output, a NoPE owner's
+        576-wide latent rows (the rope key zero for the step), and the legacy FlashMLA
+        scheduler slot."""
         core = self.core
         bf16 = dict(dtype=dtype, device=dev)
+        fused_q = (
+            torch.zeros([rows, _FLASH_MLA_HEADS, core.lat_dim], **bf16)
+            if pad_heads
+            else torch.empty([rows, core.heads, core.lat_dim], **bf16)
+        )
         return SimpleNamespace(
             attn_out=torch.empty([rows, core.heads * core.v_dim], **bf16),
-            fused_q=torch.zeros([rows, _FLASH_MLA_HEADS, core.lat_dim], **bf16),
+            fused_q=fused_q,
             lat_out=torch.empty([rows, core.heads, core.kv_lora], **bf16),
             nope_lat=torch.zeros([rows, core.lat_dim], **bf16),
             sched=None,
         )
 
     def _ctx_workspace(self, step, tc: int, dev) -> SimpleNamespace:
-        """The context rows' path for the step, chosen once on host ints by its context KV:
-        every context request's cached prefix and new tokens (the host
-        `ctx_kv_indptr[num_contexts]`; the engine's `num_ctx_kv_tokens` counts the new ones
-        only, and under chunked prefill every chunk after a prompt's first has a prefix).
+        """The context rows' path for the step, chosen once on host ints by its context KV and
+        query-row count.
 
         The held workspace, bf16 `[core.ctx_workspace_rows, 576]` (`_ctx_workspace_rows`), is
-        allocated on the first context step, whichever path that step takes, and held. The
-        engine's KV-capacity estimate runs context steps as its profiling forward and sizes the
-        pool after their peak memory (`KvCacheCreator.configure_kv_cache_capacity`), so the pool
-        is sized with the workspace held. A generation-only engine runs no context step and
-        holds none.
+        allocated on the first context step when `ctx_workspace_rows > 0` so the KV-capacity
+        estimate's profiling forward holds it when sizing the pool.
 
-        The workspace path, a step whose context KV fits the held rows: request and position
-        per workspace row as the dequantizing gather and the prefill kernel address them, each
-        request's offset, the held workspace's first `n_kv` rows, which every layer's gather
-        rewrites, and, when the context KV fits twice, the next `n_kv` rows (`kept`), where a
-        shared owner's gather stays for the step (`ws`).
+        The direct decode path (`ws_buf=None`) handles both small-context steps
+        (`tc <= _ctx_small_decode_threshold(n_kv)`) and steps whose total context KV exceeds the
+        held workspace, routing directly to unpadded paged-FP8 `cute_dsl_ds_mla_sparse_decode`
+        without dequant-gather or 64-head padding.
 
-        The decode path, a step past the held rows, with no workspace: the context rows'
-        sub-batches of at most `_CTX_DECODE_ROWS`, and one FlashMLA scheduler per sub-batch
-        size, filled by its first call and shared by the step's layers."""
+        The workspace path (`ws_buf is not None`) gathers dequantized bf16 latent rows once per
+        owner layer (`ds_mla_dequant_gather_tiled`) and runs `flash_mla_sparse_prefill`, caching
+        shared-source layer 35 in `kept` whenever `2 * n_kv <= held`."""
         # Under KV reuse a context request attends over its cached prefix and its new tokens.
         n_kv = step["ctx_cached_tokens"] + step["num_ctx_tokens"]
-        if self._ws_buf is None:
+        if self._ws_buf is None and self.core.ctx_workspace_rows > 0:
             # On the first context step: the KV-capacity estimate's profiling forward is one,
             # so the peak it measures, which sizes the pool, holds this buffer.
             self._ws_buf = torch.empty(
@@ -1212,17 +1345,23 @@ class PrefillTarget:
                 f"modeling_v2 Mistral Large 4 NVFP4: context workspace held, {self._ws_buf.shape[0]} "
                 f"rows x {self.core.lat_dim} bf16 ({self._ws_buf.nbytes / 2**20:.0f} MiB)"
             )
-        held = self._ws_buf.shape[0]
-        if n_kv > held:
+        held = self._ws_buf.shape[0] if self._ws_buf is not None else 0
+        has_mla_decode = getattr(self.core, "_mla_decode", None) is not None
+        if n_kv > held or (has_mla_decode and tc <= _ctx_small_decode_threshold(n_kv)):
             bounds = [(lo, min(lo + _CTX_DECODE_ROWS, tc)) for lo in range(0, tc, _CTX_DECODE_ROWS)]
             logger.debug(
-                f"modeling_v2 Mistral Large 4 NVFP4: context KV {n_kv} past the held {held} rows: "
+                f"modeling_v2 Mistral Large 4 NVFP4: context tc={tc}, n_kv={n_kv}, held={held}: "
                 f"decode path, {len(bounds)} sub-batches"
+            )
+            sched = (
+                {}
+                if has_mla_decode
+                else {rows: get_mla_metadata()[0] for rows in {hi - lo for lo, hi in bounds}}
             )
             return SimpleNamespace(
                 ws_buf=None,
                 sub_batches=bounds,
-                sched={rows: get_mla_metadata()[0] for rows in {hi - lo for lo, hi in bounds}},
+                sched=sched,
             )
         ctx = step["num_contexts"]
         cu = step["cu_ctx_kv"]

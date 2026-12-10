@@ -13,6 +13,10 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.common import _CTX_DE
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.convert_req_index_to_global import (  # noqa: E501
     convert_req_index_to_global,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
+    CompiledDsMlaSparseDecode,
+    cute_dsl_ds_mla_sparse_decode,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_dequant_gather_tiled import (  # noqa: E501
     ds_mla_dequant_gather_tiled,
 )
@@ -33,9 +37,11 @@ class FlashMlaSparseCtx(OpWrapper):
 
     When total step KV fits in the held workspace (``ctx.ws_buf is not None``), dequantizes (or
     reuses cached shared-source KV) via :data:`ds_mla_dequant_gather_tiled` and runs
-    :data:`flash_mla_sparse_prefill`. When total step KV exceeds ``ctx_workspace_rows``
-    (``ctx.ws_buf is None``), maps indices via :data:`convert_req_index_to_global` and runs chunked
-    :data:`flash_mla_sparse_decode`. Writes into ``lat_out`` and returns it.
+    :data:`flash_mla_sparse_prefill`. When ``ctx.ws_buf is None`` (small-context bypass or total
+    step KV exceeding ``ctx_workspace_rows``), runs unpadded direct paged-FP8
+    :data:`cute_dsl_ds_mla_sparse_decode` when ``mla_decode`` is provided, or maps indices via
+    :data:`convert_req_index_to_global` and runs chunked :data:`flash_mla_sparse_decode`
+    otherwise. Writes into ``lat_out`` and returns it.
     """
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
@@ -47,6 +53,10 @@ class FlashMlaSparseCtx(OpWrapper):
         Cell(
             why="tp8 overflow context step exceeding workspace (convert_req_index_to_global + decode)",
             spec=dict(heads=8, contexts=((5000, 600),), held=4096),
+        ),
+        Cell(
+            why="tp4 small context step routed to unpadded cute_dsl_ds_mla_sparse_decode",
+            spec=dict(heads=16, contexts=((4096, 64), (2048, 64)), held=16384, direct_decode=True),
         ),
     )
 
@@ -68,11 +78,30 @@ class FlashMlaSparseCtx(OpWrapper):
         tokens_per_block: int,
         stride_factor: int,
         idx_topk: int,
+        mla_decode: CompiledDsMlaSparseDecode | None = None,
     ) -> torch.Tensor:
         # MV2-EXCEPTION(op): companion KV dequant / index-mapping helpers and shape-boundary
-        # overflow fallback (flash_mla_sparse_prefill when step KV fits workspace, chunked
-        # flash_mla_sparse_decode when total KV exceeds ctx_workspace_rows).
+        # decode routing (flash_mla_sparse_prefill when step KV fits workspace above the
+        # small-context crossover; direct paged-FP8 cute_dsl_ds_mla_sparse_decode or chunked
+        # flash_mla_sparse_decode otherwise).
         if ctx.ws_buf is None:
+            if mla_decode is not None:
+                for lo, hi in ctx.sub_batches:
+                    assert hi - lo <= _CTX_DECODE_ROWS, (lo, hi)
+                    cute_dsl_ds_mla_sparse_decode(
+                        fused_q[lo:hi],
+                        latent_kv,
+                        sel[lo:hi],
+                        softmax_scale,
+                        lat_out[lo:hi],
+                        compiled=mla_decode,
+                        req_id=req_idx[lo:hi],
+                        block_table=block_table,
+                        block_size=tokens_per_block,
+                        stride_factor=stride_factor,
+                        layer_id=pool_row,
+                    )
+                return lat_out
             slots = convert_req_index_to_global(
                 req_idx,
                 block_table,
@@ -128,8 +157,9 @@ class FlashMlaSparseCtx(OpWrapper):
         tokens_per_block: int,
         stride_factor: int,
         idx_topk: int,
+        mla_decode: CompiledDsMlaSparseDecode | None = None,
     ) -> torch.Tensor:
-        del latent_kv, ctx, kv_source, shared_source, stride_factor
+        del latent_kv, ctx, kv_source, shared_source, stride_factor, mla_decode
         rows, heads = lat_out.shape[:2]
         q_live = fused_q[:, :heads]
         sel_l = sel.long()
@@ -172,11 +202,17 @@ class FlashMlaSparseCtx(OpWrapper):
         tokens_per_block: int,
         stride_factor: int,
         idx_topk: int,
+        mla_decode: CompiledDsMlaSparseDecode | None = None,
     ) -> None:
-        del latent_kv, softmax_scale, ctx, kv_source, shared_source, stride_factor
+        del latent_kv, softmax_scale, ctx, kv_source, shared_source, stride_factor, mla_decode
         if fused_q.dim() != 3 or fused_q.dtype != torch.bfloat16:
             raise ValueError(f"flash_mla_sparse_ctx: fused_q must be 3-D bf16, got {fused_q.shape}")
-        if lat_out.dim() != 3 or lat_out.shape[0] != fused_q.shape[0] or lat_out.shape[2] != _NOPE:
+        if (
+            lat_out.dim() != 3
+            or lat_out.shape[0] != fused_q.shape[0]
+            or lat_out.shape[1] > fused_q.shape[1]
+            or lat_out.shape[2] != _NOPE
+        ):
             raise ValueError("flash_mla_sparse_ctx: lat_out must be [rows, heads, 512]")
         if sel.dtype != torch.int32 or tuple(sel.shape) != (fused_q.shape[0], idx_topk):
             raise ValueError("flash_mla_sparse_ctx: sel must be int32 [rows, idx_topk]")
