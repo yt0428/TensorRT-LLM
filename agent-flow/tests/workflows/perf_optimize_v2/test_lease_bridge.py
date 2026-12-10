@@ -38,6 +38,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     DEFAULT_BROKER_BUSY_RETRY_DELAYS_S,
     DEFAULT_HEAD_NODE_ENV,
     DEFAULT_SLURM_TIMEOUT_S,
+    DEFAULT_STALLED_IDLE_WITH_PENDING_S,
     ENV_BROKER_CLI,
     ENV_BROKER_HEAD_NODE_ENV,
     ENV_SCRATCH_MOUNT,
@@ -46,6 +47,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     ENV_SLURM_PYTHON,
     MAINTENANCE_REASON_TOKENS,
     SITE_MAINTENANCE_FILENAME,
+    SUBMITTED_LEASES_FILENAME,
     AccessPreflightResult,
     BrokerLeaseBackend,
     BrokerStepSpec,
@@ -4307,3 +4309,454 @@ def test_broker_lease_backend_rc5_busy_backoff_retry_and_rc7_preserved(tmp_path:
     assert rc7_state["submit_calls"] == 1
     assert rc7_state["list_calls"] == 2
     assert rc7_sleeps == [2.0]
+
+
+def test_reclaim_stalled_idle_lease_with_matching_pending_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reclaim a 3N lease stuck at 0 running jobs >= 600s despite matching pending work."""
+    from dataclasses import replace
+
+    from agent_flow.workflows.perf_optimize_v2.execution import lease_bridge as lb_mod
+
+    assert DEFAULT_STALLED_IDLE_WITH_PENDING_S == 600.0
+
+    spool = tmp_path / "spool-stalled-3n"
+    (spool / "pending").mkdir(parents=True)
+    (spool / "pending" / "gang-3n.sh").write_text(
+        "#!/bin/bash\n#spool: nodes=3 gpus=12 wall=1800\necho gang\n",
+        encoding="utf-8",
+    )
+
+    spec = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=str(spool),
+        nodes=3,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="04:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        storage_mode="shared_fs",
+        helper_extra_args=("--cluster", "site-alpha"),
+        max_concurrent_leases=1,
+    )
+
+    with pytest.raises(ValueError, match="stalled_idle_with_pending_s"):
+        LeaseSupervisor(spec, spool / "session_entry.sh", stalled_idle_with_pending_s=True)  # type: ignore[arg-type]
+
+    def _refresh_3n_watchers(
+        target_spool: Path,
+        ts: float,
+        *,
+        job_id: str,
+        busy_node0: bool = False,
+    ) -> None:
+        for idx in range(3):
+            is_busy = busy_node0 and idx == 0
+            _write_watcher(
+                target_spool,
+                watcher=f"node{idx}-{job_id}",
+                slurm_job=job_id,
+                alive_epoch=ts - 5.0,
+                ends_at_epoch=ts + 10_000.0,
+                devices=["0", "1", "2", "3"],
+                free=[] if is_busy else ["0", "1", "2", "3"],
+                running=(
+                    [
+                        {
+                            "name": "active-work",
+                            "devices": ["0", "1", "2", "3"],
+                            "gpus": 4,
+                            "wall_s": 1800,
+                            "elapsed_s": 20,
+                        }
+                    ]
+                    if is_busy
+                    else []
+                ),
+            )
+        (target_spool / "status.json").write_text(
+            json.dumps(
+                {
+                    "watcher": f"node0-{job_id}",
+                    "slurm_job": job_id,
+                    "alive_epoch": ts - 5.0,
+                    "devices": ["0", "1", "2", "3"],
+                    "free": [] if busy_node0 else ["0", "1", "2", "3"],
+                    "running": [{"name": "active-work"}] if busy_node0 else [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # 1. 3N lease with matching 3N pending job: NOT reclaimed at 350s or 599s,
+    #    RECLAIMED at 601s with exact reason, broker cancel, stop marker, and watcher cleanup.
+    cancels: list[tuple[str, ...]] = []
+    backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=lambda argv: (
+            cancels.append(tuple(str(a) for a in argv)) or CommandOutput(0, stdout="ok\n")
+        ),
+    )
+    sup = LeaseSupervisor(spec, spool / "session_entry.sh", backend=backend)
+
+    t0 = 10_000.0
+    _refresh_3n_watchers(spool, t0, job_id="710001")
+    assert sup.reclaim_idle_leases(now=t0) == []
+    assert sup._lease_idle_since == {}
+    assert sup._lease_zero_running_since == {"710001": t0}
+
+    _refresh_3n_watchers(spool, t0 + 350.0, job_id="710001")
+    assert sup.reclaim_idle_leases(now=t0 + 350.0) == []
+    assert cancels == []
+    assert len(list((spool / "watchers").glob("*.json"))) == 3
+
+    _refresh_3n_watchers(spool, t0 + 599.0, job_id="710001")
+    assert sup.reclaim_idle_leases(now=t0 + 599.0) == []
+    assert cancels == []
+
+    _refresh_3n_watchers(spool, t0 + 601.0, job_id="710001")
+    reclaimed = sup.reclaim_idle_leases(now=t0 + 601.0)
+    assert len(reclaimed) == 1
+    assert reclaimed[0].action == "RECLAIMED"
+    assert reclaimed[0].job_id == "710001"
+    assert reclaimed[0].nodes == 3
+    assert reclaimed[0].reason == (
+        "reclaimed stalled idle 3-node lease 710001 after 601s with 0 running jobs "
+        "despite pending work"
+    )
+    assert cancels == [("/opt/bin/slurm-broker", "job", "cancel", "site-alpha", "710001")]
+    assert (spool / "lease.stop.710001").is_file()
+    assert list((spool / "watchers").glob("*.json")) == []
+    assert not (spool / "status.json").exists()
+    assert "710001" not in sup._lease_zero_running_since
+
+    # 2. Any running watcher immediately clears _lease_zero_running_since and restarts the timer.
+    cancels.clear()
+    t1 = 20_000.0
+    _refresh_3n_watchers(spool, t1, job_id="710002")
+    assert sup.reclaim_idle_leases(now=t1) == []
+    assert sup._lease_zero_running_since["710002"] == t1
+
+    _refresh_3n_watchers(spool, t1 + 500.0, job_id="710002", busy_node0=True)
+    assert sup.reclaim_idle_leases(now=t1 + 500.0) == []
+    assert "710002" not in sup._lease_zero_running_since
+
+    _refresh_3n_watchers(spool, t1 + 550.0, job_id="710002", busy_node0=False)
+    assert sup.reclaim_idle_leases(now=t1 + 550.0) == []
+    assert sup._lease_zero_running_since["710002"] == t1 + 550.0
+
+    _refresh_3n_watchers(spool, t1 + 900.0, job_id="710002", busy_node0=False)
+    assert sup.reclaim_idle_leases(now=t1 + 900.0) == []
+    assert cancels == []
+
+    # 3. stalled_idle_with_pending_s <= 0 disables stalled-with-pending reclaim.
+    _refresh_3n_watchers(spool, t1 + 1300.0, job_id="710002", busy_node0=False)
+    assert sup.reclaim_idle_leases(now=t1 + 1300.0, stalled_idle_with_pending_s=0.0) == []
+    assert cancels == []
+
+    # 4. Pre-cancel double check aborts stalled reclaim if a watcher starts running concurrently.
+    orig_scan = lb_mod._scan_watcher_groups_for_reclaim
+    scan_calls = [0]
+
+    def _racy_scan(root: Path, **kw: Any) -> dict[str, dict[str, Any]]:
+        scan_calls[0] += 1
+        groups = orig_scan(root, **kw)
+        if scan_calls[0] == 2 and "710002" in groups:
+            groups["710002"] = {
+                **groups["710002"],
+                "is_completely_idle": False,
+                "is_zero_running": False,
+            }
+        return groups
+
+    monkeypatch.setattr(lb_mod, "_scan_watcher_groups_for_reclaim", _racy_scan)
+    try:
+        assert sup.reclaim_idle_leases(now=t1 + 1300.0) == []
+    finally:
+        monkeypatch.setattr(lb_mod, "_scan_watcher_groups_for_reclaim", orig_scan)
+    assert cancels == []
+    assert "710002" not in sup._lease_zero_running_since
+
+    # 5. End-to-end via ensure_capacity_for_pending: reclaiming a stalled 3N lease frees the
+    #    max_concurrent_leases=1 slot and immediately provisions a replacement 3N lease.
+    spool_e2e = tmp_path / "spool-stalled-e2e"
+    (spool_e2e / "pending").mkdir(parents=True)
+    e2e_spec = replace(spec, spool=str(spool_e2e), max_concurrent_leases=1)
+    active_jobs = [
+        {
+            "job_id": "710003",
+            "job_name": "perfopt-bench-lease-3n",
+            "state": "RUNNING",
+            "nodes": 3,
+            "time_limit": "04:00:00",
+        }
+    ]
+    e2e_cancels: list[tuple[str, ...]] = []
+    e2e_submits: list[tuple[str, ...]] = []
+
+    def _e2e_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "list" in cmd:
+            return CommandOutput(0, stdout=json.dumps(active_jobs))
+        if "cancel" in cmd:
+            e2e_cancels.append(cmd)
+            return CommandOutput(0, stdout="ok\n")
+        if "submit" in cmd:
+            e2e_submits.append(cmd)
+            return CommandOutput(0, stdout=json.dumps({"job_id": "710099"}))
+        return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+    e2e_backend = BrokerLeaseBackend(
+        spec=e2e_spec, broker_cli="/opt/bin/slurm-broker", command_runner=_e2e_runner
+    )
+    e2e_sup = LeaseSupervisor(e2e_spec, spool_e2e / "session_entry.sh", backend=e2e_backend)
+
+    # Zero-running timer starts even while pending/ is initially empty, then persists when pending arrives.
+    t2 = 30_000.0
+    _refresh_3n_watchers(spool_e2e, t2, job_id="710003")
+    assert (
+        e2e_sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=6, now=t2).action == "NOOP"
+    )
+    assert e2e_sup._lease_zero_running_since == {"710003": t2}
+
+    (spool_e2e / "pending" / "gang-3n.sh").write_text(
+        "#!/bin/bash\n#spool: nodes=3 gpus=12 wall=1800\necho gang\n",
+        encoding="utf-8",
+    )
+    _refresh_3n_watchers(spool_e2e, t2 + 350.0, job_id="710003")
+    d350 = e2e_sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=6, now=t2 + 350.0)
+    assert d350.action == "NOOP"
+    assert e2e_cancels == []
+    assert e2e_submits == []
+
+    _refresh_3n_watchers(spool_e2e, t2 + 601.0, job_id="710003")
+    d601 = e2e_sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=6, now=t2 + 601.0)
+    assert d601.action == "PROVISIONED"
+    assert d601.job_id == "710099"
+    assert d601.nodes == 3
+    assert len(d601.reclaimed) == 1
+    assert d601.reclaimed[0]["action"] == "RECLAIMED"
+    assert d601.reclaimed[0]["job_id"] == "710003"
+    assert "reclaimed stalled idle 3-node lease 710003 after 601s" in d601.reclaimed[0]["reason"]
+    assert len(e2e_cancels) == 1
+    assert e2e_cancels[0][-1] == "710003"
+    assert len(e2e_submits) == 1
+    assert list((spool_e2e / "watchers").glob("*.json")) == []
+
+
+def test_broker_missing_nodes_nodelist_parser_and_no_3n_lease_storm(
+    tmp_path: Path,
+) -> None:
+    """Prevent 3N lease storms when broker list_jobs omits nodes/gpus/job_name fields."""
+    from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
+        _collect_pool_active_leases,
+        _count_slurm_nodelist_nodes,
+    )
+
+    assert SUBMITTED_LEASES_FILENAME == ".submitted_leases.json"
+
+    # 1. Slurm nodelist parser covers compressed ranges, lists, multi-dim brackets, and empties.
+    assert _count_slurm_nodelist_nodes("rack01-T[11,13-14]") == 3
+    assert _count_slurm_nodelist_nodes("host[01-04,07]") == 5
+    assert _count_slurm_nodelist_nodes("host[01-04]") == 4
+    assert _count_slurm_nodelist_nodes("nodeA,nodeB") == 2
+    assert _count_slurm_nodelist_nodes("a,b,c") == 3
+    assert _count_slurm_nodelist_nodes("node-T18") == 1
+    assert _count_slurm_nodelist_nodes("rack[01-02]-T[11,13-14]") == 6
+    assert _count_slurm_nodelist_nodes("rack01-T[11,13-14],rack02-T[01-02]") == 5
+    assert _count_slurm_nodelist_nodes("") is None
+    assert _count_slurm_nodelist_nodes("   ") is None
+    assert _count_slurm_nodelist_nodes("None") is None
+    assert _count_slurm_nodelist_nodes("(null)") is None
+    assert _count_slurm_nodelist_nodes("N/A") is None
+    assert _count_slurm_nodelist_nodes("rack01-T[14-11]") is None
+    assert _count_slurm_nodelist_nodes("rack01-T[11") is None
+    assert _count_slurm_nodelist_nodes(None) is None
+
+    # 2. Simulate realistic broker JSON lacking nodes/gpus/job_name across PENDING -> RUNNING.
+    spool = tmp_path / "spool-broker-3n-storm"
+    (spool / "pending").mkdir(parents=True)
+    (spool / "pending" / "gang-3n.sh").write_text(
+        "#!/bin/bash\n#spool: nodes=3 gpus=12 wall=1800\necho gang\n",
+        encoding="utf-8",
+    )
+
+    spec = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=str(spool),
+        nodes=3,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="04:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        storage_mode="shared_fs",
+        helper_extra_args=("--cluster", "site-alpha"),
+        max_concurrent_leases=4,
+    )
+
+    broker_jobs: list[dict[str, Any]] = []
+    submits: list[tuple[str, ...]] = []
+
+    def _broker_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "list" in cmd:
+            return CommandOutput(0, stdout=json.dumps(broker_jobs))
+        if "submit" in cmd:
+            submits.append(cmd)
+            jid = f"82000{len(submits)}"
+            broker_jobs.append(
+                {
+                    "job_id": jid,
+                    "state": "PENDING",
+                    "node_list": "",
+                    "time_left": "",
+                    "partition": "gpu-part",
+                    "reason": "Priority",
+                    "user": "acct",
+                    "start_time": "N/A",
+                    "end_time": "N/A",
+                }
+            )
+            return CommandOutput(0, stdout=json.dumps({"job_id": jid}))
+        return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+    backend = BrokerLeaseBackend(
+        spec=spec, broker_cli="/opt/bin/slurm-broker", command_runner=_broker_runner
+    )
+    sup = LeaseSupervisor(spec, spool / "session_entry.sh", backend=backend)
+
+    # Tick 1: submits exactly one 3N lease (820001) and persists .submitted_leases.json.
+    t0 = 10_000.0
+    d1 = sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=12, now=t0)
+    assert d1.action == "PROVISIONED"
+    assert d1.job_id == "820001"
+    assert d1.nodes == 3
+    assert len(submits) == 1
+    assert sup._submitted_leases["820001"]["nodes"] == 3
+    assert sup._submitted_leases["820001"]["wall_s"] == 3600
+    assert sup._submitted_leases["820001"]["submitted_at"] == t0
+    persisted_path = spool / SUBMITTED_LEASES_FILENAME
+    assert persisted_path.is_file()
+    persisted = json.loads(persisted_path.read_text(encoding="utf-8"))
+    assert persisted["820001"]["nodes"] == 3
+    assert persisted["820001"]["wall_s"] == 3600
+
+    # Tick 2 (60s later): job 820001 still PENDING with node_list="" and NO nodes field ->
+    # recognized via submitted_leases as nodes=3 incoming -> ALREADY_PENDING, 0 duplicate submits!
+    d2 = sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=12, now=t0 + 60.0)
+    assert d2.action == "ALREADY_PENDING"
+    assert d2.job_id == "820001"
+    assert len(submits) == 1
+
+    # Fresh LeaseSupervisor after process restart loads .submitted_leases.json -> still ALREADY_PENDING!
+    sup_restarted = LeaseSupervisor(spec, spool / "session_entry.sh", backend=backend)
+    assert sup_restarted._submitted_leases["820001"]["nodes"] == 3
+    d2_restart = sup_restarted.ensure_capacity_for_pending(
+        max_wall_s=14400, max_nodes=12, now=t0 + 90.0
+    )
+    assert d2_restart.action == "ALREADY_PENDING"
+    assert d2_restart.job_id == "820001"
+    assert len(submits) == 1
+
+    # Tick 3 (120s later): job 820001 enters RUNNING with node_list="rack01-T[11,13-14]" (no watcher yet).
+    broker_jobs[0].update(
+        {
+            "state": "RUNNING",
+            "node_list": "rack01-T[11,13-14]",
+            "time_left": "00:58:00",
+            "reason": "None",
+        }
+    )
+    d3 = sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=12, now=t0 + 120.0)
+    assert d3.action == "ALREADY_PENDING"
+    assert d3.job_id == "820001"
+    assert len(submits) == 1
+
+    # Cold restart WITHOUT .submitted_leases.json still infers nodes=3 from node_list!
+    persisted_path.unlink()
+    sup_cold = LeaseSupervisor(spec, spool / "session_entry.sh", backend=backend)
+    assert sup_cold._submitted_leases == {}
+    d3_cold = sup_cold.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=12, now=t0 + 150.0)
+    assert d3_cold.action == "ALREADY_PENDING"
+    assert d3_cold.job_id == "820001"
+    assert len(submits) == 1
+
+    # 3. Stale entries absent from active_jobs are automatically pruned from memory & disk.
+    sup._submitted_leases["819999"] = {"nodes": 4, "wall_s": 7200, "submitted_at": t0 - 500.0}
+    sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=12, now=t0 + 180.0)
+    assert "819999" not in sup._submitted_leases
+    assert "820001" in sup._submitted_leases
+    pruned_disk = json.loads(persisted_path.read_text(encoding="utf-8"))
+    assert "819999" not in pruned_disk
+    assert "820001" in pruned_disk
+
+    # 4. Priority order in _collect_pool_active_leases:
+    #    explicit nodes > submitted_leases > node_list > job_name (-Nn-) > gpus/gpn > fallback 1.
+    collected = _collect_pool_active_leases(
+        [
+            {
+                "job_id": "901",
+                "state": "RUNNING",
+                "nodes": 5,
+                "node_list": "rack01-T[11,13-14]",
+                "job_name": "perfopt-bench-lease-2n-aaaa1111",
+                "gpus": 4,
+            },
+            {
+                "job_id": "902",
+                "state": "PENDING",
+                "node_list": "rack01-T[11,13-14]",
+                "job_name": "perfopt-bench-lease-2n-bbbb2222",
+                "gpus": 4,
+            },
+            {
+                "job_id": "903",
+                "state": "RUNNING",
+                "node_list": "rack01-T[11,13-14]",
+                "job_name": "perfopt-bench-lease-2n-cccc3333",
+                "gpus": 4,
+            },
+            {
+                "job_id": "904",
+                "state": "PENDING",
+                "node_list": "",
+                "job_name": "perfopt-bench-lease-2n-dddd4444",
+                "gpus": 4,
+            },
+            {
+                "job_id": "905",
+                "state": "PENDING",
+                "node_list": "",
+                "gpus": 12,
+            },
+            {
+                "job_id": "906",
+                "state": "PENDING",
+                "node_list": "",
+            },
+        ],
+        spec=spec,
+        spool_local_dir=spool,
+        spec_wall_s=14400,
+        gpn=4,
+        alive_job_ids=set(),
+        stale_job_ids=set(),
+        allocations=(),
+        submitted_leases={"901": {"nodes": 4}, "902": {"nodes": 4}},
+    )
+    nodes_by_id = {item["job_id"]: item["nodes"] for item in collected}
+    assert nodes_by_id == {
+        "901": 5,  # explicit nodes
+        "902": 4,  # submitted_leases
+        "903": 3,  # node_list
+        "904": 2,  # job_name -2n-
+        "905": 3,  # gpus (12 / 4)
+        "906": 1,  # fallback 1
+    }

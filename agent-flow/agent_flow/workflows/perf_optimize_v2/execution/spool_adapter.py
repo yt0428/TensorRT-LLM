@@ -86,6 +86,9 @@ ENV_ELASTIC_POOL: str = "PERFOPT_ELASTIC_POOL"
 #: Environment variable enabling cold-spool ``spoolctl launch`` queuing for auto-lease pools.
 ENV_ALLOW_COLD_SPOOL: str = "PERFOPT_ALLOW_COLD_SPOOL"
 
+#: Environment variable disabling idle in-place ``os.execv`` scheduler hot-reload.
+ENV_DISABLE_SELF_RELOAD: str = "PERFOPT_DISABLE_SELF_RELOAD"
+
 _COMPUTE_RUNTIME_FILES: tuple[tuple[str, int], ...] = (
     ("provenance.py", 0o644),
     ("rebuild.py", 0o755),
@@ -97,7 +100,7 @@ _PERFOPT_SCHEDULER_WRAPPER = r'''#!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Self-contained perf_optimize_v2 spool scheduler wrapper over ``_base_scheduler``.
 
-Adds four multi-lease pool guards on top of the stdlib compute scheduler:
+Adds five multi-lease pool guards on top of the stdlib compute scheduler:
 1. Elastic multi-lease handover guard (``PERFOPT_ELASTIC_POOL``, default ``1``): disables
    peer-triggered ``handover.successor`` preemption/self-exit when parallel leases share one
    spool, only setting ``handover={"since": ...}`` (without ``successor``) once this lease is
@@ -117,10 +120,16 @@ Adds four multi-lease pool guards on top of the stdlib compute scheduler:
    multi-node leases / 720s for single-node leases): when all watchers of a Slurm
    lease remain 100% idle with an empty pending queue, the coordinator writes
    ``lease.stop.<SLURM_JOB_ID>`` and all idle watchers exit cleanly.
+5. Idle in-place hot-reload (``PERFOPT_DISABLE_SELF_RELOAD=1`` to disable): computes a
+   startup SHA-256 fingerprint over ``scheduler.py`` and sibling ``_base_scheduler.py``;
+   after each ``tick()`` in ``serve()``, when idle (``not self.jobs`` and
+   ``not self._reserved_for``) and updated disk files pass Python syntax validation,
+   re-executes in place via ``os.execv(sys.executable, [sys.executable, *sys.argv])``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import signal
@@ -155,10 +164,12 @@ from _base_scheduler import (  # noqa: E402
 
 ENV_IDLE_EXIT_S = "PERFOPT_IDLE_EXIT_S"
 ENV_ELASTIC_POOL = "PERFOPT_ELASTIC_POOL"
+ENV_DISABLE_SELF_RELOAD = "PERFOPT_DISABLE_SELF_RELOAD"
 DEFAULT_IDLE_EXIT_MULTINODE_S = 420.0
 DEFAULT_IDLE_EXIT_SINGLENODE_S = 720.0
 _IDLE_EXIT_DISABLE_TOKENS = frozenset({"0", "0s", "off", "false", "no", "none", "disabled"})
 _ELASTIC_POOL_DISABLE_TOKENS = frozenset({"0", "off", "false", "no", "none", "disabled"})
+_SELF_RELOAD_DISABLE_TOKENS = frozenset({"1", "true", "yes", "on", "y"})
 
 
 def _normalize_slurm_job(value: object) -> str:
@@ -179,6 +190,59 @@ def _has_deferred_stage_artifact(tree_path: Path) -> bool:
     )
 
 
+def _scheduler_code_paths(self_path: Path | None = None) -> tuple[Path, Path]:
+    wrapper_path = Path(__file__).resolve() if self_path is None else Path(self_path).resolve()
+    return wrapper_path, wrapper_path.parent / "_base_scheduler.py"
+
+
+def _compute_scheduler_code_sha(self_path: Path | None = None) -> str:
+    hasher = hashlib.sha256()
+    for path in _scheduler_code_paths(self_path):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return ""
+        hasher.update(path.name.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(str(len(data)).encode("ascii"))
+        hasher.update(b"\x00")
+        hasher.update(data)
+    return hasher.hexdigest()
+
+
+def _inspect_disk_code_for_reload(
+    self_path: Path | None = None,
+) -> tuple[str, bool, str]:
+    hasher = hashlib.sha256()
+    blobs: list[tuple[Path, bytes]] = []
+    for path in _scheduler_code_paths(self_path):
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            return "", False, f"unable to read {path.name}: {exc}"
+        hasher.update(path.name.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(str(len(data)).encode("ascii"))
+        hasher.update(b"\x00")
+        hasher.update(data)
+        blobs.append((path, data))
+    current_sha = hasher.hexdigest()
+    if not _STARTUP_CODE_SHA or current_sha == _STARTUP_CODE_SHA:
+        return current_sha, True, ""
+    for path, data in blobs:
+        if not data.strip():
+            return current_sha, False, f"{path.name} is empty"
+        try:
+            source = data.decode("utf-8")
+            compile(source, str(path), "exec")
+        except (UnicodeDecodeError, SyntaxError, ValueError) as exc:
+            return current_sha, False, f"{path.name}: {exc}"
+    return current_sha, True, ""
+
+
+_STARTUP_CODE_SHA: str = _compute_scheduler_code_sha()
+
+
 def __getattr__(name: str) -> Any:
     return getattr(_base_scheduler, name)
 
@@ -195,6 +259,7 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
         self._all_idle_since: float | None = None
         self._should_idle_exit: bool = False
         self._idle_exit_reason: str = ""
+        self._last_invalid_code_sha: str = ""
 
     def _classify(self, spec: JobSpec) -> JobSpec:
         classified = super()._classify(spec)
@@ -981,6 +1046,57 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
         if isinstance(snap, dict) and snap.get("watcher") == self.watcher_id:
             self.paths.snapshot.unlink(missing_ok=True)
 
+    def _is_self_reload_disabled(self) -> bool:
+        raw = str(self.environ.get(ENV_DISABLE_SELF_RELOAD, "")).strip().lower()
+        return raw in _SELF_RELOAD_DISABLE_TOKENS
+
+    def _maybe_hot_reload(self) -> bool:
+        if self._is_self_reload_disabled():
+            return False
+        if self.jobs or self._reserved_for:
+            return False
+        if not _STARTUP_CODE_SHA:
+            return False
+        current_sha, is_valid, err = _inspect_disk_code_for_reload()
+        if not current_sha or current_sha == _STARTUP_CODE_SHA:
+            self._last_invalid_code_sha = ""
+            return False
+        if not is_valid:
+            if current_sha != self._last_invalid_code_sha:
+                self._last_invalid_code_sha = current_sha
+                print(
+                    f"watcher: skipping hot-reload for invalid scheduler code on disk "
+                    f"({err}) at {utc_iso()}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return False
+        self._last_invalid_code_sha = ""
+        reload_msg = (
+            "watcher: detected updated scheduler.py on disk while idle; "
+            "hot-reloading in place via execv"
+        )
+        try:
+            self._append_status(reload_msg)
+        except OSError:
+            print(reload_msg, file=sys.stderr, flush=True)
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except OSError:
+            pass
+        try:
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+        except OSError as exc:
+            print(
+                f"watcher: hot-reload execv failed ({exc}) at {utc_iso()}; "
+                "continuing with current code",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        return True
+
     def tick(self) -> None:
         super().tick()
         self._check_idle_self_exit(self.clock())
@@ -1013,6 +1129,7 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                 )
                 self._cleanup_own_watcher_files()
                 return 0
+            self._maybe_hot_reload()
             time.sleep(POLL_S)
 
 
@@ -2501,6 +2618,7 @@ __all__ = [
     "DEFAULT_IDLE_EXIT_SINGLENODE_S",
     "DEFAULT_WATCHER_STALE_S",
     "ENV_ALLOW_COLD_SPOOL",
+    "ENV_DISABLE_SELF_RELOAD",
     "ENV_ELASTIC_POOL",
     "ENV_IDLE_EXIT_S",
     "POOL_TO_SPOOL_ROLE",

@@ -16,6 +16,7 @@ import pytest
 
 from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import (
     COMPUTE_RUNTIME_DIRNAME,
+    ENV_DISABLE_SELF_RELOAD,
     ENV_ELASTIC_POOL,
     SPOOL_STANDARD_SUBDIRS,
     build_cache_env,
@@ -1953,3 +1954,143 @@ def test_staged_scheduler_multilease_gang_hol_skip_race_and_legacy_fallback(
     rec_y = json.loads((spool_yield / "gangs" / "only-2n" / "record.json").read_text("utf-8"))
     assert rec_y["slurm_job"] == "4002"
     assert rec_y["leader"] == "h4-4002"
+
+
+def test_staged_scheduler_idle_hot_reload_via_execv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Staged scheduler.py hot-reloads in place via os.execv only when idle and disk code is valid."""
+    import importlib.util
+
+    assert ENV_DISABLE_SELF_RELOAD == "PERFOPT_DISABLE_SELF_RELOAD"
+
+    spool = tmp_path / "spool-hot-reload"
+    compute_dir = stage_compute_runtime(spool)
+    sched_path = compute_dir / "scheduler.py"
+    base_path = compute_dir / "_base_scheduler.py"
+    orig_sched_text = sched_path.read_text(encoding="utf-8")
+    orig_base_text = base_path.read_text(encoding="utf-8")
+
+    module_name = f"perfopt_staged_hot_reload_{tmp_path.name.replace('-', '_')}"
+    spec = importlib.util.spec_from_file_location(module_name, sched_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(module_name, None)
+
+    assert len(mod._STARTUP_CODE_SHA) == 64
+
+    class _StopServe(BaseException):
+        pass
+
+    class _ExecvInvoked(BaseException):
+        pass
+
+    now = [1000.0]
+
+    def _make_sched(extra_env: dict[str, str] | None = None) -> object:
+        env = {"SLURM_JOB_ID": "9001", "SLURM_JOB_NUM_NODES": "1", "PERFOPT_IDLE_EXIT_S": "0"}
+        if extra_env:
+            env.update(extra_env)
+        cfg = mod.SchedulerConfig(devices=("0", "1", "2", "3"), session="bench")
+        sched = mod.PerfOptScheduler(
+            spool,
+            cfg,
+            clock=lambda: now[0],
+            environ=env,
+            watcher_id="node0-9001",
+        )
+        sched.device_memory_mib = lambda: None  # type: ignore[method-assign]
+        return sched
+
+    execv_calls: list[tuple[str, list[str]]] = []
+
+    def _fake_execv(executable: str, argv: list[str]) -> None:
+        execv_calls.append((executable, list(argv)))
+        raise _ExecvInvoked()
+
+    def _stop_after_one_tick(_seconds: float) -> None:
+        raise _StopServe()
+
+    fake_argv = [str(sched_path), "watch", str(spool), "--gpus", "4", "--session", "bench"]
+    monkeypatch.setattr(mod.os, "execv", _fake_execv)
+    monkeypatch.setattr(mod.time, "sleep", _stop_after_one_tick)
+    monkeypatch.setattr(mod.sys, "argv", fake_argv)
+
+    # 1. No code change on disk -> serve() does not trigger execv.
+    sched = _make_sched()
+    with pytest.raises(_StopServe):
+        sched.serve()  # type: ignore[attr-defined]
+    assert execv_calls == []
+
+    # 2. Updated valid scheduler.py on disk, BUT self.jobs is non-empty -> NEVER interrupts!
+    updated_sched_text = orig_sched_text + "\n# hot-reload revision 2\n"
+    sched_path.write_text(updated_sched_text, encoding="utf-8")
+    busy_sched = _make_sched()
+    busy_sched.jobs["active-job"] = object()  # type: ignore[attr-defined]
+    busy_sched.tick = lambda: None  # type: ignore[attr-defined]
+    with pytest.raises(_StopServe):
+        busy_sched.serve()  # type: ignore[attr-defined]
+    assert execv_calls == []
+
+    # 3. Idle self.jobs == {}, BUT self._reserved_for is non-empty (forming Gang) -> no execv!
+    gang_sched = _make_sched()
+    gang_sched._reserved_for = "forming-gang"  # type: ignore[attr-defined]
+    gang_sched.tick = lambda: None  # type: ignore[attr-defined]
+    with pytest.raises(_StopServe):
+        gang_sched.serve()  # type: ignore[attr-defined]
+    assert execv_calls == []
+
+    # 4. PERFOPT_DISABLE_SELF_RELOAD=1 disables hot-reload even when idle with valid update!
+    disabled_sched = _make_sched({"PERFOPT_DISABLE_SELF_RELOAD": "1"})
+    with pytest.raises(_StopServe):
+        disabled_sched.serve()  # type: ignore[attr-defined]
+    assert execv_calls == []
+
+    # 5. Syntax validation intercepts broken / empty scheduler.py and broken _base_scheduler.py!
+    sched_path.write_text("def broken(:\n", encoding="utf-8")
+    guard_sched = _make_sched()
+    with pytest.raises(_StopServe):
+        guard_sched.serve()  # type: ignore[attr-defined]
+    assert execv_calls == []
+    assert "skipping hot-reload for invalid scheduler code" in capsys.readouterr().err
+
+    sched_path.write_text("   \n", encoding="utf-8")
+    with pytest.raises(_StopServe):
+        guard_sched.serve()  # type: ignore[attr-defined]
+    assert execv_calls == []
+    assert "scheduler.py is empty" in capsys.readouterr().err
+
+    sched_path.write_text(orig_sched_text, encoding="utf-8")
+    base_path.write_text("class Broken(:\n", encoding="utf-8")
+    with pytest.raises(_StopServe):
+        guard_sched.serve()  # type: ignore[attr-defined]
+    assert execv_calls == []
+    assert "_base_scheduler.py" in capsys.readouterr().err
+
+    # 6. Restore valid _base_scheduler.py and update scheduler.py -> idle serve() calls os.execv!
+    base_path.write_text(orig_base_text, encoding="utf-8")
+    sched_path.write_text(updated_sched_text, encoding="utf-8")
+    idle_sched = _make_sched()
+    with pytest.raises(_ExecvInvoked):
+        idle_sched.serve()  # type: ignore[attr-defined]
+    assert execv_calls == [(sys.executable, [sys.executable, *fake_argv])]
+    status_log = idle_sched.paths.status.read_text(encoding="utf-8")  # type: ignore[attr-defined]
+    assert (
+        "watcher: detected updated scheduler.py on disk while idle; "
+        "hot-reloading in place via execv"
+    ) in status_log
+
+    # 7. Updating sibling _base_scheduler.py alone (valid Python) also triggers idle hot-reload!
+    execv_calls.clear()
+    sched_path.write_text(orig_sched_text, encoding="utf-8")
+    base_path.write_text(orig_base_text + "\n# base revision 2\n", encoding="utf-8")
+    idle_base_sched = _make_sched()
+    with pytest.raises(_ExecvInvoked):
+        idle_base_sched.serve()  # type: ignore[attr-defined]
+    assert execv_calls == [(sys.executable, [sys.executable, *fake_argv])]
