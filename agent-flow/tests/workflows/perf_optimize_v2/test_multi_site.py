@@ -3300,3 +3300,56 @@ def test_multi_site_maintenance_cooldown_three_ticks_zero_resubmit_and_failover(
     del_clock[0] = 70_000.0 + 600.0
     multi_del.ensure_capacity_for_pending(now=del_clock[0])
     assert len([c for c in fake_b.calls if c[0] == "ensure_capacity_for_pending"]) == 2
+
+
+def test_multi_site_preferred_healthy_spool_dir_skips_unavailable_maintenance_site(
+    tmp_path: Path,
+) -> None:
+    """When site-b is circuit-broken via mark_site_unavailable, preferred_healthy_spool_dir returns site-a."""
+    exec_a, spool_a, remote_spool_a = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, remote_spool_b = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+
+    clock_now = [80_000.0]
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint("site-b", exec_b, priority=1, gpus_per_node=4, max_nodes=4),
+            SiteEndpoint("site-a", exec_a, priority=0, gpus_per_node=4, max_nodes=4),
+        ],
+        clock=lambda: clock_now[0],
+    )
+    multi = MultiSiteSpoolExecutor(router, default_preferred_site="site-b")
+
+    # 1. Both sites healthy -> higher-priority preferred site-b wins.
+    assert multi.preferred_healthy_site().site_id == "site-b"
+    assert multi.preferred_healthy_spool_dir() == remote_spool_b
+    assert multi.preferred_healthy_spool_dir(local=True) == str(spool_b)
+    assert multi.default_spool_dir == remote_spool_b
+
+    # 2. Circuit-break site-b for maintenance -> seamlessly switches to healthy site-a!
+    router.mark_site_unavailable(
+        "site-b",
+        reason="ReqNodeNotAvail, Reserved for maintenance",
+        ttl_s=600.0,
+        now=clock_now[0],
+    )
+    clock_now[0] += 30.0
+    assert router.is_site_unavailable("site-b", now=clock_now[0]) is True
+    assert multi.preferred_healthy_site(now=clock_now[0]).site_id == "site-a"
+    assert multi.preferred_healthy_spool_dir(now=clock_now[0]) == remote_spool_a
+    assert multi.preferred_healthy_spool_dir(now=clock_now[0], local=True) == str(spool_a)
+    assert multi.default_spool_dir == remote_spool_a
+
+    snap = multi.resource_snapshot()
+    assert snap["preferred_healthy_site"] == "site-a"
+    assert snap["preferred_healthy_spool_dir"] == remote_spool_a
+    assert snap["default_spool_dir"] == remote_spool_a
+    assert snap["unavailable_sites"] == ["site-b"]
+    assert snap["sites"]["site-b"]["unavailable"] is True
+    assert snap["sites"]["site-a"]["unavailable"] is False
+
+    # 3. Once the maintenance TTL expires, preferred_healthy_spool_dir recovers back to site-b.
+    clock_now[0] = 80_000.0 + 600.0
+    assert router.is_site_unavailable("site-b", now=clock_now[0]) is False
+    assert multi.preferred_healthy_site(now=clock_now[0]).site_id == "site-b"
+    assert multi.preferred_healthy_spool_dir(now=clock_now[0]) == remote_spool_b
+    assert multi.default_spool_dir == remote_spool_b

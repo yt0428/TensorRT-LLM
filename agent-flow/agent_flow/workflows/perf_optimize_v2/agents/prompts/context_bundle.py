@@ -703,6 +703,148 @@ def build_analyst_prompt(**kwargs: Any) -> str:
 # ------------------------------------------------------------- optimizer prompt
 
 
+def resolve_optimizer_spool_context(
+    *,
+    spool_executor: Any = None,
+    spool_dir: str | Path | None = None,
+    enable_auto_lease: bool | None = None,
+    resources: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve the active healthy spool, unavailable sites, and auto-lease flag for prompts."""
+    resolved_spool = str(spool_dir).strip().rstrip("/") if spool_dir is not None else ""
+    local_spool = ""
+    healthy_site_id = ""
+    unavailable_sites: list[tuple[str, str]] = []
+    auto_lease: bool | None = bool(enable_auto_lease) if enable_auto_lease is not None else None
+
+    if spool_executor is not None:
+        router = getattr(spool_executor, "router", None)
+        if router is not None and hasattr(router, "endpoints"):
+            for ep in router.endpoints:
+                snap = (
+                    router.cached_snapshot(ep.site_id)
+                    if hasattr(router, "cached_snapshot")
+                    else None
+                )
+                is_unavail = bool(
+                    hasattr(router, "is_site_unavailable")
+                    and router.is_site_unavailable(ep.site_id)
+                ) or bool(snap is not None and getattr(snap, "maintenance_blocked", False))
+                if is_unavail:
+                    unavailable_sites.append((str(ep.site_id), str(ep.resolve_spool_dir())))
+            if auto_lease is None:
+                auto_lease = any(
+                    getattr(ep, "lease_spec", None) is not None
+                    or getattr(ep, "broker_backend", None) is not None
+                    for ep in router.endpoints
+                )
+        elif auto_lease is None:
+            auto_lease = (
+                getattr(spool_executor, "lease_spec", None) is not None
+                or getattr(spool_executor, "broker_backend", None) is not None
+            )
+
+        pref_site_fn = getattr(spool_executor, "preferred_healthy_site", None)
+        if callable(pref_site_fn):
+            try:
+                ep = pref_site_fn()
+                healthy_site_id = str(getattr(ep, "site_id", "") or "").strip()
+            except Exception:
+                healthy_site_id = ""
+
+        if not resolved_spool:
+            pref_spool_fn = getattr(spool_executor, "preferred_healthy_spool_dir", None)
+            if callable(pref_spool_fn):
+                try:
+                    resolved_spool = str(pref_spool_fn() or "").strip().rstrip("/")
+                except Exception:
+                    resolved_spool = ""
+            if not resolved_spool:
+                resolved_spool = (
+                    str(getattr(spool_executor, "default_spool_dir", "") or "").strip().rstrip("/")
+                )
+
+        pref_spool_fn = getattr(spool_executor, "preferred_healthy_spool_dir", None)
+        if callable(pref_spool_fn) and spool_dir is None:
+            try:
+                local_cand = str(pref_spool_fn(local=True) or "").strip().rstrip("/")
+                if local_cand:
+                    local_spool = local_cand
+            except TypeError:
+                pass
+            except Exception:
+                local_spool = ""
+        if not local_spool and resolved_spool:
+            to_local = getattr(spool_executor, "_to_local", None)
+            if callable(to_local):
+                try:
+                    local_spool = str(to_local(resolved_spool)).strip().rstrip("/")
+                except Exception:
+                    local_spool = ""
+
+    if isinstance(resources, Mapping):
+        if auto_lease is None and "enable_auto_lease" in resources:
+            auto_lease = bool(resources.get("enable_auto_lease"))
+        sites_map = resources.get("sites")
+        unavail_ids = {
+            str(s).strip() for s in (resources.get("unavailable_sites") or ()) if str(s).strip()
+        }
+        if isinstance(sites_map, Mapping):
+            existing_unavail = {sid for sid, _ in unavailable_sites}
+            fallback_healthy_spool = ""
+            fallback_healthy_site = ""
+            for sid, info in sites_map.items():
+                if not isinstance(info, Mapping):
+                    continue
+                site_spool = str(info.get("spool_dir") or "").strip().rstrip("/")
+                snap = info.get("snapshot") if isinstance(info.get("snapshot"), Mapping) else None
+                maint_blocked = (
+                    bool(info.get("unavailable"))
+                    or str(sid) in unavail_ids
+                    or bool(snap is not None and snap.get("maintenance_blocked"))
+                )
+                if maint_blocked:
+                    if str(sid) not in existing_unavail:
+                        unavailable_sites.append((str(sid), site_spool))
+                        existing_unavail.add(str(sid))
+                elif not fallback_healthy_spool and site_spool:
+                    if snap is None or snap.get("healthy", True):
+                        fallback_healthy_spool = site_spool
+                        fallback_healthy_site = str(sid)
+            if not resolved_spool:
+                pref_res_spool = (
+                    str(resources.get("preferred_healthy_spool_dir") or "").strip().rstrip("/")
+                )
+                resolved_spool = (
+                    pref_res_spool
+                    or fallback_healthy_spool
+                    or str(resources.get("default_spool_dir") or "").strip().rstrip("/")
+                )
+            if not healthy_site_id:
+                healthy_site_id = (
+                    str(resources.get("preferred_healthy_site") or "").strip()
+                    or fallback_healthy_site
+                )
+        elif not resolved_spool:
+            resolved_spool = str(resources.get("preferred_healthy_spool_dir") or "").strip().rstrip(
+                "/"
+            ) or str(resources.get("default_spool_dir") or "").strip().rstrip("/")
+
+    cli_spool = local_spool or resolved_spool
+    spoolctl_path = (
+        f"{cli_spool}/_compute/spoolctl.py" if cli_spool else "<spool>/_compute/spoolctl.py"
+    )
+    return {
+        "spool_dir": resolved_spool,
+        "local_spool_dir": local_spool,
+        "cli_spool_dir": cli_spool,
+        "spoolctl_path": spoolctl_path,
+        "healthy_site_id": healthy_site_id,
+        "unavailable_sites": tuple(unavailable_sites),
+        "enable_auto_lease": bool(auto_lease),
+    }
+
+
 def build_optimizer_prompt(
     task: PerfTask,
     *,
@@ -715,6 +857,10 @@ def build_optimizer_prompt(
     blackboard_index_path: str | Path | None = None,
     resume_context: Mapping[str, Any] | None = None,
     extra_notes: Sequence[str] = (),
+    spool_executor: Any = None,
+    spool_dir: str | Path | None = None,
+    enable_auto_lease: bool | None = None,
+    resources: Mapping[str, Any] | None = None,
 ) -> str:
     """Assemble an Optimizer turn prompt with receipts, blacklist, index pointer, and resume hint."""
     ws = Path(workspace).resolve()
@@ -726,6 +872,12 @@ def build_optimizer_prompt(
     )
     falsified_entries = list(falsified) if falsified is not None else bb.load_falsified()
     index_path = Path(blackboard_index_path) if blackboard_index_path is not None else bb.index_path
+    spool_ctx = resolve_optimizer_spool_context(
+        spool_executor=spool_executor,
+        spool_dir=spool_dir,
+        enable_auto_lease=enable_auto_lease,
+        resources=resources,
+    )
 
     sections: list[str] = [
         f"# Optimization Task: `{task.id}` (attempt {task.attempts})\n\n"
@@ -802,6 +954,51 @@ def build_optimizer_prompt(
         f"- Peer full turn archives live read-only under `{ws / TASKS_DIRNAME}/<task_id>/turns/`."
     )
 
+    healthy_spool = str(spool_ctx["spool_dir"] or "")
+    cli_spool = str(spool_ctx["cli_spool_dir"] or "")
+    spoolctl_path = str(spool_ctx["spoolctl_path"])
+    healthy_site_id = str(spool_ctx["healthy_site_id"] or "")
+    unavail_sites = tuple(spool_ctx["unavailable_sites"] or ())
+    auto_lease_enabled = bool(spool_ctx["enable_auto_lease"])
+
+    spool_guidance_lines: list[str] = []
+    if healthy_spool:
+        site_tag = f" (healthy site `{healthy_site_id}`)" if healthy_site_id else ""
+        spool_guidance_lines.append(
+            f"- Active healthy spool{site_tag}: `{healthy_spool}`"
+            + (f" (local mount: `{cli_spool}`)" if cli_spool and cli_spool != healthy_spool else "")
+        )
+        spool_guidance_lines.append(f"- Staged `spoolctl` wrapper: `{spoolctl_path}`")
+    if unavail_sites:
+        blocked_desc = ", ".join(
+            f"`{sid}`" + (f" (`{sp}`)" if sp else "") for sid, sp in unavail_sites
+        )
+        spool_guidance_lines.append(
+            f"- **Do NOT submit** to currently unavailable / maintenance-blocked site(s): {blocked_desc}."
+        )
+    if auto_lease_enabled:
+        target_for_cmd = cli_spool or healthy_spool or "<healthy_spool>"
+        spool_guidance_lines.append(
+            "- **Cold-Spool Auto-Lease Submission**: this campaign has automatic lease "
+            "provisioning enabled, so a healthy spool may have 0 live watchers (cold pool) "
+            "before your job triggers a new lease. Always set `PERFOPT_ALLOW_COLD_SPOOL=1` "
+            "(or pass `--allow-cold`) with the staged `_compute/spoolctl.py` wrapper so "
+            "`spoolctl launch` queues into `pending/` with exit `0` instead of failing with "
+            "`exit 70`:\n\n"
+            "  ```bash\n"
+            f"  PERFOPT_ALLOW_COLD_SPOOL=1 SPOOL={target_for_cmd} "
+            f"python3 {spoolctl_path} launch --allow-cold --gpus <N|all> --wall 2h "
+            "--tree <worktree> <job_name> '<command>'\n"
+            "  ```"
+        )
+
+    spool_example_val = healthy_spool or "<spool_dir>"
+    spool_guidance_block = (
+        "\n\n### Healthy Spool & Auto-Lease Submission\n\n" + "\n".join(spool_guidance_lines)
+        if spool_guidance_lines
+        else ""
+    )
+
     sections.append(
         "## Async GPU Job Suspension (`WAITING_JOB` Protocol)\n\n"
         "If you launch a long GPU benchmark/profiling job via `spoolctl launch`, "
@@ -810,11 +1007,12 @@ def build_optimizer_prompt(
         "decision: WAITING_JOB\n"
         'summary: "Launched <description> via spoolctl launch"\n'
         'job_id: "<returned_job_id>"\n'
-        'spool: "<spool_dir>"\n'
+        f'spool: "{spool_example_val}"\n'
         'resume_hint: "<exact artifact path and next verification step when woken>"\n'
         "```\n\n"
         "Python will release your agent slot at 0 tokens and wake you automatically when "
-        "`<spool>/done/<job_id>.rc` appears.\n\n"
+        "`<spool>/done/<job_id>.rc` appears."
+        f"{spool_guidance_block}\n\n"
         "Do **NOT** self-sign or write `bench_receipt.json` or anything under `<workspace>/receipts/`: "
         "submit committed code + `candidate_overlay.yaml` + optional `artifacts` paths, and let "
         "Python's independent `CheckRunner` measure and sign HMAC receipts."
@@ -892,4 +1090,5 @@ __all__ = [
     "format_ledger_summary",
     "render_tag_guidance",
     "render_tag_section",
+    "resolve_optimizer_spool_context",
 ]

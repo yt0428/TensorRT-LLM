@@ -509,3 +509,108 @@ def test_planner_concurrency_telemetry_top_blockers_and_hard_causality_policy(
     assert "## Concurrency & Bottleneck Telemetry" in healthy_prompt
     assert "`ready=2`, `pending=2`" in healthy_prompt
     assert "WARNING (Concurrency Starvation)" not in healthy_prompt
+
+
+def test_build_optimizer_prompt_injects_healthy_spool_and_cold_spool_auto_lease_guidance(
+    tmp_path: Path,
+) -> None:
+    """Optimizer prompt injects healthy non-maintenance spool and PERFOPT_ALLOW_COLD_SPOOL=1 guidance."""
+    from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import LeaseSpec
+    from agent_flow.workflows.perf_optimize_v2.execution.multi_site import (
+        AdaptiveSiteRouter,
+        MultiSiteSpoolExecutor,
+        SiteEndpoint,
+    )
+    from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
+        MountedSharedSpoolExecutor,
+        RemoteSpoolConfig,
+    )
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    task = PerfTask(
+        id="opt-cold-spool",
+        kind="optimize",
+        goal="Verify kernel speedup on healthy cluster site",
+        tags=["kernel"],
+    )
+
+    local_a = tmp_path / "mnt-a"
+    local_b = tmp_path / "mnt-b"
+    remote_a = "/shared/site-a/perf-opt-v2/spools/bench"
+    remote_b = "/shared/site-b/perf-opt-v2/spools/bench"
+    (local_a / "perf-opt-v2" / "spools" / "bench").mkdir(parents=True)
+    (local_b / "perf-opt-v2" / "spools" / "bench").mkdir(parents=True)
+
+    exec_a = MountedSharedSpoolExecutor(
+        RemoteSpoolConfig(
+            lease_job_id="1001",
+            remote_root="/shared/site-a/perf-opt-v2",
+            spool_dir=remote_a,
+            storage_mode="shared_fs",
+            mount_map={"/shared/site-a": str(local_a)},
+        )
+    )
+    exec_b = MountedSharedSpoolExecutor(
+        RemoteSpoolConfig(
+            lease_job_id="1002",
+            remote_root="/shared/site-b/perf-opt-v2",
+            spool_dir=remote_b,
+            storage_mode="shared_fs",
+            mount_map={"/shared/site-b": str(local_b)},
+        )
+    )
+    t0 = 90_000.0
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-b",
+                exec_b,
+                lease_spec=LeaseSpec(cluster="site-b", spool=remote_b, nodes=1, gpus_per_node=4),
+                priority=1,
+            ),
+            SiteEndpoint(
+                "site-a",
+                exec_a,
+                lease_spec=LeaseSpec(cluster="site-a", spool=remote_a, nodes=1, gpus_per_node=4),
+                priority=0,
+            ),
+        ],
+        clock=lambda: t0,
+    )
+    router.mark_site_unavailable(
+        "site-b",
+        reason="Reserved for maintenance",
+        ttl_s=600.0,
+        now=t0,
+    )
+    multi = MultiSiteSpoolExecutor(router, default_preferred_site="site-b")
+
+    prompt = build_optimizer_prompt(
+        task,
+        workspace=ws,
+        decision_path=ws / "tasks" / "opt-cold-spool" / "decisions" / "optimizer-a1-001.yaml",
+        spool_executor=multi,
+        enable_auto_lease=True,
+    )
+    assert f"Active healthy spool (healthy site `site-a`): `{remote_a}`" in prompt
+    assert f'spool: "{remote_a}"' in prompt
+    assert "Do NOT submit" in prompt
+    assert "`site-b`" in prompt
+    assert "PERFOPT_ALLOW_COLD_SPOOL=1" in prompt
+    assert "--allow-cold" in prompt
+    assert "_compute/spoolctl.py" in prompt
+    assert "exit 70" in prompt
+
+    # Also works from a serialized MultiSiteSpoolExecutor resource_snapshot() without the live executor.
+    prompt_from_res = build_optimizer_prompt(
+        task,
+        workspace=ws,
+        decision_path=ws / "tasks" / "opt-cold-spool" / "decisions" / "optimizer-a1-002.yaml",
+        resources=multi.resource_snapshot(),
+        enable_auto_lease=True,
+    )
+    assert f"Active healthy spool (healthy site `site-a`): `{remote_a}`" in prompt_from_res
+    assert f'spool: "{remote_a}"' in prompt_from_res
+    assert "`site-b`" in prompt_from_res
+    assert "PERFOPT_ALLOW_COLD_SPOOL=1" in prompt_from_res

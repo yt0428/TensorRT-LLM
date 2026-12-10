@@ -1082,3 +1082,193 @@ def test_staged_scheduler_multinode_1n_guard_and_idle_self_exit(tmp_path: Path) 
     t2[0] += 10_000.0
     sched_off.tick()
     assert sched_off._should_idle_exit is False
+
+
+def test_staged_spoolctl_allow_cold_spool_breaks_exit_70_deadlock(tmp_path: Path) -> None:
+    """Wrapped _compute/spoolctl.py queues onto a cold/stale spool under PERFOPT_ALLOW_COLD_SPOOL=1 or --allow-cold."""
+    import importlib.util
+
+    spool = tmp_path / "cold-spool"
+    spool.mkdir()
+    compute_dir = stage_compute_runtime(spool)
+    assert (compute_dir / "_base_spoolctl.py").is_file()
+    assert (compute_dir / "spoolctl.py").is_file()
+
+    # Plant a 4000s stale watcher heartbeat (exact cold-spool exit 70 scenario).
+    watchers_dir = spool / "watchers"
+    watchers_dir.mkdir(parents=True)
+    (watchers_dir / "dead-node-1234.json").write_text(
+        json.dumps(
+            {
+                "watcher": "dead-node-1234",
+                "session": "bench",
+                "slurm_job": "1234",
+                "alive_epoch": time.time() - 4000.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": ["0", "1", "2", "3"],
+                "running": [],
+                "pending": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    clean_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONPATH": "",
+        "SPOOL": str(spool),
+    }
+
+    # 1. Default (without PERFOPT_ALLOW_COLD_SPOOL / --allow-cold) still refuses with exit 70.
+    default_proc = subprocess.run(
+        [
+            sys.executable,
+            str(compute_dir / "spoolctl.py"),
+            "launch",
+            "--gpus",
+            "1",
+            "--wall",
+            "10m",
+            "cold-refused",
+            "echo",
+            "hello",
+        ],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert default_proc.returncode == 70
+    assert "stale" in default_proc.stderr
+    assert not (spool / "pending" / "cold-refused.sh").exists()
+
+    # 2. PERFOPT_ALLOW_COLD_SPOOL=1 allows queueing onto the stale/cold spool with exit 0!
+    env_allow = {**clean_env, "PERFOPT_ALLOW_COLD_SPOOL": "1"}
+    env_proc = subprocess.run(
+        [
+            sys.executable,
+            str(compute_dir / "spoolctl.py"),
+            "launch",
+            "--gpus",
+            "2",
+            "--wall",
+            "30m",
+            "cold-env-ok",
+            "echo",
+            "ok-from-cold-env",
+        ],
+        cwd=str(tmp_path),
+        env=env_allow,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert env_proc.returncode == 0, env_proc.stderr
+    assert "queued cold-env-ok" in env_proc.stdout
+    pending_env_script = spool / "pending" / "cold-env-ok.sh"
+    assert pending_env_script.is_file()
+    pending_text = pending_env_script.read_text(encoding="utf-8")
+    assert "#spool: gpus=2 wall=1800 " in pending_text
+    assert "echo ok-from-cold-env" in pending_text
+
+    # 3. CLI flag --allow-cold (both after and before 'launch') succeeds with exit 0 even with 0 watchers ever.
+    (watchers_dir / "dead-node-1234.json").unlink()
+    flag_after = subprocess.run(
+        [
+            sys.executable,
+            str(compute_dir / "spoolctl.py"),
+            "launch",
+            "--allow-cold",
+            "--gpus",
+            "all",
+            "cold-flag-after",
+            "echo",
+            "flag-after",
+        ],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert flag_after.returncode == 0, flag_after.stderr
+    assert (spool / "pending" / "cold-flag-after.sh").is_file()
+
+    flag_before = subprocess.run(
+        [
+            sys.executable,
+            str(compute_dir / "spoolctl.py"),
+            "--allow-cold",
+            "launch",
+            "--gpus",
+            "1",
+            "cold-flag-before",
+            "echo",
+            "flag-before",
+        ],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert flag_before.returncode == 0, flag_before.stderr
+    assert (spool / "pending" / "cold-flag-before.sh").is_file()
+
+    # 4. Staged PerfOptScheduler accepts & runs jobs with deferred tree (delta-<sha12>.json sibling).
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    deferred_tree = stage_dir / "abcdef123456"
+    (stage_dir / "delta-abcdef123456.json").write_text(
+        json.dumps({"mode": "delta", "commit_sha": "abcdef123456" + "0" * 28}),
+        encoding="utf-8",
+    )
+    spec_mod = importlib.util.spec_from_file_location(
+        "perfopt_staged_sched_deferred_test", compute_dir / "scheduler.py"
+    )
+    assert spec_mod is not None and spec_mod.loader is not None
+    sched_mod = importlib.util.module_from_spec(spec_mod)
+    saved_path = list(sys.path)
+    try:
+        spec_mod.loader.exec_module(sched_mod)
+    finally:
+        sys.path[:] = saved_path
+
+    deferred_spool = tmp_path / "deferred-sched-spool"
+    deferred_spool.mkdir()
+    (deferred_spool / "pending").mkdir(parents=True)
+    (deferred_spool / "pending" / "deferred-job.sh").write_text(
+        "#!/bin/bash\n"
+        f"#spool: gpus=0 tree={deferred_tree}\n"
+        f"mkdir -p {deferred_tree}\n"
+        f"cd {deferred_tree} && pwd\n",
+        encoding="utf-8",
+    )
+    sched = sched_mod.PerfOptScheduler(
+        deferred_spool,
+        sched_mod.SchedulerConfig(devices=("0",), session="bench"),
+        environ={"SLURM_JOB_ID": "9901", "PERFOPT_IDLE_EXIT_S": "0"},
+        watcher_id="w-deferred",
+    )
+    sched.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    sched.tick()
+    deadline = time.time() + 5.0
+    while not (deferred_spool / "done" / "deferred-job.rc").is_file() and time.time() < deadline:
+        time.sleep(0.05)
+        sched.tick()
+    assert (deferred_spool / "done" / "deferred-job.rc").read_text(encoding="utf-8").strip() == "0"
+    assert deferred_tree.is_dir()
+
+    # 5. describe_compute_environment surfaces PERFOPT_ALLOW_COLD_SPOOL=1 when auto-lease is enabled.
+    site_dict = _sample_site_dict(tmp_path)
+    desc = describe_compute_environment(
+        site_dict,
+        enable_auto_lease=True,
+        preferred_spool=str(spool),
+    )
+    assert "PERFOPT_ALLOW_COLD_SPOOL=1" in desc
+    assert "--allow-cold" in desc
+    assert f"{spool}/_compute/spoolctl.py" in desc

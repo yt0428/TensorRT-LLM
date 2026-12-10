@@ -4912,6 +4912,8 @@ class PerfOptimizeV2Workflow:
                 worktree_path=worktree,
                 branch_name=branch,
                 resume_context=resume_context,
+                spool_executor=self.spool_executor,
+                enable_auto_lease=self.enable_auto_lease,
             )
             explicit_fork = (
                 str(resume_context.get("fork_from") or "").strip()
