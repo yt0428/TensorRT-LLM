@@ -76,9 +76,11 @@ _PERFOPT_SCHEDULER_WRAPPER = r'''#!/usr/bin/env python3
 """Self-contained perf_optimize_v2 spool scheduler wrapper over ``_base_scheduler``.
 
 Adds two multi-node lease efficiency guards on top of the stdlib compute scheduler:
-1. Multi-node 1N admission guard: yields 1N GPU jobs to idle 1N leases for one poll
-   cycle, and defers sporadic 1N jobs on a multi-node lease when no Gang job is
-   pending and ``pending_1n + running_nodes < ceil(lease_nodes / 2)``.
+1. Multi-node 1N admission guard: rejects sub-node GPU jobs (``req_gpus < gpus_per_node``)
+   on multi-node leases (``lease_nodes >= 2``), yields full-node 1N GPU jobs to idle 1N
+   leases for one poll cycle, and enforces strict 100% full-node occupancy before breaking
+   a multi-node lease for 1N jobs (``running_nodes + fitting_gang_nodes +
+   eligible_pending_1n_jobs >= lease_nodes``).
 2. Container-side idle self-exit guard (``PERFOPT_IDLE_EXIT_S``, default 420s for
    multi-node leases / 720s for single-node leases): when all watchers of a Slurm
    lease remain 100% idle with an empty pending queue, the coordinator writes
@@ -87,7 +89,6 @@ Adds two multi-node lease efficiency guards on top of the stdlib compute schedul
 
 from __future__ import annotations
 
-import math
 import os
 import signal
 import sys
@@ -224,14 +225,14 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
         if lease_nodes < 2:
             return None
 
-        has_pending_gang = any(
-            s.gang and not s.errors and not (self.paths.cancel / s.name).exists()
-            for s in self._current_pending
-        )
-        if has_pending_gang:
-            return None
+        gpus_per_node = len(self.config.devices)
+        req_gpus = gpus_per_node if spec.whole else int(spec.gpus or 0)
+        if gpus_per_node > 0 and req_gpus < gpus_per_node:
+            return Hold(
+                f"multi-node {lease_nodes}-node lease rejects sub-node job {spec.name} "
+                f"(req_gpus={req_gpus} < gpus_per_node={gpus_per_node})"
+            )
 
-        req_gpus = len(self.config.devices) if spec.whole else int(spec.gpus or 0)
         for other_job, other_watchers in sorted(by_job.items()):
             if other_job == self.slurm_job or len(other_watchers) != 1:
                 continue
@@ -267,14 +268,38 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                 self._yielded_1n.add(spec.name)
                 return Hold(f"yielding 1N job {spec.name} to idle 1N lease {other_job}")
 
-        pending_1n_count = sum(
-            1
-            for s in self._current_pending
-            if not s.gang
-            and s.holds_gpus
-            and not s.errors
-            and not (self.paths.cancel / s.name).exists()
+        remaining_s: float | None = (
+            max(0.0, float(self.config.ends_at) - now)
+            if self.config.ends_at is not None
+            else None
         )
+        eligible_pending_1n_jobs = 0
+        fitting_gang_nodes = 0
+        for s in self._current_pending:
+            if (
+                s.errors
+                or (self.paths.cancel / s.name).exists()
+                or (self.paths.running / f"{s.name}.sh").exists()
+            ):
+                continue
+            if (
+                remaining_s is not None
+                and s.wall_s
+                and float(s.wall_s) > 0.0
+                and remaining_s < float(s.wall_s) + HANDOVER_MARGIN_S
+            ):
+                continue
+            if s.gang:
+                if int(s.nodes) <= lease_nodes:
+                    fitting_gang_nodes += int(s.nodes)
+                continue
+            if not s.holds_gpus:
+                continue
+            s_req_gpus = gpus_per_node if s.whole else int(s.gpus or 0)
+            if gpus_per_node > 0 and s_req_gpus < gpus_per_node:
+                continue
+            eligible_pending_1n_jobs += 1
+
         live_ids = {str(w.get("watcher") or "") for w in self._live_watchers_cache}
         busy_watchers = self._running_watchers_for_job(self.slurm_job, live_ids)
         for watcher in own_gpu:
@@ -288,12 +313,22 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
             busy_watchers.add(self.watcher_id)
 
         running_nodes = len(busy_watchers)
-        min_util_nodes = math.ceil(lease_nodes / 2)
-        if pending_1n_count + running_nodes < min_util_nodes:
+        idle_nodes = max(0, lease_nodes - running_nodes)
+        if idle_nodes > 0 and fitting_gang_nodes >= idle_nodes:
             return Hold(
-                f"multi-node {lease_nodes}-node lease defers sporadic 1N job {spec.name} "
-                f"(pending_1n={pending_1n_count} + running_nodes={running_nodes} < "
-                f"min_nodes={min_util_nodes})"
+                f"multi-node {lease_nodes}-node lease reserved for pending gang work "
+                f"(fitting_gang_nodes={fitting_gang_nodes} >= idle_nodes={idle_nodes})"
+            )
+        if running_nodes + fitting_gang_nodes + eligible_pending_1n_jobs < lease_nodes:
+            return Hold(
+                f"multi-node {lease_nodes}-node lease defers 1N job {spec.name} "
+                f"(running_nodes={running_nodes} + eligible_pending_1n={eligible_pending_1n_jobs}"
+                + (
+                    f" + fitting_gang_nodes={fitting_gang_nodes}"
+                    if fitting_gang_nodes > 0
+                    else ""
+                )
+                + f" < required_nodes={lease_nodes})"
             )
         return None
 

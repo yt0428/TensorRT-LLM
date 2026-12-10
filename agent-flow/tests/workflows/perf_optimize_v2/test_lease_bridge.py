@@ -3328,12 +3328,15 @@ def test_ensure_capacity_for_pending_cancels_maintenance_blocked_pending_leases(
     assert persisted.successor_job_id == ""
     assert "9101" in persisted.previous_job_ids
     assert persisted.last_decision == "MAINTENANCE_BLOCKED"
+    # Active RUNNING lease 9100 exists -> pending script is preserved for it.
+    assert (pdir / "bench-1.sh").is_file()
+    assert not (spool / "done" / "bench-1.rc").exists()
 
     # 2. BrokerLeaseBackend path also cancels maintenance-blocked PENDING leases via broker.cancel.
     spool_b = tmp_path / "spool-maint-broker"
     (spool_b / "pending").mkdir(parents=True)
     (spool_b / "pending" / "bench-2.sh").write_text(
-        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho bench\n",
+        "#!/bin/bash\n#spool: gpus=4 token=tok-b2 wall=1800\necho bench\n",
         encoding="utf-8",
     )
     broker_spec = LeaseSpec(
@@ -3397,3 +3400,334 @@ def test_ensure_capacity_for_pending_cancels_maintenance_blocked_pending_leases(
     assert d_broker.job_id == "7701"
     assert broker_cancels == [("/opt/bin/slurm-broker", "job", "cancel", "cluster-b", "7701")]
     assert broker_submits == []
+    # Zero RUNNING leases on broker spool -> stranded pending job fails over with EX_TEMPFAIL (75).
+    assert not (spool_b / "pending" / "bench-2.sh").exists()
+    assert (spool_b / "done" / "bench-2.rc").read_text(encoding="utf-8").strip() == "75"
+    rec_b2 = json.loads((spool_b / "done" / "bench-2.json").read_text(encoding="utf-8"))
+    assert rec_b2["name"] == "bench-2"
+    assert rec_b2["rc"] == 75
+    assert rec_b2["reason"] == "maintenance_blocked"
+    assert rec_b2["token"] == "tok-b2"
+
+
+def test_lease_supervisor_maintenance_cooldown_stops_resubmit_loop_and_fails_over_pending(
+    tmp_path: Path,
+) -> None:
+    """3x 60s maintenance ticks: Tick 1 cancels + fails over (rc=75) + 600s cooldown; Tick 2/3 do 0 submits."""
+    from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import poll_spool_job
+
+    spool = tmp_path / "spool-maint-cooldown"
+    pdir = spool / "pending"
+    pdir.mkdir(parents=True)
+    entry = spool / "session_entry.sh"
+    entry.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+
+    spec = LeaseSpec(
+        cluster="site-b",
+        role="bench",
+        spool=str(spool),
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="04:00:00",
+        container_image="/raid/images/trtllm.sqsh",
+        storage_mode="shared_fs",
+        max_concurrent_leases=4,
+    )
+
+    with pytest.raises(ValueError, match="maintenance_cooldown_s"):
+        LeaseSupervisor(spec, entry, maintenance_cooldown_s=-1.0)
+    with pytest.raises(ValueError, match="maintenance_cooldown_s"):
+        LeaseSupervisor(spec, entry, maintenance_cooldown_s=True)  # type: ignore[arg-type]
+
+    state: dict[str, Any] = {
+        "in_maint": True,
+        "jobs": [
+            {
+                "job_id": "8101",
+                "job_name": "perfopt-bench-lease-1n-init01",
+                "state": "PENDING",
+                "nodes": 1,
+                "reason": "(ReqNodeNotAvail, Reserved for maintenance)",
+            }
+        ],
+        "squeue_calls": 0,
+        "sbatch_calls": 0,
+        "cancelled": [],
+        "next_id": 8102,
+    }
+
+    def _runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if cmd[0] == "squeue":
+            state["squeue_calls"] += 1
+            lines = [
+                f"{j['job_id']}|{j['state']}|{j['nodes']}|4:00:00|4:00:00|{j['job_name']}|{j['reason']}"
+                for j in state["jobs"]
+            ]
+            return CommandOutput(0, stdout="\n".join(lines) + ("\n" if lines else ""))
+        if cmd[0] == "scancel":
+            jid = cmd[1]
+            state["cancelled"].append(jid)
+            state["jobs"] = [j for j in state["jobs"] if j["job_id"] != jid]
+            return CommandOutput(0, stdout="")
+        if cmd[0] == "sbatch" or (cmd[0] in ("sh", "bash") and "sbatch" in " ".join(cmd)):
+            state["sbatch_calls"] += 1
+            jid = str(state["next_id"])
+            state["next_id"] += 1
+            state["jobs"].append(
+                {
+                    "job_id": jid,
+                    "job_name": f"perfopt-bench-lease-1n-j{jid}",
+                    "state": "PENDING",
+                    "nodes": 1,
+                    "reason": "(ReqNodeNotAvail, Reserved for maintenance)"
+                    if state["in_maint"]
+                    else "(Resources)",
+                }
+            )
+            return CommandOutput(0, stdout=f"{jid};site-b\n")
+        return CommandOutput(1, stderr=f"unexpected command: {cmd}")
+
+    sup = LeaseSupervisor(spec, entry, runner=_runner)
+    assert sup.maintenance_cooldown_s == pytest.approx(600.0)
+    assert sup._maintenance_blocked_until == 0.0
+
+    (pdir / "job-stranded-1.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-maint-01 wall=1800\necho stranded\n",
+        encoding="utf-8",
+    )
+
+    t0 = 90_000.0
+    # Tick 1 (t0): cancels blocked lease 8101, fails over pending job (rc=75), trips 600s cooldown.
+    d1 = sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=t0)
+    assert d1.action == "MAINTENANCE_BLOCKED"
+    assert d1.job_id == "8101"
+    assert state["cancelled"] == ["8101"]
+    assert state["sbatch_calls"] == 0
+    assert state["squeue_calls"] == 1
+    assert sup._maintenance_blocked_until == pytest.approx(t0 + 600.0)
+    assert not (pdir / "job-stranded-1.sh").exists()
+    assert (spool / "done" / "job-stranded-1.rc").read_text(encoding="utf-8").strip() == "75"
+    rec1 = json.loads((spool / "done" / "job-stranded-1.json").read_text(encoding="utf-8"))
+    assert rec1["name"] == "job-stranded-1"
+    assert rec1["rc"] == 75
+    assert rec1["reason"] == "maintenance_blocked"
+    assert rec1["token"] == "tok-maint-01"
+    polled1 = poll_spool_job(spool, "job-stranded-1", token="tok-maint-01")
+    assert polled1.done is True
+    assert polled1.rc == 75
+    assert polled1.reason == "maintenance_blocked"
+
+    # Tick 2 (t0 + 60s) & Tick 3 (t0 + 120s): even with a newly arrived pending script,
+    # 0 sbatch submits AND 0 squeue calls during the 600s maintenance cooldown!
+    (pdir / "job-late-2.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-maint-02 wall=1800\necho late\n",
+        encoding="utf-8",
+    )
+    d2 = sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=t0 + 60.0)
+    assert d2.action == "MAINTENANCE_BLOCKED"
+    assert "maintenance cooldown active" in d2.reason
+    assert state["sbatch_calls"] == 0
+    assert state["squeue_calls"] == 1
+    assert not (pdir / "job-late-2.sh").exists()
+    polled2 = poll_spool_job(spool, "job-late-2", token="tok-maint-02")
+    assert polled2.done is True
+    assert polled2.rc == 75
+    assert polled2.reason == "maintenance_blocked"
+
+    d3 = sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=t0 + 120.0)
+    assert d3.action == "MAINTENANCE_BLOCKED"
+    assert "maintenance cooldown active" in d3.reason
+    assert state["sbatch_calls"] == 0
+    assert state["squeue_calls"] == 1
+
+    # After 600s cooldown expires (t0 + 600s) and maintenance ends -> normal provisioning resumes!
+    state["in_maint"] = False
+    (pdir / "job-recovered-3.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-ok-03 wall=1800\necho ok\n",
+        encoding="utf-8",
+    )
+    d4 = sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=t0 + 600.0)
+    assert d4.action == "PROVISIONED"
+    assert d4.job_id == "8102"
+    assert state["sbatch_calls"] == 1
+    assert sup._maintenance_blocked_until == 0.0
+
+
+def test_multinode_lease_100pct_full_node_utilization_and_subnode_rejection(
+    tmp_path: Path,
+) -> None:
+    """Multi-node leases reject sub-node (gpus<gpn) jobs and require 100% full-node occupancy."""
+    now = 95_000.0
+
+    def _make_setup(
+        case_name: str,
+        lease_nodes: int,
+        *,
+        busy_nodes: int = 0,
+    ) -> tuple[Path, LeaseSpec, BrokerLeaseBackend, list[tuple[str, ...]], list[tuple[str, ...]]]:
+        spool = tmp_path / case_name
+        (spool / "pending").mkdir(parents=True)
+        for idx in range(lease_nodes):
+            is_busy = idx < busy_nodes
+            _write_watcher(
+                spool,
+                watcher=f"n{idx}-5001",
+                slurm_job="5001",
+                alive_epoch=now - 5.0,
+                ends_at_epoch=now + 8000.0,
+                devices=["0", "1", "2", "3"],
+                free=[] if is_busy else ["0", "1", "2", "3"],
+                running=(
+                    [{"name": f"busy-{idx}", "devices": ["0", "1", "2", "3"], "gpus": 4}]
+                    if is_busy
+                    else []
+                ),
+            )
+        spec = LeaseSpec(
+            cluster="slurm_broker",
+            role="bench",
+            spool=str(spool),
+            nodes=1,
+            gpus_per_node=4,
+            partition="gpu-part",
+            account="perf-acct",
+            wall_time="04:00:00",
+            container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+            use_gres=False,
+            storage_mode="shared_fs",
+            helper_extra_args=("--cluster", "cluster-a"),
+            max_concurrent_leases=4,
+        )
+        submits: list[tuple[str, ...]] = []
+        cancels: list[tuple[str, ...]] = []
+        active: list[dict[str, Any]] = [
+            {
+                "job_id": "5001",
+                "job_name": f"perfopt-bench-lease-{lease_nodes}n",
+                "state": "RUNNING",
+                "nodes": lease_nodes,
+                "time_limit": "04:00:00",
+            }
+        ]
+
+        def _runner(argv: Sequence[str]) -> CommandOutput:
+            cmd = tuple(str(a) for a in argv)
+            if "list" in cmd:
+                return CommandOutput(0, stdout=json.dumps(active))
+            if "submit" in cmd:
+                submits.append(cmd)
+                return CommandOutput(0, stdout=json.dumps({"job_id": f"620{len(submits)}"}))
+            if "cancel" in cmd:
+                cancels.append(cmd)
+                return CommandOutput(0, stdout="ok\n")
+            return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+        backend = BrokerLeaseBackend(
+            spec=spec, broker_cli="/opt/bin/slurm-broker", command_runner=_runner
+        )
+        return spool, spec, backend, submits, cancels
+
+    # 1. 4N lease with 4x sub-node (gpus=1) jobs -> rejected from 4N, provisions 1N lease!
+    spool_sub, spec_sub, be_sub, sub_sub, _ = _make_setup("mn-4n-subnode", 4)
+    for i in range(4):
+        (spool_sub / "pending" / f"sub-{i}.sh").write_text(
+            "#!/bin/bash\n#spool: gpus=1 wall=1800\necho sub\n", encoding="utf-8"
+        )
+    d_sub = ensure_capacity_for_pending(
+        spec_sub, spool_sub, broker_backend=be_sub, max_wall_s=14400, max_nodes=8, now=now
+    )
+    assert d_sub.action == "PROVISIONED"
+    assert d_sub.nodes == 1
+    assert len(sub_sub) == 1
+
+    # 2. 4N lease with 2x 1N (gpus=4) jobs (50%) -> rejected from 4N, provisions 1N & reclaims idle 4N!
+    spool_half, spec_half, be_half, sub_half, can_half = _make_setup("mn-4n-half", 4)
+    for i in range(2):
+        (spool_half / "pending" / f"full-{i}.sh").write_text(
+            "#!/bin/bash\n#spool: gpus=4 wall=1800\necho full\n", encoding="utf-8"
+        )
+    sup_half = LeaseSupervisor(spec_half, spool_half / "session_entry.sh", backend=be_half)
+    d_half = sup_half.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=now)
+    assert d_half.action == "PROVISIONED"
+    assert d_half.nodes == 1
+    assert len(sub_half) == 1
+    assert sup_half._lease_idle_since["5001"] == now
+    # After 300s idle with only 2x 1N pending, idle 4N lease is reclaimed cleanly!
+    for idx in range(4):
+        _write_watcher(
+            spool_half,
+            watcher=f"n{idx}-5001",
+            slurm_job="5001",
+            alive_epoch=now + 295.0,
+            ends_at_epoch=now + 8000.0,
+        )
+    reclaimed = sup_half.reclaim_idle_leases(now=now + 300.0)
+    assert len(reclaimed) == 1
+    assert reclaimed[0].job_id == "5001"
+    assert len(can_half) == 1
+
+    # 3. 4N lease with 3x 1N (gpus=4) + 1x (gpus=1) -> NOT 100% full -> provisions 1N lease!
+    spool_3n, spec_3n, be_3n, sub_3n, _ = _make_setup("mn-4n-three", 4)
+    for i in range(3):
+        (spool_3n / "pending" / f"full-{i}.sh").write_text(
+            "#!/bin/bash\n#spool: gpus=4 wall=1800\necho full\n", encoding="utf-8"
+        )
+    (spool_3n / "pending" / "sub-1g.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=1 wall=1800\necho sub\n", encoding="utf-8"
+    )
+    d_3n = ensure_capacity_for_pending(
+        spec_3n, spool_3n, broker_backend=be_3n, max_wall_s=14400, max_nodes=8, now=now
+    )
+    assert d_3n.action == "PROVISIONED"
+    assert d_3n.nodes == 1
+    assert len(sub_3n) == 1
+
+    # 4. 4N lease with 4x 1N (gpus=4) (100% full!) -> NOOP (0 submits, 0 reclaims)!
+    spool_full, spec_full, be_full, sub_full, can_full = _make_setup("mn-4n-full", 4)
+    for i in range(4):
+        (spool_full / "pending" / f"full-{i}.sh").write_text(
+            "#!/bin/bash\n#spool: gpus=4 wall=1800\necho full\n", encoding="utf-8"
+        )
+    sup_full = LeaseSupervisor(spec_full, spool_full / "session_entry.sh", backend=be_full)
+    d_full = sup_full.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=now)
+    assert d_full.action == "NOOP"
+    assert sub_full == []
+    assert "5001" not in sup_full._lease_idle_since
+    assert can_full == []
+
+    # 5. 4N lease with 2 busy nodes + 2x 1N (gpus=4) (2+2=4 -> 100% full!) -> NOOP!
+    spool_part, spec_part, be_part, sub_part, _ = _make_setup("mn-4n-2busy", 4, busy_nodes=2)
+    for i in range(2):
+        (spool_part / "pending" / f"full-{i}.sh").write_text(
+            "#!/bin/bash\n#spool: gpus=4 wall=1800\necho full\n", encoding="utf-8"
+        )
+    d_part = ensure_capacity_for_pending(
+        spec_part, spool_part, broker_backend=be_part, max_wall_s=14400, max_nodes=8, now=now
+    )
+    assert d_part.action == "NOOP"
+    assert sub_part == []
+
+    # 6. 2N lease: 1x 1N (50%) -> provisions 1N; 2x 1N (100% full) -> NOOP!
+    spool_2n, spec_2n, be_2n, sub_2n, _ = _make_setup("mn-2n-exact", 2)
+    (spool_2n / "pending" / "full-0.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho full\n", encoding="utf-8"
+    )
+    d_2n_one = ensure_capacity_for_pending(
+        spec_2n, spool_2n, broker_backend=be_2n, max_wall_s=14400, max_nodes=8, now=now
+    )
+    assert d_2n_one.action == "PROVISIONED"
+    assert d_2n_one.nodes == 1
+    assert len(sub_2n) == 1
+
+    (spool_2n / "pending" / "full-1.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho full\n", encoding="utf-8"
+    )
+    sub_2n.clear()
+    d_2n_two = ensure_capacity_for_pending(
+        spec_2n, spool_2n, broker_backend=be_2n, max_wall_s=14400, max_nodes=8, now=now
+    )
+    assert d_2n_two.action == "NOOP"
+    assert sub_2n == []

@@ -125,6 +125,9 @@ MAX_BROKER_STEPS = 8
 DEFAULT_SCRATCH_MOUNT = ""
 DEFAULT_SLURM_TIMEOUT_S = 60
 DEFAULT_DEMAND_HANDOVER_MARGIN_S = 120
+DEFAULT_MAINTENANCE_COOLDOWN_S: float = 600.0
+RC_MAINTENANCE_BLOCKED: int = 75
+MAINTENANCE_BLOCKED_REASON: str = "maintenance_blocked"
 SHORT_MULTINODE_WALL_THRESHOLD_S = 3600
 SHORT_MULTINODE_LEASE_MIN_WALL_S = 3600
 SHORT_MULTINODE_LEASE_BUFFER_S = 1800
@@ -2221,6 +2224,75 @@ def parse_pending_spool_demands(
     return demands
 
 
+def _extract_spool_script_token(script_text: str) -> str:
+    for line in script_text.splitlines()[:_SPOOL_HEADER_SCAN_LINES]:
+        stripped = line.strip()
+        if not stripped.startswith("#spool:"):
+            continue
+        for entry in stripped[len("#spool:") :].split():
+            key, sep, val = entry.partition("=")
+            if sep and key.strip().lower() == "token":
+                return val.strip()
+    return ""
+
+
+def failover_pending_jobs_for_maintenance(
+    spool_local_dir: str | Path,
+    *,
+    reason: str = MAINTENANCE_BLOCKED_REASON,
+    detail: str = "",
+    rc: int = RC_MAINTENANCE_BLOCKED,
+) -> list[str]:
+    """Fail over stranded ``pending/*.sh`` scripts on a maintenance-blocked spool.
+
+    Removes each non-cancelled, non-running ``pending/<id>.sh`` script and atomically
+    writes ``done/<id>.json`` followed by ``done/<id>.rc`` (``75`` / ``EX_TEMPFAIL`` by
+    default) so ``WAITING_JOB`` pollers wake immediately and re-route to a healthy site.
+    """
+    root = Path(spool_local_dir)
+    pending_dir = root / "pending"
+    if not pending_dir.is_dir():
+        return []
+
+    cancel_dir = root / "cancel"
+    running_dir = root / "running"
+    done_dir = root / "done"
+    eff_reason = str(reason or "").strip() or MAINTENANCE_BLOCKED_REASON
+    eff_detail = str(detail or "").strip()
+    eff_rc = int(rc)
+    failed_over: list[str] = []
+
+    for script_path in sorted(pending_dir.glob("*.sh")):
+        if script_path.name.startswith(".") or not script_path.is_file():
+            continue
+        job_id = script_path.stem
+        if (cancel_dir / job_id).exists() or (running_dir / f"{job_id}.sh").exists():
+            continue
+        try:
+            script_text = script_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        token = _extract_spool_script_token(script_text)
+        try:
+            script_path.unlink()
+        except OSError:
+            continue
+        payload: dict[str, Any] = {
+            "name": job_id,
+            "rc": eff_rc,
+            "reason": eff_reason,
+            "token": token,
+            "ended": _utc_now_iso(),
+        }
+        if eff_detail:
+            payload["detail"] = eff_detail
+        _write_json_atomic(done_dir / f"{job_id}.json", payload)
+        _write_text_atomic(done_dir / f"{job_id}.rc", f"{eff_rc}\n")
+        failed_over.append(job_id)
+
+    return failed_over
+
+
 def _safe_nonneg_float(value: Any) -> float:
     if value is None or isinstance(value, bool):
         return 0.0
@@ -2983,8 +3055,12 @@ def _lease_has_matching_pending(
     if lease_nodes == 1:
         return True
 
-    # Multi-node lease: reserve sporadic 1N work (< 50% node utilization) for 1N leases,
-    # and yield 1N work already covered by idle 1N leases.
+    # Multi-node lease: reject sub-node jobs (< full node) and require 100% full-node
+    # occupancy (>= lease_nodes uncovered full-node 1N jobs) after subtracting idle 1N leases.
+    fullnode_1n = [j for j in fitting_1n if max_node_gpus > 0 and int(j["gpus"]) >= max_node_gpus]
+    if len(fullnode_1n) < lease_nodes:
+        return False
+
     other_1n_free = [
         {
             "free": max((int(g) for g in other["node_free_gpus"]), default=0),
@@ -2997,7 +3073,7 @@ def _lease_has_matching_pending(
         and max((int(g) for g in other["node_free_gpus"]), default=0) > 0
     ]
     uncovered_1n_count = 0
-    for job in fitting_1n:
+    for job in fullnode_1n:
         req_gpus = int(job["gpus"])
         req_wall_s = int(job["wall_s"])
         assigned_1n = False
@@ -3010,7 +3086,7 @@ def _lease_has_matching_pending(
                 break
         if not assigned_1n:
             uncovered_1n_count += 1
-    return uncovered_1n_count >= math.ceil(lease_nodes / 2)
+    return uncovered_1n_count >= lease_nodes
 
 
 def _summarize_reclaimed_decisions(
@@ -3301,7 +3377,6 @@ def ensure_capacity_for_pending(
     )
 
     normalized_demands = _normalize_pending_demands(demands, gpn=gpn, margin=margin)
-    has_any_pending_gang = any(int(j["needed_nodes"]) >= 2 for j in normalized_demands)
 
     virtual_node_free = [list(a["node_free_gpus"]) for a in allocations]
     virtual_node_idle = [list(a["node_idle"]) for a in allocations]
@@ -3389,50 +3464,69 @@ def ensure_capacity_for_pending(
         else:
             remaining_1n_gpu.append(job)
 
-    # Multi-node leases only absorb remaining 1N GPU jobs when either a Gang job is pending
-    # or busy + fitting 1N jobs utilize >= ceil(nodes / 2) of the lease.
+    # Multi-node leases reject sub-node jobs (req_gpus < node_total_gpus) and only absorb
+    # remaining full-node 1N jobs when busy + fitting full-node 1N jobs fill 100% of the
+    # lease's nodes (busy_nodes + fittable_fullnode_1n >= alloc_nodes).
     eligible_multinode_1n_allocs: set[int] = set()
-    for idx, alloc in enumerate(allocations):
+    unplaced_1n_gpu: list[dict[str, Any]] = list(remaining_1n_gpu)
+    multinode_order = sorted(
+        (idx for idx, alloc in enumerate(allocations) if int(alloc["nodes"]) >= 2),
+        key=lambda idx: (
+            float("inf")
+            if allocations[idx]["remaining_s"] is None
+            else float(allocations[idx]["remaining_s"]),
+            idx,
+        ),
+    )
+    for idx in multinode_order:
+        alloc = allocations[idx]
         alloc_nodes = int(alloc["nodes"])
-        if alloc_nodes < 2:
-            continue
-        if has_any_pending_gang:
-            eligible_multinode_1n_allocs.add(idx)
-            continue
+        alloc_rem = alloc["remaining_s"]
+        node_totals = alloc["node_total_gpus"]
         busy_nodes = sum(1 for is_idle in virtual_node_idle[idx] if not is_idle)
-        fittable_count = sum(
-            1
-            for job in remaining_1n_gpu
-            if _lease_wall_fits(alloc["remaining_s"], int(job["wall_s"]), margin)
-            and any(nf >= int(job["gpus"]) for nf in virtual_node_free[idx])
-        )
-        if busy_nodes + fittable_count >= math.ceil(alloc_nodes / 2):
-            eligible_multinode_1n_allocs.add(idx)
-
-    for job in remaining_1n_gpu:
-        req_gpus = int(job["gpus"])
-        req_wall_s = int(job["wall_s"])
-        best_mn: tuple[int, int] | None = None
-        best_mn_key: tuple[int, float] | None = None
-        for idx in sorted(eligible_multinode_1n_allocs):
-            alloc = allocations[idx]
-            alloc_rem = alloc["remaining_s"]
+        idle_fullnode_idxs = [
+            ni
+            for ni, is_idle in enumerate(virtual_node_idle[idx])
+            if is_idle
+            and int(node_totals[ni]) > 0
+            and virtual_node_free[idx][ni] >= int(node_totals[ni])
+        ]
+        if not idle_fullnode_idxs:
+            continue
+        candidate_pairs: list[tuple[int, int]] = []
+        used_idle_slots: set[int] = set()
+        for j_pos, job in enumerate(unplaced_1n_gpu):
+            req_gpus = int(job["gpus"])
+            req_wall_s = int(job["wall_s"])
             if not _lease_wall_fits(alloc_rem, req_wall_s, margin):
                 continue
-            rem_key = float("inf") if alloc_rem is None else float(alloc_rem)
-            for ni, node_free in enumerate(virtual_node_free[idx]):
-                if node_free < req_gpus:
-                    continue
-                cand_mn_key = (node_free, rem_key)
-                if best_mn_key is None or cand_mn_key < best_mn_key:
-                    best_mn_key = cand_mn_key
-                    best_mn = (idx, ni)
-        if best_mn is not None:
-            b_idx, b_ni = best_mn
-            virtual_node_free[b_idx][b_ni] -= req_gpus
-            virtual_node_idle[b_idx][b_ni] = False
-        else:
-            blocked_ids_set.add(str(job["job_id"]))
+            chosen_ni = next(
+                (
+                    ni
+                    for ni in idle_fullnode_idxs
+                    if ni not in used_idle_slots
+                    and req_gpus >= int(node_totals[ni])
+                    and virtual_node_free[idx][ni] >= req_gpus
+                ),
+                None,
+            )
+            if chosen_ni is not None:
+                used_idle_slots.add(chosen_ni)
+                candidate_pairs.append((j_pos, chosen_ni))
+        if busy_nodes + len(candidate_pairs) >= alloc_nodes:
+            eligible_multinode_1n_allocs.add(idx)
+            placed_positions: set[int] = set()
+            for j_pos, chosen_ni in candidate_pairs:
+                req_gpus = int(unplaced_1n_gpu[j_pos]["gpus"])
+                virtual_node_free[idx][chosen_ni] -= req_gpus
+                virtual_node_idle[idx][chosen_ni] = False
+                placed_positions.add(j_pos)
+            unplaced_1n_gpu = [
+                job for pos, job in enumerate(unplaced_1n_gpu) if pos not in placed_positions
+            ]
+
+    for job in unplaced_1n_gpu:
+        blocked_ids_set.add(str(job["job_id"]))
 
     for job in zero_gpu_jobs:
         req_wall_s = int(job["wall_s"])
@@ -3553,6 +3647,7 @@ def ensure_capacity_for_pending(
         enforce_name_prefix=enforce_name_prefix,
     )
 
+    running_leases_count = sum(1 for item in active_leases if item["state"] == "RUNNING")
     maint_blocked_leases = [
         item
         for item in active_leases
@@ -3582,9 +3677,26 @@ def ensure_capacity_for_pending(
             else:
                 cancel_failed_ids.append(jid)
 
+        failed_over_ids: list[str] = []
+        if running_leases_count == 0:
+            failover_detail = (
+                f"site blocked by maintenance reservation ({', '.join(blocked_details)})"
+                if blocked_details
+                else "site blocked by maintenance reservation"
+            )
+            failed_over_ids = failover_pending_jobs_for_maintenance(
+                spool_root,
+                detail=failover_detail,
+            )
+
         detail_suffix = ", ".join(blocked_details)
         if cancel_failed_ids:
             detail_suffix = f"{detail_suffix}; cancel failed for: {', '.join(cancel_failed_ids)}"
+        if failed_over_ids:
+            detail_suffix = (
+                f"{detail_suffix}; failed over {len(failed_over_ids)} pending job(s) "
+                f"(rc={RC_MAINTENANCE_BLOCKED}): {', '.join(failed_over_ids)}"
+            )
         return LeaseDemandDecision(
             action="MAINTENANCE_BLOCKED",
             job_id=",".join(cancelled_ids),
@@ -3596,7 +3708,6 @@ def ensure_capacity_for_pending(
             pending_jobs=blocked_ids,
             reclaimed=reclaimed_payload,
         )
-    running_leases_count = sum(1 for item in active_leases if item["state"] == "RUNNING")
     pending_leases_count = sum(1 for item in active_leases if item["is_pending"])
     incoming_leases = [item for item in active_leases if item["is_incoming"]]
     incoming_leases_count = len(incoming_leases)
@@ -3626,13 +3737,12 @@ def ensure_capacity_for_pending(
         for idx, alloc in enumerate(allocations):
             if int(alloc["nodes"]) < req_nodes or int(alloc["gpus"]) < req_gpus:
                 continue
-            if (
-                req_nodes == 1
-                and req_gpus > 0
-                and int(alloc["nodes"]) >= 2
-                and idx not in eligible_multinode_1n_allocs
-            ):
-                continue
+            if req_nodes == 1 and req_gpus > 0 and int(alloc["nodes"]) >= 2:
+                max_node_gpus = max((int(g) for g in alloc["node_total_gpus"]), default=gpn)
+                if idx not in eligible_multinode_1n_allocs or (
+                    max_node_gpus > 0 and req_gpus < max_node_gpus
+                ):
+                    continue
             eff_rem = alloc["effective_after_running_s"]
             if req_wall_s > 0:
                 if eff_rem is not None and float(eff_rem) < req_wall_s + margin:
@@ -4542,7 +4652,18 @@ class LeaseSupervisor:
         stale_s: float = DEFAULT_WATCHER_STALE_S,
         ending_threshold_s: float | None = None,
         timeout_seconds: int = DEFAULT_SLURM_TIMEOUT_S,
+        maintenance_cooldown_s: float = DEFAULT_MAINTENANCE_COOLDOWN_S,
     ) -> None:
+        if (
+            isinstance(maintenance_cooldown_s, bool)
+            or not isinstance(maintenance_cooldown_s, (int, float))
+            or not math.isfinite(float(maintenance_cooldown_s))
+            or float(maintenance_cooldown_s) < 0.0
+        ):
+            raise ValueError(
+                "maintenance_cooldown_s must be a non-negative finite number, "
+                f"got {maintenance_cooldown_s!r}"
+            )
         self.spec = spec
         self.session_entry_script = str(session_entry_script)
         self.lead_script = str(lead_script) if lead_script is not None else None
@@ -4574,6 +4695,10 @@ class LeaseSupervisor:
         )
         self.stale_s = float(stale_s)
         self.ending_threshold_s = ending_threshold_s
+        self.maintenance_cooldown_s: float = float(maintenance_cooldown_s)
+        self._maintenance_blocked_until: float = 0.0
+        self._maintenance_blocked_reason: str = ""
+        self._maintenance_had_running_leases: bool = False
         self._lease_idle_since: dict[str, float] = {}
 
     def load_state(self) -> LeaseState:
@@ -5100,6 +5225,41 @@ class LeaseSupervisor:
         handover_margin_s: int = DEFAULT_DEMAND_HANDOVER_MARGIN_S,
     ) -> LeaseDemandDecision:
         """Reclaim idle leases and provision capacity when pending spool jobs need it."""
+        now_ts = time.time() if now is None else float(now)
+        if self._maintenance_blocked_until > 0.0 and now_ts < self._maintenance_blocked_until:
+            remaining_s = max(0.0, self._maintenance_blocked_until - now_ts)
+            reclaimed = self.reclaim_idle_leases(now=now_ts, handover_margin_s=handover_margin_s)
+            reclaimed_payload = tuple(r.to_dict() for r in reclaimed)
+            failed_over_ids: list[str] = []
+            if not self._maintenance_had_running_leases:
+                allocations, _, _, _, _ = _inspect_alive_watcher_allocations(
+                    self.local_spool,
+                    now=now_ts,
+                    stale_s=self.stale_s,
+                )
+                if not allocations:
+                    failed_over_ids = failover_pending_jobs_for_maintenance(
+                        self.local_spool,
+                        detail=(
+                            self._maintenance_blocked_reason
+                            or "site blocked by maintenance reservation"
+                        ),
+                    )
+            reason_parts = [f"maintenance cooldown active ({remaining_s:.0f}s remaining)"]
+            if self._maintenance_blocked_reason:
+                reason_parts.append(self._maintenance_blocked_reason)
+            if failed_over_ids:
+                reason_parts.append(
+                    f"failed over {len(failed_over_ids)} pending job(s) "
+                    f"(rc={RC_MAINTENANCE_BLOCKED}): {', '.join(failed_over_ids)}"
+                )
+            return LeaseDemandDecision(
+                action="MAINTENANCE_BLOCKED",
+                reason="; ".join(reason_parts),
+                pending_jobs=tuple(failed_over_ids),
+                reclaimed=reclaimed_payload,
+            )
+
         decision = ensure_capacity_for_pending(
             self.spec,
             self.local_spool,
@@ -5112,7 +5272,7 @@ class LeaseSupervisor:
             runner=self.runner,
             lead_script=self.lead_script,
             sbatch_dir=self.sbatch_dir,
-            now=now,
+            now=now_ts,
             stale_s=self.stale_s,
             handover_margin_s=handover_margin_s,
             idle_since=self._lease_idle_since,
@@ -5121,14 +5281,32 @@ class LeaseSupervisor:
             self._sync_reclaimed_state(decision.reclaimed)
         elif decision.action == "RECLAIMED":
             self._sync_reclaimed_state([decision])
-        if decision.action == "MAINTENANCE_BLOCKED" and decision.job_id:
-            cancelled_items = [
-                {"job_id": jid.strip(), "reason": decision.reason}
-                for jid in decision.job_id.split(",")
-                if jid.strip()
-            ]
-            if cancelled_items:
-                self._sync_reclaimed_state(cancelled_items, decision_label="MAINTENANCE_BLOCKED")
+        if decision.action == "MAINTENANCE_BLOCKED":
+            if self.maintenance_cooldown_s > 0.0:
+                self._maintenance_blocked_until = now_ts + self.maintenance_cooldown_s
+            else:
+                self._maintenance_blocked_until = 0.0
+            self._maintenance_blocked_reason = decision.reason
+            allocations_after, _, _, _, _ = _inspect_alive_watcher_allocations(
+                self.local_spool,
+                now=now_ts,
+                stale_s=self.stale_s,
+            )
+            self._maintenance_had_running_leases = bool(allocations_after)
+            if decision.job_id:
+                cancelled_items = [
+                    {"job_id": jid.strip(), "reason": decision.reason}
+                    for jid in decision.job_id.split(",")
+                    if jid.strip()
+                ]
+                if cancelled_items:
+                    self._sync_reclaimed_state(
+                        cancelled_items, decision_label="MAINTENANCE_BLOCKED"
+                    )
+        else:
+            self._maintenance_blocked_until = 0.0
+            self._maintenance_blocked_reason = ""
+            self._maintenance_had_running_leases = False
         if decision.action == "PROVISIONED" and decision.job_id:
             state = self.load_state()
             if not state.job_id:
@@ -5192,6 +5370,7 @@ __all__ = [
     "DEFAULT_HEAD_NODE_ENV",
     "DEFAULT_IDLE_RELEASE_MULTINODE_S",
     "DEFAULT_IDLE_RELEASE_SINGLENODE_S",
+    "DEFAULT_MAINTENANCE_COOLDOWN_S",
     "DEFAULT_MAX_CONCURRENT_LEASES",
     "DEFAULT_SCRATCH_MOUNT",
     "DEFAULT_SLURM_TIMEOUT_S",
@@ -5204,10 +5383,12 @@ __all__ = [
     "ENV_SLURM_HELPER_ARGS",
     "ENV_SLURM_PYTHON",
     "LEASE_STATE_FILENAME",
+    "MAINTENANCE_BLOCKED_REASON",
     "MAINTENANCE_REASON_TOKENS",
     "MAX_BROKER_STEPS",
     "MIN_BROKER_STEPS",
     "QUEUED_SLURM_STATES",
+    "RC_MAINTENANCE_BLOCKED",
     "SHORT_MULTINODE_LEASE_BUFFER_S",
     "SHORT_MULTINODE_LEASE_MIN_WALL_S",
     "SHORT_MULTINODE_WALL_THRESHOLD_S",
@@ -5235,6 +5416,7 @@ __all__ = [
     "default_slurm_helper_args",
     "default_slurm_python",
     "ensure_capacity_for_pending",
+    "failover_pending_jobs_for_maintenance",
     "is_enroot_registry_uri",
     "is_maintenance_reason",
     "list_active_slurm_jobs",

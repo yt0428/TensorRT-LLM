@@ -35,7 +35,12 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Literal, Mapping, Sequence
 
 from ..run.orchestrator import JobPollResult
-from .lease_bridge import MAINTENANCE_REASON_TOKENS, is_maintenance_reason
+from .lease_bridge import (
+    MAINTENANCE_REASON_TOKENS,
+    RC_MAINTENANCE_BLOCKED,
+    failover_pending_jobs_for_maintenance,
+    is_maintenance_reason,
+)
 from .lease_bridge import ensure_capacity_for_pending as lease_ensure_capacity_for_pending
 from .lease_bridge import reclaim_idle_leases as lease_reclaim_idle_leases
 from .remote_spool import (
@@ -1058,6 +1063,11 @@ class AdaptiveSiteRouter:
         state.unavailable_reason = ""
         state.queue_snapshot = None
         state.last_probe_at = None
+        if (
+            state.last_merged_snapshot is not None
+            and state.last_merged_snapshot.maintenance_blocked
+        ):
+            state.last_merged_snapshot = None
         return None
 
     def _blocked_window_snapshot(
@@ -1076,6 +1086,33 @@ class AdaptiveSiteRouter:
             ):
                 return state.queue_snapshot
         return None
+
+    def _unavailable_window_detail(
+        self, site_id: str, *, now: float | None = None
+    ) -> tuple[bool, str, float]:
+        endpoint = self.get_endpoint(site_id)
+        now_ts = float(self._clock()) if now is None else float(now)
+        with self._lock:
+            unavail = self._active_unavailable_locked(endpoint.site_id, now_ts)
+            state = self._cache[endpoint.site_id]
+            if unavail is not None:
+                remaining_s = (
+                    max(0.0, state.unavailable_until - now_ts)
+                    if state.unavailable_until is not None
+                    else 0.0
+                )
+                return True, state.unavailable_reason or unavail.detail, remaining_s
+            if (
+                state.queue_snapshot is not None
+                and state.queue_snapshot.maintenance_blocked
+                and state.last_probe_at is not None
+                and (now_ts - state.last_probe_at) < endpoint.min_probe_interval_s
+            ):
+                remaining_s = max(
+                    0.0, endpoint.min_probe_interval_s - (now_ts - state.last_probe_at)
+                )
+                return True, state.queue_snapshot.detail, remaining_s
+        return False, "", 0.0
 
     def is_site_unavailable(self, site_id: str, *, now: float | None = None) -> bool:
         """Return True if ``site_id`` is currently inside a maintenance/unavailable window."""
@@ -1777,6 +1814,8 @@ class MultiSiteSpoolExecutor:
                     ep_cap = max(1, int(fn()))
                 except Exception:
                     pass
+            if self.router.is_site_unavailable(ep.site_id):
+                continue
             snap = self.router.cached_snapshot(ep.site_id)
             if snap is not None and snap.maintenance_blocked:
                 continue
@@ -2778,6 +2817,45 @@ class MultiSiteSpoolExecutor:
                     cancelled.append(jid)
         return cancelled
 
+    def _reclaim_idle_for_endpoint(
+        self,
+        ep: SiteEndpoint,
+        *,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        reclaimed_events: list[dict[str, Any]] = []
+        exec_reclaim = getattr(ep.spool_executor, "reclaim_idle_leases", None)
+        if callable(exec_reclaim):
+            try:
+                raw_list = _call_filtered(exec_reclaim, now=now)
+            except Exception as exc:
+                logger.warning("reclaim_idle_leases failed on site %s: %s", ep.site_id, exc)
+                return reclaimed_events
+            if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
+                for item in raw_list:
+                    reclaimed_events.append(_normalize_lease_decision(item, ep))
+            return reclaimed_events
+
+        if ep.lease_spec is None:
+            return reclaimed_events
+        local_spool = ep.resolve_local_spool_dir()
+        if local_spool is None:
+            return reclaimed_events
+        try:
+            site_reclaimed = lease_reclaim_idle_leases(
+                ep.lease_spec,
+                local_spool,
+                idle_since=self._site_idle_since.setdefault(ep.site_id, {}),
+                broker_backend=ep.broker_backend,
+                now=now,
+            )
+        except Exception as exc:
+            logger.warning("reclaim_idle_leases failed on site %s: %s", ep.site_id, exc)
+            return reclaimed_events
+        for item in site_reclaimed:
+            reclaimed_events.append(_normalize_lease_decision(item, ep))
+        return reclaimed_events
+
     def reclaim_idle_leases(
         self,
         *,
@@ -2786,36 +2864,7 @@ class MultiSiteSpoolExecutor:
         """Reclaim idle leases across all configured sites and return normalized events."""
         reclaimed_events: list[dict[str, Any]] = []
         for ep in self.router.endpoints:
-            exec_reclaim = getattr(ep.spool_executor, "reclaim_idle_leases", None)
-            if callable(exec_reclaim):
-                try:
-                    raw_list = _call_filtered(exec_reclaim, now=now)
-                except Exception as exc:
-                    logger.warning("reclaim_idle_leases failed on site %s: %s", ep.site_id, exc)
-                    continue
-                if isinstance(raw_list, Sequence) and not isinstance(raw_list, (str, bytes)):
-                    for item in raw_list:
-                        reclaimed_events.append(_normalize_lease_decision(item, ep))
-                continue
-
-            if ep.lease_spec is None:
-                continue
-            local_spool = ep.resolve_local_spool_dir()
-            if local_spool is None:
-                continue
-            try:
-                site_reclaimed = lease_reclaim_idle_leases(
-                    ep.lease_spec,
-                    local_spool,
-                    idle_since=self._site_idle_since.setdefault(ep.site_id, {}),
-                    broker_backend=ep.broker_backend,
-                    now=now,
-                )
-            except Exception as exc:
-                logger.warning("reclaim_idle_leases failed on site %s: %s", ep.site_id, exc)
-                continue
-            for item in site_reclaimed:
-                reclaimed_events.append(_normalize_lease_decision(item, ep))
+            reclaimed_events.extend(self._reclaim_idle_for_endpoint(ep, now=now))
         return reclaimed_events
 
     def ensure_capacity_for_all_sites(
@@ -2825,7 +2874,53 @@ class MultiSiteSpoolExecutor:
     ) -> list[dict[str, Any]]:
         """Invoke idle lease reclaim and demand-driven provisioning on every site."""
         decisions: list[dict[str, Any]] = []
+        now_ts = float(self.router._clock()) if now is None else float(now)
         for ep in self.router.endpoints:
+            if self.router.is_site_unavailable(ep.site_id, now=now_ts):
+                _, unavail_reason, remaining_s = self.router._unavailable_window_detail(
+                    ep.site_id, now=now_ts
+                )
+                reclaimed_events = self._reclaim_idle_for_endpoint(ep, now=now)
+                failed_over_ids: list[str] = []
+                local_spool = ep.resolve_local_spool_dir()
+                if local_spool is not None:
+                    local_summary = _inspect_local_watchers(
+                        local_spool,
+                        now=now_ts,
+                        stale_s=self.router.watcher_stale_s,
+                        default_remaining_s=float(ep.max_wall_s),
+                    )
+                    if local_summary.alive_watchers == 0:
+                        failed_over_ids = failover_pending_jobs_for_maintenance(
+                            local_spool,
+                            detail=unavail_reason or "site blocked by maintenance reservation",
+                        )
+                reason_parts = [
+                    f"maintenance cooldown active ({remaining_s:.0f}s remaining)",
+                    "skipped lease provisioning",
+                ]
+                if unavail_reason:
+                    reason_parts.append(unavail_reason)
+                if failed_over_ids:
+                    reason_parts.append(
+                        f"failed over {len(failed_over_ids)} pending job(s) "
+                        f"(rc={RC_MAINTENANCE_BLOCKED}): {', '.join(failed_over_ids)}"
+                    )
+                cooldown_decision: dict[str, Any] = {
+                    "action": "MAINTENANCE_BLOCKED",
+                    "site_id": ep.site_id,
+                    "interconnect_class": ep.interconnect_class,
+                    "job_id": "",
+                    "nodes": 0,
+                    "wall_time": "",
+                    "reason": "; ".join(reason_parts),
+                    "pending_jobs": failed_over_ids,
+                }
+                if reclaimed_events:
+                    cooldown_decision["reclaimed"] = reclaimed_events
+                decisions.append(cooldown_decision)
+                continue
+
             exec_ensure = getattr(ep.spool_executor, "ensure_capacity_for_pending", None)
             if callable(exec_ensure):
                 try:
@@ -2839,6 +2934,7 @@ class MultiSiteSpoolExecutor:
                                 or "site blocked by maintenance reservation"
                             ),
                             ttl_s=DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
+                            now=now_ts,
                         )
                     decisions.append(normalized)
                 except Exception as exc:
@@ -2896,6 +2992,7 @@ class MultiSiteSpoolExecutor:
                             normalized.get("reason") or "site blocked by maintenance reservation"
                         ),
                         ttl_s=DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
+                        now=now_ts,
                     )
                 decisions.append(normalized)
             except Exception as exc:
