@@ -1533,3 +1533,201 @@ def test_force_stop_sets_stop_event_cancels_futures_and_shuts_down_without_wait(
     stopper.join(timeout=5.0)
     assert worker_saw_stop_event.wait(timeout=2.0)
     assert not dirty_write_attempted.is_set()
+
+
+def test_concurrency_starvation_wakes_planner_and_respects_cooldown(tmp_path: Path) -> None:
+    """Sustained ready==0, pending>=2, active<max_parallel wakes Planner once and honors cooldown."""
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import CONCURRENCY_STARVATION_KIND
+
+    ws = tmp_path / "ws_starvation"
+    release_blocker = threading.Event()
+    starvation_seen = threading.Event()
+    logs: list[str] = []
+    turns: list[PlannerTurn] = []
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        turns.append(turn)
+        if len(turns) == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "serial chain creating concurrency starvation",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="blocker", kind="optimize", goal="long blocker", gpus=1),
+                        PerfTask(
+                            id="p1",
+                            kind="optimize",
+                            goal="blocked child 1",
+                            depends_on=["blocker"],
+                            gpus=1,
+                        ),
+                        PerfTask(
+                            id="p2",
+                            kind="optimize",
+                            goal="blocked child 2",
+                            depends_on=["blocker"],
+                            gpus=1,
+                        ),
+                        PerfTask(
+                            id="p3",
+                            kind="verify_and_land",
+                            goal="transitive child",
+                            depends_on=["p1"],
+                            gpus=0,
+                        ),
+                    ]
+                ),
+            )
+        starv_events = [ev for ev in turn.events if ev.kind == CONCURRENCY_STARVATION_KIND]
+        if starv_events:
+            starv = starv_events[0]
+            assert starv.urgent is True
+            assert starv.payload["active_count"] == 1
+            assert starv.payload["max_parallel"] == 4
+            assert starv.payload["pending_count"] == 3
+            assert starv.payload["top_blockers"][0]["blocker_id"] == "blocker"
+            assert starv.payload["top_blockers"][0]["total_blocked"] == 3
+            assert turn.max_parallel == 4
+            starvation_seen.set()
+            # Keep graph starved during cooldown window to verify Planner is not spammed.
+            return PlannerAnswer("GRAPH_UPDATED", "keep serial deps for now", turn.graph)
+        return PlannerAnswer("DONE", "all tasks completed")
+
+    def run_task(task: PerfTask, _ctx: Mapping[str, Any] | None) -> WorkerOutcome:
+        if task.id == "blocker":
+            assert starvation_seen.wait(timeout=5.0), "CONCURRENCY_STARVATION did not wake planner!"
+            # Stay starved well past another starvation_wake_s, but within starvation_cooldown_s.
+            time.sleep(0.15)
+            release_blocker.set()
+            return WorkerOutcome("CANDIDATE_READY", summary="blocker done")
+        return WorkerOutcome("CANDIDATE_READY", summary=f"{task.id} done")
+
+    services = CallbackPerfServices(
+        plan_fn=plan,
+        run_task_fn=run_task,
+        free_gpus_fn=lambda: 8,
+        log_fn=logs.append,
+    )
+    orch = PerfGraphOrchestrator(
+        services,
+        ws,
+        max_parallel=4,
+        poll_s=0.01,
+        event_window_s=900.0,
+        starvation_wake_s=0.05,
+        starvation_cooldown_s=1.0,
+    )
+    assert orch.run() == "done"
+    assert release_blocker.is_set()
+    assert starvation_seen.is_set()
+
+    starvation_turns = [
+        t for t in turns if any(ev.kind == CONCURRENCY_STARVATION_KIND for ev in t.events)
+    ]
+    assert len(starvation_turns) == 1, f"cooldown failed to prevent spam: {len(starvation_turns)}"
+    assert any(
+        "[starvation] waking planner: active=1/4, ready=0, pending=3, top_blockers=" in msg
+        and "blocker(running, blocks=3)" in msg
+        for msg in logs
+    ), f"expected starvation log not found in {logs}"
+
+
+def test_concurrency_starvation_waiting_job_and_disabled_mode(tmp_path: Path) -> None:
+    """waiting_job counts toward active slots for starvation, and starvation_wake_s<=0 disables it."""
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import CONCURRENCY_STARVATION_KIND
+
+    # 1. waiting_job holding 1/4 slots with 2 pending dependents triggers CONCURRENCY_STARVATION.
+    ws = tmp_path / "ws_starv_wait"
+    spool = tmp_path / "spool_starv_wait"
+    (spool / "done").mkdir(parents=True)
+    saw_waiting_starvation = threading.Event()
+    calls = 0
+
+    def plan_wait(turn: PlannerTurn) -> PlannerAnswer:
+        if not turn.graph.tasks:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "waiting_job blocking two pending tasks",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="wj", kind="optimize", goal="async job"),
+                        PerfTask(id="c1", kind="optimize", goal="child 1", depends_on=["wj"]),
+                        PerfTask(id="c2", kind="optimize", goal="child 2", depends_on=["wj"]),
+                    ]
+                ),
+            )
+        starv = [ev for ev in turn.events if ev.kind == CONCURRENCY_STARVATION_KIND]
+        if starv:
+            assert starv[0].payload["active_count"] == 1
+            assert starv[0].payload["pending_count"] == 2
+            assert starv[0].payload["top_blockers"][0]["blocker_id"] == "wj"
+            assert starv[0].payload["top_blockers"][0]["status"] == "waiting_job"
+            saw_waiting_starvation.set()
+            (spool / "done" / "job-wj.rc").write_text("0\n", encoding="utf-8")
+            return PlannerAnswer("GRAPH_UPDATED", "unblocked job", turn.graph)
+        return PlannerAnswer("DONE", "all done")
+
+    def run_wait(task: PerfTask, resume_context: Mapping[str, Any] | None) -> WorkerOutcome:
+        nonlocal calls
+        if task.id == "wj":
+            calls += 1
+            if calls == 1:
+                return WorkerOutcome(
+                    "WAITING_JOB",
+                    summary="submitted async job",
+                    job_id="job-wj",
+                    spool=str(spool),
+                )
+            assert resume_context is not None
+            return WorkerOutcome("CANDIDATE_READY", summary="resumed done")
+        return WorkerOutcome("CANDIDATE_READY", summary=f"{task.id} done")
+
+    orch_wait = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan_wait, run_task_fn=run_wait),
+        ws,
+        max_parallel=4,
+        poll_s=0.01,
+        event_window_s=900.0,
+        starvation_wake_s=0.04,
+        starvation_cooldown_s=1.0,
+    )
+    assert orch_wait.run() == "done"
+    assert saw_waiting_starvation.is_set()
+
+    # 2. starvation_wake_s <= 0 disables automatic starvation wakeups completely.
+    ws_off = tmp_path / "ws_starv_off"
+    off_turns: list[PlannerTurn] = []
+
+    def plan_off(turn: PlannerTurn) -> PlannerAnswer:
+        off_turns.append(turn)
+        if len(off_turns) == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "serial chain with starvation disabled",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id="b", kind="optimize", goal="slow"),
+                        PerfTask(id="d1", kind="optimize", goal="d1", depends_on=["b"]),
+                        PerfTask(id="d2", kind="optimize", goal="d2", depends_on=["b"]),
+                    ]
+                ),
+            )
+        return PlannerAnswer("DONE", "done")
+
+    def run_off(task: PerfTask, _ctx: Mapping[str, Any] | None) -> WorkerOutcome:
+        if task.id == "b":
+            time.sleep(0.08)
+        return WorkerOutcome("CANDIDATE_READY", summary=f"{task.id} done")
+
+    orch_off = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan_off, run_task_fn=run_off),
+        ws_off,
+        max_parallel=4,
+        poll_s=0.01,
+        event_window_s=900.0,
+        starvation_wake_s=0.0,
+    )
+    assert orch_off.run() == "done"
+    assert not any(
+        ev.kind == CONCURRENCY_STARVATION_KIND for turn in off_turns for ev in turn.events
+    )

@@ -26,7 +26,7 @@ tasks:
     kind: frontier_scout
     goal: "Concrete outcome, target metrics, and artifact path (<= {{ max_goal_chars }} chars)"
     depends_on: []
-    depends_on_soft: []
+    depends_on_soft: []  # non-blocking scheduling priority hint only
     touches: []
     resources: {gpus: 0, pool: dev, est_minutes: 20}
     priority: required
@@ -53,6 +53,18 @@ tasks:
 - You CANNOT close the campaign with `DONE` while `e2e_reconcile_owed > 0` or required tasks remain open; schedule `milestone_reconcile` to settle provisional debt first.
 - Escalate with `ESCALATE` only for explicit Human-on-the-Loop gates (H1 fairness freeze, H2 shared-core blast radius, H3 heavy low-ROI prune confirmation, H4 upstream merge) or unresolvable blockers.
 - Always act on pinned **Operator Messages** at the top of your turn prompt and explain in `summary` what you did for each.
+
+## Dependency & Parallelism Policy
+
+Use hard dependencies (`depends_on`) **only** when one of these three strict hard-causality criteria applies:
+
+1. **Code / API dependency**: Task B directly depends on a new interface, kernel, or topology enablement introduced by Task A.
+2. **Artifact read dependency**: Task B must read a concrete trace, log, benchmark artifact, or analysis report produced by Task A.
+3. **Logical / strategic causality gate**: Task B is deliberately gated on Task A's outcome — for example, an L2 accuracy/regression gate, or running a low-cost prerequisite hypothesis/feasibility check before committing large GPU compute to that direction.
+
+- **Default to parallel (`depends_on: []`)**: Outside these 3 hard-causality criteria, tasks MUST default to `depends_on: []` and fan out concurrently. Never artificially serialize `frontier_scout` tasks for different topologies or independent `optimize` tasks running in isolated git worktrees.
+- **`depends_on_soft` is non-blocking**: `depends_on_soft` is strictly a scheduling priority hint (tasks with fewer unmet soft dependencies start first, while soft dependents still dispatch concurrently whenever slots are free).
+- **Saturate available compute cleanly**: Use the `## Concurrency & Bottleneck Telemetry` panel in each turn prompt to keep `active + ready` saturated in parallel against your available compute pools and `max_parallel` capacity, while avoiding idle waste on multi-node leases. When woken by `CONCURRENCY_STARVATION`, audit the top blockers and remove or downgrade non-essential hard `depends_on` edges.
 
 {% include "common/evidence_discipline.md.j2" %}
 {% include "common/citation_discipline.md.j2" %}

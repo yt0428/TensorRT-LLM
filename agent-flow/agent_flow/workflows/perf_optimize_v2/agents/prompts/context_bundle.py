@@ -29,8 +29,8 @@ import yaml
 
 from ...gates.ledger_roi import AttributionLedger
 from ...run.blackboard import BlackboardStore, FrontierState
-from ...run.graph import MAX_ATTEMPTS, PerfGraph, PerfTask
-from ...run.orchestrator import PlannerTurn
+from ...run.graph import MAX_ATTEMPTS, PerfGraph, PerfTask, compute_blocker_summary, ready_tasks
+from ...run.orchestrator import DEFAULT_MAX_PARALLEL_TASKS, PlannerTurn
 from ..turns import TASKS_DIRNAME, TURNS_DIRNAME, decision_file_instruction
 from ._render import render_template
 
@@ -140,6 +140,79 @@ def format_ledger_summary(
     if suspect_roi:
         roi_desc = ", ".join(str(it.get("item_id", "?")) for it in suspect_roi)
         lines.append(f"- Suspect low-ROI heavy items (Gate H3 candidates): `{roi_desc}`")
+    return "\n".join(lines)
+
+
+def _resolve_free_gpus(
+    resources: Mapping[str, Any] | None,
+    *,
+    explicit_free_gpus: int | None = None,
+) -> str:
+    if explicit_free_gpus is not None:
+        return str(max(0, int(explicit_free_gpus)))
+    if not resources:
+        return "unknown"
+    direct = resources.get("free_gpus")
+    if isinstance(direct, int) and not isinstance(direct, bool):
+        return str(max(0, direct))
+    pool_parts: list[tuple[str, int]] = []
+    for key in sorted(resources):
+        if key.endswith("_free_gpus"):
+            val = resources[key]
+            if isinstance(val, int) and not isinstance(val, bool):
+                pool_parts.append((key.removesuffix("_free_gpus"), max(0, val)))
+    if pool_parts:
+        total = sum(v for _, v in pool_parts)
+        detail = ", ".join(f"{name}={val}" for name, val in pool_parts)
+        return f"{total} ({detail})"
+    return "unknown"
+
+
+def format_concurrency_telemetry(
+    graph: PerfGraph,
+    *,
+    max_parallel: int = DEFAULT_MAX_PARALLEL_TASKS,
+    free_gpus: str | int | None = None,
+    top_n: int = 5,
+) -> str:
+    """Render concurrency saturation metrics and top hard-dependency blockers."""
+    running_count = sum(1 for t in graph.tasks if t.status == "running")
+    waiting_job_count = sum(1 for t in graph.tasks if t.status == "waiting_job")
+    active_count = running_count + waiting_job_count
+    ready_count = len(ready_tasks(graph))
+    pending_count = sum(1 for t in graph.tasks if t.status == "pending")
+    gpu_label = "unknown" if free_gpus is None else str(free_gpus)
+
+    lines = [
+        f"- Active (`running` + `waiting_job`): `{active_count}/{max_parallel}` "
+        f"(running=`{running_count}`, waiting_job=`{waiting_job_count}`)",
+        f"- Queue: `ready={ready_count}`, `pending={pending_count}` | "
+        f"Available `free_gpus`: `{gpu_label}`",
+    ]
+    if ready_count == 0 and pending_count >= 2 and active_count < max_parallel:
+        lines.append(
+            f"- **WARNING (Concurrency Starvation)**: `ready=0` with `{pending_count}` pending "
+            f"tasks while active slots are underutilized (`{active_count}/{max_parallel}`). "
+            "Evaluate whether any hard `depends_on` edges below are non-essential serialization "
+            "that can be removed or downgraded to `depends_on_soft`."
+        )
+
+    blockers = compute_blocker_summary(graph)[: max(0, int(top_n))]
+    if blockers:
+        lines.append("- Top blockers:")
+        for blocker in blockers:
+            direct_ids = blocker["direct_blocked"]
+            direct_preview = ", ".join(f"`{tid}`" for tid in direct_ids[:6])
+            if len(direct_ids) > 6:
+                direct_preview += f", ... (+{len(direct_ids) - 6} more)"
+            if not direct_preview:
+                direct_preview = "*(transitive only)*"
+            lines.append(
+                f"  - `{blocker['blocker_id']}` ({blocker['status']}): "
+                f"blocking {blocker['total_blocked']} pending task(s) -> [{direct_preview}]"
+            )
+    else:
+        lines.append("- Top blockers: *(none — no pending tasks blocked by hard dependencies)*")
     return "\n".join(lines)
 
 
@@ -302,6 +375,8 @@ def build_planner_prompt(
     host_facts_path: str | Path | None = None,
     blackboard_index_path: str | Path | None = None,
     max_attempts: int = MAX_ATTEMPTS,
+    max_parallel: int | None = None,
+    free_gpus: int | None = None,
 ) -> str:
     """Assemble a complete Planner turn prompt with pinned operator messages and live state."""
     ws = Path(workspace).resolve()
@@ -349,6 +424,27 @@ def build_planner_prompt(
         sections.append(f"## Live Resource Watermark\n\n```yaml\n{res_yaml}\n```")
     else:
         sections.append("## Live Resource Watermark\n\n*(No live pool telemetry reported.)*")
+
+    # 4b. Concurrency & bottleneck telemetry.
+    raw_res_max_parallel = turn.resources.get("max_parallel") if turn.resources else None
+    if max_parallel is not None:
+        resolved_max_parallel = max(1, int(max_parallel))
+    elif isinstance(raw_res_max_parallel, int) and not isinstance(raw_res_max_parallel, bool):
+        resolved_max_parallel = max(1, raw_res_max_parallel)
+    else:
+        resolved_max_parallel = max(
+            1, int(getattr(turn, "max_parallel", DEFAULT_MAX_PARALLEL_TASKS))
+        )
+    resolved_free_gpus = _resolve_free_gpus(
+        turn.resources,
+        explicit_free_gpus=free_gpus if free_gpus is not None else getattr(turn, "free_gpus", None),
+    )
+    telemetry_md = format_concurrency_telemetry(
+        turn.graph,
+        max_parallel=resolved_max_parallel,
+        free_gpus=resolved_free_gpus,
+    )
+    sections.append(f"## Concurrency & Bottleneck Telemetry\n\n{telemetry_md}")
 
     # 5. Latest frontier.yaml summary.
     sections.append(
@@ -789,6 +885,7 @@ __all__ = [
     "build_challenger_prompt",
     "build_optimizer_prompt",
     "build_planner_prompt",
+    "format_concurrency_telemetry",
     "format_falsified_blacklist",
     "format_frontier_summary",
     "format_graph_summary",

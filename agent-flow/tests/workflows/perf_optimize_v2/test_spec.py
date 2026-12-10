@@ -1316,3 +1316,43 @@ def test_site_lease_multi_node_mode_validation_and_defaults(tmp_path: Path) -> N
         bad_file.write_text(yaml.safe_dump(bad_raw), encoding="utf-8")
         with pytest.raises(SiteSchemaError, match="multi_node_mode"):
             load_and_validate_site_yaml(bad_file)
+
+
+def test_site_lease_idle_release_validation_and_defaults(tmp_path: Path) -> None:
+    """Verify idle_release_{multi,single}node_s defaults, round-trip, and validation."""
+    from agent_flow.workflows.perf_optimize_v2.spec.site_schema import (
+        DEFAULT_IDLE_RELEASE_MULTINODE_S,
+        DEFAULT_IDLE_RELEASE_SINGLENODE_S,
+        LEASE_KEYS,
+    )
+
+    assert "idle_release_multinode_s" in LEASE_KEYS
+    assert "idle_release_singlenode_s" in LEASE_KEYS
+    assert DEFAULT_IDLE_RELEASE_MULTINODE_S == 300.0
+    assert DEFAULT_IDLE_RELEASE_SINGLENODE_S == 600.0
+
+    # Backward compatibility: omitting both keys keeps 300s / 600s defaults.
+    default_lease = SiteLeaseSpec.from_dict({"provider": "native_slurm"})
+    assert default_lease.idle_release_multinode_s == 300.0
+    assert default_lease.idle_release_singlenode_s == 600.0
+    assert default_lease.to_dict()["idle_release_multinode_s"] == 300.0
+    assert default_lease.to_dict()["idle_release_singlenode_s"] == 600.0
+    assert SiteLeaseSpec.from_dict(default_lease.to_dict()) == default_lease
+
+    # Custom positive values and 0 (disabled) round-trip cleanly through site.yaml.
+    for multi_s, single_s in ((180, 450.5), (0, 0)):
+        site_raw = _site_dict()
+        site_raw["environment"]["lease"]["idle_release_multinode_s"] = multi_s
+        site_raw["environment"]["lease"]["idle_release_singlenode_s"] = single_s
+        site_file = tmp_path / f"site_idle_{multi_s}_{single_s}.yaml"
+        site_file.write_text(yaml.safe_dump(site_raw), encoding="utf-8")
+        site = load_and_validate_site_yaml(site_file)
+        assert site.environment is not None and site.environment.lease is not None
+        assert site.environment.lease.idle_release_multinode_s == float(multi_s)
+        assert site.environment.lease.idle_release_singlenode_s == float(single_s)
+        assert SiteLeaseSpec.from_dict(site.environment.lease.to_dict()) == site.environment.lease
+
+    for key in ("idle_release_multinode_s", "idle_release_singlenode_s"):
+        for bad_val in (-1, -0.5, "300s", True):
+            with pytest.raises(SiteSchemaError, match=key):
+                SiteLeaseSpec.from_dict({"provider": "native_slurm", key: bad_val})

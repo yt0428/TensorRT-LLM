@@ -748,3 +748,196 @@ def test_session_scripts_prepend_isolated_venv_python_bin_to_path(tmp_path: Path
     rendered_sys = render_session_scripts(sys_site, "dev-vr200")
     assert "export PATH=/usr/bin:" not in rendered_sys.env_script
     assert "export PATH=/usr/bin:" not in rendered_sys.entry_script
+
+
+def test_staged_scheduler_multinode_1n_guard_and_idle_self_exit(tmp_path: Path) -> None:
+    """Verify staged scheduler.py guards sporadic 1N jobs on 4N leases and self-exits when idle."""
+    import importlib.util
+
+    spool = tmp_path / "spool-guard"
+    compute_dir = stage_compute_runtime(spool)
+    assert (compute_dir / "_base_scheduler.py").is_file()
+    assert (compute_dir / "scheduler.py").is_file()
+
+    spec = importlib.util.spec_from_file_location(
+        "perfopt_staged_scheduler_test", compute_dir / "scheduler.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    saved_path = list(sys.path)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path[:] = saved_path
+
+    def _write_peer_watcher(
+        root: Path,
+        *,
+        watcher: str,
+        slurm_job: str,
+        alive_epoch: float,
+        devices: list[str] | None = None,
+        free: list[str] | None = None,
+        running: list[dict[str, object]] | None = None,
+    ) -> None:
+        wdir = root / "watchers"
+        wdir.mkdir(parents=True, exist_ok=True)
+        devs = ["0", "1", "2", "3"] if devices is None else devices
+        free_devs = list(devs) if free is None else free
+        (wdir / f"{watcher}.json").write_text(
+            json.dumps(
+                {
+                    "watcher": watcher,
+                    "host": watcher,
+                    "pid": 1000,
+                    "slurm_job": slurm_job,
+                    "lead": False,
+                    "alive_epoch": alive_epoch,
+                    "ends_at_epoch": alive_epoch + 10_000.0,
+                    "devices": devs,
+                    "free": free_devs,
+                    "quarantined": [],
+                    "running": running or [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    now = [1000.0]
+    cfg_4n = mod.SchedulerConfig(
+        devices=("0", "1", "2", "3"),
+        session="bench",
+        ends_at=now[0] + 10_000.0,
+    )
+    sched_4n = mod.PerfOptScheduler(
+        spool,
+        cfg_4n,
+        clock=lambda: now[0],
+        environ={"SLURM_JOB_ID": "5001", "SLURM_JOB_NUM_NODES": "4", "SLURM_NODEID": "0"},
+        watcher_id="node0-5001",
+    )
+    sched_4n.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    for peer_idx in (1, 2, 3):
+        _write_peer_watcher(
+            spool, watcher=f"node{peer_idx}-5001", slurm_job="5001", alive_epoch=now[0] - 2.0
+        )
+
+    # 1. Idle 1N lease present -> 4N watcher yields 1N job for 1 poll cycle.
+    _write_peer_watcher(spool, watcher="solo-6001", slurm_job="6001", alive_epoch=now[0] - 2.0)
+    (spool / "pending" / "one-1n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all wall=1800\nexit 0\n", encoding="utf-8"
+    )
+    (spool / "pending" / "two-1n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all wall=1800\nexit 0\n", encoding="utf-8"
+    )
+    sched_4n.tick()
+    assert not sched_4n.jobs
+    assert "yielding 1N job" in sched_4n.pending_reasons.get("one-1n", "")
+    assert "yielding 1N job" in sched_4n.pending_reasons.get("two-1n", "")
+
+    # 2. Remove idle 1N lease and leave only ONE sporadic 1N job (1 < ceil(4/2)=2) -> 4N defers it!
+    (spool / "watchers" / "solo-6001.json").unlink()
+    (spool / "pending" / "two-1n.sh").unlink()
+    now[0] += 5.0
+    sched_4n.tick()
+    assert not sched_4n.jobs
+    assert "defers sporadic 1N job" in sched_4n.pending_reasons.get("one-1n", "")
+    assert (spool / "pending" / "one-1n.sh").is_file()
+
+    # 3. With 2 concurrent 1N jobs (>= ceil(4/2)=2), 4N lease claims immediately!
+    (spool / "pending" / "two-1n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all wall=1800\nexit 0\n", encoding="utf-8"
+    )
+    now[0] += 5.0
+    sched_4n.tick()
+    assert len(sched_4n.jobs) == 1
+    # Wait for quick exit 0 script to finish and release.
+    for job in list(sched_4n.jobs.values()):
+        job.proc.wait(timeout=5.0)
+    now[0] += 2.0
+    sched_4n.tick()
+    # Clean remaining pending script so spool becomes completely idle.
+    for p in (spool / "pending").glob("*.sh"):
+        p.unlink(missing_ok=True)
+    for job in list(sched_4n.jobs.values()):
+        job.proc.wait(timeout=5.0)
+    now[0] += 2.0
+    sched_4n.tick()
+    assert not sched_4n.jobs
+
+    # 4. Container-side idle self-exit guard: 4N default is 420s.
+    idle_t0 = now[0]
+    for peer_idx in (1, 2, 3):
+        _write_peer_watcher(
+            spool, watcher=f"node{peer_idx}-5001", slurm_job="5001", alive_epoch=idle_t0
+        )
+    sched_4n.tick()
+    assert sched_4n._should_idle_exit is False
+    assert not (spool / "lease.stop.5001").exists()
+
+    now[0] = idle_t0 + 419.0
+    for peer_idx in (1, 2, 3):
+        _write_peer_watcher(
+            spool, watcher=f"node{peer_idx}-5001", slurm_job="5001", alive_epoch=now[0] - 2.0
+        )
+    sched_4n.tick()
+    assert sched_4n._should_idle_exit is False
+
+    now[0] = idle_t0 + 420.0
+    for peer_idx in (1, 2, 3):
+        _write_peer_watcher(
+            spool, watcher=f"node{peer_idx}-5001", slurm_job="5001", alive_epoch=now[0] - 2.0
+        )
+    sched_4n.tick()
+    assert sched_4n._should_idle_exit is True
+    assert (spool / "lease.stop.5001").is_file()
+
+    # Peer node on the same 4N lease detects lease.stop.5001 and serve() exits 0 cleanly!
+    peer_sched = mod.PerfOptScheduler(
+        spool,
+        cfg_4n,
+        clock=lambda: now[0],
+        environ={"SLURM_JOB_ID": "5001", "SLURM_JOB_NUM_NODES": "4", "SLURM_NODEID": "1"},
+        watcher_id="node1-5001",
+    )
+    peer_sched.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    assert peer_sched.serve() == 0
+    assert not (spool / "watchers" / "node1-5001.json").exists()
+
+    # 5. Single-node default is 720s, custom PERFOPT_IDLE_EXIT_S overrides, and 0 disables!
+    spool_1n = tmp_path / "spool-1n-exit"
+    spool_1n.mkdir()
+    t1 = [5000.0]
+    cfg_1n = mod.SchedulerConfig(devices=("0", "1", "2", "3"), session="bench")
+    sched_1n = mod.PerfOptScheduler(
+        spool_1n,
+        cfg_1n,
+        clock=lambda: t1[0],
+        environ={"SLURM_JOB_ID": "7001", "SLURM_JOB_NUM_NODES": "1"},
+        watcher_id="solo-7001",
+    )
+    sched_1n.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    sched_1n.tick()
+    t1[0] += 420.0
+    sched_1n.tick()
+    assert sched_1n._should_idle_exit is False  # 1N does not exit at 420s
+    t1[0] += 300.0  # total 720s
+    sched_1n.tick()
+    assert sched_1n._should_idle_exit is True
+    assert (spool_1n / "lease.stop.7001").is_file()
+
+    spool_custom = tmp_path / "spool-custom-exit"
+    spool_custom.mkdir()
+    t2 = [8000.0]
+    sched_off = mod.PerfOptScheduler(
+        spool_custom,
+        cfg_1n,
+        clock=lambda: t2[0],
+        environ={"SLURM_JOB_ID": "7002", "PERFOPT_IDLE_EXIT_S": "0"},
+        watcher_id="solo-7002",
+    )
+    sched_off.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    sched_off.tick()
+    t2[0] += 10_000.0
+    sched_off.tick()
+    assert sched_off._should_idle_exit is False

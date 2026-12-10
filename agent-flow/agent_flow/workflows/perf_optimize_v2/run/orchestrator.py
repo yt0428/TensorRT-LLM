@@ -78,6 +78,9 @@ DEFAULT_EVENT_WINDOW_S = 900.0
 DEFAULT_POLL_S = 2.0
 DEFAULT_HEARTBEAT_INTERVAL_S = 15.0
 DEFAULT_LEASE_TICK_INTERVAL_S = 60.0
+DEFAULT_STARVATION_WAKE_S = 180.0
+DEFAULT_STARVATION_COOLDOWN_S = 600.0
+CONCURRENCY_STARVATION_KIND = "CONCURRENCY_STARVATION"
 MAX_REFUSALS = 3
 MAX_PLANNER_FAILURES = 5
 PLANNER_RETRY_S = 30.0
@@ -407,9 +410,10 @@ class PerfEvent:
     attempt: int = 0
     report: bool = False
     quiet: bool = False
+    payload: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "text": self.text,
             "urgent": self.urgent,
             "kind": self.kind,
@@ -418,6 +422,9 @@ class PerfEvent:
             "report": self.report,
             "quiet": self.quiet,
         }
+        if self.payload:
+            out["payload"] = copy.deepcopy(self.payload)
+        return out
 
     @classmethod
     def from_dict(cls, data: Any) -> PerfEvent:
@@ -425,6 +432,8 @@ class PerfEvent:
             return cls(text=data, urgent=True)
         if not isinstance(data, Mapping):
             return cls(text=str(data), urgent=True)
+        raw_payload = data.get("payload")
+        payload = copy.deepcopy(dict(raw_payload)) if isinstance(raw_payload, Mapping) else {}
         return cls(
             text=str(data.get("text", "")),
             urgent=bool(data.get("urgent", False)),
@@ -433,6 +442,7 @@ class PerfEvent:
             attempt=int(data.get("attempt", 0) or 0),
             report=bool(data.get("report", False)),
             quiet=bool(data.get("quiet", False)),
+            payload=payload,
         )
 
 
@@ -485,6 +495,8 @@ class PlannerTurn:
     refusals: list[str] = field(default_factory=list)
     resources: dict[str, Any] = field(default_factory=dict)
     e2e_reconcile_owed: int = 0
+    max_parallel: int = DEFAULT_MAX_PARALLEL_TASKS
+    free_gpus: int | None = None
 
     @property
     def event_texts(self) -> list[str]:
@@ -689,6 +701,8 @@ class PerfGraphOrchestrator:
         heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
         on_lease_tick: Callable[[], Mapping[str, Any] | None] | None = None,
         lease_tick_interval_s: float = DEFAULT_LEASE_TICK_INTERVAL_S,
+        starvation_wake_s: float = DEFAULT_STARVATION_WAKE_S,
+        starvation_cooldown_s: float = DEFAULT_STARVATION_COOLDOWN_S,
     ) -> None:
         self.s = services
         self.workspace = Path(workspace)
@@ -720,6 +734,11 @@ class PerfGraphOrchestrator:
         self._on_lease_tick = on_lease_tick
         self.lease_tick_interval_s = max(0.0, float(lease_tick_interval_s))
         self._last_lease_tick_at: float | None = None
+        self.starvation_wake_s = float(starvation_wake_s)
+        self.starvation_cooldown_s = max(0.0, float(starvation_cooldown_s))
+        self._starvation_since: float | None = None
+        self._last_starvation_wake_at: float | None = None
+        self._last_free_gpus: int | None = None
 
         self._graph_lock = threading.RLock()
         self._downstream_verify_ids: frozenset[str] = frozenset()
@@ -1115,6 +1134,7 @@ class PerfGraphOrchestrator:
         attempt: int = 0,
         report: bool = False,
         quiet: bool = False,
+        payload: Mapping[str, Any] | None = None,
     ) -> None:
         self.events.append(
             PerfEvent(
@@ -1125,6 +1145,7 @@ class PerfGraphOrchestrator:
                 attempt=attempt,
                 report=report,
                 quiet=quiet,
+                payload=copy.deepcopy(dict(payload)) if payload else {},
             )
         )
         if not quiet and self._first_event_at is None:
@@ -1694,6 +1715,8 @@ class PerfGraphOrchestrator:
             refusals=list(refusals),
             resources=self._resource_snapshot(),
             e2e_reconcile_owed=self.blackboard.provisional_owed_count(),
+            max_parallel=self.max_parallel,
+            free_gpus=self._last_free_gpus,
         )
         self._planner = pool.submit(self.s.plan, turn)
 
@@ -1744,6 +1767,7 @@ class PerfGraphOrchestrator:
             if not refusals:
                 self._consume_turn_events()
                 self.graph = adopted
+                self._starvation_since = None
                 self._refresh_downstream_verify_snapshot()
                 self.revisions_since_progress += 1
                 self._save_graph()
@@ -1817,6 +1841,79 @@ class PerfGraphOrchestrator:
     def _has_waiting_jobs(self) -> bool:
         return any(t.status == "waiting_job" for t in self.graph.tasks)
 
+    def _check_concurrency_starvation(self) -> None:
+        """Detect sustained concurrency starvation and wake Planner with cooldown."""
+        if self.starvation_wake_s <= 0:
+            self._starvation_since = None
+            return
+        if self._paused_state is not None or self._force_stopped or self._stop_logged:
+            self._starvation_since = None
+            return
+
+        ready_count = len(graph_mod.ready_tasks(self.graph))
+        pending_count = sum(1 for t in self.graph.tasks if t.status == "pending")
+        running_count = sum(1 for t in self.graph.tasks if t.status == "running")
+        waiting_job_count = sum(1 for t in self.graph.tasks if t.status == "waiting_job")
+        active_count = running_count + waiting_job_count
+
+        if ready_count > 0 or active_count >= self.max_parallel or pending_count < 2:
+            self._starvation_since = None
+            return
+
+        if self._planner is not None:
+            self._starvation_since = None
+            return
+
+        now_mono = time.monotonic()
+        if self._starvation_since is None:
+            self._starvation_since = now_mono
+            return
+
+        starved_for_s = now_mono - self._starvation_since
+        if starved_for_s < self.starvation_wake_s:
+            return
+
+        if (
+            self._last_starvation_wake_at is not None
+            and (now_mono - self._last_starvation_wake_at) < self.starvation_cooldown_s
+        ):
+            return
+
+        if any(ev.kind == CONCURRENCY_STARVATION_KIND for ev in self.events):
+            return
+
+        top_blockers = graph_mod.compute_blocker_summary(self.graph)[:5]
+        blockers_str = (
+            ", ".join(
+                f"{b['blocker_id']}({b['status']}, blocks={b['total_blocked']})"
+                for b in top_blockers
+            )
+            or "none"
+        )
+        self._log(
+            f"[starvation] waking planner: active={active_count}/{self.max_parallel}, "
+            f"ready=0, pending={pending_count}, top_blockers={blockers_str}"
+        )
+        self._note(
+            f"concurrency starvation sustained for {starved_for_s:.1f}s: "
+            f"active={active_count}/{self.max_parallel}, ready=0, pending={pending_count}, "
+            f"top_blockers={blockers_str}. "
+            "Review pending tasks for unnecessary hard depends_on edges or expand parallel "
+            "branches.",
+            urgent=True,
+            kind=CONCURRENCY_STARVATION_KIND,
+            report=True,
+            payload={
+                "active_count": active_count,
+                "max_parallel": self.max_parallel,
+                "pending_count": pending_count,
+                "top_blockers": top_blockers,
+            },
+        )
+        self._last_starvation_wake_at = now_mono
+        self._starvation_since = None
+        self._save_events()
+
     def _in_flight_futures(self) -> list[Future[Any]]:
         futures: list[Future[Any]] = list(self._running.values())
         if self._planner is not None:
@@ -1836,6 +1933,19 @@ class PerfGraphOrchestrator:
                 timeout = min(timeout, max(left, 0.0))
             if self._planner is None and self._planner_retry_at > time.monotonic():
                 left = self._planner_retry_at - time.monotonic()
+                timeout = min(timeout, max(left, 0.0))
+            if (
+                self._planner is None
+                and self.starvation_wake_s > 0
+                and self._starvation_since is not None
+            ):
+                wake_at = self._starvation_since + self.starvation_wake_s
+                if self._last_starvation_wake_at is not None:
+                    wake_at = max(
+                        wake_at,
+                        self._last_starvation_wake_at + self.starvation_cooldown_s,
+                    )
+                left = wake_at - time.monotonic()
                 timeout = min(timeout, max(left, 0.0))
         if self.max_wall_hours is not None:
             wall_left_s = (self.max_wall_hours - self.current_wall_hours()) * 3600.0
@@ -1922,6 +2032,9 @@ class PerfGraphOrchestrator:
         self._stop_event.clear()
         self._last_heartbeat_at = None
         self._last_lease_tick_at = None
+        self._starvation_since = None
+        self._last_starvation_wake_at = None
+        self._last_free_gpus = None
         self._refresh_downstream_verify_snapshot()
         self._maybe_heartbeat(force=True)
 
@@ -2056,6 +2169,7 @@ class PerfGraphOrchestrator:
             # 3c. Control-plane manual pause (never kill in-flight work; 0-token sleep).
             manual_paused, manual_pause_reason = is_paused(self.workspace)
             if manual_paused:
+                self._starvation_since = None
                 if self._paused_state != "manual":
                     self._paused_state = "manual"
                     reason_text = manual_pause_reason or "manual pause"
@@ -2126,7 +2240,9 @@ class PerfGraphOrchestrator:
                 self._running[task.id] = task_pool.submit(
                     self._run_task_thread, task_copy, resume_ctx
                 )
+            self._last_free_gpus = free_gpus
             if started:
+                self._starvation_since = None
                 self._refresh_downstream_verify_snapshot()
                 self._save_graph()
 
@@ -2138,6 +2254,7 @@ class PerfGraphOrchestrator:
                 ev.urgent and ev.kind == "task_failed" for ev in self.events
             )
             if spent and approval_blocked and not has_actionable_wake:
+                self._starvation_since = None
                 if self._paused_state != "waiting_approval":
                     self._paused_state = "waiting_approval"
                     self._log(
@@ -2168,6 +2285,9 @@ class PerfGraphOrchestrator:
             # 5a. Periodic background lease supervision (skipped when paused-idle or closing).
             if not (spent and self._done_said):
                 self._maybe_lease_tick()
+
+            # 5b. Concurrency starvation check (lightweight scan with cooldown).
+            self._check_concurrency_starvation()
 
             if spent:
                 if self._done_said:
@@ -2220,6 +2340,7 @@ __all__ = [
     "APPROVALS_RESOLVED_DIRNAME",
     "APPROVALS_TAKEN_DIRNAME",
     "APPROVAL_WAITING_DECISIONS",
+    "CONCURRENCY_STARVATION_KIND",
     "CallbackPerfServices",
     "DEFAULT_ENVIRONMENT_RETRIES",
     "DEFAULT_EVENT_WINDOW_S",
@@ -2229,6 +2350,8 @@ __all__ = [
     "DEFAULT_MAX_PARALLEL_TASKS",
     "DEFAULT_POLL_S",
     "DEFAULT_REVISION_CAP",
+    "DEFAULT_STARVATION_COOLDOWN_S",
+    "DEFAULT_STARVATION_WAKE_S",
     "DISPATCH_DIRNAME",
     "DONE",
     "ENVIRONMENT_FAILURE_RE",

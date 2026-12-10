@@ -2239,3 +2239,231 @@ def test_router_instant_watcher_requires_same_lease_idle_nodes_for_gang(tmp_path
     sel = router.select_site(req_gpus=12, req_wall_s=1800, now=now)
     assert sel.site_id == "site-intact"
     assert sel.tier == "instant_free_watcher"
+
+
+def test_multi_site_ensure_capacity_reclaims_idle_leases_and_records_milestones(
+    tmp_path: Path,
+) -> None:
+    """Verify MultiSiteSpoolExecutor forwards/summarizes RECLAIMED across sites & workflow milestones."""
+    from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
+        BrokerLeaseBackend,
+        CommandOutput,
+    )
+    from agent_flow.workflows.perf_optimize_v2.run.workflow import PerfOptimizeV2Workflow
+    from agent_flow.workflows.perf_optimize_v2.spec.task_schema import load_and_validate_task_yaml
+
+    exec_a, spool_a, remote_spool_a = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, remote_spool_b = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+
+    spec_a = LeaseSpec(
+        cluster="slurm_broker",
+        spool=remote_spool_a,
+        nodes=4,
+        gpus_per_node=4,
+        helper_extra_args=("--cluster", "cluster-a"),
+    )
+    spec_b = LeaseSpec(
+        cluster="slurm_broker",
+        spool=remote_spool_b,
+        nodes=1,
+        gpus_per_node=4,
+        helper_extra_args=("--cluster", "cluster-b"),
+    )
+    cancels_a: list[tuple[str, ...]] = []
+    cancels_b: list[tuple[str, ...]] = []
+    backend_a = BrokerLeaseBackend(
+        spec=spec_a,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=lambda argv: (
+            cancels_a.append(tuple(str(a) for a in argv)) or CommandOutput(0, stdout="ok\n")
+        ),
+    )
+    backend_b = BrokerLeaseBackend(
+        spec=spec_b,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=lambda argv: (
+            cancels_b.append(tuple(str(a) for a in argv)) or CommandOutput(0, stdout="ok\n")
+        ),
+    )
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                exec_a,
+                lease_spec=spec_a,
+                broker_backend=backend_a,
+                gpus_per_node=4,
+                max_nodes=8,
+                interconnect_class="ib",
+            ),
+            SiteEndpoint(
+                "site-b",
+                exec_b,
+                lease_spec=spec_b,
+                broker_backend=backend_b,
+                gpus_per_node=4,
+                max_nodes=8,
+                interconnect_class="roce",
+            ),
+        ]
+    )
+    multi = MultiSiteSpoolExecutor(router)
+
+    t0 = 100_000.0
+
+    def _write_site_watchers(ts: float, *, include_a: bool = True, include_b: bool = True) -> None:
+        if include_a:
+            for idx in range(4):
+                _write_watcher(
+                    spool_a,
+                    f"a-n{idx}",
+                    alive_epoch=ts - 5.0,
+                    ends_at_epoch=ts + 8000.0,
+                    devices=("0", "1", "2", "3"),
+                    free=("0", "1", "2", "3"),
+                    slurm_job="894985",
+                )
+        if include_b:
+            _write_watcher(
+                spool_b,
+                "b-n0",
+                alive_epoch=ts - 5.0,
+                ends_at_epoch=ts + 8000.0,
+                devices=("0", "1", "2", "3"),
+                free=("0", "1", "2", "3"),
+                slurm_job="77001",
+            )
+
+    # Tick 1 (t0): starts idle timers on both sites -> NOOP.
+    _write_site_watchers(t0)
+    s0 = multi.ensure_capacity_for_pending(now=t0)
+    assert s0["action"] == "NOOP"
+    assert cancels_a == [] and cancels_b == []
+
+    # Tick 2 (t0 + 300s): 4N lease on site-a hits 300s -> RECLAIMED; 1N lease on site-b stays NOOP.
+    _write_site_watchers(t0 + 300.0)
+    s300 = multi.ensure_capacity_for_pending(now=t0 + 300.0)
+    assert s300["action"] == "RECLAIMED"
+    assert s300["site_id"] == "site-a"
+    assert s300["interconnect_class"] == "ib"
+    assert s300["job_id"] == "894985"
+    assert s300["nodes"] == 4
+    assert cancels_a == [("/opt/bin/slurm-broker", "job", "cancel", "cluster-a", "894985")]
+    assert cancels_b == []
+    by_site_300 = {d["site_id"]: d for d in s300["site_decisions"]}
+    assert by_site_300["site-a"]["action"] == "RECLAIMED"
+    assert by_site_300["site-b"]["action"] == "NOOP"
+
+    # Tick 3 (t0 + 600s): 1N lease on site-b hits 600s -> RECLAIMED; site-a is NOOP.
+    _write_site_watchers(t0 + 600.0, include_a=False, include_b=True)
+    s600 = multi.ensure_capacity_for_pending(now=t0 + 600.0)
+    assert s600["action"] == "RECLAIMED"
+    assert s600["site_id"] == "site-b"
+    assert s600["interconnect_class"] == "roce"
+    assert s600["job_id"] == "77001"
+    assert s600["nodes"] == 1
+    assert cancels_b == [("/opt/bin/slurm-broker", "job", "cancel", "cluster-b", "77001")]
+
+    # Priority check: RECLAIMED outranks ALREADY_PENDING, while PROVISIONED outranks RECLAIMED.
+    fake_reclaim = _FakeSpoolExecutor(
+        "site-a",
+        "/shared/site-a/spool",
+        lease_decision=LeaseDemandDecision(
+            action="RECLAIMED",
+            job_id="894985",
+            nodes=4,
+            reason="reclaimed idle 4-node lease 894985 after 300s idle",
+        ),
+    )
+    fake_pending = _FakeSpoolExecutor(
+        "site-b",
+        "/shared/site-b/spool",
+        lease_decision=LeaseDemandDecision(
+            action="ALREADY_PENDING",
+            job_id="895000",
+            nodes=1,
+            reason="queued",
+        ),
+    )
+    multi_prio = MultiSiteSpoolExecutor(
+        AdaptiveSiteRouter(
+            [
+                SiteEndpoint("site-a", fake_reclaim, interconnect_class="ib"),
+                SiteEndpoint("site-b", fake_pending, interconnect_class="roce"),
+            ]
+        )
+    )
+    prio_res = multi_prio.ensure_capacity_for_pending()
+    assert prio_res["action"] == "RECLAIMED"
+    assert prio_res["site_id"] == "site-a"
+
+    # Workflow delegated lease tick records LEASE_RECLAIMED into milestones.jsonl!
+    import yaml
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    site_yaml = tmp_path / "site.yaml"
+    site_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "trtllm_repo_path": str(repo_dir),
+                "device": {"arch": "sm_100", "gpus_per_node": 4},
+                "environment": {
+                    "kind": "slurm_lease_spool",
+                    "spool": str(spool_a),
+                    "lease": {"provider": "native_slurm", "max_nodes": 4},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    task_yaml = tmp_path / "task.yaml"
+    task_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "identity": {
+                    "trtllm_repo_path": str(repo_dir),
+                    "base_ref": "HEAD",
+                    "checkpoint_path": str(tmp_path / "ckpt"),
+                    "arch": "sm_100",
+                },
+                "scenario": {
+                    "harness": "aiperf_agentx",
+                    "harness_config": {"preset": "agentx_v2"},
+                    "metric_policy": {
+                        "x_axis": "interactivity_tok_s_user",
+                        "y_axis": "throughput_tok_s_gpu",
+                        "count_cached_tokens": True,
+                    },
+                    "invariants": {"max_seq_len": 131072},
+                },
+                "agents": {"defaults": {"backend": "devin", "model": "gemini-4-neon-xhigh"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    task_spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+    ws = tmp_path / "ws_reclaim_ms"
+    ws.mkdir()
+    wf = PerfOptimizeV2Workflow(
+        task_spec,
+        ws,
+        spool_executor=multi_prio,
+        enable_auto_lease=True,
+    )
+    tick_fn = wf._build_lease_tick_fn(default_spool=str(spool_a))
+    assert tick_fn is not None
+    tick_out = tick_fn()
+    assert tick_out is not None and tick_out["action"] == "RECLAIMED"
+    ms_records = [
+        json.loads(line)
+        for line in (ws / "milestones.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any(
+        r.get("event") == "LEASE_RECLAIMED"
+        and r.get("job_id") == "894985"
+        and r.get("site_id") == "site-a"
+        for r in ms_records
+    )

@@ -2744,3 +2744,436 @@ def test_ensure_capacity_for_pending_nvl72_gang_pool_same_lease_segment_and_reus
     assert d_frag.action == "PROVISIONED"
     assert d_frag.nodes == 3
     assert frag_cmds[0][frag_cmds[0].index("--segment") + 1] == "3"
+
+
+def test_reclaim_idle_leases_multinode_singlenode_busy_protection_and_race_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify idle lease reclaim thresholds (300s/600s), busy protection, race re-check, and 1N scaling."""
+    from dataclasses import replace
+
+    from agent_flow.workflows.perf_optimize_v2.execution import lease_bridge as lb_mod
+
+    # 0. LeaseSpec idle release fields default to 300s / 600s and round-trip cleanly.
+    default_spec = LeaseSpec(spool=str(tmp_path / "spool-def"))
+    assert default_spec.idle_release_multinode_s == 300.0
+    assert default_spec.idle_release_singlenode_s == 600.0
+    assert LeaseSpec.from_dict(default_spec.to_dict()) == default_spec
+    legacy = default_spec.to_dict()
+    legacy.pop("idle_release_multinode_s")
+    legacy.pop("idle_release_singlenode_s")
+    restored = LeaseSpec.from_dict(legacy)
+    assert restored.idle_release_multinode_s == 300.0
+    assert restored.idle_release_singlenode_s == 600.0
+    with pytest.raises(ValueError, match="idle_release_multinode_s"):
+        LeaseSpec(spool=str(tmp_path / "spool-bad"), idle_release_multinode_s=-1.0)
+    with pytest.raises(ValueError, match="idle_release_singlenode_s"):
+        LeaseSpec(spool=str(tmp_path / "spool-bad"), idle_release_singlenode_s=True)  # type: ignore[arg-type]
+
+    # 1. 4N idle lease on broker with pending=[] -> RECLAIMED at 300s, broker cancel called,
+    #    watcher files + matching status.json removed, and no duplicate cancel on next tick.
+    spool_4n = tmp_path / "spool-idle-4n"
+    (spool_4n / "pending").mkdir(parents=True)
+    t0 = 10_000.0
+
+    def _refresh_4n_watchers(
+        ts: float,
+        *,
+        busy_node0: bool = False,
+        job_id: str = "894985",
+    ) -> None:
+        for idx in range(4):
+            is_busy = busy_node0 and idx == 0
+            _write_watcher(
+                spool_4n,
+                watcher=f"node{idx}-{job_id}",
+                slurm_job=job_id,
+                alive_epoch=ts - 5.0,
+                ends_at_epoch=ts + 10_000.0,
+                devices=["0", "1", "2", "3"],
+                free=[] if is_busy else ["0", "1", "2", "3"],
+                running=(
+                    [
+                        {
+                            "name": "active-1n",
+                            "devices": ["0", "1", "2", "3"],
+                            "gpus": 4,
+                            "wall_s": 1800,
+                            "elapsed_s": 50,
+                        }
+                    ]
+                    if is_busy
+                    else []
+                ),
+            )
+        (spool_4n / "status.json").write_text(
+            json.dumps(
+                {
+                    "watcher": f"node0-{job_id}",
+                    "slurm_job": job_id,
+                    "alive_epoch": ts - 5.0,
+                    "devices": ["0", "1", "2", "3"],
+                    "free": ["0", "1", "2", "3"],
+                    "running": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    broker_spec = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=str(spool_4n),
+        nodes=4,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="04:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        storage_mode="shared_fs",
+        helper_extra_args=("--cluster", "site-alpha"),
+    )
+    cancel_cmds: list[tuple[str, ...]] = []
+    broker_backend = BrokerLeaseBackend(
+        spec=broker_spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=lambda argv: (
+            cancel_cmds.append(tuple(str(a) for a in argv)) or CommandOutput(0, stdout="ok\n")
+        ),
+    )
+    sup_4n = LeaseSupervisor(
+        broker_spec,
+        spool_4n / "session_entry.sh",
+        backend=broker_backend,
+    )
+
+    # Tick at t0 and t0 + 299s: still below 300s threshold -> NOOP, zero cancels.
+    _refresh_4n_watchers(t0)
+    d0 = sup_4n.ensure_capacity_for_pending(now=t0)
+    assert d0.action == "NOOP"
+    assert sup_4n._lease_idle_since == {"894985": t0}
+    assert cancel_cmds == []
+
+    _refresh_4n_watchers(t0 + 299.0)
+    d299 = sup_4n.ensure_capacity_for_pending(now=t0 + 299.0)
+    assert d299.action == "NOOP"
+    assert cancel_cmds == []
+
+    # Tick at t0 + 300s: triggers RECLAIMED, cancels via broker, removes watchers & status.json.
+    _refresh_4n_watchers(t0 + 300.0)
+    d300 = sup_4n.ensure_capacity_for_pending(now=t0 + 300.0)
+    assert d300.action == "RECLAIMED"
+    assert d300.job_id == "894985"
+    assert d300.nodes == 4
+    assert "300s idle" in d300.reason
+    assert cancel_cmds == [("/opt/bin/slurm-broker", "job", "cancel", "site-alpha", "894985")]
+    assert "894985" not in sup_4n._lease_idle_since
+    assert list((spool_4n / "watchers").glob("*.json")) == []
+    assert not (spool_4n / "status.json").exists()
+
+    # Next tick after cleanup: NOOP, no duplicate cancel.
+    d360 = sup_4n.ensure_capacity_for_pending(now=t0 + 360.0)
+    assert d360.action == "NOOP"
+    assert len(cancel_cmds) == 1
+
+    # 2. 4N lease with 1 busy node MUST NEVER be reclaimed and clears _lease_idle_since!
+    cancel_cmds.clear()
+    t1 = 20_000.0
+    _refresh_4n_watchers(t1, busy_node0=False, job_id="895574")
+    assert sup_4n.ensure_capacity_for_pending(now=t1).action == "NOOP"
+    assert sup_4n._lease_idle_since["895574"] == t1
+
+    _refresh_4n_watchers(t1 + 250.0, busy_node0=True, job_id="895574")
+    assert sup_4n.ensure_capacity_for_pending(now=t1 + 250.0).action == "NOOP"
+    assert "895574" not in sup_4n._lease_idle_since
+
+    _refresh_4n_watchers(t1 + 600.0, busy_node0=True, job_id="895574")
+    assert sup_4n.ensure_capacity_for_pending(now=t1 + 600.0).action == "NOOP"
+    assert cancel_cmds == []
+
+    # After busy node finishes at t1+700, timer starts fresh -> not reclaimed at t1+900, reclaimed at t1+1000.
+    _refresh_4n_watchers(t1 + 700.0, busy_node0=False, job_id="895574")
+    assert sup_4n.ensure_capacity_for_pending(now=t1 + 700.0).action == "NOOP"
+    assert sup_4n._lease_idle_since["895574"] == t1 + 700.0
+    _refresh_4n_watchers(t1 + 900.0, busy_node0=False, job_id="895574")
+    assert sup_4n.ensure_capacity_for_pending(now=t1 + 900.0).action == "NOOP"
+    assert cancel_cmds == []
+    _refresh_4n_watchers(t1 + 1000.0, busy_node0=False, job_id="895574")
+    d_after_busy = sup_4n.ensure_capacity_for_pending(now=t1 + 1000.0)
+    assert d_after_busy.action == "RECLAIMED"
+    assert d_after_busy.job_id == "895574"
+    assert len(cancel_cmds) == 1
+
+    # 3. 1N idle lease on native Slurm: NOT reclaimed at 300s, RECLAIMED at 600s via scancel!
+    spool_1n = tmp_path / "spool-idle-1n"
+    (spool_1n / "pending").mkdir(parents=True)
+    slurm_spec = _sample_lease_spec(tmp_path / "slurm-1n-case", nodes=1, role="bench")
+    slurm_spec = replace(slurm_spec, spool=str(spool_1n))
+    fake_slurm = _FakeSlurmCluster(start_job_id=77001)
+    fake_slurm.jobs["77001"] = "RUNNING"
+    sup_1n = LeaseSupervisor(slurm_spec, spool_1n / "session_entry.sh", runner=fake_slurm.runner)
+    LeaseState.from_spec(slurm_spec, job_id="77001", status="RUNNING", attempt_id="att-77001").save(
+        sup_1n.state_path
+    )
+
+    t2 = 30_000.0
+    for offset in (0.0, 300.0, 599.0):
+        _write_watcher(
+            spool_1n,
+            watcher="node0-77001",
+            slurm_job="77001",
+            alive_epoch=t2 + offset - 5.0,
+            ends_at_epoch=t2 + offset + 5000.0,
+            devices=["0", "1", "2", "3"],
+            free=["0", "1", "2", "3"],
+            running=[],
+        )
+        res = sup_1n.ensure_capacity_for_pending(now=t2 + offset)
+        assert res.action == "NOOP"
+        assert [c for c in fake_slurm.calls if c[0] == "scancel"] == []
+
+    _write_watcher(
+        spool_1n,
+        watcher="node0-77001",
+        slurm_job="77001",
+        alive_epoch=t2 + 600.0 - 5.0,
+        ends_at_epoch=t2 + 600.0 + 5000.0,
+        devices=["0", "1", "2", "3"],
+        free=["0", "1", "2", "3"],
+        running=[],
+    )
+    d_1n = sup_1n.ensure_capacity_for_pending(now=t2 + 600.0)
+    assert d_1n.action == "RECLAIMED"
+    assert d_1n.job_id == "77001"
+    assert d_1n.nodes == 1
+    assert [c for c in fake_slurm.calls if c[0] == "scancel"] == [("scancel", "77001")]
+    assert list((spool_1n / "watchers").glob("*.json")) == []
+    updated_state = LeaseState.load(sup_1n.state_path)
+    assert updated_state.job_id == ""
+    assert updated_state.status == "RELEASED"
+    assert "77001" in updated_state.previous_job_ids
+
+    # 4. Pre-cancel double-check aborts reclaim if a matching job arrives concurrently!
+    cancel_cmds.clear()
+    t3 = 40_000.0
+    _refresh_4n_watchers(t3, busy_node0=False, job_id="899001")
+    assert sup_4n.reclaim_idle_leases(now=t3) == []
+    _refresh_4n_watchers(t3 + 310.0, busy_node0=False, job_id="899001")
+    orig_parse = lb_mod.parse_pending_spool_demands
+    parse_calls = [0]
+
+    def _racy_parse(root: Path, **kw: Any) -> list[dict[str, Any]]:
+        parse_calls[0] += 1
+        if parse_calls[0] == 1:
+            return []
+        return [{"job_id": "late-gang-4n", "gpus": 16, "wall_s": 1800, "nodes": 4}]
+
+    monkeypatch.setattr(lb_mod, "parse_pending_spool_demands", _racy_parse)
+    try:
+        assert sup_4n.reclaim_idle_leases(now=t3 + 310.0) == []
+    finally:
+        monkeypatch.setattr(lb_mod, "parse_pending_spool_demands", orig_parse)
+    assert cancel_cmds == []
+    assert "899001" not in sup_4n._lease_idle_since
+
+    # 5. Single sporadic 1N pending job beside an idle 4N lease provisions a 1N lease immediately
+    #    (rather than locking the 4N lease) and reclaims the idle 4N lease after 300s!
+    spool_sporadic = tmp_path / "spool-sporadic"
+    (spool_sporadic / "pending").mkdir(parents=True)
+    (spool_sporadic / "pending" / "single-1n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho sporadic\n",
+        encoding="utf-8",
+    )
+    t4 = 50_000.0
+    for idx in range(4):
+        _write_watcher(
+            spool_sporadic,
+            watcher=f"n{idx}-6001",
+            slurm_job="6001",
+            alive_epoch=t4 - 5.0,
+            ends_at_epoch=t4 + 8000.0,
+            devices=["0", "1", "2", "3"],
+            free=["0", "1", "2", "3"],
+            running=[],
+        )
+    sp_spec = replace(broker_spec, spool=str(spool_sporadic), max_concurrent_leases=4)
+    sp_submits: list[tuple[str, ...]] = []
+    sp_cancels: list[tuple[str, ...]] = []
+    sp_jobs: list[dict[str, Any]] = [
+        {
+            "job_id": "6001",
+            "job_name": "perfopt-bench-lease-4n",
+            "state": "RUNNING",
+            "nodes": 4,
+            "time_limit": "04:00:00",
+        }
+    ]
+
+    def _sp_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "list" in cmd:
+            return CommandOutput(0, stdout=json.dumps(sp_jobs))
+        if "submit" in cmd:
+            sp_submits.append(cmd)
+            jid = f"610{len(sp_submits)}"
+            sp_jobs.append(
+                {
+                    "job_id": jid,
+                    "job_name": cmd[cmd.index("--job-name") + 1],
+                    "state": "PENDING",
+                    "nodes": int(cmd[cmd.index("--nodes") + 1]),
+                    "time_limit": cmd[cmd.index("--time-limit") + 1],
+                }
+            )
+            return CommandOutput(0, stdout=json.dumps({"job_id": jid}))
+        if "cancel" in cmd:
+            sp_cancels.append(cmd)
+            return CommandOutput(0, stdout="ok\n")
+        return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+    sp_backend = BrokerLeaseBackend(
+        spec=sp_spec, broker_cli="/opt/bin/slurm-broker", command_runner=_sp_runner
+    )
+    sp_sup = LeaseSupervisor(sp_spec, spool_sporadic / "session_entry.sh", backend=sp_backend)
+
+    # Tick at t4: provisions a 1N lease for single-1n AND starts idle timer for 4N lease 6001!
+    d_sp1 = sp_sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=t4)
+    assert d_sp1.action == "PROVISIONED"
+    assert d_sp1.nodes == 1
+    assert sp_submits[0][sp_submits[0].index("--nodes") + 1] == "1"
+    assert sp_sup._lease_idle_since["6001"] == t4
+
+    # Tick at t4 + 300s (single-1n covered by queued 1N lease): 4N lease 6001 is RECLAIMED!
+    for idx in range(4):
+        _write_watcher(
+            spool_sporadic,
+            watcher=f"n{idx}-6001",
+            slurm_job="6001",
+            alive_epoch=t4 + 295.0,
+            ends_at_epoch=t4 + 8000.0,
+            devices=["0", "1", "2", "3"],
+            free=["0", "1", "2", "3"],
+            running=[],
+        )
+    d_sp2 = sp_sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=t4 + 300.0)
+    assert d_sp2.action == "RECLAIMED"
+    assert d_sp2.job_id == "6001"
+    assert d_sp2.nodes == 4
+    assert len(sp_cancels) == 1
+    assert sp_cancels[0][-1] == "6001"
+
+
+def test_short_multinode_verification_wall_cap_and_long_benchmark_preservation(
+    tmp_path: Path,
+) -> None:
+    """Short multi-node verification jobs cap wall_time; long >=5400s benchmarks keep 04:00:00."""
+    spool = tmp_path / "spool-wall-cap"
+    pdir = spool / "pending"
+    pdir.mkdir(parents=True)
+
+    spec = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=str(spool),
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="04:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        use_gres=False,
+        storage_mode="shared_fs",
+        multi_node_mode="gang",
+        helper_extra_args=("--cluster", "site-alpha"),
+        max_concurrent_leases=4,
+    )
+    now = 60_000.0
+    submitted: list[tuple[str, ...]] = []
+
+    def _runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "list" in cmd:
+            return CommandOutput(0, stdout="[]")
+        if "submit" in cmd:
+            submitted.append(cmd)
+            return CommandOutput(0, stdout=json.dumps({"job_id": f"920{len(submitted)}"}))
+        return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+    backend = BrokerLeaseBackend(
+        spec=spec, broker_cli="/opt/bin/slurm-broker", command_runner=_runner
+    )
+
+    # 1. Short 4N verification job (wall=2400s) -> 01:10:00 (4200s = 2400 + 1800) instead of 04:00:00.
+    (pdir / "tp16-verify.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=4 wall=2400\necho verify\n",
+        encoding="utf-8",
+    )
+    d_short = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=14400,
+        max_nodes=8,
+        now=now,
+    )
+    assert d_short.action == "PROVISIONED"
+    assert d_short.nodes == 4
+    assert d_short.wall_time == "01:10:00"
+    assert submitted[-1][submitted[-1].index("--time-limit") + 1] == "01:10:00"
+
+    # 2. Very short 2N smoke job (wall=600s) -> minimum floor 01:00:00 (3600s).
+    (pdir / "tp16-verify.sh").unlink()
+    (pdir / "tp8-smoke.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=2 wall=600\necho smoke\n",
+        encoding="utf-8",
+    )
+    d_smoke = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=14400,
+        max_nodes=8,
+        now=now,
+    )
+    assert d_smoke.action == "PROVISIONED"
+    assert d_smoke.nodes == 2
+    assert d_smoke.wall_time == "01:00:00"
+    assert submitted[-1][submitted[-1].index("--time-limit") + 1] == "01:00:00"
+
+    # 3. Long 3N benchmark (wall=9600s) -> preserves full 04:00:00 wall limit!
+    (pdir / "tp8-smoke.sh").unlink()
+    (pdir / "disagg-3n-long.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=3 wall=9600\necho long\n",
+        encoding="utf-8",
+    )
+    d_long = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=14400,
+        max_nodes=8,
+        now=now,
+    )
+    assert d_long.action == "PROVISIONED"
+    assert d_long.nodes == 3
+    assert d_long.wall_time == "04:00:00"
+    assert submitted[-1][submitted[-1].index("--time-limit") + 1] == "04:00:00"
+
+    # 4. 5400s multi-node benchmark (> 3600s) -> also preserves full 04:00:00 wall limit!
+    (pdir / "disagg-3n-long.sh").unlink()
+    (pdir / "agg-3n-5400.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=3 wall=5400\necho bench\n",
+        encoding="utf-8",
+    )
+    d_5400 = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        max_wall_s=14400,
+        max_nodes=8,
+        now=now,
+    )
+    assert d_5400.action == "PROVISIONED"
+    assert d_5400.nodes == 3
+    assert d_5400.wall_time == "04:00:00"

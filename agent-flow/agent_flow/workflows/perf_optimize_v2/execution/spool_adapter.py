@@ -58,13 +58,418 @@ SESSION_LOSS_REASONS: frozenset[str] = frozenset({"orphaned", "node_lost"})
 #: Subdirectory staged inside each spool holding the stdlib-only scheduler runtime.
 COMPUTE_RUNTIME_DIRNAME: str = "_compute"
 
+#: Environment variable controlling container-side defense-in-depth idle self-exit.
+ENV_IDLE_EXIT_S: str = "PERFOPT_IDLE_EXIT_S"
+DEFAULT_IDLE_EXIT_MULTINODE_S: float = 420.0
+DEFAULT_IDLE_EXIT_SINGLENODE_S: float = 720.0
+
 _COMPUTE_RUNTIME_FILES: tuple[tuple[str, int], ...] = (
-    ("scheduler.py", 0o755),
     ("spoolctl.py", 0o755),
     ("provenance.py", 0o644),
     ("rebuild.py", 0o755),
     ("steps.py", 0o644),
 )
+
+_PERFOPT_SCHEDULER_WRAPPER = r'''#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Self-contained perf_optimize_v2 spool scheduler wrapper over ``_base_scheduler``.
+
+Adds two multi-node lease efficiency guards on top of the stdlib compute scheduler:
+1. Multi-node 1N admission guard: yields 1N GPU jobs to idle 1N leases for one poll
+   cycle, and defers sporadic 1N jobs on a multi-node lease when no Gang job is
+   pending and ``pending_1n + running_nodes < ceil(lease_nodes / 2)``.
+2. Container-side idle self-exit guard (``PERFOPT_IDLE_EXIT_S``, default 420s for
+   multi-node leases / 720s for single-node leases): when all watchers of a Slurm
+   lease remain 100% idle with an empty pending queue, the coordinator writes
+   ``lease.stop.<SLURM_JOB_ID>`` and all idle watchers exit cleanly.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import _base_scheduler  # noqa: E402
+from _base_scheduler import *  # noqa: E402, F403
+from _base_scheduler import (  # noqa: E402
+    FULL_FILESYSTEM_ERRNOS,
+    HANDOVER_MARGIN_S,
+    POLL_S,
+    WATCHER_STALE_S,
+    Hold,
+    JobSpec,
+    config_from_args,
+    parse_duration,
+    read_json,
+    utc_iso,
+    write_text_atomic,
+)
+
+ENV_IDLE_EXIT_S = "PERFOPT_IDLE_EXIT_S"
+DEFAULT_IDLE_EXIT_MULTINODE_S = 420.0
+DEFAULT_IDLE_EXIT_SINGLENODE_S = 720.0
+_IDLE_EXIT_DISABLE_TOKENS = frozenset({"0", "0s", "off", "false", "no", "none", "disabled"})
+
+
+def __getattr__(name: str) -> Any:
+    return getattr(_base_scheduler, name)
+
+
+class PerfOptScheduler(_base_scheduler.Scheduler):
+    """Spool scheduler with multi-node 1N admission guard and idle self-exit."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._current_pending: list[JobSpec] = []
+        self._live_watchers_cache: list[dict[str, Any]] = []
+        self._yielded_1n: set[str] = set()
+        self._all_idle_since: float | None = None
+        self._should_idle_exit: bool = False
+        self._idle_exit_reason: str = ""
+
+    def _env_lease_nodes(self) -> int:
+        for key in ("SLURM_JOB_NUM_NODES", "SLURM_NNODES"):
+            raw = str(self.environ.get(key) or "").strip()
+            if raw.isdigit() and int(raw) >= 1:
+                return int(raw)
+        return 1
+
+    def _live_watchers_with_self(self, now: float) -> list[dict[str, Any]]:
+        records = [
+            w
+            for w in self.paths.live_watchers(WATCHER_STALE_S, now)
+            if str(w.get("watcher") or "") != self.watcher_id
+        ]
+        records.append(self.snapshot(now))
+        return records
+
+    def _running_watchers_for_job(self, slurm_job: str, live_ids: set[str]) -> set[str]:
+        busy: set[str] = set()
+        if not self.paths.running.is_dir():
+            return busy
+        for rpath in self.paths.running.glob("*.json"):
+            meta = read_json(rpath)
+            if not isinstance(meta, dict):
+                continue
+            if str(meta.get("slurm_job") or "").strip() != slurm_job:
+                continue
+            watcher = str(meta.get("watcher") or "").strip()
+            if not watcher or watcher in live_ids:
+                busy.add(watcher or rpath.stem)
+        return busy
+
+    def _active_gang_for_job(self, slurm_job: str, live_ids: set[str]) -> bool:
+        if not self.paths.gangs.is_dir():
+            return False
+        for gang_dir in self.paths.gangs.iterdir():
+            if not gang_dir.is_dir():
+                continue
+            record = read_json(gang_dir / _base_scheduler.GANG_RECORD)
+            if not isinstance(record, dict):
+                continue
+            alloc = str(record.get("allocation") or "").strip()
+            leader = str(record.get("leader") or "").strip()
+            if alloc == slurm_job and (not leader or leader in live_ids):
+                return True
+        return False
+
+    def _admit(self, now: float) -> None:
+        self._current_pending = self._scan_pending()
+        self._live_watchers_cache = self._live_watchers_with_self(now)
+        active_names = {spec.name for spec in self._current_pending}
+        self._yielded_1n &= active_names
+        super()._admit(now)
+
+    def _admission_hold(self, spec: JobSpec, now: float) -> Hold | None:
+        if (
+            self.slurm_job not in ("", "unknown")
+            and (self.paths.root / f"lease.stop.{self.slurm_job}").is_file()
+        ):
+            return Hold(f"lease {self.slurm_job} is stopping")
+        base_hold = super()._admission_hold(spec, now)
+        if base_hold is not None:
+            return base_hold
+        return self._multinode_1n_hold(spec, now)
+
+    def _multinode_1n_hold(self, spec: JobSpec, now: float) -> Hold | None:
+        if (
+            self.config.lead
+            or spec.gang
+            or not spec.holds_gpus
+            or self.slurm_job in ("", "unknown")
+        ):
+            return None
+
+        by_job: dict[str, list[dict[str, Any]]] = {}
+        for watcher in self._live_watchers_cache:
+            if watcher.get("lead"):
+                continue
+            jid = str(watcher.get("slurm_job") or "").strip()
+            if not jid or jid == "unknown":
+                continue
+            by_job.setdefault(jid, []).append(watcher)
+
+        own_gpu = by_job.get(self.slurm_job, [])
+        lease_nodes = max(len(own_gpu), self._env_lease_nodes())
+        if lease_nodes < 2:
+            return None
+
+        has_pending_gang = any(
+            s.gang and not s.errors and not (self.paths.cancel / s.name).exists()
+            for s in self._current_pending
+        )
+        if has_pending_gang:
+            return None
+
+        req_gpus = len(self.config.devices) if spec.whole else int(spec.gpus or 0)
+        for other_job, other_watchers in sorted(by_job.items()):
+            if other_job == self.slurm_job or len(other_watchers) != 1:
+                continue
+            ow = other_watchers[0]
+            handover = ow.get("handover")
+            if isinstance(handover, dict) and handover.get("successor"):
+                continue
+            if spec.wall_s and float(spec.wall_s) > 0.0:
+                ends = ow.get("ends_at_epoch")
+                if ends is not None:
+                    try:
+                        if float(ends) - now < float(spec.wall_s) + HANDOVER_MARGIN_S:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+            other_free = len(ow.get("free") or [])
+            other_devs = len(ow.get("devices") or [])
+            other_running = ow.get("running") or []
+            if spec.whole:
+                can_fit = (
+                    not other_running
+                    and other_devs > 0
+                    and other_free == other_devs
+                    and other_free >= req_gpus
+                )
+            else:
+                has_whole_running = any(
+                    isinstance(r, dict) and r.get("gpus") == _base_scheduler.ALL_GPUS
+                    for r in other_running
+                )
+                can_fit = not has_whole_running and other_free >= req_gpus
+            if can_fit and spec.name not in self._yielded_1n:
+                self._yielded_1n.add(spec.name)
+                return Hold(f"yielding 1N job {spec.name} to idle 1N lease {other_job}")
+
+        pending_1n_count = sum(
+            1
+            for s in self._current_pending
+            if not s.gang
+            and s.holds_gpus
+            and not s.errors
+            and not (self.paths.cancel / s.name).exists()
+        )
+        live_ids = {str(w.get("watcher") or "") for w in self._live_watchers_cache}
+        busy_watchers = self._running_watchers_for_job(self.slurm_job, live_ids)
+        for watcher in own_gpu:
+            if watcher.get("running") or len(watcher.get("free") or []) < len(
+                watcher.get("devices") or []
+            ):
+                wid = str(watcher.get("watcher") or "")
+                if wid:
+                    busy_watchers.add(wid)
+        if any(job.spec.holds_gpus for job in self.jobs.values()):
+            busy_watchers.add(self.watcher_id)
+
+        running_nodes = len(busy_watchers)
+        min_util_nodes = math.ceil(lease_nodes / 2)
+        if pending_1n_count + running_nodes < min_util_nodes:
+            return Hold(
+                f"multi-node {lease_nodes}-node lease defers sporadic 1N job {spec.name} "
+                f"(pending_1n={pending_1n_count} + running_nodes={running_nodes} < "
+                f"min_nodes={min_util_nodes})"
+            )
+        return None
+
+    def _resolve_idle_exit_s(self, lease_nodes: int) -> float | None:
+        raw = str(self.environ.get(ENV_IDLE_EXIT_S, "")).strip()
+        if raw:
+            if raw.lower() in _IDLE_EXIT_DISABLE_TOKENS:
+                return None
+            try:
+                parsed = float(parse_duration(raw))
+            except ValueError:
+                parsed = -1.0
+            if parsed > 0.0:
+                return parsed
+            if parsed == 0.0:
+                return None
+        if self.slurm_job in ("", "unknown"):
+            return None
+        return (
+            DEFAULT_IDLE_EXIT_MULTINODE_S
+            if lease_nodes >= 2
+            else DEFAULT_IDLE_EXIT_SINGLENODE_S
+        )
+
+    def _has_noncancelled_pending(self) -> bool:
+        if not self.paths.pending.is_dir():
+            return False
+        for path in self.paths.pending.glob("*.sh"):
+            if path.name.startswith(".") or not path.is_file():
+                continue
+            name = path.name[: -len(".sh")]
+            if (self.paths.cancel / name).exists():
+                continue
+            return True
+        return False
+
+    def _is_idle_exit_coordinator(
+        self,
+        own_all: list[dict[str, Any]],
+        own_gpu: list[dict[str, Any]],
+    ) -> bool:
+        if self.config.lead:
+            return True
+        if any(bool(w.get("lead")) for w in own_all):
+            return False
+        node_id = str(self.environ.get("SLURM_NODEID", "")).strip()
+        if node_id.isdigit():
+            return int(node_id) == 0
+        ids = sorted(str(w.get("watcher") or "") for w in own_gpu if w.get("watcher"))
+        return not ids or self.watcher_id == ids[0]
+
+    def _check_idle_self_exit(self, now: float) -> None:
+        if self.jobs:
+            self._all_idle_since = None
+            return
+        if (
+            self.slurm_job not in ("", "unknown")
+            and (self.paths.root / f"lease.stop.{self.slurm_job}").is_file()
+        ):
+            self._should_idle_exit = True
+            self._idle_exit_reason = f"lease stop marker lease.stop.{self.slurm_job} detected"
+            return
+
+        live = self._live_watchers_with_self(now)
+        own_all = [w for w in live if str(w.get("slurm_job") or "") == self.slurm_job]
+        own_gpu = [w for w in own_all if not w.get("lead")]
+        lease_nodes = max(len(own_gpu), self._env_lease_nodes())
+        threshold = self._resolve_idle_exit_s(lease_nodes)
+        if threshold is None:
+            self._all_idle_since = None
+            return
+
+        if self._has_noncancelled_pending():
+            self._all_idle_since = None
+            return
+
+        live_ids = {str(w.get("watcher") or "") for w in live}
+        if self.slurm_job not in ("", "unknown"):
+            if self._active_gang_for_job(self.slurm_job, live_ids):
+                self._all_idle_since = None
+                return
+            if self._running_watchers_for_job(self.slurm_job, live_ids):
+                self._all_idle_since = None
+                return
+
+        for watcher in own_all:
+            if watcher.get("running"):
+                self._all_idle_since = None
+                return
+        for watcher in own_gpu:
+            devs = watcher.get("devices") or []
+            free = watcher.get("free") or []
+            if not devs or len(free) != len(devs) or watcher.get("quarantined"):
+                self._all_idle_since = None
+                return
+
+        if self._all_idle_since is None:
+            self._all_idle_since = now
+            return
+        idle_s = max(0.0, now - self._all_idle_since)
+        if idle_s < threshold:
+            return
+
+        if self.jobs or self._has_noncancelled_pending():
+            self._all_idle_since = None
+            return
+
+        if self._is_idle_exit_coordinator(own_all, own_gpu):
+            if self.slurm_job not in ("", "unknown"):
+                write_text_atomic(
+                    self.paths.root / f"lease.stop.{self.slurm_job}",
+                    f"idle self-exit at {utc_iso(now)} after {idle_s:.0f}s idle\n",
+                )
+            self._should_idle_exit = True
+            self._idle_exit_reason = (
+                f"idle self-exit for {lease_nodes}-node lease {self.slurm_job} "
+                f"after {idle_s:.0f}s idle (threshold={threshold:.0f}s)"
+            )
+
+    def _cleanup_own_watcher_files(self) -> None:
+        (self.paths.watchers / f"{self.watcher_id}.json").unlink(missing_ok=True)
+        snap = read_json(self.paths.snapshot)
+        if isinstance(snap, dict) and snap.get("watcher") == self.watcher_id:
+            self.paths.snapshot.unlink(missing_ok=True)
+
+    def tick(self) -> None:
+        super().tick()
+        self._check_idle_self_exit(self.clock())
+
+    def serve(self) -> int:
+        while True:
+            try:
+                self.tick()
+            except OSError as exc:
+                if exc.errno not in FULL_FILESYSTEM_ERRNOS:
+                    raise
+                print(
+                    f"watcher: {exc.strerror} at {utc_iso()}; retrying next tick",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if self.handover.get("successor") and not self.jobs:
+                self._append_status(
+                    f"watcher: handed over to {self.handover['successor']}, exiting at {utc_iso()}"
+                )
+                self._cleanup_own_watcher_files()
+                return 0
+            if self._should_idle_exit and not self.jobs:
+                self._append_status(
+                    f"watcher: {self._idle_exit_reason or 'idle self-exit'} at {utc_iso()}"
+                )
+                self._cleanup_own_watcher_files()
+                return 0
+            time.sleep(POLL_S)
+
+
+Scheduler = PerfOptScheduler
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _base_scheduler.build_parser().parse_args(argv)
+    scheduler = PerfOptScheduler(args.spool, config_from_args(args, os.environ))
+
+    def _terminated(signum: int, frame: object) -> None:
+        del frame
+        scheduler._append_status(f"watcher: signal {signum} at {utc_iso()}, exiting")
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _terminated)
+    scheduler.announce()
+    return scheduler.serve()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
 
 _SPOOL_SESSION_KEYS: tuple[str, ...] = (
     "name",
@@ -153,6 +558,14 @@ def stage_compute_runtime(spool_local_dir: str | Path) -> Path:
     if not files_src.is_file():
         raise FileNotFoundError(f"missing compute runtime helper: {files_src}")
     _write_bytes_atomic(target_dir / "files.py", files_src.read_bytes(), mode=0o644)
+
+    base_scheduler_src = compute_src / "scheduler.py"
+    if not base_scheduler_src.is_file():
+        raise FileNotFoundError(f"missing compute runtime module: {base_scheduler_src}")
+    _write_bytes_atomic(
+        target_dir / "_base_scheduler.py", base_scheduler_src.read_bytes(), mode=0o644
+    )
+    _write_executable_atomic(target_dir / "scheduler.py", _PERFOPT_SCHEDULER_WRAPPER)
 
     for rel_name, mode in _COMPUTE_RUNTIME_FILES:
         src = compute_src / rel_name
@@ -1293,7 +1706,10 @@ def session_cli_main(argv: list[str] | None = None) -> int:
 __all__ = [
     "CACHE_ENV_MAPPING",
     "COMPUTE_RUNTIME_DIRNAME",
+    "DEFAULT_IDLE_EXIT_MULTINODE_S",
+    "DEFAULT_IDLE_EXIT_SINGLENODE_S",
     "DEFAULT_WATCHER_STALE_S",
+    "ENV_IDLE_EXIT_S",
     "POOL_TO_SPOOL_ROLE",
     "SESSION_LOSS_REASONS",
     "SPOOL_TO_POOL_ROLE",
