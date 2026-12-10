@@ -1204,18 +1204,45 @@ def render_multistep_sbatch(
     *,
     job_name: str = "",
     head_node_env: str = DEFAULT_HEAD_NODE_ENV,
+    service_status_dir: str = "",
+    service_step_names: Sequence[str] | None = None,
+    done_rc_path: str = "",
+    done_json_path: str = "",
+    done_token: str = "",
 ) -> str:
     """Render a native multi-step Slurm ``sbatch`` script launching N-1 services + 1 main step.
 
     Resolves ``HEAD_NODE`` from ``SLURM_JOB_NODELIST``, exports it under ``HEAD_NODE`` and
     ``head_node_env``, starts the first ``N - 1`` service steps in the background via
-    ``srun --mpi=pmix`` (recording their PIDs), runs the final main step in the foreground,
+    ``srun --mpi=pmix`` (recording their PIDs and optionally writing per-step exit codes into
+    ``service_status_dir`` for fail-fast detection), runs the final main step in the foreground,
     and reaps all service steps in an ``EXIT`` trap while preserving the main step exit code.
     """
     normalized_steps = _normalize_broker_steps(steps, min_steps=MIN_BROKER_STEPS, max_steps=None)
     eff_head_env = str(head_node_env or "").strip()
     if not eff_head_env or not _SAFE_ENV_NAME_RE.match(eff_head_env):
         raise ValueError(f"head_node_env must be a valid shell identifier, got {head_node_env!r}")
+
+    num_service_steps = len(normalized_steps) - 1
+    svc_status_dir = str(service_status_dir or "").strip().rstrip("/")
+    resolved_svc_names: list[str] = []
+    if service_step_names is not None and len(service_step_names) > 0:
+        if len(service_step_names) != num_service_steps:
+            raise ValueError(
+                f"service_step_names length ({len(service_step_names)}) must equal "
+                f"number of service steps ({num_service_steps})"
+            )
+        for idx, raw_name in enumerate(service_step_names):
+            cleaned_name = _sanitize_broker_name(str(raw_name).strip()) or f"step_{idx}"
+            resolved_svc_names.append(cleaned_name)
+    else:
+        for idx, step in enumerate(normalized_steps[:-1]):
+            cleaned_name = _sanitize_broker_name(step.container_name) or f"step_{idx}"
+            resolved_svc_names.append(cleaned_name)
+
+    resolved_done_rc = str(done_rc_path or "").strip()
+    resolved_done_json = str(done_json_path or "").strip()
+    resolved_done_token = str(done_token or "").strip()
 
     resolved_name = job_name.strip() if job_name.strip() else spec.resolved_job_name()
     safe_log_prefix = _sanitize_broker_name(resolved_name)
@@ -1352,41 +1379,133 @@ def render_multistep_sbatch(
         body.append("")
         body.append(f"mkdir -p {shlex.quote(log_dir)}")
 
-    body.extend(
+    cleanup_lines: list[str] = [
+        "",
+        "SERVICE_PIDS=()",
+        "_MAIN_DONE=0",
+        "cleanup() {",
+        "  local rc=$?",
+        "  trap - EXIT INT TERM",
+        '  if [[ "$rc" -eq 0 && "${_MAIN_DONE:-0}" -eq 0 ]]; then',
+        "    rc=143",
+        "  fi",
+        '  for pid in "${SERVICE_PIDS[@]+"${SERVICE_PIDS[@]}"}"; do',
+        '    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then',
+        '      kill -TERM "$pid" 2>/dev/null || true',
+        "    fi",
+        "  done",
+        "  if [[ ${#SERVICE_PIDS[@]} -gt 0 ]]; then",
+        "    sleep 2",
+        "  fi",
+        '  for pid in "${SERVICE_PIDS[@]+"${SERVICE_PIDS[@]}"}"; do',
+        '    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then',
+        '      kill -KILL "$pid" 2>/dev/null || true',
+        "    fi",
+        "  done",
+        "  wait 2>/dev/null || true",
+    ]
+    if resolved_done_rc:
+        done_parent = str(Path(resolved_done_rc).parent)
+        cleanup_lines.extend(
+            [
+                f"  if [[ ! -s {shlex.quote(resolved_done_rc)} ]]; then",
+                f"    mkdir -p {shlex.quote(done_parent)} 2>/dev/null || true",
+            ]
+        )
+        if resolved_done_json:
+            cleanup_lines.extend(
+                [
+                    '    _done_reason="error"',
+                    '    if [[ "$rc" -eq 0 ]]; then',
+                    '      _done_reason="exit"',
+                    '    elif [[ "$rc" -eq 124 ]]; then',
+                    '      _done_reason="timeout"',
+                    "    fi",
+                    f"    _done_json_tmp={shlex.quote(resolved_done_json)}.sbatch.tmp.$$",
+                    (
+                        '    printf \'{"execution_mode": "multistep", "job_id": %s, '
+                        '"rc": %d, "reason": "%s", "token": %s}\\n\' '
+                        f'{shlex.quote(json.dumps(resolved_name))} "$rc" "$_done_reason" '
+                        f"{shlex.quote(json.dumps(resolved_done_token))} "
+                        '> "$_done_json_tmp" 2>/dev/null '
+                        f'&& mv -f "$_done_json_tmp" {shlex.quote(resolved_done_json)} 2>/dev/null || true'
+                    ),
+                ]
+            )
+        cleanup_lines.extend(
+            [
+                f"    _done_rc_tmp={shlex.quote(resolved_done_rc)}.sbatch.tmp.$$",
+                '    printf \'%s\\n\' "$rc" > "$_done_rc_tmp" 2>/dev/null '
+                f'&& mv -f "$_done_rc_tmp" {shlex.quote(resolved_done_rc)} 2>/dev/null || true',
+                "  fi",
+            ]
+        )
+    cleanup_lines.extend(
         [
-            "",
-            "SERVICE_PIDS=()",
-            "cleanup() {",
-            "  local rc=$?",
-            "  trap - EXIT INT TERM",
-            '  for pid in "${SERVICE_PIDS[@]+"${SERVICE_PIDS[@]}"}"; do',
-            '    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then',
-            '      kill -TERM "$pid" 2>/dev/null || true',
-            "    fi",
-            "  done",
-            "  if [[ ${#SERVICE_PIDS[@]} -gt 0 ]]; then",
-            "    sleep 2",
-            "  fi",
-            '  for pid in "${SERVICE_PIDS[@]+"${SERVICE_PIDS[@]}"}"; do',
-            '    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then',
-            '      kill -KILL "$pid" 2>/dev/null || true',
-            "    fi",
-            "  done",
-            "  wait 2>/dev/null || true",
             '  exit "$rc"',
             "}",
             "trap cleanup EXIT INT TERM",
             "",
         ]
     )
+    body.extend(cleanup_lines)
+
+    if svc_status_dir:
+        body.extend(
+            [
+                f"SERVICE_STATUS_DIR={shlex.quote(svc_status_dir)}",
+                'rm -rf "$SERVICE_STATUS_DIR" && mkdir -p "$SERVICE_STATUS_DIR"',
+                "",
+            ]
+        )
 
     for idx, step in enumerate(normalized_steps[:-1]):
         step_cmd = " ".join(
             shlex.quote(tok) for tok in _build_step_srun_tokens(step, is_service=True)
         )
-        body.append(f"# Service step {idx}")
-        body.append(f"{step_cmd} </dev/null &")
-        body.append("SERVICE_PIDS+=($!)")
+        step_name = resolved_svc_names[idx]
+        if svc_status_dir:
+            status_file = f"{svc_status_dir}/{step_name}.rc"
+            body.extend(
+                [
+                    f"# Service step {idx} ({step_name})",
+                    "(",
+                    '  _srun_pid=""',
+                    "  _fwd_sig() {",
+                    '    local _sig_rc="$1"',
+                    "    trap - INT TERM",
+                    '    if [[ -n "$_srun_pid" ]] && kill -0 "$_srun_pid" 2>/dev/null; then',
+                    '      kill -TERM "$_srun_pid" 2>/dev/null || true',
+                    '      wait "$_srun_pid" 2>/dev/null || true',
+                    "    fi",
+                    '    exit "$_sig_rc"',
+                    "  }",
+                    "  trap '_fwd_sig 130' INT",
+                    "  trap '_fwd_sig 143' TERM",
+                    "  _step_rc=0",
+                    f"  {step_cmd} </dev/null &",
+                    "  _srun_pid=$!",
+                    '  wait "$_srun_pid" || _step_rc=$?',
+                    f'  if [[ "$_step_rc" -ne 0 || ! -s {shlex.quote(status_file)} ]]; then',
+                    '    mkdir -p "$SERVICE_STATUS_DIR" 2>/dev/null || true',
+                    f"    _rc_tmp={shlex.quote(status_file)}.srun.tmp.$$",
+                    '    printf \'%s\\n\' "$_step_rc" > "$_rc_tmp" 2>/dev/null '
+                    f'&& mv -f "$_rc_tmp" {shlex.quote(status_file)} 2>/dev/null || true',
+                    "  fi",
+                    '  exit "$_step_rc"',
+                    ") &",
+                    "SERVICE_PIDS+=($!)",
+                    "",
+                ]
+            )
+        else:
+            body.append(f"# Service step {idx}")
+            body.append(f"{step_cmd} </dev/null &")
+            body.append("SERVICE_PIDS+=($!)")
+            body.append("")
+
+    if svc_status_dir:
+        body.append("sleep 1")
         body.append("")
 
     main_step = normalized_steps[-1]
@@ -1398,6 +1517,7 @@ def render_multistep_sbatch(
             f"# Main step {len(normalized_steps) - 1}",
             "MAIN_RC=0",
             f"{main_cmd} || MAIN_RC=$?",
+            "_MAIN_DONE=1",
             'exit "$MAIN_RC"',
         ]
     )

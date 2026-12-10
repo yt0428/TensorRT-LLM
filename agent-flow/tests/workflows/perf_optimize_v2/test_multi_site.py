@@ -2126,3 +2126,64 @@ def test_multi_site_forwards_disagg_spec_deployment_gpus_and_total_gpus(tmp_path
     assert collected_real["total_gpus"] == 16
     assert collected_real["nodes"] == 4
     assert collected_real["execution_mode"] == "multistep"
+
+
+def test_multi_site_forwards_commit_sha_and_repo_path_for_sweeps_and_profiles(
+    tmp_path: Path,
+) -> None:
+    """Verify MultiSiteSpoolExecutor forwards commit_sha & repo_path to sweep/profile/milestone delegates."""
+    fake_site = _FakeSpoolExecutor("site-a", str(tmp_path / "spool-a"), gpus_per_node=4)
+    multi = MultiSiteSpoolExecutor(
+        AdaptiveSiteRouter(
+            [
+                SiteEndpoint(
+                    "site-a",
+                    fake_site,
+                    gpus_per_node=4,
+                    max_nodes=4,
+                    queue_probe_fn=lambda: SiteQueueSnapshot("site-a", idle_nodes=4),
+                )
+            ]
+        )
+    )
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    multi.submit_sweep_plan(
+        {"id": "sweep-head"},
+        sweep_points=[{"point_id": "agg_tp8_c4", "concurrency": 4}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-sweep",
+        gpus=8,
+        commit_sha="a1b2c3d4e5f6",
+        repo_path=repo_dir,
+    )
+    assert fake_site.calls[-1][0] == "submit_sweep_plan"
+    assert fake_site.calls[-1][1]["commit_sha"] == "a1b2c3d4e5f6"
+    assert fake_site.calls[-1][1]["repo_path"] == repo_dir
+
+    multi.submit_profile_capture(
+        {"id": "prof-head"},
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-prof",
+        gpus=8,
+        commit_sha="a1b2c3d4e5f6",
+        repo_path=repo_dir,
+    )
+    assert fake_site.calls[-1][0] == "submit_profile_capture"
+    assert fake_site.calls[-1][1]["commit_sha"] == "a1b2c3d4e5f6"
+    assert fake_site.calls[-1][1]["repo_path"] == repo_dir
+
+    multi.submit_milestone_reconcile(
+        {"id": "ms-head"},
+        commit_sha="a1b2c3d4e5f6",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-ms",
+        gpus=8,
+        repo_path=repo_dir,
+    )
+    assert fake_site.calls[-1][0] == "submit_milestone_reconcile"
+    assert fake_site.calls[-1][1]["commit_sha"] == "a1b2c3d4e5f6"
+    assert fake_site.calls[-1][1]["repo_path"] == repo_dir
