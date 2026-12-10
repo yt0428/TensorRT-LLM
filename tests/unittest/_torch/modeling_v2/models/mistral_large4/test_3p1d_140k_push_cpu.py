@@ -69,33 +69,30 @@ def test_pillar1_verify_rows_and_cluster_sizing_b1_to_b64() -> None:
     assert 256 in dep_modeling._TOPK_VERIFY_ROWS
     assert 260 not in dep_modeling._TOPK_VERIFY_ROWS
 
-    assert topk_mod.DEFAULT_VERIFY_CLUSTERS == (2, 4, 8, 16, 32)
-    # SM107 VR200 (212 SMs), 1M context width (1048576): optimal cluster ladder across B=1..64.
+    assert topk_mod.DEFAULT_VERIFY_CLUSTERS == (4, 8, 16, 32)
+    # SM107 VR200 (212 SMs), 1M context width (1048576): heavy-tail straggler-optimal ladder across B=1..64.
     width = 1_048_576
     sm_count = 212
     expected = {
-        4: 32,   # B=1:  128 CTAs (0.60 wave)
+        4: 32,   # B=1:  128 CTAs (falls back to 16 when C=32 unsupported)
         8: 16,   # B=2:  128 CTAs
         12: 16,  # B=3:  192 CTAs
-        16: 8,   # B=4:  128 CTAs
-        24: 8,   # B=6:  192 CTAs
-        28: 4,   # B=7:  112 CTAs
-        52: 4,   # B=13: 208 CTAs
-        56: 2,   # B=14: 112 CTAs
-        64: 2,   # B=16: 128 CTAs
-        96: 2,   # B=24: 192 CTAs
-        104: 2,  # B=26: 208 CTAs
-        128: 2,  # B=32: 256 CTAs (1.21 single-CTA wave)
-        192: 2,  # B=48: 384 CTAs (1.81 single-CTA wave)
-        256: 2,  # B=64: 512 CTAs (2.42 single-CTA waves, <=1.21 at 2 CTAs/SM)
+        16: 8,   # B=4:  C=8 (straggler-optimal)
+        24: 8,   # B=6:  C=8
+        64: 8,   # B=16: C=8
+        96: 8,   # B=24: C=8
+        128: 8,  # B=32: C=8
+        156: 8,  # B=39: C=8 (1248 <= 6*212)
+        160: 4,  # B=40: C=4 (640 CTAs)
+        192: 4,  # B=48: C=4 (768 CTAs)
+        256: 4,  # B=64: C=4 (1024 CTAs)
     }
     for rows, exp_c in expected.items():
         got = topk_mod.select_cluster_size(rows, width, sm_count)
         assert got == exp_c, f"rows={rows}: expected C={exp_c}, got C={got}"
 
-    # Reachable cluster sizes compiles all 5 sizes (2, 4, 8, 16, 32) for 1M width.
+    # Reachable cluster sizes compiles (4, 8, 16, 32) for 1M width.
     assert topk_mod.reachable_cluster_sizes(dep_modeling._TOPK_VERIFY_ROWS, width, sm_count) == (
-        2,
         4,
         8,
         16,

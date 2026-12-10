@@ -522,10 +522,10 @@ cute_dsl_radix_topk_decode = CuteDslRadixTopkDecode()
 CLUSTER_SIZES = (2, 4, 8, 16, 32)
 #: Portable CUDA cluster limit; larger sizes require non-portable opt-in and device verification.
 _PORTABLE_MAX_CLUSTER = 8
-#: Default verification cluster ladder ordered from compact high-batch clusters to SM107 wide CGA.
-DEFAULT_VERIFY_CLUSTERS = (2, 4, 8, 16, 32)
+#: Default verification cluster ladder ordered from high-batch straggler-safe C=4/8 to SM107 wide CGA.
+DEFAULT_VERIFY_CLUSTERS = (4, 8, 16, 32)
 #: Minimum scorer width (columns) per cluster size so each CTA scans enough vectors to amortize
-#: DSMEM histogram reduction: C=2/4/8 through 64K, C=16 above 64K, and C=32 from 256K upward when
+#: DSMEM histogram reduction: C=4/8 through 64K, C=16 above 64K, and C=32 from 256K upward when
 #: supported by the device.
 _CLUSTER_MIN_WIDTH = {2: 20480, 4: 20480, 8: 20480, 16: 65537, 32: 262144}
 
@@ -536,8 +536,12 @@ def select_cluster_size(
     sm_count: int,
     available_clusters: tuple[int, ...] = DEFAULT_VERIFY_CLUSTERS,
 ) -> int:
-    """Pick the largest cluster size in `available_clusters` that keeps `rows * cluster` within
-    one SM wave and gives each CTA enough columns to amortize DSMEM histogram reduction.
+    """Pick the largest cluster size in `available_clusters` that balances SM wave count against
+    heavy-tailed straggler parallelism and DSMEM histogram reduction overhead.
+
+    C=16/32 stay within one SM wave (`rows * cluster <= sm_count`), while C=8 is kept up to
+    6x SM count (~156 rows / B=39 on 212-SM VR200) so long-context stragglers keep 8-CTA
+    parallelism before stepping down to C=4 for B=40..64.
 
     Pure function of host-known static shapes `(rows, width, sm_count)`, safe for CUDA-graph
     capture without inspecting device lengths.
@@ -549,7 +553,8 @@ def select_cluster_size(
         return candidates[0]
     best = candidates[0]
     for cluster in candidates:
-        if rows * cluster <= sm_count and width >= _CLUSTER_MIN_WIDTH.get(cluster, 0):
+        cta_budget = sm_count * 6 if cluster == 8 else sm_count
+        if rows * cluster <= cta_budget and width >= _CLUSTER_MIN_WIDTH.get(cluster, 0):
             best = cluster
     return best
 
