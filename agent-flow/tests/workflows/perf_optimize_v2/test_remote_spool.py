@@ -5389,3 +5389,600 @@ def test_gang_script_real_bash_failfast_cleanup_and_routing_modes(tmp_path: Path
     assert len(broker_calls) == 1
     assert "submit-steps" in broker_calls[0]
     assert not (local_spool / "pending" / f"{meta_ms['job_id']}.sh").exists()
+
+
+def test_resolve_multistep_lease_spec_preserves_configured_wall_time(tmp_path: Path) -> None:
+    """Verify _resolve_multistep_lease_spec never shrinks Slurm wall_time below configured lease limit."""
+    sbatch_calls: list[tuple[str, ...]] = []
+
+    def _sbatch_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        sbatch_calls.append(cmd)
+        if cmd[0] == "sbatch":
+            return CommandOutput(0, stdout="730011\n")
+        return CommandOutput(1, stderr=f"unexpected cmd: {cmd}")
+
+    executor, _, runner_dir, _ = _make_mounted_multistep_setup(
+        tmp_path,
+        tag="ms-wall-preserve",
+        broker_backend=None,
+        slurm_runner=_sbatch_runner,
+    )
+
+    # 1. Lease configured with 04:00:00 and estimated wall_s=7200 must keep 04:00:00 (never 02:00:00).
+    assert executor.lease_spec is not None
+    assert executor.lease_spec.wall_time == "04:00:00"
+    spec_4h = executor._resolve_multistep_lease_spec(
+        {"id": "disagg-3n"},
+        nodes=3,
+        gpus_per_node=4,
+        wall_s=7200,
+        job_name="disagg-3n-job",
+        mounts=(),
+        container_image="/shared/images/runtime.sqsh",
+        workdir="/workspace/TensorRT-LLM",
+    )
+    assert spec_4h.wall_time == "04:00:00"
+    assert spec_4h.nodes == 3
+
+    # 2. When requested wall_s exceeds configured lease wall_time, expand up to max(configured, wall_s).
+    executor.lease_spec = LeaseSpec(**{**executor.lease_spec.to_dict(), "wall_time": "02:00:00"})
+    spec_expanded = executor._resolve_multistep_lease_spec(
+        {"id": "disagg-expand"},
+        nodes=3,
+        gpus_per_node=4,
+        wall_s=9600,
+        job_name="disagg-expand-job",
+        mounts=(),
+        container_image="/shared/images/runtime.sqsh",
+        workdir="/workspace/TensorRT-LLM",
+    )
+    assert spec_expanded.wall_time == "02:40:00"
+
+    # 3. Task-derived LeaseSpec (self.lease_spec is None) preserves task environment.lease time_limit.
+    executor.lease_spec = None
+    task_with_lease = {
+        "id": "task-lease-4h",
+        "environment": {
+            "container_image": "/shared/images/runtime.sqsh",
+            "gpus_per_node": 4,
+            "lease": {
+                "provider": "slurm",
+                "partition": "gpu-part",
+                "account": "perf-acct",
+                "time_limit": "04:00:00",
+                "storage_mode": "shared_fs",
+            },
+        },
+    }
+    spec_from_task = executor._resolve_multistep_lease_spec(
+        task_with_lease,
+        nodes=3,
+        gpus_per_node=4,
+        wall_s=7200,
+        job_name="task-lease-job",
+        mounts=(),
+        container_image="/shared/images/runtime.sqsh",
+        workdir="/workspace/TensorRT-LLM",
+    )
+    assert spec_from_task.wall_time == "04:00:00"
+
+    # 4. Fallback with no lease_spec and no site time_limit uses max(wall_s + 1800, 14400).
+    spec_fallback = executor._resolve_multistep_lease_spec(
+        {"id": "no-lease"},
+        nodes=3,
+        gpus_per_node=4,
+        wall_s=7200,
+        job_name="no-lease-job",
+        mounts=(),
+        container_image="/shared/images/runtime.sqsh",
+        workdir="/workspace/TensorRT-LLM",
+    )
+    assert spec_fallback.wall_time == "04:00:00"
+
+    spec_fallback_long = executor._resolve_multistep_lease_spec(
+        {"id": "no-lease-long"},
+        nodes=3,
+        gpus_per_node=4,
+        wall_s=15000,
+        job_name="no-lease-long-job",
+        mounts=(),
+        container_image="/shared/images/runtime.sqsh",
+        workdir="/workspace/TensorRT-LLM",
+    )
+    assert spec_fallback_long.wall_time == "04:40:00"
+
+    # 5. End-to-end 3N Disagg 1P2D 3600s c=64 multistep sbatch keeps #SBATCH --time=04:00:00
+    #    and computes heavy preferred/min_safe bounds (9600s / 7200s).
+    from dataclasses import replace as dc_replace
+
+    executor2, _, runner_dir2, _ = _make_mounted_multistep_setup(
+        tmp_path,
+        tag="ms-e2e-disagg",
+        broker_backend=None,
+        slurm_runner=_sbatch_runner,
+    )
+    executor2.config = dc_replace(
+        executor2.config,
+        scenario_harness="aiperf_agentx",
+        scenario_duration_s=3600,
+        session_time_limit_s=14400,
+        session_handover_lead_s=900,
+    )
+    meta_disagg = executor2.submit_sweep_plan(
+        {"id": "disagg-1p2d-3600"},
+        sweep_points=[{"point_id": "c64", "concurrency": 64}],
+        runner_dir=runner_dir2,
+        out_dir=tmp_path / "out-disagg-4h",
+        deployment="disagg",
+        disagg_spec={"ctx_instances": 1, "gen_instances": 2},
+    )
+    assert meta_disagg["execution_mode"] == "multistep"
+    assert meta_disagg["preferred_wall_s"] == 9600
+    assert meta_disagg["min_safe_wall_s"] == 7200
+    assert meta_disagg["wall_s"] == 9600
+    sbatch_text = (tmp_path / "out-disagg-4h" / "multistep.sbatch").read_text(encoding="utf-8")
+    assert "#SBATCH --time=04:00:00" in sbatch_text
+    assert "#SBATCH --time=02:00:00" not in sbatch_text
+    _check_shell_syntax(sbatch_text, tmp_path, "disagg_4h_multistep.sbatch")
+
+
+def test_resolve_job_wall_bounds_heavy_disagg_and_high_concurrency(tmp_path: Path) -> None:
+    """Verify 3600s Disagg and c>=32 get 9600s/7200s bounds while low-concurrency Agg stays 6600s/5100s."""
+    # 1. 1-point 3600s Disagg -> preferred >= 9600s, min_safe >= 7200s.
+    chosen_d, pref_d, safe_d, adv_d = _resolve_job_wall_bounds(
+        {"id": "disagg-1pt"},
+        duration_s=3600,
+        num_points=1,
+        deployment="disagg",
+    )
+    assert (chosen_d, pref_d, safe_d) == (9600, 9600, 7200)
+    assert adv_d == ""
+
+    # 2. 1-point 3600s high-concurrency (c=64 and threshold c=32) -> preferred=9600s, min_safe=7200s.
+    for conc in (32, 64):
+        chosen_hi, pref_hi, safe_hi, _ = _resolve_job_wall_bounds(
+            {"id": f"agg-c{conc}"},
+            duration_s=3600,
+            num_points=1,
+            deployment="agg",
+            max_concurrency=conc,
+        )
+        assert pref_hi >= 9600
+        assert safe_hi >= 7200
+        assert (chosen_hi, pref_hi, safe_hi) == (9600, 9600, 7200)
+
+    # 3. 2-point 3600s Disagg scales linearly: 2*(3600+2400)+3600=15600, 2*(3600+1800)+1800=12600.
+    chosen_2d, pref_2d, safe_2d, _ = _resolve_job_wall_bounds(
+        {"id": "disagg-2pt"},
+        duration_s=3600,
+        num_points=2,
+        deployment="disagg",
+        max_concurrency=64,
+    )
+    assert (chosen_2d, pref_2d, safe_2d) == (15600, 15600, 12600)
+
+    # 4. Low-concurrency Agg (c=4, c=16, or omitted) keeps original 6600s / 5100s bounds.
+    for conc_lo in (4, 16, None):
+        chosen_lo, pref_lo, safe_lo, _ = _resolve_job_wall_bounds(
+            {"id": f"agg-lo-{conc_lo}"},
+            duration_s=3600,
+            num_points=1,
+            deployment="agg",
+            max_concurrency=conc_lo,
+        )
+        assert (chosen_lo, pref_lo, safe_lo) == (6600, 6600, 5100)
+
+    # 5. Threading through submit_sweep_plan & submit_bench_candidate on MountedSharedSpoolExecutor.
+    local_mount = tmp_path / "mnt"
+    local_mount.mkdir()
+    remote_prefix = "/cluster/shared/acct"
+    remote_root = f"{remote_prefix}/perf-opt-v2"
+    remote_spool = f"{remote_root}/spools/bench"
+    cfg = RemoteSpoolConfig(
+        lease_job_id="770099",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        storage_mode="shared_fs",
+        gpus_per_node=4,
+        scenario_harness="aiperf_agentx",
+        scenario_duration_s=3600,
+        session_time_limit_s=14400,
+        session_handover_lead_s=900,
+    )
+    executor = MountedSharedSpoolExecutor(
+        cfg,
+        mount_map={remote_prefix: str(local_mount)},
+        poll_interval_s=0.01,
+    )
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    for name in ("launch_server.sh", "run_bench.sh", "run_profile.sh", "run_accuracy.sh"):
+        p = runner_dir / name
+        p.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    meta_sweep_hi = executor.submit_sweep_plan(
+        {"id": "sweep-c64"},
+        sweep_points=[{"point_id": "c64", "concurrency": 64}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out_sweep_c64",
+    )
+    assert meta_sweep_hi["preferred_wall_s"] == 9600
+    assert meta_sweep_hi["min_safe_wall_s"] == 7200
+    assert meta_sweep_hi["wall_s"] == 9600
+
+    meta_sweep_lo = executor.submit_sweep_plan(
+        {"id": "sweep-c4"},
+        sweep_points=[{"point_id": "c4", "concurrency": 4}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out_sweep_c4",
+    )
+    assert meta_sweep_lo["preferred_wall_s"] == 6600
+    assert meta_sweep_lo["min_safe_wall_s"] == 5100
+    assert meta_sweep_lo["wall_s"] == 6600
+
+    meta_cand_hi = executor.submit_bench_candidate(
+        {"id": "cand-c64"},
+        commit_sha="deadbeef1234",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out_cand_c64",
+        concurrency=64,
+    )
+    assert meta_cand_hi["preferred_wall_s"] == 9600
+    assert meta_cand_hi["min_safe_wall_s"] == 7200
+    assert meta_cand_hi["wall_s"] == 9600
+
+    meta_cand_lo = executor.submit_bench_candidate(
+        {"id": "cand-c4"},
+        commit_sha="deadbeef1234",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out_cand_c4",
+        concurrency=4,
+    )
+    assert meta_cand_lo["preferred_wall_s"] == 6600
+    assert meta_cand_lo["min_safe_wall_s"] == 5100
+    assert meta_cand_lo["wall_s"] == 6600
+
+
+def test_done_receipt_written_on_bench_ok_survives_teardown_sigterm(tmp_path: Path) -> None:
+    """Verify BENCH_OK=1 writes done receipt immediately and teardown SIGTERM cannot clobber rc=0."""
+    import signal
+    import socket
+
+    spool_dir = tmp_path / "spool"
+    spool_dir.mkdir(parents=True)
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path)}
+
+    def _wait_for_file(path: Path, timeout_s: float = 8.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if path.is_file():
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"timed out waiting for marker file {path}")
+
+    # 1. Agg Main & Disagg Main & Gang Main all define write_done_receipt and invoke it on BENCH_OK=1.
+    agg_plan = build_multinode_or_disagg_steps(
+        job_id="agg-teardown-sigterm",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=(),
+        container_workdir=str(workdir),
+        container_run_dir=str(tmp_path / "run-agg"),
+        container_out_dir=str(tmp_path / "run-agg" / "out"),
+        container_spool_dir=str(spool_dir),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        bench_commands=["true"],
+        ready_timeout_s=30,
+        python_bin=sys.executable,
+        token="tok-agg-td",
+        env={},
+    )
+    disagg_plan = build_multinode_or_disagg_steps(
+        job_id="disagg-teardown-sigterm",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=(),
+        container_workdir=str(workdir),
+        container_run_dir=str(tmp_path / "run-disagg"),
+        container_out_dir=str(tmp_path / "run-disagg" / "out"),
+        container_spool_dir=str(spool_dir),
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={"ctx_instances": 1, "gen_instances": 2},
+        bench_commands=["true"],
+        ready_timeout_s=30,
+        python_bin=sys.executable,
+        token="tok-disagg-td",
+        env={},
+    )
+    for label, script_text in (
+        ("agg_main.sh", agg_plan.steps[1].command[-1]),
+        ("disagg_main.sh", disagg_plan.steps[-1].command[-1]),
+    ):
+        _check_shell_syntax(script_text, tmp_path, label)
+        assert "_DONE_RECEIPT_WRITTEN=0" in script_text
+        assert "write_done_receipt()" in script_text
+        assert "BENCH_OK=1\nwrite_done_receipt 0" in script_text
+
+    # 2. Real bash execution: SIGTERM during post-BENCH_OK teardown MUST keep done rc=0, reason=exit.
+    td_marker = tmp_path / "teardown_entered.flag"
+    td_script = (
+        agg_plan.steps[1]
+        .command[-1]
+        .replace("while true; do", "while true; do\n  break", 1)
+        .replace(
+            "BENCH_OK=1\nwrite_done_receipt 0",
+            (
+                "BENCH_OK=1\n"
+                "write_done_receipt 0\n"
+                f"touch {shlex.quote(str(td_marker))}\n"
+                "sleep 10 &\n"
+                "_TD_PID=$!\n"
+                'wait "$_TD_PID" || true'
+            ),
+            1,
+        )
+    )
+    proc = subprocess.Popen(
+        ["bash", "-c", td_script],
+        env={**clean_env, "PERFOPT_HEAD_NODE": "127.0.0.1"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _wait_for_file(td_marker)
+        # Receipt must already exist with rc=0 BEFORE teardown completes!
+        assert (spool_dir / "done" / "agg-teardown-sigterm.rc").read_text(
+            encoding="utf-8"
+        ).strip() == "0"
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    assert (spool_dir / "done" / "agg-teardown-sigterm.rc").read_text(
+        encoding="utf-8"
+    ).strip() == "0"
+    td_done = json.loads(
+        (spool_dir / "done" / "agg-teardown-sigterm.json").read_text(encoding="utf-8")
+    )
+    assert td_done["rc"] == 0
+    assert td_done["reason"] == "exit"
+
+    # 2b. Real bash execution on Disagg Main: SIGTERM while cleanup_main stops PROXY_PID
+    #     still preserves rc=0, reason=exit (already written upon BENCH_OK=1).
+    disagg_run = tmp_path / "run-disagg"
+    (disagg_run / "endpoints").mkdir(parents=True, exist_ok=True)
+    for ep_name in ("ctx_0.endpoint", "gen_0.endpoint", "gen_1.endpoint"):
+        (disagg_run / "endpoints" / ep_name).write_text("127.0.0.1:8100\n", encoding="utf-8")
+    disagg_fake_bin = tmp_path / "disagg-fake-bin"
+    disagg_fake_bin.mkdir()
+    (disagg_fake_bin / "trtllm-serve").write_text(
+        "#!/usr/bin/env bash\ntrap '' TERM\nsleep 30\n", encoding="utf-8"
+    )
+    (disagg_fake_bin / "trtllm-serve").chmod(0o755)
+    disagg_td_marker = tmp_path / "disagg_cleanup_entered.flag"
+    disagg_td_script = (
+        disagg_plan.steps[-1]
+        .command[-1]
+        .replace(
+            "START_TS=$(date +%s)\nwhile true; do",
+            "START_TS=$(date +%s)\nwhile true; do\n  break",
+            1,
+        )
+        .replace(
+            '  if [[ -n "${PROXY_PID:-}" ]] && kill -0 "${PROXY_PID}" 2>/dev/null; then',
+            (
+                '  if [[ -n "${PROXY_PID:-}" ]] && kill -0 "${PROXY_PID}" 2>/dev/null; then\n'
+                f"    touch {shlex.quote(str(disagg_td_marker))}"
+            ),
+            1,
+        )
+    )
+    assert str(disagg_td_marker) in disagg_td_script
+    disagg_proc = subprocess.Popen(
+        ["bash", "-c", disagg_td_script],
+        env={
+            "PATH": f"{disagg_fake_bin}:{clean_env['PATH']}",
+            "HOME": str(tmp_path),
+            "PERFOPT_HEAD_NODE": "127.0.0.1",
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _wait_for_file(disagg_td_marker)
+        assert (spool_dir / "done" / "disagg-teardown-sigterm.rc").read_text(
+            encoding="utf-8"
+        ).strip() == "0"
+        disagg_proc.send_signal(signal.SIGTERM)
+        disagg_proc.wait(timeout=10)
+    finally:
+        if disagg_proc.poll() is None:
+            os.killpg(disagg_proc.pid, signal.SIGKILL)
+            disagg_proc.wait(timeout=5)
+        else:
+            try:
+                os.killpg(disagg_proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    assert (spool_dir / "done" / "disagg-teardown-sigterm.rc").read_text(
+        encoding="utf-8"
+    ).strip() == "0"
+    disagg_td_done = json.loads(
+        (spool_dir / "done" / "disagg-teardown-sigterm.json").read_text(encoding="utf-8")
+    )
+    assert disagg_td_done["rc"] == 0
+    assert disagg_td_done["reason"] == "exit"
+    assert disagg_td_done["deployment"] == "disagg"
+
+    # 3. Real bash execution: SIGTERM BEFORE bench_commands completes MUST still record rc=143, reason=error.
+    pre_marker = tmp_path / "pre_bench.flag"
+    pre_plan = build_multinode_or_disagg_steps(
+        job_id="agg-prebench-sigterm",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=(),
+        container_workdir=str(workdir),
+        container_run_dir=str(tmp_path / "run-pre"),
+        container_out_dir=str(tmp_path / "run-pre" / "out"),
+        container_spool_dir=str(spool_dir),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        bench_commands=[f'touch {shlex.quote(str(pre_marker))}; sleep 10 & _W=$!; wait "$_W"'],
+        ready_timeout_s=30,
+        python_bin=sys.executable,
+        token="tok-pre-sigterm",
+        env={},
+    )
+    pre_script = (
+        pre_plan.steps[1].command[-1].replace("while true; do", "while true; do\n  break", 1)
+    )
+    pre_proc = subprocess.Popen(
+        ["bash", "-c", pre_script],
+        env={**clean_env, "PERFOPT_HEAD_NODE": "127.0.0.1"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _wait_for_file(pre_marker)
+        assert not (spool_dir / "done" / "agg-prebench-sigterm.rc").exists()
+        pre_proc.send_signal(signal.SIGTERM)
+        pre_proc.wait(timeout=10)
+    finally:
+        if pre_proc.poll() is None:
+            os.killpg(pre_proc.pid, signal.SIGKILL)
+            pre_proc.wait(timeout=5)
+        else:
+            try:
+                os.killpg(pre_proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    assert pre_proc.returncode == 143
+    assert (spool_dir / "done" / "agg-prebench-sigterm.rc").read_text(
+        encoding="utf-8"
+    ).strip() == "143"
+    pre_done = json.loads(
+        (spool_dir / "done" / "agg-prebench-sigterm.json").read_text(encoding="utf-8")
+    )
+    assert pre_done["rc"] == 143
+    assert pre_done["reason"] == "error"
+
+    # 4. Real bash execution on Gang Main: SIGTERM after BENCH_OK=1 keeps done rc=0, reason=exit.
+    stage_compute_runtime(spool_dir)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = int(s.getsockname()[1])
+    gang_run = tmp_path / "run-gang-td"
+    gang_local_tmp = tmp_path / "gang-tmp"
+    gang_local_tmp.mkdir()
+    gang_fake_bin = tmp_path / "gang-fake-bin"
+    gang_fake_bin.mkdir()
+    (gang_fake_bin / "mpirun").write_text("#!/usr/bin/env bash\nsleep 30\n", encoding="utf-8")
+    (gang_fake_bin / "mpirun").chmod(0o755)
+    gang_plan = build_gang_job_script(
+        job_id="gang-teardown-sigterm",
+        container_workdir=str(workdir),
+        container_run_dir=str(gang_run),
+        container_out_dir=str(gang_run / "out"),
+        container_spool_dir=str(spool_dir),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        bench_commands=["true"],
+        ready_timeout_s=30,
+        python_bin=sys.executable,
+        token="tok-gang-td",
+        env={},
+        py_rsh_port=free_port,
+    )
+    _check_shell_syntax(gang_plan.script, tmp_path, "gang_teardown_sigterm.sh")
+    assert "  BENCH_OK=1\n  write_done_receipt 0" in gang_plan.script
+    gang_run.mkdir(parents=True, exist_ok=True)
+    tok_file = gang_run / "py_rsh.token"
+    tok_file.write_text(gang_plan.py_rsh_token + "\n", encoding="utf-8")
+    tok_file.chmod(0o600)
+    (gang_run / "gang_ready").mkdir(parents=True, exist_ok=True)
+    (gang_run / "gang_ready" / "node_1.ready").write_text("127.0.0.1\n", encoding="utf-8")
+
+    gang_td_marker = tmp_path / "gang_teardown.flag"
+    gang_td_script = gang_plan.script.replace(
+        "  while true; do\n    _check_service_failures",
+        "  while true; do\n    break\n    _check_service_failures",
+        1,
+    ).replace(
+        "  BENCH_OK=1\n  write_done_receipt 0",
+        (
+            "  BENCH_OK=1\n"
+            "  write_done_receipt 0\n"
+            f"  touch {shlex.quote(str(gang_td_marker))}\n"
+            "  sleep 10 &\n"
+            "  _GTD_PID=$!\n"
+            '  wait "$_GTD_PID" || true'
+        ),
+        1,
+    )
+    gang_proc = subprocess.Popen(
+        ["bash", "-c", gang_td_script],
+        env={
+            "PATH": f"{gang_fake_bin}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "TMPDIR": str(gang_local_tmp),
+            "MV2FLOW_JOB_NODE_RANK": "0",
+            "MV2FLOW_JOB_NODES": "2",
+            "MV2FLOW_JOB_HOSTS": "127.0.0.1,127.0.0.1",
+            "MV2FLOW_JOB_MASTER": "127.0.0.1",
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _wait_for_file(gang_td_marker)
+        assert (spool_dir / "done" / "gang-teardown-sigterm.rc").read_text(
+            encoding="utf-8"
+        ).strip() == "0"
+        gang_proc.send_signal(signal.SIGTERM)
+        gang_proc.wait(timeout=15)
+    finally:
+        if gang_proc.poll() is None:
+            os.killpg(gang_proc.pid, signal.SIGKILL)
+            gang_proc.wait(timeout=5)
+        else:
+            try:
+                os.killpg(gang_proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    assert (spool_dir / "done" / "gang-teardown-sigterm.rc").read_text(
+        encoding="utf-8"
+    ).strip() == "0"
+    gang_done = json.loads(
+        (spool_dir / "done" / "gang-teardown-sigterm.json").read_text(encoding="utf-8")
+    )
+    assert gang_done["rc"] == 0
+    assert gang_done["reason"] == "exit"
+    assert gang_done["execution_mode"] == "gang"
