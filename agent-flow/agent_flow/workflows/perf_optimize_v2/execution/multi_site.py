@@ -40,6 +40,7 @@ from .remote_spool import (
     DEFAULT_SERVER_READY_TIMEOUT_S,
     DEFAULT_STANDARD_JOB_WALL_S,
     DEFAULT_WALL_HANDOVER_MARGIN_S,
+    _infer_required_gpus,
     reconcile_orphaned_pending_jobs,
 )
 from .spool_adapter import DEFAULT_WATCHER_STALE_S
@@ -1351,12 +1352,22 @@ def _copy_bench_point_fields(source: Mapping[str, Any], target: dict[str, Any]) 
             conc_val = 0
         if conc_val > 0:
             target["concurrency"] = conc_val
-    for key in ("point_id", "topology", "regime"):
+    for key in ("point_id", "topology", "regime", "deployment", "execution_mode", "slurm_job_id"):
         if key in target and str(target.get(key) or "").strip():
             continue
         raw_val = source.get(key)
         if raw_val is not None and str(raw_val).strip():
             target[key] = str(raw_val).strip()
+    for int_key in ("total_gpus", "gpus", "nodes"):
+        if int_key in target and _parse_positive_int(target.get(int_key)) is not None:
+            continue
+        parsed_int = _parse_positive_int(source.get(int_key))
+        if parsed_int is not None:
+            target[int_key] = parsed_int
+    if "total_gpus" not in target and _parse_positive_int(target.get("gpus")) is not None:
+        target["total_gpus"] = int(target["gpus"])
+    elif "gpus" not in target and _parse_positive_int(target.get("total_gpus")) is not None:
+        target["gpus"] = int(target["total_gpus"])
 
 
 def _extract_task_attr_or_key(task: Any, key: str) -> Any:
@@ -1413,6 +1424,19 @@ class MultiSiteSpoolExecutor:
         self._lock = threading.RLock()
         self._job_site_map: dict[str, str] = {}
         self._spool_site_map: dict[str, set[str]] = {}
+        for ep in self.router.endpoints:
+            if (
+                ep.broker_backend is not None
+                and hasattr(ep.spool_executor, "broker_backend")
+                and getattr(ep.spool_executor, "broker_backend", None) is None
+            ):
+                ep.spool_executor.broker_backend = ep.broker_backend
+            if (
+                ep.lease_spec is not None
+                and hasattr(ep.spool_executor, "lease_spec")
+                and getattr(ep.spool_executor, "lease_spec", None) is None
+            ):
+                ep.spool_executor.lease_spec = ep.lease_spec
 
     @property
     def default_spool_dir(self) -> str:
@@ -1481,34 +1505,36 @@ class MultiSiteSpoolExecutor:
         gpus: int | None = None,
         wall_s: int | float | str | None = None,
         sweep_points: Sequence[Mapping[str, Any]] | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        base_config_path: Path | str | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
     ) -> tuple[int, int, str | None, str | None]:
+        del deployment
         if isinstance(gpus, int) and not isinstance(gpus, bool) and gpus == 0:
             req_gpus: int | None = 0
         else:
             req_gpus = _parse_positive_int(gpus)
-        if req_gpus is None and sweep_points:
-            point_gpus = [
-                g
-                for pt in sweep_points
-                if isinstance(pt, Mapping)
-                for g in (_parse_positive_int(pt.get("gpus") or pt.get("num_gpus")),)
-                if g is not None
-            ]
-            if point_gpus:
-                req_gpus = max(point_gpus)
         if req_gpus is None:
-            for key in ("gpus", "num_gpus"):
-                parsed = _parse_positive_int(_extract_task_attr_or_key(task, key))
-                if parsed is not None:
-                    req_gpus = parsed
-                    break
-        if req_gpus is None:
-            if self.default_gpus is not None:
-                req_gpus = self.default_gpus
-            else:
-                req_gpus = self.router.endpoints[0].gpus_per_node
+            base_cfg_yaml = ""
+            if base_config_path is not None:
+                cfg_p = Path(base_config_path)
+                if cfg_p.is_file():
+                    try:
+                        base_cfg_yaml = cfg_p.read_text(encoding="utf-8")
+                    except OSError:
+                        base_cfg_yaml = ""
+            fallback_gpn = self.router.endpoints[0].gpus_per_node
+            fallback_gpus = self.default_gpus if self.default_gpus is not None else fallback_gpn
+            req_gpus = _infer_required_gpus(
+                task,
+                sweep_points=sweep_points,
+                base_config_yaml=base_cfg_yaml,
+                disagg_spec=disagg_spec,
+                default_gpus=fallback_gpus,
+                gpus_per_node=fallback_gpn,
+            )
 
         req_wall_s = _parse_positive_duration_s(wall_s)
         if req_wall_s is None:
@@ -1787,6 +1813,9 @@ class MultiSiteSpoolExecutor:
         gpus: int | None = None,
         wall_s: int | float | str | None = None,
         sweep_points: Sequence[Mapping[str, Any]] | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        base_config_path: Path | str | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
         delegate_kwargs: Mapping[str, Any],
@@ -1796,6 +1825,9 @@ class MultiSiteSpoolExecutor:
             gpus=gpus,
             wall_s=wall_s,
             sweep_points=sweep_points,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
         )
@@ -1807,9 +1839,23 @@ class MultiSiteSpoolExecutor:
         )
         endpoint = self.router.get_endpoint(selection.site_id)
         delegate = getattr(endpoint.spool_executor, method_name)
-        raw_meta = _call_filtered(delegate, task, **delegate_kwargs)
+        eff_delegate_kwargs = dict(delegate_kwargs)
+        if deployment and str(deployment).strip():
+            eff_delegate_kwargs["deployment"] = str(deployment).strip()
+        if disagg_spec is not None:
+            eff_delegate_kwargs["disagg_spec"] = disagg_spec
+        if gpus is not None:
+            eff_delegate_kwargs["gpus"] = gpus
+        raw_meta = _call_filtered(delegate, task, **eff_delegate_kwargs)
         meta = self._tag_submit_meta(raw_meta, endpoint, selection)
-        _copy_bench_point_fields(delegate_kwargs, meta)
+        _copy_bench_point_fields(eff_delegate_kwargs, meta)
+        if _parse_positive_int(meta.get("total_gpus")) is None:
+            fallback_total = _parse_positive_int(meta.get("gpus")) or (
+                req_gpus if req_gpus > 0 else None
+            )
+            if fallback_total is not None:
+                meta["total_gpus"] = fallback_total
+                meta.setdefault("gpus", fallback_total)
         return meta
 
     def _collect_via_site(
@@ -1836,6 +1882,9 @@ class MultiSiteSpoolExecutor:
         gpus: int | None = None,
         wall_s: int | float | str | None = None,
         sweep_points: Sequence[Mapping[str, Any]] | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        base_config_path: Path | str | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
         delegate_kwargs: Mapping[str, Any],
@@ -1845,6 +1894,9 @@ class MultiSiteSpoolExecutor:
             gpus=gpus,
             wall_s=wall_s,
             sweep_points=sweep_points,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
         )
@@ -1855,17 +1907,38 @@ class MultiSiteSpoolExecutor:
             require_same_interconnect=eff_ic,
         )
         endpoint = self.router.get_endpoint(selection.site_id)
+        eff_delegate_kwargs = dict(delegate_kwargs)
+        if deployment and str(deployment).strip():
+            eff_delegate_kwargs["deployment"] = str(deployment).strip()
+        if disagg_spec is not None:
+            eff_delegate_kwargs["disagg_spec"] = disagg_spec
+        if gpus is not None:
+            eff_delegate_kwargs["gpus"] = gpus
         run_fn = getattr(endpoint.spool_executor, run_method_name, None)
         if callable(run_fn):
-            raw_result = _call_filtered(run_fn, task, **delegate_kwargs)
+            raw_result = _call_filtered(run_fn, task, **eff_delegate_kwargs)
             result = self._tag_collect_result(raw_result, endpoint, selection=selection)
-            _copy_bench_point_fields(delegate_kwargs, result)
+            _copy_bench_point_fields(eff_delegate_kwargs, result)
+            if _parse_positive_int(result.get("total_gpus")) is None:
+                fallback_total = _parse_positive_int(result.get("gpus")) or (
+                    req_gpus if req_gpus > 0 else None
+                )
+                if fallback_total is not None:
+                    result["total_gpus"] = fallback_total
+                    result.setdefault("gpus", fallback_total)
             return result
 
         submit_fn = getattr(endpoint.spool_executor, submit_method_name)
-        raw_meta = _call_filtered(submit_fn, task, **delegate_kwargs)
+        raw_meta = _call_filtered(submit_fn, task, **eff_delegate_kwargs)
         meta = self._tag_submit_meta(raw_meta, endpoint, selection)
-        _copy_bench_point_fields(delegate_kwargs, meta)
+        _copy_bench_point_fields(eff_delegate_kwargs, meta)
+        if _parse_positive_int(meta.get("total_gpus")) is None:
+            fallback_total = _parse_positive_int(meta.get("gpus")) or (
+                req_gpus if req_gpus > 0 else None
+            )
+            if fallback_total is not None:
+                meta["total_gpus"] = fallback_total
+                meta.setdefault("gpus", fallback_total)
         polled = self.wait_for_job(task, meta)
         rc = 124 if polled.rc is None else int(polled.rc)
         collect_fn = getattr(endpoint.spool_executor, collect_method_name)
@@ -1886,6 +1959,8 @@ class MultiSiteSpoolExecutor:
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
         gpus: int | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
     ) -> dict[str, Any]:
@@ -1896,6 +1971,9 @@ class MultiSiteSpoolExecutor:
             gpus=gpus,
             wall_s=wall_s,
             sweep_points=sweep_points,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
             delegate_kwargs={
@@ -1928,6 +2006,8 @@ class MultiSiteSpoolExecutor:
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
         gpus: int | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
     ) -> dict[str, Any]:
@@ -1940,6 +2020,9 @@ class MultiSiteSpoolExecutor:
             gpus=gpus,
             wall_s=wall_s,
             sweep_points=sweep_points,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
             delegate_kwargs={
@@ -1966,6 +2049,8 @@ class MultiSiteSpoolExecutor:
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
         gpus: int | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
         repo_path: Path | str | None = None,
@@ -1980,6 +2065,9 @@ class MultiSiteSpoolExecutor:
             task,
             gpus=gpus,
             wall_s=wall_s,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
             delegate_kwargs={
@@ -2021,6 +2109,8 @@ class MultiSiteSpoolExecutor:
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
         gpus: int | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
         repo_path: Path | str | None = None,
@@ -2037,6 +2127,9 @@ class MultiSiteSpoolExecutor:
             task,
             gpus=gpus,
             wall_s=wall_s,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
             delegate_kwargs={
@@ -2068,6 +2161,8 @@ class MultiSiteSpoolExecutor:
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
         gpus: int | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
     ) -> dict[str, Any]:
@@ -2077,6 +2172,9 @@ class MultiSiteSpoolExecutor:
             task,
             gpus=gpus,
             wall_s=wall_s,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
             delegate_kwargs={
@@ -2109,6 +2207,8 @@ class MultiSiteSpoolExecutor:
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
         gpus: int | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
     ) -> dict[str, Any]:
@@ -2120,6 +2220,9 @@ class MultiSiteSpoolExecutor:
             task,
             gpus=gpus,
             wall_s=wall_s,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
             delegate_kwargs={
@@ -2144,6 +2247,8 @@ class MultiSiteSpoolExecutor:
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
         gpus: int | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
     ) -> dict[str, Any]:
@@ -2153,6 +2258,9 @@ class MultiSiteSpoolExecutor:
             task,
             gpus=gpus,
             wall_s=wall_s,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
             delegate_kwargs={
@@ -2185,6 +2293,8 @@ class MultiSiteSpoolExecutor:
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
         gpus: int | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
         preferred_site: str | None = None,
         require_same_interconnect: str | None = None,
     ) -> dict[str, Any]:
@@ -2196,6 +2306,9 @@ class MultiSiteSpoolExecutor:
             task,
             gpus=gpus,
             wall_s=wall_s,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            base_config_path=base_config_path,
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
             delegate_kwargs={

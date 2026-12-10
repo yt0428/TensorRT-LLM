@@ -685,3 +685,108 @@ def test_waiting_approval_status_roundtrip_and_apply_revision_protection(tmp_pat
     assert "land-h2-b" in by_id and by_id["land-h2-b"].status == "waiting_approval"
     assert by_id["land-h2-b"].waiting_approval_id == "h2-land-h2-b-a1"
     assert by_id["new-task"].status == "pending"
+
+
+def test_perf_task_eval_target_fields_roundtrip_validation_and_revision_preservation(
+    tmp_path: Path,
+) -> None:
+    """Planner PerfTask eval-target fields round-trip cleanly, validate, and survive revisions."""
+    agg_task = PerfTask(
+        id="opt-agg-dep4",
+        kind="optimize",
+        goal="Optimize Agg DEP4 MoE path",
+        gpus=4,
+        deployment="agg",
+        serving_config={
+            "tensor_parallel_size": 4,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 4,
+            "enable_attention_dp": True,
+            "max_batch_size": 32,
+        },
+        concurrency=64,
+        point_id="agg_dep4_c64",
+        topology="agg_dep4_mbs32",
+        regime="mid_knee",
+    )
+    disagg_spec = {
+        "ctx_instances": 3,
+        "gen_instances": 1,
+        "ctx_config": {"tensor_parallel_size": 4, "pipeline_parallel_size": 1},
+        "gen_config": {"tensor_parallel_size": 8, "pipeline_parallel_size": 1},
+        "proxy_config": {"ctx_router_config": {"type": "conversation"}},
+    }
+    disagg_task = PerfTask(
+        id="opt-disagg-3p1d",
+        kind="optimize",
+        goal="Tune 3P1D KV transfer overlap",
+        status="waiting_job",
+        waiting_job_id="job-3p1d",
+        gpus=20,
+        deployment="disagg",
+        disagg_spec=disagg_spec,
+        concurrency=256,
+        point_id="disagg_3p1d_c256",
+        topology="3p1d_dep4_dep8",
+        regime="max_tput",
+    )
+    plain_task = PerfTask(id="opt-plain", kind="optimize", goal="Minimal task")
+
+    graph = PerfGraph(tasks=[agg_task, disagg_task, plain_task])
+    assert validate_graph(graph) == []
+
+    # Default empty eval fields are omitted from as_dict() for backward-compatible YAML.
+    plain_dict = plain_task.as_dict()
+    for field_name in (
+        "deployment",
+        "serving_config",
+        "disagg_spec",
+        "concurrency",
+        "point_id",
+        "topology",
+        "regime",
+    ):
+        assert field_name not in plain_dict
+
+    saved = graph.save(tmp_path / "graph.yaml")
+    reloaded = PerfGraph.load(saved).by_id()
+    assert reloaded["opt-agg-dep4"].deployment == "agg"
+    assert reloaded["opt-agg-dep4"].serving_config == agg_task.serving_config
+    assert reloaded["opt-agg-dep4"].concurrency == 64
+    assert reloaded["opt-agg-dep4"].point_id == "agg_dep4_c64"
+    assert reloaded["opt-agg-dep4"].topology == "agg_dep4_mbs32"
+    assert reloaded["opt-agg-dep4"].regime == "mid_knee"
+    assert reloaded["opt-disagg-3p1d"].deployment == "disagg"
+    assert reloaded["opt-disagg-3p1d"].disagg_spec == disagg_spec
+    assert reloaded["opt-disagg-3p1d"].concurrency == 256
+
+    # Revision omitting eval-target fields on an in-flight waiting_job task preserves them.
+    proposed = PerfGraph(
+        tasks=[
+            PerfTask(id="opt-disagg-3p1d", kind="optimize", goal="Tune 3P1D KV transfer overlap"),
+            PerfTask(id="opt-plain", kind="optimize", goal="Minimal task"),
+        ]
+    )
+    adopted, errors = apply_revision(graph, proposed, "keep running task")
+    assert errors == []
+    kept = adopted.by_id()["opt-disagg-3p1d"]
+    assert kept.status == "waiting_job"
+    assert kept.deployment == "disagg"
+    assert kept.disagg_spec == disagg_spec
+    assert kept.concurrency == 256
+
+    # Invalid eval-target values are caught at graph validation time.
+    bad_graph = PerfGraph(
+        tasks=[
+            PerfTask(
+                id="opt-bad",
+                kind="optimize",
+                goal="Invalid eval target",
+                deployment="invalid_mode",
+                concurrency=0,
+            )
+        ]
+    )
+    bad_errors = validate_graph(bad_graph)
+    assert any("deployment" in e for e in bad_errors)
+    assert any("concurrency" in e for e in bad_errors)

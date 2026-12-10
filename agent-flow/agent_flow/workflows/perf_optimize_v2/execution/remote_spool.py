@@ -21,14 +21,17 @@ while enforcing key Slurm container invariants:
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import inspect
 import io
 import json
 import logging
+import math
 import os
 import posixpath
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -36,10 +39,10 @@ import tarfile
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Collection, Mapping, Sequence
+from typing import Any, Callable, Collection, Literal, Mapping, Sequence
 
 import yaml
 
@@ -53,14 +56,28 @@ from ..spec.site_schema import (
     normalize_autotuner_cache_path,
 )
 from .lease_bridge import (
+    DEFAULT_HEAD_NODE_ENV,
+    MAX_BROKER_STEPS,
+    MIN_BROKER_STEPS,
+    BrokerLeaseBackend,
+    BrokerStepSpec,
     CommandOutput,
+    LeaseCommandRunner,
+    LeaseSpec,
+    _format_slurm_wall_time,
+    _parse_sbatch_job_id,
+    _sanitize_broker_name,
+    default_broker_head_node_env,
     default_slurm_helper,
     default_slurm_helper_args,
     default_slurm_python,
     is_enroot_registry_uri,
+    make_slurm_runner,
     normalize_enroot_image,
+    render_multistep_sbatch,
     split_helper_cmd,
 )
+from .overlay import load_and_validate_overlay
 from .spool_adapter import check_session_ending, poll_spool_job
 
 logger = logging.getLogger(__name__)
@@ -97,6 +114,11 @@ DEFAULT_POLL_INTERVAL_S: float = DEFAULT_ACCESS_POLL_INTERVAL_S
 DEFAULT_TRANSIENT_RETRIES: int = DEFAULT_ACCESS_TRANSIENT_RETRIES
 DEFAULT_RETRY_BASE_DELAY_S: float = 2.0
 DEFAULT_SERVER_READY_TIMEOUT_S: int = 1800
+DEFAULT_MULTISTEP_SERVER_PORT: int = 8000
+DEFAULT_DISAGG_CTX_BASE_PORT: int = 8100
+DEFAULT_DISAGG_GEN_BASE_PORT: int = 8200
+DEFAULT_DISAGG_SUBAGENT_HEADER: str = "X-Dynamo-Parent-Session-ID"
+DEFAULT_DISAGG_KEEP_ALIVE_TIMEOUT_S: int = 3600
 DEFAULT_STANDARD_JOB_WALL_S: int = 1500
 DEFAULT_MAX_JOB_WALL_S: int = 13500
 MAX_EXPLICIT_JOB_WALL_S: int = 21600
@@ -2149,6 +2171,1363 @@ def _parse_preflight_output(
     )
 
 
+def _positive_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float):
+        ival = int(round(value))
+        return ival if ival > 0 else None
+    text = str(value).strip()
+    if text.isdigit():
+        ival = int(text)
+        return ival if ival > 0 else None
+    return None
+
+
+def _extract_attr_or_key(obj: Any, key: str) -> Any:
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        if key in obj:
+            return obj[key]
+        resources = obj.get("resources")
+        if isinstance(resources, Mapping) and key in resources:
+            return resources[key]
+        return None
+    val = getattr(obj, key, None)
+    if val is not None:
+        return val
+    resources = getattr(obj, "resources", None)
+    if isinstance(resources, Mapping) and key in resources:
+        return resources[key]
+    if resources is not None:
+        return getattr(resources, key, None)
+    return None
+
+
+def _load_yaml_mapping(raw: Any) -> dict[str, Any]:
+    """Load a serving YAML mapping from a dict, YAML string, or file path, stripping metadata."""
+    if raw is None:
+        return {}
+    loaded: Any = None
+    if isinstance(raw, Mapping):
+        loaded = dict(raw)
+    elif isinstance(raw, Path):
+        if raw.is_file():
+            try:
+                loaded = yaml.safe_load(raw.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError):
+                return {}
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        if "\n" not in text and len(text) < 512:
+            candidate_path = Path(text)
+            if candidate_path.is_file():
+                try:
+                    loaded = yaml.safe_load(candidate_path.read_text(encoding="utf-8"))
+                except (OSError, yaml.YAMLError):
+                    return {}
+        if loaded is None:
+            try:
+                loaded = yaml.safe_load(text)
+            except yaml.YAMLError:
+                return {}
+    if not isinstance(loaded, Mapping):
+        return {}
+    return {
+        str(k): copy.deepcopy(v) for k, v in loaded.items() if str(k) not in _SEED_METADATA_KEYS
+    }
+
+
+def _deep_merge_dicts(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(dict(base))
+    for k, v in patch.items():
+        if isinstance(v, Mapping) and isinstance(out.get(k), Mapping):
+            out[k] = _deep_merge_dicts(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _gpus_from_serving_config(cfg: Mapping[str, Any]) -> int | None:
+    for key in ("total_gpus", "num_gpus", "gpus", "world_size"):
+        val = _positive_int(cfg.get(key))
+        if val is not None:
+            return val
+    ctx_g = _positive_int(cfg.get("num_ctx_gpus") or cfg.get("ctx_gpus")) or 0
+    gen_g = _positive_int(cfg.get("num_gen_gpus") or cfg.get("gen_gpus")) or 0
+    if ctx_g + gen_g > 0:
+        return ctx_g + gen_g
+    tp = _positive_int(cfg.get("tensor_parallel_size") or cfg.get("tp_size") or cfg.get("tp"))
+    pp = (
+        _positive_int(cfg.get("pipeline_parallel_size") or cfg.get("pp_size") or cfg.get("pp")) or 1
+    )
+    cp = _positive_int(cfg.get("context_parallel_size") or cfg.get("cp_size") or cfg.get("cp")) or 1
+    if tp is not None:
+        return tp * pp * cp
+    ep = _positive_int(cfg.get("moe_expert_parallel_size") or cfg.get("ep_size") or cfg.get("ep"))
+    if ep is not None:
+        return ep * pp * cp
+    return None
+
+
+def _derive_parallel_sizes(cfg: Mapping[str, Any], fallback_gpus: int) -> tuple[int, int, int]:
+    tp = _positive_int(cfg.get("tensor_parallel_size") or cfg.get("tp_size") or cfg.get("tp"))
+    pp = (
+        _positive_int(cfg.get("pipeline_parallel_size") or cfg.get("pp_size") or cfg.get("pp")) or 1
+    )
+    ep = (
+        _positive_int(cfg.get("moe_expert_parallel_size") or cfg.get("ep_size") or cfg.get("ep"))
+        or 1
+    )
+    if tp is None:
+        tp = max(1, int(fallback_gpus) // max(1, pp))
+    return tp, ep, pp
+
+
+def _parse_disagg_role_instances(
+    disagg_spec: Mapping[str, Any],
+    *,
+    role: Literal["ctx", "gen"],
+    gpus_per_node: int,
+) -> tuple[tuple[int, ...], tuple[int, ...], dict[str, Any], dict[str, str]]:
+    """Return ``(nodes_per_inst, gpus_per_inst, merged_cfg, role_env)`` for ``ctx`` or ``gen``."""
+    long_name = "context" if role == "ctx" else "generation"
+    alt_prefix = "prefill" if role == "ctx" else "decode"
+    servers_key = "context_servers" if role == "ctx" else "generation_servers"
+    pools_key = f"{role}_pools"
+    role_block = disagg_spec.get(role)
+    if not isinstance(role_block, Mapping):
+        role_block = disagg_spec.get(long_name)
+    if not isinstance(role_block, Mapping):
+        role_block = disagg_spec.get(alt_prefix)
+    if not isinstance(role_block, Mapping):
+        role_block = disagg_spec.get(servers_key)
+    role_map: Mapping[str, Any] = role_block if isinstance(role_block, Mapping) else {}
+
+    raw_cfg: Any = None
+    for cfg_key in (
+        f"{role}_config",
+        f"{role}_config_yaml",
+        f"{role}_config_path",
+        f"{role}_seed_config",
+        f"{role}_seed",
+        f"{alt_prefix}_config",
+        f"{alt_prefix}_config_yaml",
+        f"{alt_prefix}_config_path",
+        f"{alt_prefix}_seed_config",
+    ):
+        if disagg_spec.get(cfg_key) is not None:
+            raw_cfg = disagg_spec.get(cfg_key)
+            break
+    if raw_cfg is None:
+        raw_cfg = (
+            role_map.get("config")
+            if role_map.get("config") is not None
+            else role_map.get("config_path")
+        )
+    role_cfg = _load_yaml_mapping(raw_cfg)
+    if not role_cfg and role_map:
+        cfg_candidate = {
+            k: v
+            for k, v in role_map.items()
+            if k not in ("num_instances", "instances", "nodes", "gpus", "env", "router", "urls")
+        }
+        role_cfg = _load_yaml_mapping(cfg_candidate)
+
+    raw_env = (
+        disagg_spec.get(f"{role}_env")
+        or disagg_spec.get(f"{alt_prefix}_env")
+        or role_map.get("env")
+        or {}
+    )
+    role_env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, Mapping) else {}
+
+    pools = disagg_spec.get(pools_key)
+    if isinstance(pools, Sequence) and not isinstance(pools, (str, bytes)) and len(pools) > 0:
+        nodes_list: list[int] = []
+        gpus_list: list[int] = []
+        for idx, pool in enumerate(pools):
+            if not isinstance(pool, Mapping):
+                raise ValueError(f"{pools_key}[{idx}] must be a mapping")
+            p_cfg = _load_yaml_mapping(pool.get("config") or pool)
+            if not role_cfg and p_cfg:
+                role_cfg = p_cfg
+            p_gpn = _positive_int(pool.get("gpus_per_node")) or gpus_per_node
+            p_nodes = _positive_int(pool.get("nodes"))
+            p_gpus = _positive_int(pool.get("gpus") or pool.get("num_gpus"))
+            if p_gpus is None and p_cfg:
+                p_gpus = _gpus_from_serving_config(p_cfg)
+            if p_nodes is None and p_gpus is not None:
+                p_nodes = max(1, math.ceil(p_gpus / p_gpn))
+            elif p_nodes is not None and p_gpus is None:
+                p_gpus = p_nodes * p_gpn
+            elif p_nodes is None and p_gpus is None:
+                p_nodes = 1
+                p_gpus = p_gpn
+            assert p_nodes is not None and p_gpus is not None
+            nodes_list.append(p_nodes)
+            gpus_list.append(p_gpus)
+        return tuple(nodes_list), tuple(gpus_list), role_cfg, role_env
+
+    raw_nodes: Any = None
+    for nodes_key in (
+        f"{role}_nodes",
+        f"{role}_nodes_per_instance",
+        f"{alt_prefix}_nodes",
+        f"{alt_prefix}_nodes_per_instance",
+    ):
+        if disagg_spec.get(nodes_key) is not None:
+            raw_nodes = disagg_spec.get(nodes_key)
+            break
+    if raw_nodes is None:
+        raw_nodes = role_map.get("nodes")
+
+    raw_gpus: Any = None
+    for gpus_key in (
+        f"{role}_gpus",
+        f"{role}_gpus_per_instance",
+        f"{role}_world_size",
+        f"{alt_prefix}_gpus",
+        f"{alt_prefix}_gpus_per_instance",
+        f"{alt_prefix}_world_size",
+    ):
+        if disagg_spec.get(gpus_key) is not None:
+            raw_gpus = disagg_spec.get(gpus_key)
+            break
+    if raw_gpus is None:
+        raw_gpus = role_map.get("gpus")
+
+    if isinstance(raw_nodes, Sequence) and not isinstance(raw_nodes, (str, bytes)):
+        parsed_nodes = [_positive_int(n) for n in raw_nodes]
+        if not parsed_nodes or any(n is None for n in parsed_nodes):
+            raise ValueError(f"{role}_nodes list must contain positive integers: {raw_nodes!r}")
+        nodes_tuple = tuple(int(n) for n in parsed_nodes if n is not None)
+        if isinstance(raw_gpus, Sequence) and not isinstance(raw_gpus, (str, bytes)):
+            if len(raw_gpus) != len(nodes_tuple):
+                raise ValueError(
+                    f"{role}_gpus length ({len(raw_gpus)}) != {role}_nodes length ({len(nodes_tuple)})"
+                )
+            parsed_gpus = [_positive_int(g) for g in raw_gpus]
+            if any(g is None for g in parsed_gpus):
+                raise ValueError(f"{role}_gpus list must contain positive integers: {raw_gpus!r}")
+            gpus_tuple = tuple(int(g) for g in parsed_gpus if g is not None)
+        else:
+            per_inst_gpu = _positive_int(raw_gpus)
+            gpus_tuple = tuple(
+                per_inst_gpu if per_inst_gpu is not None else (n * gpus_per_node)
+                for n in nodes_tuple
+            )
+        return nodes_tuple, gpus_tuple, role_cfg, role_env
+
+    short_count_key = "p" if role == "ctx" else "d"
+    upper_count_key = "P" if role == "ctx" else "D"
+    count = (
+        _positive_int(disagg_spec.get(f"{role}_instances"))
+        or _positive_int(disagg_spec.get(f"num_{role}_instances"))
+        or _positive_int(disagg_spec.get(f"num_{role}_servers"))
+        or _positive_int(disagg_spec.get(f"{role}_replicas"))
+        or _positive_int(disagg_spec.get(f"{role}_count"))
+        or _positive_int(disagg_spec.get(f"{role}_workers"))
+        or _positive_int(disagg_spec.get(f"{alt_prefix}_instances"))
+        or _positive_int(disagg_spec.get(f"num_{alt_prefix}_instances"))
+        or _positive_int(disagg_spec.get(short_count_key))
+        or _positive_int(disagg_spec.get(upper_count_key))
+        or _positive_int(role_map.get("num_instances"))
+        or _positive_int(role_map.get("instances"))
+        or 1
+    )
+
+    inst_nodes = _positive_int(raw_nodes)
+    inst_gpus = _positive_int(raw_gpus)
+    if inst_gpus is None and role_cfg:
+        inst_gpus = _gpus_from_serving_config(role_cfg)
+    if inst_nodes is None and inst_gpus is not None:
+        inst_nodes = max(1, math.ceil(inst_gpus / gpus_per_node))
+    elif inst_nodes is not None and inst_gpus is None:
+        inst_gpus = inst_nodes * gpus_per_node
+    elif inst_nodes is None and inst_gpus is None:
+        inst_nodes = 1
+        inst_gpus = gpus_per_node
+
+    assert inst_nodes is not None and inst_gpus is not None
+    return (inst_nodes,) * count, (inst_gpus,) * count, role_cfg, role_env
+
+
+def _infer_required_gpus(
+    task: Any,
+    *,
+    sweep_points: Sequence[Mapping[str, Any]] | None = None,
+    base_config_yaml: str = "",
+    disagg_spec: Mapping[str, Any] | None = None,
+    default_gpus: int = DEFAULT_GPUS_PER_NODE,
+    gpus_per_node: int | None = None,
+) -> int:
+    """Infer true GPU requirement for Agg (single/multi-node) or Disagg ``xPyD`` workloads."""
+    fallback = _positive_int(default_gpus) or DEFAULT_GPUS_PER_NODE
+    gpn = _positive_int(gpus_per_node) or fallback
+
+    eff_disagg: Mapping[str, Any] | None = disagg_spec if isinstance(disagg_spec, Mapping) else None
+    if eff_disagg is None and sweep_points:
+        first_pt = sweep_points[0]
+        if isinstance(first_pt, Mapping) and isinstance(first_pt.get("disagg_spec"), Mapping):
+            eff_disagg = first_pt["disagg_spec"]
+    if eff_disagg is None:
+        task_disagg = _extract_attr_or_key(task, "disagg_spec")
+        if isinstance(task_disagg, Mapping):
+            eff_disagg = task_disagg
+
+    if eff_disagg is not None:
+        disagg_gpn = _positive_int(eff_disagg.get("gpus_per_node")) or gpn
+        has_pool_spec = any(
+            eff_disagg.get(k) is not None
+            for k in (
+                "ctx_instances",
+                "gen_instances",
+                "num_ctx_instances",
+                "num_gen_instances",
+                "num_ctx_servers",
+                "num_gen_servers",
+                "ctx_replicas",
+                "gen_replicas",
+                "prefill_instances",
+                "decode_instances",
+                "ctx_nodes",
+                "gen_nodes",
+                "ctx_nodes_per_instance",
+                "gen_nodes_per_instance",
+                "ctx_gpus",
+                "gen_gpus",
+                "ctx_gpus_per_instance",
+                "gen_gpus_per_instance",
+                "ctx_world_size",
+                "gen_world_size",
+                "ctx_pools",
+                "gen_pools",
+                "ctx_config",
+                "gen_config",
+                "ctx_seed_config",
+                "gen_seed_config",
+                "prefill_config",
+                "decode_config",
+                "context_servers",
+                "generation_servers",
+                "ctx",
+                "gen",
+                "prefill",
+                "decode",
+                "p",
+                "d",
+                "P",
+                "D",
+            )
+        )
+        if has_pool_spec:
+            _, ctx_gpus, _, _ = _parse_disagg_role_instances(
+                eff_disagg, role="ctx", gpus_per_node=disagg_gpn
+            )
+            _, gen_gpus, _, _ = _parse_disagg_role_instances(
+                eff_disagg, role="gen", gpus_per_node=disagg_gpn
+            )
+            total = sum(ctx_gpus) + sum(gen_gpus)
+            if total > 0:
+                return total
+        fallback_disagg = _gpus_from_serving_config(eff_disagg)
+        if fallback_disagg is not None:
+            return fallback_disagg
+
+    if sweep_points:
+        inferred_pts: list[int] = []
+        for pt in sweep_points:
+            if not isinstance(pt, Mapping):
+                continue
+            direct = _gpus_from_serving_config(pt)
+            if direct is not None:
+                inferred_pts.append(direct)
+                continue
+            for cfg_key in ("seed_config", "base_config", "base_config_path", "config"):
+                if pt.get(cfg_key) is not None:
+                    cfg_map = _load_yaml_mapping(pt.get(cfg_key))
+                    cfg_gpus = _gpus_from_serving_config(cfg_map)
+                    if cfg_gpus is not None:
+                        inferred_pts.append(cfg_gpus)
+                        break
+        if inferred_pts:
+            return max(inferred_pts)
+
+    if base_config_yaml and base_config_yaml.strip():
+        base_map = _load_yaml_mapping(base_config_yaml)
+        base_gpus = _gpus_from_serving_config(base_map)
+        if base_gpus is not None:
+            return base_gpus
+
+    for key in ("total_gpus", "num_gpus", "gpus", "world_size"):
+        val = _positive_int(_extract_attr_or_key(task, key))
+        if val is not None:
+            return val
+    for cfg_key in ("seed_config", "base_config", "config"):
+        raw_cfg = _extract_attr_or_key(task, cfg_key)
+        if raw_cfg is not None:
+            cfg_gpus = _gpus_from_serving_config(_load_yaml_mapping(raw_cfg))
+            if cfg_gpus is not None:
+                return cfg_gpus
+
+    return fallback
+
+
+_SLURM_FIRST_HOST_PY = (
+    "import re, sys; "
+    "s = sys.argv[1].strip(); "
+    "d = 0; end = len(s)\n"
+    "for i, ch in enumerate(s):\n"
+    "  if ch == '[': d += 1\n"
+    "  elif ch == ']': d = max(0, d - 1)\n"
+    "  elif ch == ',' and d == 0: end = i; break\n"
+    "seg = s[:end]; "
+    "m = re.match(r'^([^\\[\\]]+)\\[([^\\]]+)\\](.*)$', seg); "
+    'print(f\'{m.group(1)}{m.group(2).split(",", 1)[0].split("-", 1)[0]}{m.group(3)}\' if m else seg)'
+)
+
+_HEALTH_CHECK_PY = "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=3)"
+
+_DONE_RECEIPT_PY = (
+    "import json, os, sys, time; from pathlib import Path; "
+    "jp, rp, rc_s, jid, tok, dep, ns, gs = sys.argv[1:9]; "
+    "rc_i = int(rc_s); "
+    "reason = 'exit' if rc_i == 0 else ('timeout' if rc_i == 124 else 'error'); "
+    "payload = {'job_id': jid, 'rc': rc_i, 'reason': reason, 'token': tok, "
+    "'execution_mode': 'multistep', 'deployment': dep, 'nodes': int(ns), "
+    "'total_gpus': int(gs), 'finished_at': time.time()}; "
+    "Path(jp).parent.mkdir(parents=True, exist_ok=True); "
+    "tj = f'{jp}.tmp.{os.getpid()}'; tr = f'{rp}.tmp.{os.getpid()}'; "
+    "Path(tj).write_text(json.dumps(payload, indent=2, sort_keys=True) + '\\n', encoding='utf-8'); "
+    "os.replace(tj, jp); "
+    "Path(tr).write_text(f'{rc_i}\\n', encoding='utf-8'); "
+    "os.replace(tr, rp)"
+)
+
+_DISAGG_CONFIG_RENDER_PY = (
+    "import json, os, sys, yaml; from pathlib import Path\n"
+    "cfg_path, out_copy, head_node, port_s, spec_json = sys.argv[1:6]\n"
+    "spec = json.loads(spec_json)\n"
+    "ctx_urls = [Path(p).read_text(encoding='utf-8').strip() for p in spec['ctx_files']]\n"
+    "gen_urls = [Path(p).read_text(encoding='utf-8').strip() for p in spec['gen_files']]\n"
+    "doc = {\n"
+    "    'hostname': head_node,\n"
+    "    'port': int(port_s),\n"
+    "    'backend': 'pytorch',\n"
+    "    'context_servers': {\n"
+    "        'num_instances': len(ctx_urls),\n"
+    "        'urls': ctx_urls,\n"
+    "        'router': spec['ctx_router_config'],\n"
+    "    },\n"
+    "    'generation_servers': {\n"
+    "        'num_instances': len(gen_urls),\n"
+    "        'urls': gen_urls,\n"
+    "        'router': spec['gen_router_config'],\n"
+    "    },\n"
+    "    'gen_strip_message_history': bool(spec['gen_strip_message_history']),\n"
+    "    'gen_tokids_ctxbytes': bool(spec['gen_tokids_ctxbytes']),\n"
+    "    'server_keep_alive_timeout': int(spec['server_keep_alive_timeout']),\n"
+    "}\n"
+    "hdr = spec.get('conversation_affinity_header_for_subagents') or ''\n"
+    "if hdr:\n"
+    "    doc['conversation_affinity_header_for_subagents'] = hdr\n"
+    "auth = spec.get('internal_request_auth_key') or ''\n"
+    "if auth:\n"
+    "    doc['internal_request_auth_key'] = auth\n"
+    "text = yaml.safe_dump(doc, sort_keys=False)\n"
+    "for target in (cfg_path, out_copy):\n"
+    "    Path(target).parent.mkdir(parents=True, exist_ok=True)\n"
+    "    tmp = f'{target}.tmp.{os.getpid()}'\n"
+    "    Path(tmp).write_text(text, encoding='utf-8')\n"
+    "    os.replace(tmp, target)\n"
+)
+
+
+def _render_head_node_lines(
+    head_node_env: str,
+    *,
+    python_bin: str,
+    endpoint_file: str = "",
+) -> list[str]:
+    lines = [
+        f"_PERFOPT_HEAD_ENV={shlex.quote(head_node_env)}",
+        'HEAD_NODE="${!_PERFOPT_HEAD_ENV:-${PERFOPT_HEAD_NODE:-${HEAD_NODE:-}}}"',
+    ]
+    if endpoint_file:
+        lines.extend(
+            [
+                f'if [[ -z "$HEAD_NODE" && -s {shlex.quote(endpoint_file)} ]]; then',
+                f'  _ep_raw="$(cat {shlex.quote(endpoint_file)})"',
+                '  HEAD_NODE="${_ep_raw%%:*}"',
+                "fi",
+            ]
+        )
+    lines.extend(
+        [
+            'if [[ -z "$HEAD_NODE" ]] && command -v scontrol >/dev/null 2>&1 '
+            '&& [[ -n "${SLURM_JOB_NODELIST:-}" ]]; then',
+            '  HEAD_NODE="$(scontrol show hostnames "$SLURM_JOB_NODELIST" 2>/dev/null | head -n1 || true)"',
+            "fi",
+            'if [[ -z "$HEAD_NODE" && -n "${SLURM_JOB_NODELIST:-${SLURM_NODELIST:-}}" ]]; then',
+            f'  HEAD_NODE="$({shlex.quote(python_bin)} -c {shlex.quote(_SLURM_FIRST_HOST_PY)} '
+            '"${SLURM_JOB_NODELIST:-${SLURM_NODELIST:-}}" 2>/dev/null || true)"',
+            "fi",
+            'if [[ -z "$HEAD_NODE" ]]; then',
+            '  HEAD_NODE="$(hostname -f 2>/dev/null || hostname)"',
+            "fi",
+            "export HEAD_NODE",
+            f'export {head_node_env}="$HEAD_NODE"',
+        ]
+    )
+    return lines
+
+
+def _render_autotuner_rank_lines(subdir: str = "") -> list[str]:
+    sub_suffix = f"/{subdir.strip('/')}" if subdir.strip() else ""
+    return [
+        'if [[ -n "${TLLM_AUTOTUNER_CACHE_DIR:-}" ]]; then',
+        f'  _PERFOPT_AT_DIR="${{TLLM_AUTOTUNER_CACHE_DIR%/}}{sub_suffix}"',
+        '  mkdir -p "$_PERFOPT_AT_DIR"',
+        '  _PERFOPT_AT_RANK="${_PERFOPT_AT_DIR}/rank-${SLURM_PROCID:-0}.json"',
+        '  if [[ ! -f "$_PERFOPT_AT_RANK" && -f "${TLLM_AUTOTUNER_CACHE_DIR%/}/cache.json" ]]; then',
+        '    cp -n "${TLLM_AUTOTUNER_CACHE_DIR%/}/cache.json" "$_PERFOPT_AT_RANK" 2>/dev/null || true',
+        "  fi",
+        '  export TLLM_AUTOTUNER_CACHE_PATH="$_PERFOPT_AT_RANK"',
+        'elif [[ -n "${TLLM_AUTOTUNER_CACHE_PATH:-}" ]]; then',
+        f'  _PERFOPT_AT_DIR="$(dirname "$TLLM_AUTOTUNER_CACHE_PATH"){sub_suffix}"',
+        '  mkdir -p "$_PERFOPT_AT_DIR"',
+        '  export TLLM_AUTOTUNER_CACHE_PATH="${_PERFOPT_AT_DIR}/rank-${SLURM_PROCID:-0}.json"',
+        "fi",
+    ]
+
+
+def _render_provenance_probe_cmd(
+    python_bin: str,
+    out_file: str,
+    *,
+    repo_dir: str,
+    commit_sha: str = "",
+) -> str:
+    probe_py = (
+        "import importlib.util, json, os, sys; from pathlib import Path; "
+        "out_path, repo_dir, exp_sha = sys.argv[1:4]; "
+        "spec = importlib.util.find_spec('tensorrt_llm'); "
+        "origin = os.path.realpath(spec.origin) if (spec and spec.origin) else ''; "
+        "sha_file = Path(repo_dir) / '.staged_commit_sha'; "
+        "staged = sha_file.read_text(encoding='utf-8').strip() if sha_file.is_file() else ''; "
+        "origin_ok = bool(origin and origin.startswith(os.path.realpath(repo_dir))); "
+        "sha_ok = (not exp_sha) or (not staged) or staged.startswith(exp_sha) or exp_sha.startswith(staged); "
+        "payload = {'ok': bool(origin_ok and sha_ok), 'origin': origin, 'repo_dir': repo_dir, "
+        "'expected_commit_sha': exp_sha, 'staged_commit_sha': staged}; "
+        "Path(out_path).parent.mkdir(parents=True, exist_ok=True); "
+        "Path(out_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + '\\n', encoding='utf-8')"
+    )
+    return (
+        f"{shlex.quote(python_bin)} -c {shlex.quote(probe_py)} "
+        f"{shlex.quote(out_file)} {shlex.quote(repo_dir)} {shlex.quote(commit_sha)}"
+    )
+
+
+def _render_health_wait_lines(
+    url_var: str,
+    *,
+    python_bin: str,
+    ready_timeout_s: int,
+    pid_var: str = "",
+    log_hint: str = "",
+) -> list[str]:
+    lines = [
+        f"READY_TIMEOUT={max(1, int(ready_timeout_s))}",
+        "START_TS=$(date +%s)",
+        "while true; do",
+    ]
+    if pid_var:
+        lines.extend(
+            [
+                f'  if [[ -n "${{{pid_var}:-}}" ]] && ! kill -0 "${{{pid_var}}}" 2>/dev/null; then',
+                f'    echo "multistep: process {pid_var} exited prematurely ({log_hint})" >&2',
+                "    exit 1",
+                "  fi",
+            ]
+        )
+    py_health = f"{shlex.quote(python_bin)} -c {shlex.quote(_HEALTH_CHECK_PY)}"
+    lines.extend(
+        [
+            "  if command -v curl >/dev/null 2>&1; then",
+            f'    if curl -sf --max-time 3 "${{{url_var}}}" >/dev/null 2>&1; then break; fi',
+            "  else",
+            f'    if {py_health} "${{{url_var}}}" >/dev/null 2>&1; then break; fi',
+            "  fi",
+            "  NOW_TS=$(date +%s)",
+            "  if (( NOW_TS - START_TS >= READY_TIMEOUT )); then",
+            f'    echo "multistep: timed out after ${{READY_TIMEOUT}}s waiting for ${{{url_var}}}" >&2',
+            "    exit 124",
+            "  fi",
+            "  sleep 2",
+            "done",
+        ]
+    )
+    return lines
+
+
+def _render_done_receipt_trap_lines(
+    *,
+    python_bin: str,
+    spool_dir: str,
+    job_id: str,
+    token: str,
+    deployment: str,
+    nodes: int,
+    total_gpus: int,
+    proxy_pid_var: str = "",
+) -> list[str]:
+    done_dir = f"{spool_dir.rstrip('/')}/done"
+    done_json = f"{done_dir}/{job_id}.json"
+    done_rc = f"{done_dir}/{job_id}.rc"
+    lines = [
+        f"DONE_DIR={shlex.quote(done_dir)}",
+        f"DONE_JSON={shlex.quote(done_json)}",
+        f"DONE_RC={shlex.quote(done_rc)}",
+        'mkdir -p "$DONE_DIR"',
+        "_PERFOPT_DONE_WRITTEN=0",
+        "cleanup_main() {",
+        "  local rc=$?",
+        "  trap - EXIT INT TERM",
+    ]
+    if proxy_pid_var:
+        lines.extend(
+            [
+                f'  if [[ -n "${{{proxy_pid_var}:-}}" ]] && kill -0 "${{{proxy_pid_var}}}" 2>/dev/null; then',
+                f'    kill -TERM "${{{proxy_pid_var}}}" 2>/dev/null || true',
+                "    sleep 2",
+                f'    kill -KILL "${{{proxy_pid_var}}}" 2>/dev/null || true',
+                f'    wait "${{{proxy_pid_var}}}" 2>/dev/null || true',
+                "  fi",
+            ]
+        )
+    lines.extend(
+        [
+            '  if [[ "$_PERFOPT_DONE_WRITTEN" -eq 0 ]]; then',
+            "    _PERFOPT_DONE_WRITTEN=1",
+            '    mkdir -p "$DONE_DIR" || true',
+            (
+                f"    {shlex.quote(python_bin)} -c {shlex.quote(_DONE_RECEIPT_PY)} "
+                '"$DONE_JSON" "$DONE_RC" "$rc" '
+                f"{shlex.quote(job_id)} {shlex.quote(token)} {shlex.quote(deployment)} "
+                f"{int(nodes)} {int(total_gpus)} || {{"
+            ),
+            '      printf \'%s\\n\' "$rc" > "${DONE_RC}.tmp.$$" && mv -f "${DONE_RC}.tmp.$$" "$DONE_RC" || true',
+            "    }",
+            "  fi",
+            '  exit "$rc"',
+            "}",
+            "trap cleanup_main EXIT INT TERM",
+        ]
+    )
+    return lines
+
+
+@dataclass(frozen=True)
+class MultiStepTopologyPlan:
+    """Resolved multi-node Agg or disaggregated ``xPyD`` container-step execution plan."""
+
+    deployment: Literal["agg", "disagg"]
+    topology_label: str
+    nodes: int
+    gpus_per_node: int
+    total_gpus: int
+    steps: tuple[BrokerStepSpec, ...]
+    ctx_instances: int = 0
+    gen_instances: int = 0
+    ctx_nodes_per_instance: tuple[int, ...] = ()
+    gen_nodes_per_instance: tuple[int, ...] = ()
+    ctx_gpus_per_instance: tuple[int, ...] = ()
+    gen_gpus_per_instance: tuple[int, ...] = ()
+    proxy_port: int = DEFAULT_MULTISTEP_SERVER_PORT
+    server_port: int = DEFAULT_MULTISTEP_SERVER_PORT
+    head_node_env: str = DEFAULT_HEAD_NODE_ENV
+    staged_files: dict[str, bytes] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this topology plan to a JSON-compatible dictionary."""
+        return {
+            "deployment": self.deployment,
+            "topology_label": self.topology_label,
+            "nodes": self.nodes,
+            "gpus_per_node": self.gpus_per_node,
+            "total_gpus": self.total_gpus,
+            "num_steps": len(self.steps),
+            "steps": [step.to_dict() for step in self.steps],
+            "ctx_instances": self.ctx_instances,
+            "gen_instances": self.gen_instances,
+            "ctx_nodes_per_instance": list(self.ctx_nodes_per_instance),
+            "gen_nodes_per_instance": list(self.gen_nodes_per_instance),
+            "ctx_gpus_per_instance": list(self.ctx_gpus_per_instance),
+            "gen_gpus_per_instance": list(self.gen_gpus_per_instance),
+            "proxy_port": self.proxy_port,
+            "server_port": self.server_port,
+            "head_node_env": self.head_node_env,
+        }
+
+
+def build_multinode_or_disagg_steps(
+    *,
+    job_id: str,
+    container_image: str,
+    mounts: Sequence[str],
+    container_workdir: str,
+    container_run_dir: str,
+    container_out_dir: str,
+    container_spool_dir: str,
+    checkpoint_path: str = DEFAULT_CHECKPOINT_MOUNT,
+    deployment: str = "agg",
+    total_gpus: int | None = None,
+    gpus_per_node: int = DEFAULT_GPUS_PER_NODE,
+    base_config_yaml: str = "",
+    overlay_mapping: Mapping[str, Any] | None = None,
+    disagg_spec: Mapping[str, Any] | None = None,
+    bench_commands: Sequence[str] | None = None,
+    concurrency: int | None = None,
+    run_l1_logits: bool = False,
+    ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
+    server_port: int = DEFAULT_MULTISTEP_SERVER_PORT,
+    env: Mapping[str, str] | None = None,
+    python_bin: str = "/usr/bin/python3",
+    commit_sha: str = "",
+    token: str = "",
+    head_node_env: str | None = None,
+    unset_forced_al: bool = False,
+    profile_mode: bool = False,
+    setup: Sequence[str] = (),
+) -> MultiStepTopologyPlan:
+    """Build a multi-step container plan for multi-node Agg (2..4N) or Disagg ``xPyD`` (3..8N).
+
+    Mode A (Multi-Node Agg): emits 2 steps — Step 0 launches ``trtllm-llmapi-launch trtllm-serve``
+    across ``N`` nodes using Slurm PMIx ranks (``SLURM_PROCID``/``SLURM_LOCALID``, per-rank
+    AutoTuner cache isolation, and provenance probe — zero single-node ``mpirun`` or loopback
+    ``127.0.0.1``); Step 1 (main, ``overlap=True, relative=0``) waits for ``/health``, executes
+    benchmark/accuracy commands against ``http://${HEAD_NODE}:${PORT}``, and atomically writes
+    ``<spool>/done/<job_id>.{json,rc}``.
+
+    Mode B (Disaggregated ``xPyD``): validates ``P + D + 1 <= 8`` steps, launches ``P`` CTX
+    service steps (``CUDA_DEVICE_MAX_CONNECTIONS=32``, ``unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS``,
+    ``ctx_<p>.endpoint``), ``D`` GEN service steps (``CUDA_DEVICE_MAX_CONNECTIONS=8``, preserving
+    forced acceptance length, ``gen_<d>.endpoint``), and 1 final main step that renders
+    ``disagg_server_config.yaml``, starts ``trtllm-serve disaggregated``, exports
+    ``AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true``, runs the benchmark, and
+    atomically writes ``<spool>/done/<job_id>.{json,rc}``.
+    """
+    safe_id = _validate_job_id(job_id)
+    img = str(container_image).strip()
+    if not img:
+        raise ValueError("build_multinode_or_disagg_steps requires a non-empty container_image")
+    gpn = _positive_int(gpus_per_node)
+    if gpn is None:
+        raise ValueError(f"gpus_per_node must be >= 1, got {gpus_per_node!r}")
+    eff_head_env = (
+        str(head_node_env).strip()
+        if head_node_env is not None and str(head_node_env).strip()
+        else default_broker_head_node_env()
+    )
+    if not _SAFE_ENV_KEY_RE.match(eff_head_env):
+        raise ValueError(f"head_node_env must be a valid identifier, got {eff_head_env!r}")
+
+    mounts_tuple = tuple(str(m).strip() for m in mounts if str(m).strip())
+    run_dir = container_run_dir.rstrip("/")
+    out_dir = container_out_dir.rstrip("/")
+    spool_dir = container_spool_dir.rstrip("/")
+    workdir = container_workdir.strip() or DEFAULT_REMOTE_WORKDIR
+    ckpt = checkpoint_path.strip() or DEFAULT_CHECKPOINT_MOUNT
+    setup_lines = [str(line) for line in setup if str(line).strip()]
+    base_env: dict[str, str] = {str(k): str(v) for k, v in (env or {}).items()}
+    if "CUDA_VISIBLE_DEVICES" in base_env:
+        raise ValueError("refusing to hardcode CUDA_VISIBLE_DEVICES in multi-step environment")
+
+    eff_deployment = str(deployment or "").strip().lower()
+    if disagg_spec is not None:
+        eff_deployment = "disagg"
+    elif not eff_deployment:
+        eff_deployment = "agg"
+    if eff_deployment not in ("agg", "disagg"):
+        raise ValueError(f"unsupported deployment {deployment!r}; expected 'agg' or 'disagg'")
+
+    def _default_bench_cmds(base_url_expr: str) -> list[str]:
+        if bench_commands:
+            return [
+                cmd.replace("__BASE_URL__", base_url_expr)
+                .replace("__REMOTE_RUN_DIR__", run_dir)
+                .replace("__REMOTE_OUT_DIR__", out_dir)
+                for cmd in bench_commands
+            ]
+        conc_flag = (
+            f" --concurrency {int(concurrency)}"
+            if concurrency is not None
+            and not isinstance(concurrency, bool)
+            and int(concurrency) > 0
+            else ""
+        )
+        cmds = [
+            f'bash "{run_dir}/runner/run_bench.sh" '
+            f'--base-url "{base_url_expr}" '
+            f'--out-dir "{out_dir}/bench"{conc_flag}'
+        ]
+        if run_l1_logits:
+            cmds.append(
+                f'bash "{run_dir}/runner/run_accuracy.sh" '
+                f'--mode l1 --base-url "{base_url_expr}" '
+                f'--out-dir "{out_dir}/l1"'
+            )
+        return cmds
+
+    staged_files: dict[str, bytes] = {}
+
+    if eff_deployment == "agg":
+        base_cfg = _load_yaml_mapping(base_config_yaml)
+        merged_env = dict(base_env)
+        if overlay_mapping is not None:
+            patch = overlay_mapping.get("serving_config_patch")
+            if isinstance(patch, Mapping):
+                base_cfg = _deep_merge_dicts(base_cfg, patch)
+            ov_env = overlay_mapping.get("env")
+            if isinstance(ov_env, Mapping):
+                for rk, rv in ov_env.items():
+                    merged_env[str(rk)] = str(rv)
+        merged_yaml = yaml.safe_dump(base_cfg, sort_keys=True)
+        staged_files["config/merged_serving_config.yaml"] = merged_yaml.encode("utf-8")
+
+        inferred_gpus = _positive_int(total_gpus) or _gpus_from_serving_config(base_cfg)
+        if inferred_gpus is None:
+            raise ValueError(
+                "multi-node Agg plan requires total_gpus or tensor_parallel_size in base config"
+            )
+        nodes = math.ceil(inferred_gpus / gpn)
+        if nodes < 2:
+            raise ValueError(
+                f"multi-node Agg plan requires nodes >= 2 (total_gpus={inferred_gpus}, "
+                f"gpus_per_node={gpn} yields nodes={nodes})"
+            )
+
+        tp_size, ep_size, pp_size = _derive_parallel_sizes(base_cfg, inferred_gpus)
+        if bool(base_cfg.get("enable_attention_dp")):
+            topology_label = f"dep{inferred_gpus}"
+        elif pp_size > 1:
+            topology_label = f"tp{tp_size}pp{pp_size}"
+        else:
+            topology_label = f"tp{tp_size}"
+
+        merged_cfg_path = f"{run_dir}/config/merged_serving_config.yaml"
+        agg_ep_file = f"{run_dir}/endpoints/agg_server.endpoint"
+        port = int(server_port)
+
+        srv_env_lines = _render_env_exports_with_pythonpath(merged_env, prepend_pythonpath=workdir)
+        serve_args = (
+            f"trtllm-llmapi-launch trtllm-serve {shlex.quote(ckpt)} "
+            f'--host "${{HEAD_NODE}}" --port {port} '
+            f"--tp_size {tp_size} --ep_size {ep_size} --pp_size {pp_size} "
+            f"--extra_llm_api_options {shlex.quote(merged_cfg_path)}"
+        )
+        if profile_mode:
+            launch_line = (
+                f"exec bash {shlex.quote(run_dir + '/runner/run_profile.sh')} "
+                f'--out-dir "{out_dir}/profile/rank-${{SLURM_PROCID:-0}}" -- '
+                f"{serve_args}"
+            )
+        else:
+            launch_line = f"exec {serve_args}"
+
+        srv_lines: list[str] = [
+            "set -euo pipefail",
+            f"cd {shlex.quote(workdir)} || exit 1",
+            *srv_env_lines,
+            *setup_lines,
+            *(
+                ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+                if unset_forced_al
+                else []
+            ),
+            '_RANK="${SLURM_PROCID:-0}"',
+            '_LOCAL_RANK="${SLURM_LOCALID:-0}"',
+            f'_WORLD_SIZE="${{SLURM_NTASKS:-{inferred_gpus}}}"',
+            'export RANK="$_RANK" LOCAL_RANK="$_LOCAL_RANK" WORLD_SIZE="$_WORLD_SIZE"',
+            *_render_autotuner_rank_lines(),
+            *_render_head_node_lines(eff_head_env, python_bin=python_bin),
+            'if [[ "$_RANK" == "0" ]]; then',
+            f"  mkdir -p {shlex.quote(out_dir + '/server')} {shlex.quote(run_dir + '/endpoints')}",
+            "  "
+            + _render_provenance_probe_cmd(
+                python_bin,
+                f"{out_dir}/provenance.json",
+                repo_dir=workdir,
+                commit_sha=commit_sha,
+            ),
+            f"  printf '%s:%s\\n' \"$HEAD_NODE\" {port} > {shlex.quote(agg_ep_file)}.tmp.$$",
+            f"  mv -f {shlex.quote(agg_ep_file)}.tmp.$$ {shlex.quote(agg_ep_file)}",
+            "fi",
+            launch_line,
+        ]
+        srv_script = "\n".join(srv_lines) + "\n"
+        staged_files["steps/step_0_agg_server.sh"] = srv_script.encode("utf-8")
+
+        base_url_expr = f"http://${{HEAD_NODE}}:{port}"
+        main_env_lines = _render_env_exports_with_pythonpath(merged_env, prepend_pythonpath=workdir)
+        main_lines: list[str] = [
+            "set -euo pipefail",
+            f"cd {shlex.quote(workdir)} || exit 1",
+            *main_env_lines,
+            *setup_lines,
+            *(
+                ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+                if unset_forced_al
+                else []
+            ),
+            *_render_done_receipt_trap_lines(
+                python_bin=python_bin,
+                spool_dir=spool_dir,
+                job_id=safe_id,
+                token=token,
+                deployment="agg",
+                nodes=nodes,
+                total_gpus=inferred_gpus,
+            ),
+            f"mkdir -p {shlex.quote(out_dir)}",
+            *_render_head_node_lines(
+                eff_head_env,
+                python_bin=python_bin,
+                endpoint_file=agg_ep_file,
+            ),
+            f'HEALTH_URL="{base_url_expr}/health"',
+            *_render_health_wait_lines(
+                "HEALTH_URL",
+                python_bin=python_bin,
+                ready_timeout_s=ready_timeout_s,
+            ),
+            *_default_bench_cmds(base_url_expr),
+        ]
+        main_script = "\n".join(main_lines) + "\n"
+        staged_files["steps/step_1_agg_main.sh"] = main_script.encode("utf-8")
+
+        step0 = BrokerStepSpec(
+            command=("bash", "-c", srv_script),
+            image=img,
+            container_name=_sanitize_broker_name(f"{safe_id}-agg-srv"),
+            mounts=mounts_tuple,
+            container_workdir=workdir,
+            overlap=False,
+            relative=0,
+            nodes=nodes,
+            ntasks=inferred_gpus,
+            ntasks_per_node=gpn,
+            gpus_per_node=gpn,
+        )
+        step1 = BrokerStepSpec(
+            command=("bash", "-c", main_script),
+            image=img,
+            container_name=_sanitize_broker_name(f"{safe_id}-agg-main"),
+            mounts=mounts_tuple,
+            container_workdir=workdir,
+            overlap=True,
+            relative=0,
+            nodes=1,
+            ntasks=1,
+            ntasks_per_node=1,
+        )
+        return MultiStepTopologyPlan(
+            deployment="agg",
+            topology_label=topology_label,
+            nodes=nodes,
+            gpus_per_node=gpn,
+            total_gpus=inferred_gpus,
+            steps=(step0, step1),
+            server_port=port,
+            proxy_port=port,
+            head_node_env=eff_head_env,
+            staged_files=staged_files,
+        )
+
+    # Mode B: Disaggregated xPyD (P CTX + D GEN + 1 Proxy/Bench <= 8 steps).
+    if not isinstance(disagg_spec, Mapping):
+        raise ValueError("disagg deployment requires a disagg_spec mapping")
+
+    ctx_nodes_tuple, ctx_gpus_tuple, ctx_cfg, ctx_env_extra = _parse_disagg_role_instances(
+        disagg_spec, role="ctx", gpus_per_node=gpn
+    )
+    gen_nodes_tuple, gen_gpus_tuple, gen_cfg, gen_env_extra = _parse_disagg_role_instances(
+        disagg_spec, role="gen", gpus_per_node=gpn
+    )
+    num_ctx = len(ctx_nodes_tuple)
+    num_gen = len(gen_nodes_tuple)
+    total_steps = num_ctx + num_gen + 1
+    if total_steps < MIN_BROKER_STEPS or total_steps > MAX_BROKER_STEPS:
+        raise ValueError(
+            f"disagg topology {num_ctx}P{num_gen}D requires {total_steps} steps "
+            f"({num_ctx} ctx + {num_gen} gen + 1 proxy/main), which violates broker bounds "
+            f"[{MIN_BROKER_STEPS}, {MAX_BROKER_STEPS}]"
+        )
+
+    total_nodes = sum(ctx_nodes_tuple) + sum(gen_nodes_tuple)
+    resolved_total_gpus = sum(ctx_gpus_tuple) + sum(gen_gpus_tuple)
+    topology_label = f"{num_ctx}P{num_gen}D"
+
+    overlay_role = str(disagg_spec.get("overlay_role") or "gen").strip().lower()
+    if overlay_mapping is not None:
+        patch = overlay_mapping.get("serving_config_patch")
+        if isinstance(patch, Mapping):
+            if overlay_role in ("gen", "both"):
+                gen_cfg = _deep_merge_dicts(gen_cfg, patch)
+            if overlay_role in ("ctx", "both"):
+                ctx_cfg = _deep_merge_dicts(ctx_cfg, patch)
+        ov_env = overlay_mapping.get("env")
+        if isinstance(ov_env, Mapping):
+            for rk, rv in ov_env.items():
+                if overlay_role in ("gen", "both"):
+                    gen_env_extra[str(rk)] = str(rv)
+                if overlay_role in ("ctx", "both"):
+                    ctx_env_extra[str(rk)] = str(rv)
+
+    ctx_router_cfg = copy.deepcopy(
+        dict(disagg_spec.get("ctx_router_config") or {"type": "conversation"})
+    )
+    gen_router_cfg = copy.deepcopy(
+        dict(disagg_spec.get("gen_router_config") or {"type": "load_balancing"})
+    )
+    gen_strip_msg = bool(disagg_spec.get("gen_strip_message_history", True))
+    gen_tokids_ctxbytes = bool(disagg_spec.get("gen_tokids_ctxbytes", True))
+    subagent_header = str(
+        disagg_spec.get(
+            "conversation_affinity_header_for_subagents",
+            DEFAULT_DISAGG_SUBAGENT_HEADER,
+        )
+        or ""
+    ).strip()
+    keep_alive_timeout = int(
+        disagg_spec.get("server_keep_alive_timeout", DEFAULT_DISAGG_KEEP_ALIVE_TIMEOUT_S)
+    )
+    server_start_timeout = int(disagg_spec.get("server_start_timeout", ready_timeout_s))
+    proxy_port = int(disagg_spec.get("proxy_port", server_port))
+    ctx_base_port = int(disagg_spec.get("ctx_base_port", DEFAULT_DISAGG_CTX_BASE_PORT))
+    gen_base_port = int(disagg_spec.get("gen_base_port", DEFAULT_DISAGG_GEN_BASE_PORT))
+
+    auth_key = str(
+        disagg_spec.get("internal_request_auth_key")
+        or ctx_cfg.get("internal_request_auth_key")
+        or gen_cfg.get("internal_request_auth_key")
+        or ""
+    ).strip()
+    if subagent_header and not auth_key:
+        auth_key = secrets.token_hex(24)
+    if auth_key:
+        ctx_cfg["internal_request_auth_key"] = auth_key
+        gen_cfg["internal_request_auth_key"] = auth_key
+
+    staged_files["config/ctx_serving_config.yaml"] = yaml.safe_dump(ctx_cfg, sort_keys=True).encode(
+        "utf-8"
+    )
+    staged_files["config/gen_serving_config.yaml"] = yaml.safe_dump(gen_cfg, sort_keys=True).encode(
+        "utf-8"
+    )
+
+    ctx_cfg_path = f"{run_dir}/config/ctx_serving_config.yaml"
+    gen_cfg_path = f"{run_dir}/config/gen_serving_config.yaml"
+    disagg_cfg_path = f"{run_dir}/config/disagg_server_config.yaml"
+    endpoints_dir = f"{run_dir}/endpoints"
+
+    steps_list: list[BrokerStepSpec] = []
+    ctx_endpoint_files: list[str] = []
+    gen_endpoint_files: list[str] = []
+    node_offset = 0
+
+    for p_idx in range(num_ctx):
+        p_nodes = ctx_nodes_tuple[p_idx]
+        p_gpus = ctx_gpus_tuple[p_idx]
+        p_gpn = min(gpn, p_gpus) if p_nodes == 1 else gpn
+        p_port = ctx_base_port + p_idx
+        ep_file = f"{endpoints_dir}/ctx_{p_idx}.endpoint"
+        ctx_endpoint_files.append(ep_file)
+
+        ctx_env = dict(base_env)
+        ctx_env.update(ctx_env_extra)
+        ctx_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+        ctx_env["CUDA_DEVICE_MAX_CONNECTIONS"] = "32"
+        ctx_env_lines = _render_env_exports_with_pythonpath(ctx_env, prepend_pythonpath=workdir)
+
+        ctx_tp, ctx_ep, ctx_pp = _derive_parallel_sizes(ctx_cfg, p_gpus)
+        ctx_lines: list[str] = [
+            "set -euo pipefail",
+            f"cd {shlex.quote(workdir)} || exit 1",
+            *ctx_env_lines,
+            *setup_lines,
+            "export CUDA_DEVICE_MAX_CONNECTIONS=32",
+            "unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true",
+            '_RANK="${SLURM_PROCID:-0}"',
+            '_LOCAL_RANK="${SLURM_LOCALID:-0}"',
+            f'_WORLD_SIZE="${{SLURM_NTASKS:-{p_gpus}}}"',
+            'export RANK="$_RANK" LOCAL_RANK="$_LOCAL_RANK" WORLD_SIZE="$_WORLD_SIZE"',
+            *_render_autotuner_rank_lines(f"ctx-{p_idx}"),
+            'STEP_HOST="$(hostname -f 2>/dev/null || hostname)"',
+            'if [[ "$_RANK" == "0" ]]; then',
+            f"  mkdir -p {shlex.quote(out_dir + '/server')} {shlex.quote(endpoints_dir)}",
+            "  "
+            + _render_provenance_probe_cmd(
+                python_bin,
+                f"{out_dir}/provenance_ctx_{p_idx}.json",
+                repo_dir=workdir,
+                commit_sha=commit_sha,
+            ),
+            *(
+                [
+                    "  "
+                    + _render_provenance_probe_cmd(
+                        python_bin,
+                        f"{out_dir}/provenance.json",
+                        repo_dir=workdir,
+                        commit_sha=commit_sha,
+                    )
+                ]
+                if p_idx == 0
+                else []
+            ),
+            f"  printf '%s:%s\\n' \"$STEP_HOST\" {p_port} > {shlex.quote(ep_file)}.tmp.$$",
+            f"  mv -f {shlex.quote(ep_file)}.tmp.$$ {shlex.quote(ep_file)}",
+            "fi",
+            (
+                f"exec trtllm-llmapi-launch trtllm-serve {shlex.quote(ckpt)} "
+                f'--host "$STEP_HOST" --port {p_port} '
+                f"--tp_size {ctx_tp} --ep_size {ctx_ep} --pp_size {ctx_pp} "
+                f"--config {shlex.quote(ctx_cfg_path)}"
+            ),
+        ]
+        ctx_script = "\n".join(ctx_lines) + "\n"
+        staged_files[f"steps/step_{len(steps_list)}_ctx_{p_idx}.sh"] = ctx_script.encode("utf-8")
+        steps_list.append(
+            BrokerStepSpec(
+                command=("bash", "-c", ctx_script),
+                image=img,
+                container_name=_sanitize_broker_name(f"{safe_id}-ctx-{p_idx}"),
+                mounts=mounts_tuple,
+                container_workdir=workdir,
+                overlap=False,
+                relative=node_offset,
+                nodes=p_nodes,
+                ntasks=p_gpus,
+                ntasks_per_node=p_gpn,
+                gpus_per_node=p_gpn,
+            )
+        )
+        node_offset += p_nodes
+
+    forced_al = disagg_spec.get("forced_acceptance_length")
+    for d_idx in range(num_gen):
+        d_nodes = gen_nodes_tuple[d_idx]
+        d_gpus = gen_gpus_tuple[d_idx]
+        d_gpn = min(gpn, d_gpus) if d_nodes == 1 else gpn
+        d_port = gen_base_port + d_idx
+        ep_file = f"{endpoints_dir}/gen_{d_idx}.endpoint"
+        gen_endpoint_files.append(ep_file)
+
+        gen_env = dict(base_env)
+        gen_env.update(gen_env_extra)
+        gen_env.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "8")
+        if not gen_env.get("CUDA_DEVICE_MAX_CONNECTIONS"):
+            gen_env["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+        if (
+            forced_al is not None
+            and str(forced_al).strip()
+            and "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" not in gen_env
+            and not unset_forced_al
+        ):
+            gen_env["TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"] = str(forced_al).strip()
+        if unset_forced_al:
+            gen_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+        gen_env_lines = _render_env_exports_with_pythonpath(gen_env, prepend_pythonpath=workdir)
+
+        gen_tp, gen_ep, gen_pp = _derive_parallel_sizes(gen_cfg, d_gpus)
+        gen_serve_cmd = (
+            f"trtllm-llmapi-launch trtllm-serve {shlex.quote(ckpt)} "
+            f'--host "$STEP_HOST" --port {d_port} '
+            f"--tp_size {gen_tp} --ep_size {gen_ep} --pp_size {gen_pp} "
+            f"--config {shlex.quote(gen_cfg_path)}"
+        )
+        if profile_mode:
+            gen_launch_line = (
+                f"exec bash {shlex.quote(run_dir + '/runner/run_profile.sh')} "
+                f'--out-dir "{out_dir}/profile/gen-{d_idx}-rank-${{SLURM_PROCID:-0}}" -- '
+                f"{gen_serve_cmd}"
+            )
+        else:
+            gen_launch_line = f"exec {gen_serve_cmd}"
+
+        gen_lines: list[str] = [
+            "set -euo pipefail",
+            f"cd {shlex.quote(workdir)} || exit 1",
+            *gen_env_lines,
+            *setup_lines,
+            f"export CUDA_DEVICE_MAX_CONNECTIONS={shlex.quote(gen_env['CUDA_DEVICE_MAX_CONNECTIONS'])}",
+            *(
+                ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+                if unset_forced_al
+                else []
+            ),
+            '_RANK="${SLURM_PROCID:-0}"',
+            '_LOCAL_RANK="${SLURM_LOCALID:-0}"',
+            f'_WORLD_SIZE="${{SLURM_NTASKS:-{d_gpus}}}"',
+            'export RANK="$_RANK" LOCAL_RANK="$_LOCAL_RANK" WORLD_SIZE="$_WORLD_SIZE"',
+            *_render_autotuner_rank_lines(f"gen-{d_idx}"),
+            'STEP_HOST="$(hostname -f 2>/dev/null || hostname)"',
+            'if [[ "$_RANK" == "0" ]]; then',
+            f"  mkdir -p {shlex.quote(out_dir + '/server')} {shlex.quote(endpoints_dir)}",
+            "  "
+            + _render_provenance_probe_cmd(
+                python_bin,
+                f"{out_dir}/provenance_gen_{d_idx}.json",
+                repo_dir=workdir,
+                commit_sha=commit_sha,
+            ),
+            f"  printf '%s:%s\\n' \"$STEP_HOST\" {d_port} > {shlex.quote(ep_file)}.tmp.$$",
+            f"  mv -f {shlex.quote(ep_file)}.tmp.$$ {shlex.quote(ep_file)}",
+            "fi",
+            gen_launch_line,
+        ]
+        gen_script = "\n".join(gen_lines) + "\n"
+        staged_files[f"steps/step_{len(steps_list)}_gen_{d_idx}.sh"] = gen_script.encode("utf-8")
+        steps_list.append(
+            BrokerStepSpec(
+                command=("bash", "-c", gen_script),
+                image=img,
+                container_name=_sanitize_broker_name(f"{safe_id}-gen-{d_idx}"),
+                mounts=mounts_tuple,
+                container_workdir=workdir,
+                overlap=False,
+                relative=node_offset,
+                nodes=d_nodes,
+                ntasks=d_gpus,
+                ntasks_per_node=d_gpn,
+                gpus_per_node=d_gpn,
+            )
+        )
+        node_offset += d_nodes
+
+    proxy_env = dict(base_env)
+    raw_proxy_env = disagg_spec.get("proxy_env")
+    if isinstance(raw_proxy_env, Mapping):
+        for rk, rv in raw_proxy_env.items():
+            proxy_env[str(rk)] = str(rv)
+    proxy_env_lines = _render_env_exports_with_pythonpath(proxy_env, prepend_pythonpath=workdir)
+
+    disagg_render_spec = {
+        "ctx_files": ctx_endpoint_files,
+        "gen_files": gen_endpoint_files,
+        "ctx_router_config": ctx_router_cfg,
+        "gen_router_config": gen_router_cfg,
+        "gen_strip_message_history": gen_strip_msg,
+        "gen_tokids_ctxbytes": gen_tokids_ctxbytes,
+        "conversation_affinity_header_for_subagents": subagent_header,
+        "server_keep_alive_timeout": keep_alive_timeout,
+        "internal_request_auth_key": auth_key,
+    }
+    all_ep_quoted = " ".join(shlex.quote(p) for p in (*ctx_endpoint_files, *gen_endpoint_files))
+    proxy_base_url = "http://${HEAD_NODE}:${PROXY_PORT}"
+    proxy_log = f"{out_dir}/disagg_proxy.log"
+
+    main_lines = [
+        "set -euo pipefail",
+        f"cd {shlex.quote(workdir)} || exit 1",
+        *proxy_env_lines,
+        *setup_lines,
+        'PROXY_PID=""',
+        *_render_done_receipt_trap_lines(
+            python_bin=python_bin,
+            spool_dir=spool_dir,
+            job_id=safe_id,
+            token=token,
+            deployment="disagg",
+            nodes=total_nodes,
+            total_gpus=resolved_total_gpus,
+            proxy_pid_var="PROXY_PID",
+        ),
+        f"mkdir -p {shlex.quote(out_dir)} {shlex.quote(endpoints_dir)}",
+        *_render_head_node_lines(eff_head_env, python_bin=python_bin),
+        f"PROXY_PORT={proxy_port}",
+        f"EP_WAIT_TIMEOUT={max(1, int(ready_timeout_s))}",
+        "EP_START_TS=$(date +%s)",
+        f"REQUIRED_ENDPOINTS=({all_ep_quoted})",
+        "while true; do",
+        "  _all_ready=1",
+        '  for _ep in "${REQUIRED_ENDPOINTS[@]}"; do',
+        '    if [[ ! -s "$_ep" ]]; then _all_ready=0; break; fi',
+        "  done",
+        '  if [[ "$_all_ready" -eq 1 ]]; then break; fi',
+        "  if (( $(date +%s) - EP_START_TS >= EP_WAIT_TIMEOUT )); then",
+        '    echo "multistep: timed out waiting for disagg worker endpoints" >&2',
+        "    exit 124",
+        "  fi",
+        "  sleep 2",
+        "done",
+        (
+            f"{shlex.quote(python_bin)} -c {shlex.quote(_DISAGG_CONFIG_RENDER_PY)} "
+            f"{shlex.quote(disagg_cfg_path)} {shlex.quote(out_dir + '/disagg_server_config.yaml')} "
+            '"$HEAD_NODE" "$PROXY_PORT" '
+            f"{shlex.quote(json.dumps(disagg_render_spec, sort_keys=True))}"
+        ),
+        (
+            f"trtllm-serve disaggregated -c {shlex.quote(disagg_cfg_path)} "
+            f"--server_start_timeout {max(1, int(server_start_timeout))} "
+            f">{shlex.quote(proxy_log)} 2>&1 &"
+        ),
+        "PROXY_PID=$!",
+        f'HEALTH_URL="{proxy_base_url}/health"',
+        *_render_health_wait_lines(
+            "HEALTH_URL",
+            python_bin=python_bin,
+            ready_timeout_s=ready_timeout_s,
+            pid_var="PROXY_PID",
+            log_hint=proxy_log,
+        ),
+        "export AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true",
+        *_default_bench_cmds(proxy_base_url),
+    ]
+    main_script = "\n".join(main_lines) + "\n"
+    staged_files[f"steps/step_{len(steps_list)}_disagg_main.sh"] = main_script.encode("utf-8")
+    steps_list.append(
+        BrokerStepSpec(
+            command=("bash", "-c", main_script),
+            image=img,
+            container_name=_sanitize_broker_name(f"{safe_id}-disagg-main"),
+            mounts=mounts_tuple,
+            container_workdir=workdir,
+            overlap=True,
+            relative=0,
+            nodes=1,
+            ntasks=1,
+            ntasks_per_node=1,
+        )
+    )
+
+    return MultiStepTopologyPlan(
+        deployment="disagg",
+        topology_label=topology_label,
+        nodes=total_nodes,
+        gpus_per_node=gpn,
+        total_gpus=resolved_total_gpus,
+        steps=tuple(steps_list),
+        ctx_instances=num_ctx,
+        gen_instances=num_gen,
+        ctx_nodes_per_instance=ctx_nodes_tuple,
+        gen_nodes_per_instance=gen_nodes_tuple,
+        ctx_gpus_per_instance=ctx_gpus_tuple,
+        gen_gpus_per_instance=gen_gpus_tuple,
+        proxy_port=proxy_port,
+        server_port=proxy_port,
+        head_node_env=eff_head_env,
+        staged_files=staged_files,
+    )
+
+
 class _BaseRemoteSpoolExecutor:
     """Shared workflow execution contract for remote Slurm and mounted shared-FS executors."""
 
@@ -2158,6 +3537,9 @@ class _BaseRemoteSpoolExecutor:
     active_container_image: str
     active_src_remote_dir: str
     _submitted_jobs: dict[str, RemoteJobHandle]
+    lease_spec: LeaseSpec | None = None
+    broker_backend: BrokerLeaseBackend | None = None
+    slurm_runner: LeaseCommandRunner | None = None
 
     @property
     def remote_root(self) -> str:
@@ -2501,6 +3883,454 @@ class _BaseRemoteSpoolExecutor:
             return float(raw)
         return self._probe_lease_remaining_s(spool)
 
+    def _resolve_effective_wall_s(
+        self,
+        task: Any,
+        wall_s: int | float | str | None,
+        *,
+        num_points: int = 1,
+        apply_bench_duration_floor: bool = True,
+        est_minutes_scale: float = 1.0,
+    ) -> tuple[int | str, int | None, int | None, str]:
+        lease_rem = self._resolve_lease_remaining_s(task)
+        has_explicit_wall = wall_s is not None
+        if not has_explicit_wall:
+            if isinstance(task, Mapping):
+                res_block = task.get("resources")
+                if isinstance(res_block, Mapping) and res_block.get("wall_s") is not None:
+                    has_explicit_wall = True
+                elif task.get("wall_s") is not None:
+                    has_explicit_wall = True
+            elif task is not None and getattr(task, "wall_s", None) is not None:
+                has_explicit_wall = True
+
+        preferred_wall_s: int | None = None
+        min_safe_wall_s: int | None = None
+        wall_advisory = ""
+        if has_explicit_wall:
+            resolved_wall_s: int | str = _resolve_job_wall_s(
+                task,
+                wall_s,
+                config=self.config,
+                num_points=num_points,
+                lease_remaining_s=lease_rem,
+                apply_bench_duration_floor=apply_bench_duration_floor,
+                est_minutes_scale=est_minutes_scale,
+            )
+            wall_seconds = _parse_duration_seconds(resolved_wall_s)
+            preferred_wall_s = wall_seconds
+            if wall_seconds is not None and lease_rem is not None and wall_seconds > lease_rem:
+                budget = assess_wall_time_budget(
+                    wall_seconds,
+                    lease_rem,
+                    num_points=num_points,
+                )
+                wall_advisory = str(budget["warning"])
+                if wall_advisory:
+                    logger.warning("%s", wall_advisory)
+        else:
+            chosen_wall_s, preferred_wall_s, min_safe_wall_s, wall_advisory = (
+                _resolve_job_wall_bounds(
+                    task,
+                    duration_s=None,
+                    num_points=num_points,
+                    remaining_s=lease_rem,
+                    max_lease_wall_s=_extract_max_lease_wall_s(task, self.config),
+                    config=self.config,
+                    apply_bench_duration_floor=apply_bench_duration_floor,
+                    est_minutes_scale=est_minutes_scale,
+                )
+            )
+            resolved_wall_s = chosen_wall_s
+            if wall_advisory:
+                logger.warning("%s", wall_advisory)
+        return resolved_wall_s, preferred_wall_s, min_safe_wall_s, wall_advisory
+
+    def _resolve_deployment_and_gpus(
+        self,
+        task: Any,
+        *,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        gpus: int | None = None,
+        sweep_points: Sequence[Mapping[str, Any]] | None = None,
+        base_config_yaml: str = "",
+    ) -> tuple[str, Mapping[str, Any] | None, int]:
+        eff_disagg: Mapping[str, Any] | None = (
+            disagg_spec if isinstance(disagg_spec, Mapping) else None
+        )
+        if eff_disagg is None and sweep_points:
+            first_pt = sweep_points[0]
+            if isinstance(first_pt, Mapping) and isinstance(first_pt.get("disagg_spec"), Mapping):
+                eff_disagg = first_pt["disagg_spec"]
+        if eff_disagg is None:
+            task_disagg = _extract_attr_or_key(task, "disagg_spec")
+            if isinstance(task_disagg, Mapping):
+                eff_disagg = task_disagg
+
+        eff_deployment = str(deployment or "").strip().lower()
+        if not eff_deployment and sweep_points:
+            first_pt = sweep_points[0]
+            if isinstance(first_pt, Mapping):
+                eff_deployment = str(first_pt.get("deployment") or "").strip().lower()
+        if not eff_deployment:
+            eff_deployment = str(_extract_attr_or_key(task, "deployment") or "").strip().lower()
+        if eff_disagg is not None:
+            eff_deployment = "disagg"
+
+        if gpus is not None and not isinstance(gpus, bool):
+            req_gpus = int(gpus)
+        else:
+            req_gpus = _infer_required_gpus(
+                task,
+                sweep_points=sweep_points,
+                base_config_yaml=base_config_yaml,
+                disagg_spec=eff_disagg,
+                default_gpus=self.config.gpus_per_node,
+                gpus_per_node=self.config.gpus_per_node,
+            )
+        return eff_deployment, eff_disagg, req_gpus
+
+    def _should_use_multistep(
+        self,
+        req_gpus: int,
+        *,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+    ) -> bool:
+        return (
+            int(req_gpus) > int(self.config.gpus_per_node)
+            or str(deployment or "").strip().lower() == "disagg"
+            or disagg_spec is not None
+        )
+
+    def _resolve_multistep_lease_spec(
+        self,
+        task: Any,
+        *,
+        nodes: int,
+        gpus_per_node: int,
+        wall_s: int | float | str,
+        job_name: str,
+        mounts: Sequence[str],
+        container_image: str,
+        workdir: str,
+    ) -> LeaseSpec:
+        wall_secs = _parse_duration_seconds(wall_s) or DEFAULT_STANDARD_JOB_WALL_S
+        wall_hms = _format_slurm_wall_time(wall_secs)
+        spool_dir = self.default_spool_dir
+
+        if self.lease_spec is not None:
+            return replace(
+                self.lease_spec,
+                nodes=int(nodes),
+                gpus_per_node=int(gpus_per_node),
+                wall_time=wall_hms,
+                job_name=job_name,
+                spool=self.lease_spec.spool or spool_dir,
+            )
+
+        if isinstance(task, Mapping) and isinstance(task.get("environment"), Mapping):
+            env_block = task["environment"]
+            if isinstance(env_block.get("lease"), Mapping):
+                derived = LeaseSpec.from_task_spec(task)
+                return replace(
+                    derived,
+                    nodes=int(nodes),
+                    gpus_per_node=int(gpus_per_node),
+                    wall_time=wall_hms,
+                    job_name=job_name,
+                    spool=derived.spool or spool_dir,
+                )
+        elif task is not None and getattr(task, "environment", None) is not None:
+            env_obj = getattr(task, "environment", None)
+            if getattr(env_obj, "lease", None) is not None:
+                derived = LeaseSpec.from_task_spec(task)
+                return replace(
+                    derived,
+                    nodes=int(nodes),
+                    gpus_per_node=int(gpus_per_node),
+                    wall_time=wall_hms,
+                    job_name=job_name,
+                    spool=derived.spool or spool_dir,
+                )
+
+        return LeaseSpec(
+            spool=spool_dir,
+            nodes=int(nodes),
+            gpus_per_node=int(gpus_per_node),
+            wall_time=wall_hms,
+            container_image=container_image,
+            mounts=tuple(mounts),
+            container_workdir=workdir,
+            job_name=job_name,
+            use_gres=self.config.use_gres,
+            helper_extra_args=self.config.helper_extra_args,
+            storage_mode=self.config.storage_mode,
+            step_args=self.config.step_args,
+            helper_cmd=self.config.helper_cmd,
+        )
+
+    def _resolve_multistep_slurm_runner(self, spec: LeaseSpec) -> LeaseCommandRunner:
+        if self.slurm_runner is not None:
+            return self.slurm_runner
+        cmd_runner = getattr(self, "command_runner", None)
+        if callable(cmd_runner):
+            return cmd_runner
+        return make_slurm_runner(
+            helper_cmd=spec.helper_cmd or self.config.helper_cmd or None,
+            helper_extra_args=spec.helper_extra_args or self.config.helper_extra_args or None,
+        )
+
+    def _submit_multistep_remote_job(
+        self,
+        task: Any,
+        *,
+        phase: str,
+        job_prefix: str,
+        bench_commands: Sequence[str],
+        runner_dir: Path,
+        out_dir: Path,
+        deployment: str = "agg",
+        disagg_spec: Mapping[str, Any] | None = None,
+        total_gpus: int | None = None,
+        overlay_path: Path | None = None,
+        base_config_path: Path | str | None = None,
+        base_config_bytes: bytes | None = None,
+        extra_files: Mapping[str, bytes] | None = None,
+        extra_env: Mapping[str, str] | None = None,
+        commit_sha: str = "",
+        src_remote_dir: str | None = None,
+        wall_s: int | float | str | None = None,
+        ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
+        concurrency: int | None = None,
+        run_l1_logits: bool = False,
+        num_points: int = 1,
+        apply_bench_duration_floor: bool = True,
+        est_minutes_scale: float = 1.0,
+        unset_forced_al: bool = False,
+        profile_mode: bool = False,
+    ) -> dict[str, Any]:
+        safe_id = self._task_slug(task, job_prefix)
+        local_out = Path(out_dir)
+        local_out.mkdir(parents=True, exist_ok=True)
+        remote_run_dir = f"{self.remote_root}/runs/{safe_id}"
+        remote_out_dir = f"{remote_run_dir}/out"
+        spool_dir = self.default_spool_dir
+
+        resolved_base_bytes = (
+            base_config_bytes
+            if base_config_bytes is not None
+            else self._resolve_base_config_bytes(base_config_path=base_config_path)
+        )
+        _write_bytes_atomic_local(local_out / "base_serving_config.yaml", resolved_base_bytes)
+
+        effective_src_remote_dir = (
+            src_remote_dir.strip()
+            if src_remote_dir and src_remote_dir.strip()
+            else (
+                self.active_src_remote_dir
+                or _derive_src_remote_dir(self.config.mounts, self.config.container_repo_path)
+                or (f"{self.remote_root}/src/{commit_sha[:10]}" if commit_sha.strip() else None)
+            )
+        )
+        repo_workdir = self._resolve_container_repo_workdir(effective_src_remote_dir)
+        container_run_dir = self._resolve_container_path(remote_run_dir)
+        container_out_dir = self._resolve_container_path(remote_out_dir)
+        container_spool_dir = self._resolve_container_path(spool_dir)
+
+        overlay_mapping: Mapping[str, Any] | None = None
+        if overlay_path is not None:
+            ov_path = Path(overlay_path)
+            if not ov_path.is_file():
+                raise ValueError(f"overlay_path does not exist: {ov_path}")
+            validated = load_and_validate_overlay(ov_path)
+            overlay_mapping = validated.to_dict()
+
+        container_image = (
+            self.active_container_image.strip()
+            or self.config.container_image.strip()
+            or (self.lease_spec.container_image.strip() if self.lease_spec is not None else "")
+        )
+        if not container_image:
+            raise ValueError(
+                "multi-step execution requires container_image in RemoteSpoolConfig or LeaseSpec"
+            )
+
+        step_mounts = self.config.resolved_mounts(src_remote_dir=effective_src_remote_dir)
+        merged_env = self.config.effective_env(extra_env)
+        token = uuid.uuid4().hex
+
+        plan = build_multinode_or_disagg_steps(
+            job_id=safe_id,
+            container_image=container_image,
+            mounts=step_mounts,
+            container_workdir=repo_workdir,
+            container_run_dir=container_run_dir,
+            container_out_dir=container_out_dir,
+            container_spool_dir=container_spool_dir,
+            checkpoint_path=self.config.checkpoint_mount,
+            deployment=deployment,
+            total_gpus=total_gpus,
+            gpus_per_node=self.config.gpus_per_node,
+            base_config_yaml=resolved_base_bytes.decode("utf-8", errors="replace"),
+            overlay_mapping=overlay_mapping,
+            disagg_spec=disagg_spec,
+            bench_commands=bench_commands,
+            concurrency=concurrency,
+            run_l1_logits=run_l1_logits,
+            ready_timeout_s=ready_timeout_s,
+            env=merged_env,
+            python_bin=self.config.python,
+            commit_sha=commit_sha,
+            token=token,
+            unset_forced_al=unset_forced_al,
+            profile_mode=profile_mode,
+            setup=self.config.setup,
+        )
+
+        merged_extra_files: dict[str, bytes] = dict(extra_files or {})
+        merged_extra_files["config/base_serving_config.yaml"] = resolved_base_bytes
+        for rel_name, payload in plan.staged_files.items():
+            merged_extra_files[rel_name] = payload
+        steps_json_bytes = (
+            json.dumps([step.to_dict() for step in plan.steps], indent=2) + "\n"
+        ).encode("utf-8")
+        merged_extra_files["steps.json"] = steps_json_bytes
+        merged_extra_files["multistep_plan.json"] = (
+            json.dumps(plan.to_dict(), indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+
+        resolved_wall_s, preferred_wall_s, min_safe_wall_s, wall_advisory = (
+            self._resolve_effective_wall_s(
+                task,
+                wall_s,
+                num_points=num_points,
+                apply_bench_duration_floor=apply_bench_duration_floor,
+                est_minutes_scale=est_minutes_scale,
+            )
+        )
+        eff_lease_spec = self._resolve_multistep_lease_spec(
+            task,
+            nodes=plan.nodes,
+            gpus_per_node=plan.gpus_per_node,
+            wall_s=resolved_wall_s,
+            job_name=safe_id,
+            mounts=step_mounts,
+            container_image=container_image,
+            workdir=repo_workdir,
+        )
+
+        sbatch_text = ""
+        if self.broker_backend is None:
+            sbatch_text = render_multistep_sbatch(
+                eff_lease_spec,
+                plan.steps,
+                job_name=safe_id,
+                head_node_env=plan.head_node_env,
+            )
+            merged_extra_files["multistep.sbatch"] = sbatch_text.encode("utf-8")
+
+        bundle = self._collect_runner_files(
+            runner_dir,
+            overlay_path=overlay_path,
+            extra_files=merged_extra_files,
+        )
+        self._stage_bundle_to_remote(
+            bundle,
+            remote_run_dir,
+            executable_names=frozenset({"multistep.sbatch"}),
+        )
+
+        to_local = getattr(self, "_to_local", None)
+        if callable(to_local):
+            local_spool = Path(to_local(spool_dir))
+            for subdir in ("done", "logs", "lease-logs"):
+                (local_spool / subdir).mkdir(parents=True, exist_ok=True)
+            (local_spool / "done" / f"{safe_id}.rc").unlink(missing_ok=True)
+            (local_spool / "done" / f"{safe_id}.json").unlink(missing_ok=True)
+
+        if self.broker_backend is not None:
+            local_steps_file = local_out / "steps.json"
+            sub = self.broker_backend.submit_steps(
+                eff_lease_spec,
+                plan.steps,
+                steps_file=local_steps_file,
+                attempt_id=token[:8],
+                job_name=safe_id,
+            )
+            slurm_job_id = sub.job_id
+            script_path = f"{remote_run_dir}/steps.json"
+            launch_cmd = sub.argv
+        else:
+            remote_sbatch_path = f"{remote_run_dir}/multistep.sbatch"
+            _write_bytes_atomic_local(
+                local_out / "multistep.sbatch",
+                sbatch_text.encode("utf-8"),
+                mode=0o755,
+            )
+            runner = self._resolve_multistep_slurm_runner(eff_lease_spec)
+            res = runner(["sbatch", "--parsable", remote_sbatch_path])
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"multi-step sbatch failed (rc={res.returncode}) for {remote_sbatch_path}: "
+                    f"{res.stderr.strip() or res.stdout.strip()}"
+                )
+            slurm_job_id = _parse_sbatch_job_id(res.stdout)
+            if not slurm_job_id:
+                raise RuntimeError(f"multi-step sbatch returned no parsable job id: {res.stdout!r}")
+            script_path = remote_sbatch_path
+            launch_cmd = ("sbatch", "--parsable", remote_sbatch_path)
+
+        handle = RemoteJobHandle(
+            job_id=safe_id,
+            lease_job_id=slurm_job_id,
+            gpus=plan.total_gpus,
+            workdir=repo_workdir,
+            script_path=script_path,
+            log_path=f"{spool_dir}/logs/{safe_id}.log",
+            rc_path=f"{spool_dir}/done/{safe_id}.rc",
+            spool_dir=spool_dir,
+            launch_command=launch_cmd,
+        )
+        self._submitted_jobs[safe_id] = handle
+        job_tokens = getattr(self, "_job_tokens", None)
+        if isinstance(job_tokens, dict):
+            job_tokens[safe_id] = token
+
+        meta: dict[str, Any] = {
+            "phase": phase,
+            "job_id": safe_id,
+            "spool": spool_dir,
+            "spool_dir": spool_dir,
+            "out_dir": str(local_out),
+            "remote_out_dir": remote_out_dir,
+            "remote_run_dir": remote_run_dir,
+            "log_path": handle.log_path,
+            "rc_path": handle.rc_path,
+            "script_path": script_path,
+            "wall_s": resolved_wall_s,
+            "preferred_wall_s": preferred_wall_s,
+            "min_safe_wall_s": min_safe_wall_s,
+            "wall_time_advisory": wall_advisory,
+            "commit_sha": commit_sha,
+            "lease_job_id": slurm_job_id,
+            "slurm_job_id": slurm_job_id,
+            "execution_mode": "multistep",
+            "deployment": plan.deployment,
+            "topology": plan.topology_label,
+            "nodes": plan.nodes,
+            "gpus": plan.total_gpus,
+            "total_gpus": plan.total_gpus,
+            "num_steps": len(plan.steps),
+            "workdir": repo_workdir,
+            "submitted_at": handle.submitted_at,
+            "token": token,
+        }
+        if effective_src_remote_dir:
+            meta["src_remote_dir"] = effective_src_remote_dir
+        return meta
+
     def _submit_standard_remote_job(
         self,
         task: Any,
@@ -2572,58 +4402,15 @@ class _BaseRemoteSpoolExecutor:
             ]
         )
 
-        lease_rem = self._resolve_lease_remaining_s(task)
-        has_explicit_wall = wall_s is not None
-        if not has_explicit_wall:
-            if isinstance(task, Mapping):
-                res_block = task.get("resources")
-                if isinstance(res_block, Mapping) and res_block.get("wall_s") is not None:
-                    has_explicit_wall = True
-                elif task.get("wall_s") is not None:
-                    has_explicit_wall = True
-            elif task is not None and getattr(task, "wall_s", None) is not None:
-                has_explicit_wall = True
-
-        preferred_wall_s: int | None = None
-        min_safe_wall_s: int | None = None
-        wall_advisory = ""
-        if has_explicit_wall:
-            resolved_wall_s: int | str = _resolve_job_wall_s(
+        resolved_wall_s, preferred_wall_s, min_safe_wall_s, wall_advisory = (
+            self._resolve_effective_wall_s(
                 task,
                 wall_s,
-                config=self.config,
                 num_points=num_points,
-                lease_remaining_s=lease_rem,
                 apply_bench_duration_floor=apply_bench_duration_floor,
                 est_minutes_scale=est_minutes_scale,
             )
-            wall_seconds = _parse_duration_seconds(resolved_wall_s)
-            preferred_wall_s = wall_seconds
-            if wall_seconds is not None and lease_rem is not None and wall_seconds > lease_rem:
-                budget = assess_wall_time_budget(
-                    wall_seconds,
-                    lease_rem,
-                    num_points=num_points,
-                )
-                wall_advisory = str(budget["warning"])
-                if wall_advisory:
-                    logger.warning("%s", wall_advisory)
-        else:
-            chosen_wall_s, preferred_wall_s, min_safe_wall_s, wall_advisory = (
-                _resolve_job_wall_bounds(
-                    task,
-                    duration_s=None,
-                    num_points=num_points,
-                    remaining_s=lease_rem,
-                    max_lease_wall_s=_extract_max_lease_wall_s(task, self.config),
-                    config=self.config,
-                    apply_bench_duration_floor=apply_bench_duration_floor,
-                    est_minutes_scale=est_minutes_scale,
-                )
-            )
-            resolved_wall_s = chosen_wall_s
-            if wall_advisory:
-                logger.warning("%s", wall_advisory)
+        )
 
         handle = self.submit_job(
             safe_id,
@@ -2656,6 +4443,10 @@ class _BaseRemoteSpoolExecutor:
             "commit_sha": commit_sha,
             "lease_job_id": handle.lease_job_id,
             "gpus": int(handle.gpus),
+            "total_gpus": int(handle.gpus),
+            "nodes": 1,
+            "deployment": "agg",
+            "execution_mode": "spool",
             "workdir": handle.workdir,
             "submitted_at": handle.submitted_at,
             "token": token,
@@ -2789,10 +4580,24 @@ class _BaseRemoteSpoolExecutor:
                 conc_val = 0
             if conc_val > 0:
                 result["concurrency"] = conc_val
-        for meta_key in ("point_id", "topology", "regime"):
+        for meta_key in (
+            "point_id",
+            "topology",
+            "regime",
+            "deployment",
+            "execution_mode",
+            "slurm_job_id",
+        ):
             raw_val = meta.get(meta_key)
             if raw_val is not None and str(raw_val).strip():
                 result[meta_key] = str(raw_val).strip()
+        raw_gpus = _positive_int(meta.get("total_gpus")) or _positive_int(meta.get("gpus"))
+        if raw_gpus is not None:
+            result["gpus"] = raw_gpus
+            result["total_gpus"] = raw_gpus
+        raw_nodes = _positive_int(meta.get("nodes"))
+        if raw_nodes is not None:
+            result["nodes"] = raw_nodes
         return result
 
     def _execute_standard_remote_job(
@@ -2848,8 +4653,41 @@ class _BaseRemoteSpoolExecutor:
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        gpus: int | None = None,
     ) -> dict[str, Any]:
         """Non-blocking submit for ``run_profile.sh`` wrapping ``launch_server.sh``."""
+        base_cfg_bytes = self._resolve_base_config_bytes(base_config_path=base_config_path)
+        eff_deployment, eff_disagg, req_gpus = self._resolve_deployment_and_gpus(
+            task,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            gpus=gpus,
+            base_config_yaml=base_cfg_bytes.decode("utf-8", errors="replace"),
+        )
+        if self._should_use_multistep(req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg):
+            bench_cmds = [
+                'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
+                '--base-url "__BASE_URL__" --out-dir "__REMOTE_OUT_DIR__/bench"'
+            ]
+            return self._submit_multistep_remote_job(
+                task,
+                phase="profile_capture",
+                job_prefix="profile",
+                bench_commands=bench_cmds,
+                runner_dir=runner_dir,
+                out_dir=out_dir,
+                deployment=eff_deployment or "agg",
+                disagg_spec=eff_disagg,
+                total_gpus=req_gpus,
+                base_config_bytes=base_cfg_bytes,
+                extra_env=extra_env,
+                wall_s=wall_s,
+                ready_timeout_s=ready_timeout_s,
+                profile_mode=True,
+            )
+
         wait_cmd = (
             'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" --out-dir "__REMOTE_OUT_DIR__/bench"'
         )
@@ -2869,8 +4707,9 @@ class _BaseRemoteSpoolExecutor:
             command=profile_cmd,
             runner_dir=runner_dir,
             out_dir=out_dir,
-            base_config_path=base_config_path,
+            base_config_bytes=base_cfg_bytes,
             extra_env=extra_env,
+            gpus=req_gpus,
             wall_s=wall_s,
         )
 
@@ -2893,6 +4732,9 @@ class _BaseRemoteSpoolExecutor:
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        gpus: int | None = None,
     ) -> dict[str, Any]:
         """Execute ``run_profile.sh`` wrapping ``launch_server.sh`` and collect server-side traces."""
         meta = self.submit_profile_capture(
@@ -2903,6 +4745,9 @@ class _BaseRemoteSpoolExecutor:
             base_config_path=base_config_path,
             ready_timeout_s=ready_timeout_s,
             wall_s=wall_s,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            gpus=gpus,
         )
         polled = self.wait_for_job(task, meta)
         rc = 124 if polled.rc is None else int(polled.rc)
@@ -2920,6 +4765,9 @@ class _BaseRemoteSpoolExecutor:
         wall_s: int | float | str | None = None,
         job_prefix: str = "sweep",
         est_minutes_scale: float = 1.0,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        gpus: int | None = None,
     ) -> dict[str, Any]:
         if not sweep_points:
             raise ValueError("sweep_points must be non-empty")
@@ -2928,6 +4776,44 @@ class _BaseRemoteSpoolExecutor:
             base_config_path=base_config_path,
             sweep_points=sweep_points,
         )
+        eff_deployment, eff_disagg, req_gpus = self._resolve_deployment_and_gpus(
+            task,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            gpus=gpus,
+            sweep_points=sweep_points,
+            base_config_yaml=base_cfg_bytes.decode("utf-8", errors="replace"),
+        )
+        if self._should_use_multistep(req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg):
+            multistep_point_cmds: list[str] = []
+            for idx, pt in enumerate(sweep_points):
+                raw_pid = str(pt.get("point_id") or pt.get("name") or f"pt_{idx}")
+                safe_pid = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_pid).strip("_") or f"pt_{idx}"
+                conc = pt.get("concurrency")
+                conc_flag = f" --concurrency {shlex.quote(str(conc))}" if conc is not None else ""
+                multistep_point_cmds.append(
+                    f'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
+                    f'--base-url "__BASE_URL__" '
+                    f'--out-dir "__REMOTE_OUT_DIR__/points/{safe_pid}"{conc_flag}'
+                )
+            return self._submit_multistep_remote_job(
+                task,
+                phase="sweep_plan",
+                job_prefix=job_prefix,
+                bench_commands=multistep_point_cmds,
+                runner_dir=runner_dir,
+                out_dir=out_dir,
+                deployment=eff_deployment or "agg",
+                disagg_spec=eff_disagg,
+                total_gpus=req_gpus,
+                base_config_bytes=base_cfg_bytes,
+                extra_files={"sweep_plan.json": (serialized_plan + "\n").encode("utf-8")},
+                wall_s=wall_s,
+                ready_timeout_s=ready_timeout_s,
+                num_points=len(sweep_points),
+                est_minutes_scale=est_minutes_scale,
+            )
+
         point_cmds: list[str] = []
         for idx, pt in enumerate(sweep_points):
             raw_pid = str(pt.get("point_id") or pt.get("name") or f"pt_{idx}")
@@ -2955,6 +4841,7 @@ class _BaseRemoteSpoolExecutor:
             out_dir=out_dir,
             base_config_bytes=base_cfg_bytes,
             extra_files={"sweep_plan.json": (serialized_plan + "\n").encode("utf-8")},
+            gpus=req_gpus,
             wall_s=wall_s,
             num_points=len(sweep_points),
             est_minutes_scale=est_minutes_scale,
@@ -2970,6 +4857,9 @@ class _BaseRemoteSpoolExecutor:
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        gpus: int | None = None,
     ) -> dict[str, Any]:
         """Non-blocking submit for a frontier sweep plan across ``sweep_points``."""
         return self._submit_sweep_batch(
@@ -2981,6 +4871,9 @@ class _BaseRemoteSpoolExecutor:
             ready_timeout_s=ready_timeout_s,
             wall_s=wall_s,
             job_prefix="sweep",
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            gpus=gpus,
         )
 
     def collect_sweep_plan(
@@ -3004,6 +4897,9 @@ class _BaseRemoteSpoolExecutor:
         wall_s: int | float | str | None = None,
         job_prefix: str = "sweep",
         est_minutes_scale: float = 1.0,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        gpus: int | None = None,
     ) -> dict[str, Any]:
         meta = self._submit_sweep_batch(
             task,
@@ -3015,6 +4911,9 @@ class _BaseRemoteSpoolExecutor:
             wall_s=wall_s,
             job_prefix=job_prefix,
             est_minutes_scale=est_minutes_scale,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            gpus=gpus,
         )
         polled = self.wait_for_job(task, meta)
         rc = 124 if polled.rc is None else int(polled.rc)
@@ -3030,6 +4929,9 @@ class _BaseRemoteSpoolExecutor:
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        gpus: int | None = None,
     ) -> dict[str, Any]:
         """Execute a frontier sweep plan remotely across ``sweep_points`` and collect results."""
         if not sweep_points:
@@ -3105,6 +5007,9 @@ class _BaseRemoteSpoolExecutor:
                             wall_s=wall_s,
                             job_prefix=f"sweep-b{b_idx}",
                             est_minutes_scale=len(chunk) / total_pts,
+                            deployment=deployment,
+                            disagg_spec=disagg_spec,
+                            gpus=gpus,
                         )
                         merged_raw.extend(res.get("raw_result_paths") or ())
                         if logits_path is None and res.get("logits_result_path"):
@@ -3137,6 +5042,9 @@ class _BaseRemoteSpoolExecutor:
             base_config_path=base_config_path,
             ready_timeout_s=ready_timeout_s,
             wall_s=wall_s,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            gpus=gpus,
         )
         polled = self.wait_for_job(task, meta)
         rc = 124 if polled.rc is None else int(polled.rc)
@@ -3159,6 +5067,9 @@ class _BaseRemoteSpoolExecutor:
         point_id: str | None = None,
         topology: str | None = None,
         regime: str | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        gpus: int | None = None,
     ) -> dict[str, Any]:
         """Non-blocking submit for a candidate benchmark (+ optional L1 logits check)."""
         staged_src_remote_dir: str | None = None
@@ -3181,45 +5092,87 @@ class _BaseRemoteSpoolExecutor:
             if conc_int > 0:
                 resolved_concurrency = conc_int
 
-        overlay_flag = (
-            ' --overlay "__REMOTE_RUN_DIR__/overlay/candidate_overlay.yaml"'
-            if overlay_path is not None
-            else ""
+        base_cfg_bytes = self._resolve_base_config_bytes(base_config_path=base_config_path)
+        eff_deployment, eff_disagg, req_gpus = self._resolve_deployment_and_gpus(
+            task,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            gpus=gpus,
+            base_config_yaml=base_cfg_bytes.decode("utf-8", errors="replace"),
         )
         conc_flag = (
             f" --concurrency {resolved_concurrency}" if resolved_concurrency is not None else ""
         )
-        wait_steps = [
-            f'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
-            f'--out-dir "__REMOTE_OUT_DIR__/bench"{conc_flag}'
-        ]
-        if run_l1_logits:
-            wait_steps.append(
-                'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
-                '--mode l1 --out-dir "__REMOTE_OUT_DIR__/l1"'
+
+        if self._should_use_multistep(req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg):
+            multistep_cmds = [
+                f'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
+                f'--base-url "__BASE_URL__" '
+                f'--out-dir "__REMOTE_OUT_DIR__/bench"{conc_flag}'
+            ]
+            if run_l1_logits:
+                multistep_cmds.append(
+                    'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
+                    '--mode l1 --base-url "__BASE_URL__" '
+                    '--out-dir "__REMOTE_OUT_DIR__/l1"'
+                )
+            meta = self._submit_multistep_remote_job(
+                task,
+                phase="bench_candidate",
+                job_prefix="bench",
+                bench_commands=multistep_cmds,
+                runner_dir=runner_dir,
+                out_dir=out_dir,
+                deployment=eff_deployment or "agg",
+                disagg_spec=eff_disagg,
+                total_gpus=req_gpus,
+                overlay_path=overlay_path,
+                base_config_bytes=base_cfg_bytes,
+                commit_sha=commit_sha,
+                src_remote_dir=staged_src_remote_dir,
+                wall_s=wall_s,
+                ready_timeout_s=ready_timeout_s,
+                concurrency=resolved_concurrency,
+                run_l1_logits=run_l1_logits,
             )
-        wait_cmd = " && ".join(wait_steps)
-        bench_cmd = (
-            f'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh"'
-            ' --base-config "__REMOTE_RUN_DIR__/config/base_serving_config.yaml"'
-            f" --ready-timeout {int(ready_timeout_s)}"
-            f"{overlay_flag} "
-            '--out-dir "__REMOTE_OUT_DIR__/server" '
-            f"--wait-cmd {shlex.quote(wait_cmd)}"
-        )
-        meta = self._submit_standard_remote_job(
-            task,
-            phase="bench_candidate",
-            job_prefix="bench",
-            command=bench_cmd,
-            runner_dir=runner_dir,
-            out_dir=out_dir,
-            overlay_path=overlay_path,
-            base_config_path=base_config_path,
-            commit_sha=commit_sha,
-            src_remote_dir=staged_src_remote_dir,
-            wall_s=wall_s,
-        )
+        else:
+            overlay_flag = (
+                ' --overlay "__REMOTE_RUN_DIR__/overlay/candidate_overlay.yaml"'
+                if overlay_path is not None
+                else ""
+            )
+            wait_steps = [
+                f'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
+                f'--out-dir "__REMOTE_OUT_DIR__/bench"{conc_flag}'
+            ]
+            if run_l1_logits:
+                wait_steps.append(
+                    'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
+                    '--mode l1 --out-dir "__REMOTE_OUT_DIR__/l1"'
+                )
+            wait_cmd = " && ".join(wait_steps)
+            bench_cmd = (
+                f'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh"'
+                ' --base-config "__REMOTE_RUN_DIR__/config/base_serving_config.yaml"'
+                f" --ready-timeout {int(ready_timeout_s)}"
+                f"{overlay_flag} "
+                '--out-dir "__REMOTE_OUT_DIR__/server" '
+                f"--wait-cmd {shlex.quote(wait_cmd)}"
+            )
+            meta = self._submit_standard_remote_job(
+                task,
+                phase="bench_candidate",
+                job_prefix="bench",
+                command=bench_cmd,
+                runner_dir=runner_dir,
+                out_dir=out_dir,
+                overlay_path=overlay_path,
+                base_config_bytes=base_cfg_bytes,
+                commit_sha=commit_sha,
+                src_remote_dir=staged_src_remote_dir,
+                gpus=req_gpus,
+                wall_s=wall_s,
+            )
         if resolved_concurrency is not None:
             meta["concurrency"] = resolved_concurrency
         if point_id is not None and str(point_id).strip():
@@ -3256,6 +5209,9 @@ class _BaseRemoteSpoolExecutor:
         point_id: str | None = None,
         topology: str | None = None,
         regime: str | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        gpus: int | None = None,
     ) -> dict[str, Any]:
         """Run a candidate benchmark (+ optional L1 logits/greedy check) remotely and collect outputs."""
         meta = self.submit_bench_candidate(
@@ -3273,6 +5229,9 @@ class _BaseRemoteSpoolExecutor:
             point_id=point_id,
             topology=topology,
             regime=regime,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            gpus=gpus,
         )
         polled = self.wait_for_job(task, meta)
         rc = 124 if polled.rc is None else int(polled.rc)
@@ -3288,8 +5247,42 @@ class _BaseRemoteSpoolExecutor:
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        gpus: int | None = None,
     ) -> dict[str, Any]:
         """Non-blocking submit for an uncontaminated L2 accuracy + E2E milestone reconciliation."""
+        base_cfg_bytes = self._resolve_base_config_bytes(base_config_path=base_config_path)
+        eff_deployment, eff_disagg, req_gpus = self._resolve_deployment_and_gpus(
+            task,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            gpus=gpus,
+            base_config_yaml=base_cfg_bytes.decode("utf-8", errors="replace"),
+        )
+        if self._should_use_multistep(req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg):
+            l2_cmds = [
+                'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
+                '--mode l2 --base-url "__BASE_URL__" --out-dir "__REMOTE_OUT_DIR__/l2"'
+            ]
+            return self._submit_multistep_remote_job(
+                task,
+                phase="milestone_reconcile",
+                job_prefix="milestone",
+                bench_commands=l2_cmds,
+                runner_dir=runner_dir,
+                out_dir=out_dir,
+                deployment=eff_deployment or "agg",
+                disagg_spec=eff_disagg,
+                total_gpus=req_gpus,
+                base_config_bytes=base_cfg_bytes,
+                commit_sha=commit_sha,
+                wall_s=wall_s,
+                ready_timeout_s=ready_timeout_s,
+                apply_bench_duration_floor=False,
+                unset_forced_al=True,
+            )
+
         wait_cmd = (
             'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
             '--mode l2 --out-dir "__REMOTE_OUT_DIR__/l2"'
@@ -3310,8 +5303,9 @@ class _BaseRemoteSpoolExecutor:
             command=reconcile_cmd,
             runner_dir=runner_dir,
             out_dir=out_dir,
-            base_config_path=base_config_path,
+            base_config_bytes=base_cfg_bytes,
             commit_sha=commit_sha,
+            gpus=req_gpus,
             wall_s=wall_s,
             apply_bench_duration_floor=False,
         )
@@ -3335,6 +5329,9 @@ class _BaseRemoteSpoolExecutor:
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+        gpus: int | None = None,
     ) -> dict[str, Any]:
         """Run an uncontaminated L2 accuracy + E2E milestone reconciliation remotely."""
         meta = self.submit_milestone_reconcile(
@@ -3345,6 +5342,9 @@ class _BaseRemoteSpoolExecutor:
             base_config_path=base_config_path,
             ready_timeout_s=ready_timeout_s,
             wall_s=wall_s,
+            deployment=deployment,
+            disagg_spec=disagg_spec,
+            gpus=gpus,
         )
         polled = self.wait_for_job(task, meta)
         rc = 124 if polled.rc is None else int(polled.rc)
@@ -3363,6 +5363,9 @@ class SlurmRemoteSpoolExecutor(_BaseRemoteSpoolExecutor):
         job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S,
         transient_retries: int | None = None,
         retry_base_delay_s: float = DEFAULT_RETRY_BASE_DELAY_S,
+        lease_spec: LeaseSpec | None = None,
+        broker_backend: BrokerLeaseBackend | None = None,
+        slurm_runner: LeaseCommandRunner | None = None,
     ) -> None:
         self.config = config
         self.command_runner: RemoteCommandRunner = (
@@ -3390,7 +5393,11 @@ class SlurmRemoteSpoolExecutor(_BaseRemoteSpoolExecutor):
             config.active_src_remote_dir.strip()
             or _derive_src_remote_dir(config.mounts, config.container_repo_path)
         )
+        self.lease_spec = lease_spec
+        self.broker_backend = broker_backend
+        self.slurm_runner = slurm_runner
         self._submitted_jobs: dict[str, RemoteJobHandle] = {}
+        self._job_tokens: dict[str, str] = {}
         self._last_poll_results: dict[str, JobPollResult] = {}
 
     def resource_snapshot(self) -> dict[str, Any]:
@@ -4730,6 +6737,9 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         spool_dir: str | None = None,
         poll_interval_s: float | None = None,
         job_timeout_s: float = DEFAULT_JOB_TIMEOUT_S,
+        lease_spec: LeaseSpec | None = None,
+        broker_backend: BrokerLeaseBackend | None = None,
+        slurm_runner: LeaseCommandRunner | None = None,
     ) -> None:
         self.config = config
         if isinstance(mount_map, MountPathMapper):
@@ -4768,6 +6778,9 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
             config.active_src_remote_dir.strip()
             or _derive_src_remote_dir(config.mounts, config.container_repo_path)
         )
+        self.lease_spec = lease_spec
+        self.broker_backend = broker_backend
+        self.slurm_runner = slurm_runner
         self._submitted_jobs: dict[str, RemoteJobHandle] = {}
         self._job_tokens: dict[str, str] = {}
         self._last_poll_results: dict[str, JobPollResult] = {}
@@ -5588,6 +7601,10 @@ __all__ = [
     "DEFAULT_CONTAINER_IMAGE",
     "DEFAULT_CPM_CACHE_MD5",
     "DEFAULT_CPM_CACHE_NFS",
+    "DEFAULT_DISAGG_CTX_BASE_PORT",
+    "DEFAULT_DISAGG_GEN_BASE_PORT",
+    "DEFAULT_DISAGG_KEEP_ALIVE_TIMEOUT_S",
+    "DEFAULT_DISAGG_SUBAGENT_HEADER",
     "DEFAULT_EXPECTED_MODEL_SHARDS",
     "DEFAULT_GOLDEN_SQSH_NFS",
     "DEFAULT_GOLDEN_SQSH_SHA256",
@@ -5597,6 +7614,7 @@ __all__ = [
     "DEFAULT_JOB_TIMEOUT_S",
     "DEFAULT_MAX_JOB_WALL_S",
     "DEFAULT_MODELS_DIR_REMOTE",
+    "DEFAULT_MULTISTEP_SERVER_PORT",
     "DEFAULT_NCCL_LD_PRELOAD",
     "DEFAULT_OFFICIAL_METADATA_NFS",
     "DEFAULT_POLL_INTERVAL_S",
@@ -5633,6 +7651,7 @@ __all__ = [
     "PROTECTED_REMOTE_PATHS",
     "MountPathMapper",
     "MountedSharedSpoolExecutor",
+    "MultiStepTopologyPlan",
     "NodePreflightReport",
     "RemoteCommandResult",
     "RemoteCommandRunner",
@@ -5640,6 +7659,7 @@ __all__ = [
     "RemoteSpoolConfig",
     "SlurmRemoteSpoolExecutor",
     "assess_wall_time_budget",
+    "build_multinode_or_disagg_steps",
     "default_remote_env",
     "make_slurm_remote_runner",
     "reconcile_orphaned_pending_jobs",

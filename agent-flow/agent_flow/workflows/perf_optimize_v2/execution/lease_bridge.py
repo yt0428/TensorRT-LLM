@@ -27,6 +27,7 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -71,8 +72,12 @@ ENV_SCRATCH_MOUNT = "PERFOPT_SCRATCH_MOUNT"
 ENV_BROKER_CLI = "PERFOPT_BROKER_CLI"
 ENV_BROKER_ARGS = "PERFOPT_BROKER_ARGS"
 ENV_BROKER_CLUSTER = "PERFOPT_BROKER_CLUSTER"
+ENV_BROKER_HEAD_NODE_ENV = "PERFOPT_BROKER_HEAD_NODE_ENV"
 DEFAULT_BROKER_CLI = "slurm-broker"
+DEFAULT_HEAD_NODE_ENV = "PERFOPT_HEAD_NODE"
 BROKER_INDETERMINATE_RC = 7
+MIN_BROKER_STEPS = 2
+MAX_BROKER_STEPS = 8
 DEFAULT_SCRATCH_MOUNT = ""
 DEFAULT_SLURM_TIMEOUT_S = 60
 DEFAULT_DEMAND_HANDOVER_MARGIN_S = 120
@@ -115,6 +120,16 @@ _BROKER_ALLOWED_EXTRA_FLAGS: frozenset[str] = frozenset(
         "--idle-exempt-reason",
     }
 )
+_BROKER_SUBMIT_STEPS_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--segment",
+        "--idle-exempt-mins",
+        "--idle-exempt-reason",
+        "--dependency",
+    }
+)
+_BROKER_SUBMIT_STEPS_BOOL_FLAGS: frozenset[str] = frozenset({"--exclusive"})
+_SAFE_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BROKER_JOB_ID_RE = re.compile(
     r"(?:job[_\s-]?id|submitted\s+batch\s+job)\s*[:=#]?\s*(\d+)", re.IGNORECASE
 )
@@ -183,6 +198,16 @@ def default_broker_args() -> tuple[str, ...]:
     if not raw:
         return ()
     return tuple(shlex.split(raw))
+
+
+def default_broker_head_node_env() -> str:
+    """Return the head-node rendezvous env var name (from ``PERFOPT_BROKER_HEAD_NODE_ENV``)."""
+    raw = os.environ.get(ENV_BROKER_HEAD_NODE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_HEAD_NODE_ENV
+    if not _SAFE_ENV_NAME_RE.match(raw):
+        raise ValueError(f"invalid {ENV_BROKER_HEAD_NODE_ENV} identifier: {raw!r}")
+    return raw
 
 
 def is_enroot_registry_uri(image: str) -> bool:
@@ -999,6 +1024,383 @@ def render_slurm_lease_sbatch(
         "EXIT_RC=$?",
         'exit "$EXIT_RC"',
     ]
+    return "\n".join(body) + "\n"
+
+
+def _validate_optional_int(
+    value: int | None,
+    *,
+    field_name: str,
+    minimum: int,
+) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(
+            f"BrokerStepSpec.{field_name} must be an integer >= {minimum}, got {value!r}"
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class BrokerStepSpec:
+    """Single container step entry for broker ``job submit-steps`` and multi-step ``sbatch``."""
+
+    command: tuple[str, ...]
+    image: str
+    container_name: str = ""
+    mounts: tuple[str, ...] = ()
+    container_workdir: str = ""
+    overlap: bool = False
+    relative: int | None = None
+    nodes: int | None = None
+    ntasks: int | None = None
+    ntasks_per_node: int | None = None
+    cpus_per_task: int | None = None
+    gpus_per_node: int | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.command, (str, bytes)) or not isinstance(self.command, Sequence):
+            raise ValueError(
+                "BrokerStepSpec.command must be a non-empty sequence of command tokens"
+            )
+        cmd_tuple = tuple(str(tok) for tok in self.command)
+        if not cmd_tuple or not cmd_tuple[0].strip():
+            raise ValueError("BrokerStepSpec.command must be non-empty with a non-empty executable")
+        img = str(self.image).strip()
+        if not img:
+            raise ValueError("BrokerStepSpec.image must be non-empty")
+        if isinstance(self.mounts, (str, bytes)) or not isinstance(self.mounts, Sequence):
+            raise ValueError("BrokerStepSpec.mounts must be a sequence of mount specs")
+        mounts_tuple = tuple(str(m).strip() for m in self.mounts if str(m).strip())
+
+        object.__setattr__(self, "command", cmd_tuple)
+        object.__setattr__(self, "image", img)
+        object.__setattr__(self, "container_name", str(self.container_name).strip())
+        object.__setattr__(self, "mounts", mounts_tuple)
+        object.__setattr__(self, "container_workdir", str(self.container_workdir).strip())
+        object.__setattr__(self, "overlap", bool(self.overlap))
+        object.__setattr__(
+            self,
+            "relative",
+            _validate_optional_int(self.relative, field_name="relative", minimum=0),
+        )
+        object.__setattr__(
+            self,
+            "nodes",
+            _validate_optional_int(self.nodes, field_name="nodes", minimum=1),
+        )
+        object.__setattr__(
+            self,
+            "ntasks",
+            _validate_optional_int(self.ntasks, field_name="ntasks", minimum=1),
+        )
+        object.__setattr__(
+            self,
+            "ntasks_per_node",
+            _validate_optional_int(self.ntasks_per_node, field_name="ntasks_per_node", minimum=1),
+        )
+        object.__setattr__(
+            self,
+            "cpus_per_task",
+            _validate_optional_int(self.cpus_per_task, field_name="cpus_per_task", minimum=1),
+        )
+        object.__setattr__(
+            self,
+            "gpus_per_node",
+            _validate_optional_int(self.gpus_per_node, field_name="gpus_per_node", minimum=0),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize only non-empty or explicitly configured fields for ``submit-steps`` JSON."""
+        out: dict[str, Any] = {
+            "command": list(self.command),
+            "image": self.image,
+        }
+        if self.container_name:
+            out["container_name"] = self.container_name
+        if self.mounts:
+            out["mounts"] = list(self.mounts)
+        if self.container_workdir:
+            out["container_workdir"] = self.container_workdir
+        if self.overlap:
+            out["overlap"] = True
+        if self.relative is not None:
+            out["relative"] = self.relative
+        if self.nodes is not None:
+            out["nodes"] = self.nodes
+        if self.ntasks is not None:
+            out["ntasks"] = self.ntasks
+        if self.ntasks_per_node is not None:
+            out["ntasks_per_node"] = self.ntasks_per_node
+        if self.cpus_per_task is not None:
+            out["cpus_per_task"] = self.cpus_per_task
+        if self.gpus_per_node is not None:
+            out["gpus_per_node"] = self.gpus_per_node
+        return out
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> BrokerStepSpec:
+        """Normalize a plain mapping into a validated :class:`BrokerStepSpec`."""
+        raw_cmd = data.get("command")
+        if isinstance(raw_cmd, (str, bytes)) or not isinstance(raw_cmd, Sequence):
+            raise ValueError("step mapping requires 'command' as a sequence of strings")
+        raw_mounts = data.get("mounts") or ()
+        if isinstance(raw_mounts, (str, bytes)) or not isinstance(raw_mounts, Sequence):
+            raise ValueError("step mapping 'mounts' must be a sequence of mount strings")
+        return cls(
+            command=tuple(str(tok) for tok in raw_cmd),
+            image=str(data.get("image") or ""),
+            container_name=str(data.get("container_name") or ""),
+            mounts=tuple(str(m) for m in raw_mounts),
+            container_workdir=str(data.get("container_workdir") or ""),
+            overlap=bool(data.get("overlap", False)),
+            relative=data.get("relative"),
+            nodes=data.get("nodes"),
+            ntasks=data.get("ntasks"),
+            ntasks_per_node=data.get("ntasks_per_node"),
+            cpus_per_task=data.get("cpus_per_task"),
+            gpus_per_node=data.get("gpus_per_node"),
+        )
+
+
+def _normalize_broker_steps(
+    steps: Sequence[BrokerStepSpec | Mapping[str, Any]],
+    *,
+    min_steps: int = MIN_BROKER_STEPS,
+    max_steps: int | None = MAX_BROKER_STEPS,
+) -> tuple[BrokerStepSpec, ...]:
+    if not isinstance(steps, Sequence) or isinstance(steps, (str, bytes)):
+        raise ValueError("steps must be a sequence of BrokerStepSpec or mapping objects")
+    count = len(steps)
+    if count < min_steps:
+        raise ValueError(f"multi-step submission requires at least {min_steps} steps, got {count}")
+    if max_steps is not None and count > max_steps:
+        raise ValueError(f"multi-step submission supports at most {max_steps} steps, got {count}")
+    normalized: list[BrokerStepSpec] = []
+    seen_containers: set[str] = set()
+    for idx, item in enumerate(steps):
+        if isinstance(item, BrokerStepSpec):
+            step = item
+        elif isinstance(item, Mapping):
+            step = BrokerStepSpec.from_mapping(item)
+        else:
+            raise TypeError(
+                f"steps[{idx}] must be BrokerStepSpec or Mapping, got {type(item).__name__}"
+            )
+        if step.container_name:
+            if step.container_name in seen_containers:
+                raise ValueError(
+                    f"duplicate container_name {step.container_name!r} across multi-step plan"
+                )
+            seen_containers.add(step.container_name)
+        normalized.append(step)
+    return tuple(normalized)
+
+
+def render_multistep_sbatch(
+    spec: LeaseSpec,
+    steps: Sequence[BrokerStepSpec | Mapping[str, Any]],
+    *,
+    job_name: str = "",
+    head_node_env: str = DEFAULT_HEAD_NODE_ENV,
+) -> str:
+    """Render a native multi-step Slurm ``sbatch`` script launching N-1 services + 1 main step.
+
+    Resolves ``HEAD_NODE`` from ``SLURM_JOB_NODELIST``, exports it under ``HEAD_NODE`` and
+    ``head_node_env``, starts the first ``N - 1`` service steps in the background via
+    ``srun --mpi=pmix`` (recording their PIDs), runs the final main step in the foreground,
+    and reaps all service steps in an ``EXIT`` trap while preserving the main step exit code.
+    """
+    normalized_steps = _normalize_broker_steps(steps, min_steps=MIN_BROKER_STEPS, max_steps=None)
+    eff_head_env = str(head_node_env or "").strip()
+    if not eff_head_env or not _SAFE_ENV_NAME_RE.match(eff_head_env):
+        raise ValueError(f"head_node_env must be a valid shell identifier, got {head_node_env!r}")
+
+    resolved_name = job_name.strip() if job_name.strip() else spec.resolved_job_name()
+    safe_log_prefix = _sanitize_broker_name(resolved_name)
+    spool_str = spec.spool.strip().rstrip("/")
+    log_dir = f"{spool_str}/lease-logs" if spool_str else ""
+
+    sbatch_lines = [
+        "#!/usr/bin/env bash",
+        "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
+        "# SPDX-License-Identifier: Apache-2.0",
+        f"#SBATCH --job-name={resolved_name}",
+        f"#SBATCH --nodes={spec.nodes}",
+        f"#SBATCH --time={spec.wall_time}",
+    ]
+    if log_dir:
+        sbatch_lines.append(f"#SBATCH --output={log_dir}/{safe_log_prefix}-%j.out")
+        sbatch_lines.append(f"#SBATCH --error={log_dir}/{safe_log_prefix}-%j.err")
+    if spec.use_gres and spec.gpus_per_node > 0:
+        sbatch_lines.append(f"#SBATCH --gres=gpu:{spec.gpus_per_node}")
+    if spec.partition:
+        sbatch_lines.append(f"#SBATCH --partition={spec.partition}")
+    if spec.account:
+        sbatch_lines.append(f"#SBATCH --account={spec.account}")
+    if spec.qos:
+        sbatch_lines.append(f"#SBATCH --qos={spec.qos}")
+    if spec.constraint:
+        constraint_val = (
+            f'"{spec.constraint}"'
+            if any(ch in spec.constraint for ch in "()|& ")
+            else spec.constraint
+        )
+        sbatch_lines.append(f"#SBATCH --constraint={constraint_val}")
+    if spec.exclude_nodes:
+        sbatch_lines.append(f"#SBATCH --exclude={','.join(spec.exclude_nodes)}")
+    if spec.exclusive is True:
+        sbatch_lines.append("#SBATCH --exclusive")
+    if spec.cpus_per_task is not None and spec.cpus_per_task > 0:
+        sbatch_lines.append(f"#SBATCH --cpus-per-task={spec.cpus_per_task}")
+    if spec.mem:
+        sbatch_lines.append(f"#SBATCH --mem={spec.mem}")
+    for arg in spec.extra_sbatch_args:
+        cleaned_arg = arg.strip()
+        if not cleaned_arg:
+            continue
+        if cleaned_arg == "--exclusive" and spec.exclusive is True:
+            continue
+        if cleaned_arg.startswith("--job-name=") or cleaned_arg.startswith("-J"):
+            continue
+        sbatch_lines.append(f"#SBATCH {cleaned_arg}")
+
+    env_exports: list[str] = []
+    if spool_str:
+        env_exports.append(f"export SPOOL={shlex.quote(spool_str)}")
+    if spec.autotuner_cache_dir:
+        at_raw = spec.autotuner_cache_dir.strip()
+        at_dir = str(Path(at_raw).parent) if at_raw.endswith(".json") else at_raw
+        at_path = normalize_autotuner_cache_path(at_raw)
+        env_exports.append(f"export TLLM_AUTOTUNER_CACHE_DIR={shlex.quote(at_dir)}")
+        env_exports.append(f"export TLLM_AUTOTUNER_CACHE_PATH={shlex.quote(at_path)}")
+    if spec.triton_cache_dir:
+        env_exports.append(f"export TRITON_CACHE_DIR={shlex.quote(spec.triton_cache_dir)}")
+    if spec.flashinfer_cache_dir:
+        env_exports.append(
+            f"export FLASHINFER_WORKSPACE_DIR={shlex.quote(spec.flashinfer_cache_dir)}"
+        )
+        env_exports.append(
+            f"export FLASHINFER_WORKSPACE_BASE={shlex.quote(spec.flashinfer_cache_dir)}"
+        )
+    for key, val in sorted(spec.env.items()):
+        if not _SAFE_ENV_NAME_RE.match(str(key)):
+            raise ValueError(f"invalid environment variable name in LeaseSpec.env: {key!r}")
+        env_exports.append(f"export {key}={shlex.quote(str(val))}")
+
+    extra_step_args: list[str] = []
+    for sarg in spec.step_args:
+        cleaned_sarg = sarg.strip()
+        if not cleaned_sarg or cleaned_sarg == "--input=none":
+            continue
+        if cleaned_sarg == "--gres=none":
+            raise ValueError("LeaseSpec.step_args must not contain --gres=none")
+        if cleaned_sarg.startswith("--container-workdir=") or cleaned_sarg.startswith("--mpi="):
+            continue
+        extra_step_args.append(cleaned_sarg)
+
+    default_mounts = spec.resolved_mounts()
+
+    def _build_step_srun_tokens(step: BrokerStepSpec, *, is_service: bool) -> list[str]:
+        tokens = ["srun"]
+        if is_service or (step.ntasks is not None and step.ntasks > 1):
+            tokens.append("--mpi=pmix")
+        tokens.append("--input=none")
+        if step.nodes is not None:
+            tokens.append(f"--nodes={step.nodes}")
+        if step.ntasks is not None:
+            tokens.append(f"--ntasks={step.ntasks}")
+        if step.ntasks_per_node is not None:
+            tokens.append(f"--ntasks-per-node={step.ntasks_per_node}")
+        if step.cpus_per_task is not None:
+            tokens.append(f"--cpus-per-task={step.cpus_per_task}")
+        if step.relative is not None:
+            tokens.append(f"--relative={step.relative}")
+        if step.overlap:
+            tokens.append("--overlap")
+        if spec.use_gres and step.gpus_per_node is not None and step.gpus_per_node > 0:
+            tokens.append(f"--gres=gpu:{step.gpus_per_node}")
+        tokens.append(f"--container-image={normalize_enroot_image(step.image)}")
+        step_mounts = step.mounts or default_mounts
+        if step_mounts:
+            tokens.append(f"--container-mounts={','.join(step_mounts)}")
+        if step.container_workdir:
+            tokens.append(f"--container-workdir={step.container_workdir}")
+        if step.container_name:
+            tokens.append(f"--container-name={step.container_name}")
+        tokens.extend(extra_step_args)
+        tokens.extend(step.command)
+        return tokens
+
+    body: list[str] = [
+        *sbatch_lines,
+        "",
+        "set -euo pipefail",
+        "",
+        'HEAD_NODE="$(scontrol show hostnames "${SLURM_JOB_NODELIST:-}" 2>/dev/null | head -n1 || true)"',
+        'if [[ -z "$HEAD_NODE" ]]; then',
+        '  HEAD_NODE="$(hostname -f 2>/dev/null || hostname)"',
+        "fi",
+        "export HEAD_NODE",
+        f'export {eff_head_env}="$HEAD_NODE"',
+    ]
+    if env_exports:
+        body.append("")
+        body.extend(env_exports)
+    if log_dir:
+        body.append("")
+        body.append(f"mkdir -p {shlex.quote(log_dir)}")
+
+    body.extend(
+        [
+            "",
+            "SERVICE_PIDS=()",
+            "cleanup() {",
+            "  local rc=$?",
+            "  trap - EXIT INT TERM",
+            '  for pid in "${SERVICE_PIDS[@]+"${SERVICE_PIDS[@]}"}"; do',
+            '    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then',
+            '      kill -TERM "$pid" 2>/dev/null || true',
+            "    fi",
+            "  done",
+            "  if [[ ${#SERVICE_PIDS[@]} -gt 0 ]]; then",
+            "    sleep 2",
+            "  fi",
+            '  for pid in "${SERVICE_PIDS[@]+"${SERVICE_PIDS[@]}"}"; do',
+            '    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then',
+            '      kill -KILL "$pid" 2>/dev/null || true',
+            "    fi",
+            "  done",
+            "  wait 2>/dev/null || true",
+            '  exit "$rc"',
+            "}",
+            "trap cleanup EXIT INT TERM",
+            "",
+        ]
+    )
+
+    for idx, step in enumerate(normalized_steps[:-1]):
+        step_cmd = " ".join(
+            shlex.quote(tok) for tok in _build_step_srun_tokens(step, is_service=True)
+        )
+        body.append(f"# Service step {idx}")
+        body.append(f"{step_cmd} </dev/null &")
+        body.append("SERVICE_PIDS+=($!)")
+        body.append("")
+
+    main_step = normalized_steps[-1]
+    main_cmd = " ".join(
+        shlex.quote(tok) for tok in _build_step_srun_tokens(main_step, is_service=False)
+    )
+    body.extend(
+        [
+            f"# Main step {len(normalized_steps) - 1}",
+            "MAIN_RC=0",
+            f"{main_cmd} || MAIN_RC=$?",
+            'exit "$MAIN_RC"',
+        ]
+    )
     return "\n".join(body) + "\n"
 
 
@@ -2535,9 +2937,45 @@ def _make_direct_broker_runner(
     return _run
 
 
+def _append_broker_extra_args(
+    cmd: list[str],
+    extra_sbatch_args: Sequence[str],
+    *,
+    allowed_value_flags: frozenset[str] = _BROKER_ALLOWED_EXTRA_FLAGS,
+    allowed_bool_flags: frozenset[str] = frozenset(),
+) -> None:
+    extra_list = [str(a).strip() for a in extra_sbatch_args if str(a).strip()]
+    idx = 0
+    while idx < len(extra_list):
+        tok = extra_list[idx]
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag in allowed_value_flags and val.strip():
+                cmd.extend([flag, val.strip()])
+            idx += 1
+        elif tok in allowed_bool_flags:
+            cmd.append(tok)
+            idx += 1
+        elif tok in allowed_value_flags:
+            if idx + 1 < len(extra_list) and not extra_list[idx + 1].startswith("-"):
+                cmd.extend([tok, extra_list[idx + 1]])
+                idx += 2
+            else:
+                idx += 1
+        else:
+            if (
+                tok.startswith("-")
+                and idx + 1 < len(extra_list)
+                and not extra_list[idx + 1].startswith("-")
+            ):
+                idx += 2
+            else:
+                idx += 1
+
+
 @dataclass(frozen=True)
 class BrokerSubmitResult:
-    """Structured result returned by :meth:`BrokerLeaseBackend.submit`."""
+    """Structured result returned by :meth:`BrokerLeaseBackend.submit` and :meth:`BrokerLeaseBackend.submit_steps`."""
 
     job_id: str
     job_name: str
@@ -2672,34 +3110,113 @@ class BrokerLeaseBackend:
             cmd.extend(["--workdir", spec.container_workdir.strip()])
 
         cmd.extend(["--job-name", job_name, "--container-name", container_name])
-
-        extra_list = [str(a).strip() for a in spec.extra_sbatch_args if str(a).strip()]
-        idx = 0
-        while idx < len(extra_list):
-            tok = extra_list[idx]
-            if "=" in tok:
-                flag, val = tok.split("=", 1)
-                if flag in _BROKER_ALLOWED_EXTRA_FLAGS and val.strip():
-                    cmd.extend([flag, val.strip()])
-                idx += 1
-            elif tok in _BROKER_ALLOWED_EXTRA_FLAGS:
-                if idx + 1 < len(extra_list) and not extra_list[idx + 1].startswith("-"):
-                    cmd.extend([tok, extra_list[idx + 1]])
-                    idx += 2
-                else:
-                    idx += 1
-            else:
-                if (
-                    tok.startswith("-")
-                    and idx + 1 < len(extra_list)
-                    and not extra_list[idx + 1].startswith("-")
-                ):
-                    idx += 2
-                else:
-                    idx += 1
-
+        _append_broker_extra_args(
+            cmd,
+            spec.extra_sbatch_args,
+            allowed_value_flags=_BROKER_ALLOWED_EXTRA_FLAGS,
+        )
         cmd.extend(["--", "bash", str(session_entry_script)])
         return cmd
+
+    def build_submit_steps_argv(
+        self,
+        spec: LeaseSpec,
+        steps_file: str | Path,
+        *,
+        job_name: str,
+        cluster: str = "",
+    ) -> list[str]:
+        """Build the broker ``job submit-steps`` argv with job-level allocation options."""
+        prefix, resolved_cluster = self._resolve_prefix_and_cluster(spec, cluster=cluster)
+        cmd = [
+            *prefix,
+            "job",
+            "submit-steps",
+            resolved_cluster,
+            "--steps",
+            str(steps_file),
+        ]
+        if spec.partition.strip():
+            cmd.extend(["--partition", spec.partition.strip()])
+        if spec.account.strip():
+            cmd.extend(["--account", spec.account.strip()])
+        cmd.extend(["--nodes", str(int(spec.nodes))])
+        if spec.gpus_per_node > 0:
+            cmd.extend(["--gpus-per-node", str(int(spec.gpus_per_node))])
+        cmd.extend(["--time-limit", spec.wall_time.strip(), "--job-name", job_name])
+        if spec.qos.strip():
+            cmd.extend(["--qos", spec.qos.strip()])
+        if spec.container_workdir.strip():
+            cmd.extend(["--workdir", spec.container_workdir.strip()])
+        _append_broker_extra_args(
+            cmd,
+            spec.extra_sbatch_args,
+            allowed_value_flags=_BROKER_SUBMIT_STEPS_VALUE_FLAGS,
+            allowed_bool_flags=_BROKER_SUBMIT_STEPS_BOOL_FLAGS,
+        )
+        return cmd
+
+    def _execute_broker_submit(
+        self,
+        cmd: list[str],
+        *,
+        spec: LeaseSpec,
+        resolved_job_name: str,
+        resolved_container_name: str,
+        cluster: str = "",
+        action_label: str = "submit",
+    ) -> BrokerSubmitResult:
+        res = self.command_runner(cmd)
+        if res.returncode == 0:
+            job_id = _parse_broker_job_id(res.stdout)
+            if not job_id:
+                raise RuntimeError(
+                    f"broker {action_label} succeeded but returned no parsable job id: "
+                    f"{res.stdout!r}"
+                )
+            return BrokerSubmitResult(
+                job_id=job_id,
+                job_name=resolved_job_name,
+                container_name=resolved_container_name,
+                recovered=False,
+                argv=tuple(cmd),
+                raw_stdout=res.stdout,
+            )
+
+        if res.returncode == BROKER_INDETERMINATE_RC:
+            last_list_error = ""
+            for attempt in range(self.indeterminate_poll_attempts):
+                if attempt > 0 and self.indeterminate_poll_delay_s > 0:
+                    time.sleep(self.indeterminate_poll_delay_s)
+                try:
+                    jobs = self.list_jobs(spec=spec, cluster=cluster)
+                except RuntimeError as exc:
+                    last_list_error = str(exc)
+                    continue
+                for entry in jobs:
+                    if _extract_broker_job_name(entry) == resolved_job_name:
+                        matched_id = _extract_broker_job_id(entry)
+                        if matched_id:
+                            return BrokerSubmitResult(
+                                job_id=matched_id,
+                                job_name=resolved_job_name,
+                                container_name=resolved_container_name,
+                                recovered=True,
+                                argv=tuple(cmd),
+                                raw_stdout=res.stdout,
+                            )
+            err_detail = res.stderr.strip() or res.stdout.strip()
+            extra = f" (list_jobs error: {last_list_error})" if last_list_error else ""
+            raise RuntimeError(
+                f"broker {action_label} returned rc={BROKER_INDETERMINATE_RC} (INDETERMINATE) for "
+                f"job_name={resolved_job_name!r} and no matching job was found in list_jobs(); "
+                f"refusing blind resubmission: {err_detail}{extra}"
+            )
+
+        raise RuntimeError(
+            f"broker {action_label} failed (rc={res.returncode}) for "
+            f"job_name={resolved_job_name!r}: {res.stderr.strip() or res.stdout.strip()}"
+        )
 
     def submit(
         self,
@@ -2739,56 +3256,86 @@ class BrokerLeaseBackend:
             container_name=resolved_container_name,
             cluster=cluster,
         )
-        res = self.command_runner(cmd)
-        if res.returncode == 0:
-            job_id = _parse_broker_job_id(res.stdout)
-            if not job_id:
-                raise RuntimeError(
-                    f"broker submit succeeded but returned no parsable job id: {res.stdout!r}"
-                )
-            return BrokerSubmitResult(
-                job_id=job_id,
-                job_name=resolved_job_name,
-                container_name=resolved_container_name,
-                recovered=False,
-                argv=tuple(cmd),
-                raw_stdout=res.stdout,
-            )
-
-        if res.returncode == BROKER_INDETERMINATE_RC:
-            last_list_error = ""
-            for attempt in range(self.indeterminate_poll_attempts):
-                if attempt > 0 and self.indeterminate_poll_delay_s > 0:
-                    time.sleep(self.indeterminate_poll_delay_s)
-                try:
-                    jobs = self.list_jobs(spec=spec, cluster=cluster)
-                except RuntimeError as exc:
-                    last_list_error = str(exc)
-                    continue
-                for entry in jobs:
-                    if _extract_broker_job_name(entry) == resolved_job_name:
-                        matched_id = _extract_broker_job_id(entry)
-                        if matched_id:
-                            return BrokerSubmitResult(
-                                job_id=matched_id,
-                                job_name=resolved_job_name,
-                                container_name=resolved_container_name,
-                                recovered=True,
-                                argv=tuple(cmd),
-                                raw_stdout=res.stdout,
-                            )
-            err_detail = res.stderr.strip() or res.stdout.strip()
-            extra = f" (list_jobs error: {last_list_error})" if last_list_error else ""
-            raise RuntimeError(
-                f"broker submit returned rc={BROKER_INDETERMINATE_RC} (INDETERMINATE) for "
-                f"job_name={resolved_job_name!r} and no matching job was found in list_jobs(); "
-                f"refusing blind resubmission: {err_detail}{extra}"
-            )
-
-        raise RuntimeError(
-            f"broker submit failed (rc={res.returncode}) for job_name={resolved_job_name!r}: "
-            f"{res.stderr.strip() or res.stdout.strip()}"
+        return self._execute_broker_submit(
+            cmd,
+            spec=spec,
+            resolved_job_name=resolved_job_name,
+            resolved_container_name=resolved_container_name,
+            cluster=cluster,
+            action_label="submit",
         )
+
+    def submit_steps(
+        self,
+        spec: LeaseSpec,
+        steps: Sequence[BrokerStepSpec | Mapping[str, Any]],
+        *,
+        steps_file: str | Path | None = None,
+        attempt_id: str = "",
+        job_name: str = "",
+        cluster: str = "",
+    ) -> BrokerSubmitResult:
+        """Submit a multi-step container batch job via broker ``job submit-steps``.
+
+        Validates that ``2 <= len(steps) <= 8`` (broker hard cap), writes the serialized
+        step array to ``steps_file`` (or a secure temporary JSON file), and applies the
+        same idempotent ``rc == 7`` ``job_name`` lookup recovery as :meth:`submit`.
+        """
+        normalized_steps = _normalize_broker_steps(
+            steps,
+            min_steps=MIN_BROKER_STEPS,
+            max_steps=MAX_BROKER_STEPS,
+        )
+        tag = attempt_id.strip() or uuid.uuid4().hex[:8]
+        if job_name.strip():
+            resolved_job_name = _sanitize_broker_name(job_name)
+        else:
+            base = _sanitize_broker_name(spec.resolved_job_name(), max_len=48)
+            resolved_job_name = _sanitize_broker_name(f"{base}-{tag}")
+
+        resolved_container_name = next(
+            (s.container_name for s in reversed(normalized_steps) if s.container_name),
+            resolved_job_name,
+        )
+        steps_payload = json.dumps([step.to_dict() for step in normalized_steps], indent=2) + "\n"
+
+        temp_path: Path | None = None
+        if steps_file is not None:
+            steps_json_path = Path(steps_file)
+            _write_text_atomic(steps_json_path, steps_payload, mode=0o600)
+        else:
+            fd, raw_tmp = tempfile.mkstemp(
+                prefix=f"perfopt-steps-{resolved_job_name}-",
+                suffix=".json",
+            )
+            temp_path = Path(raw_tmp)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(steps_payload)
+                os.chmod(temp_path, 0o600)
+            except Exception:
+                temp_path.unlink(missing_ok=True)
+                raise
+            steps_json_path = temp_path
+
+        try:
+            cmd = self.build_submit_steps_argv(
+                spec,
+                steps_json_path,
+                job_name=resolved_job_name,
+                cluster=cluster,
+            )
+            return self._execute_broker_submit(
+                cmd,
+                spec=spec,
+                resolved_job_name=resolved_job_name,
+                resolved_container_name=resolved_container_name,
+                cluster=cluster,
+                action_label="submit-steps",
+            )
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     def list_jobs(
         self,
@@ -3410,22 +3957,27 @@ __all__ = [
     "BROKER_INDETERMINATE_RC",
     "DEFAULT_BROKER_CLI",
     "DEFAULT_DEMAND_HANDOVER_MARGIN_S",
+    "DEFAULT_HEAD_NODE_ENV",
     "DEFAULT_MAX_CONCURRENT_LEASES",
     "DEFAULT_SCRATCH_MOUNT",
     "DEFAULT_SLURM_TIMEOUT_S",
     "ENV_BROKER_ARGS",
     "ENV_BROKER_CLI",
     "ENV_BROKER_CLUSTER",
+    "ENV_BROKER_HEAD_NODE_ENV",
     "ENV_SCRATCH_MOUNT",
     "ENV_SLURM_HELPER",
     "ENV_SLURM_HELPER_ARGS",
     "ENV_SLURM_PYTHON",
     "LEASE_STATE_FILENAME",
+    "MAX_BROKER_STEPS",
+    "MIN_BROKER_STEPS",
     "QUEUED_SLURM_STATES",
     "TERMINAL_SLURM_STATES",
     "VALID_LEASE_ROLES",
     "AccessPreflightResult",
     "BrokerLeaseBackend",
+    "BrokerStepSpec",
     "BrokerSubmitResult",
     "CommandOutput",
     "LeaseAction",
@@ -3439,6 +3991,7 @@ __all__ = [
     "LeaseSupervisor",
     "default_broker_args",
     "default_broker_cli",
+    "default_broker_head_node_env",
     "default_scratch_mount",
     "default_slurm_helper",
     "default_slurm_helper_args",
@@ -3448,6 +4001,7 @@ __all__ = [
     "make_slurm_runner",
     "normalize_enroot_image",
     "parse_pending_spool_demands",
+    "render_multistep_sbatch",
     "render_slurm_lease_sbatch",
     "run_access_preflight",
     "split_helper_cmd",

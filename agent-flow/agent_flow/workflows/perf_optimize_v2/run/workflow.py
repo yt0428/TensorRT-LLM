@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 import os
@@ -165,8 +166,28 @@ _DEP_DEGREE_RE = re.compile(
     r"(?:__dep|(?:^|[^a-z0-9])dep)(\d+)(?:$|[^0-9])",
     re.IGNORECASE,
 )
+_TEP_HINT_RE = re.compile(
+    r"(?:__tep(?:$|[^a-z])|(?:^|[^a-z0-9])tep(?:\d+|[-_]|$))",
+    re.IGNORECASE,
+)
+_TEP_DEGREE_RE = re.compile(
+    r"(?:__tep|(?:^|[^a-z0-9])tep)(\d+)(?:$|[^0-9])",
+    re.IGNORECASE,
+)
 _TP_DEGREE_RE = re.compile(
-    r"(?:^|[^a-z0-9])tp(\d+)(?:$|[^0-9])",
+    r"(?:__tp|(?:^|[^a-z0-9])tp)(\d+)(?:$|[^0-9])",
+    re.IGNORECASE,
+)
+_DISAGG_HINT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:disagg(?:regated)?|xpyd|\d+p\d+d)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_GEN_ROLE_HINT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:gen|generation)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_CTX_ROLE_HINT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:ctx|context)(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -554,7 +575,24 @@ def _normalize_sweep_points(sweep_plan: Any, workspace: Path) -> list[dict[str, 
         if isinstance(pts, list):
             top_defaults = {
                 k: raw[k]
-                for k in ("gpus", "num_gpus", "total_gpus", "regime", "deployment", "topology")
+                for k in (
+                    "gpus",
+                    "num_gpus",
+                    "total_gpus",
+                    "num_ctx_gpus",
+                    "num_gen_gpus",
+                    "ctx_gpus",
+                    "gen_gpus",
+                    "regime",
+                    "deployment",
+                    "topology",
+                    "disagg_spec",
+                    "serving_config",
+                    "seed_config",
+                    "base_config",
+                    "base_config_path",
+                    "proxy_config",
+                )
                 if k in raw and raw[k] is not None
             }
             return [{**top_defaults, **dict(item)} for item in pts if isinstance(item, Mapping)]
@@ -578,39 +616,238 @@ def _positive_int(value: Any) -> int | None:
     return None
 
 
-def _extract_gpus_from_mapping(data: Mapping[str, Any] | None) -> int | None:
+def _extract_task_gpus(task: Any) -> int | None:
+    if task is None:
+        return None
+    direct = _positive_int(getattr(task, "gpus", None))
+    if direct is not None:
+        return direct
+    resources = getattr(task, "resources", None)
+    if isinstance(resources, Mapping):
+        return _positive_int(resources.get("gpus") or resources.get("num_gpus"))
+    if resources is not None:
+        return _positive_int(
+            getattr(resources, "gpus", None) or getattr(resources, "num_gpus", None)
+        )
+    return None
+
+
+def _extract_prefixed_tp_pp_cp(data: Mapping[str, Any], prefix: str = "") -> int | None:
+    tp = _positive_int(
+        data.get(f"{prefix}tensor_parallel_size")
+        or data.get(f"{prefix}tp_size")
+        or data.get(f"{prefix}tp")
+    )
+    if tp is None:
+        return None
+    pp = (
+        _positive_int(
+            data.get(f"{prefix}pipeline_parallel_size")
+            or data.get(f"{prefix}pp_size")
+            or data.get(f"{prefix}pp")
+        )
+        or 1
+    )
+    cp = (
+        _positive_int(
+            data.get(f"{prefix}context_parallel_size")
+            or data.get(f"{prefix}cp_size")
+            or data.get(f"{prefix}cp")
+        )
+        or 1
+    )
+    return tp * pp * cp
+
+
+def _extract_disagg_spec_gpus(
+    spec: Mapping[str, Any] | None,
+    *,
+    resolve_config_gpus: Callable[[Any], int | None] | None = None,
+) -> int | None:
+    """Compute total CTX + GEN GPU count from a disaggregated specification mapping."""
+    if not isinstance(spec, Mapping):
+        return None
+    for key in ("total_gpus", "gpus", "num_gpus"):
+        val = _positive_int(spec.get(key))
+        if val is not None:
+            return val
+
+    def _resolve_ref(ref: Any) -> int | None:
+        if ref is None:
+            return None
+        if isinstance(ref, Mapping):
+            return _extract_gpus_from_mapping(ref, resolve_config_gpus=resolve_config_gpus)
+        if resolve_config_gpus is not None:
+            return resolve_config_gpus(ref)
+        return None
+
+    def _pool_gpus(role_prefix: str, alt_prefix: str) -> int:
+        explicit_total = _positive_int(
+            spec.get(f"num_{role_prefix}_gpus")
+            or spec.get(f"{role_prefix}_total_gpus")
+            or spec.get(f"num_{alt_prefix}_gpus")
+        )
+        if explicit_total is not None:
+            return explicit_total
+
+        per_inst = _positive_int(
+            spec.get(f"{role_prefix}_gpus_per_instance")
+            or spec.get(f"{role_prefix}_world_size")
+            or spec.get(f"{alt_prefix}_gpus_per_instance")
+        )
+        if per_inst is None:
+            for cfg_key in (
+                f"{role_prefix}_config",
+                f"{role_prefix}_seed_config",
+                f"{role_prefix}_seed",
+                f"{role_prefix}_config_path",
+                f"{alt_prefix}_config",
+                f"{alt_prefix}_seed_config",
+            ):
+                if cfg_key in spec and spec[cfg_key] is not None:
+                    per_inst = _resolve_ref(spec[cfg_key])
+                    if per_inst is not None:
+                        break
+        if per_inst is None:
+            per_inst = _extract_prefixed_tp_pp_cp(spec, f"{role_prefix}_")
+        if per_inst is None:
+            per_inst = _extract_prefixed_tp_pp_cp(spec, f"{alt_prefix}_")
+
+        raw_instances: Any = None
+        for cnt_key in (
+            f"{role_prefix}_instances",
+            f"num_{role_prefix}_instances",
+            f"{role_prefix}_replicas",
+            f"{role_prefix}_count",
+            f"{role_prefix}_workers",
+            f"{alt_prefix}_instances",
+            f"num_{alt_prefix}_instances",
+        ):
+            if cnt_key in spec and spec[cnt_key] is not None:
+                raw_instances = spec[cnt_key]
+                break
+
+        if isinstance(raw_instances, (list, tuple)):
+            total = 0
+            for item in raw_instances:
+                item_g = _resolve_ref(item) if item is not None else None
+                if item_g is None:
+                    item_g = per_inst
+                if item_g is not None:
+                    total += item_g
+            if total > 0:
+                return total
+
+        inst_count = _positive_int(raw_instances)
+        if per_inst is not None:
+            return (inst_count or 1) * per_inst
+
+        fallback_total = _positive_int(
+            spec.get(f"{role_prefix}_gpus") or spec.get(f"{alt_prefix}_gpus")
+        )
+        if fallback_total is not None:
+            return fallback_total
+        return 0
+
+    ctx_gpus = _pool_gpus("ctx", "prefill")
+    gen_gpus = _pool_gpus("gen", "decode")
+    if ctx_gpus + gen_gpus > 0:
+        return ctx_gpus + gen_gpus
+    return None
+
+
+def _extract_deployment_and_disagg_spec(
+    *sources: Mapping[str, Any] | None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Extract ``(deployment, disagg_spec)`` from ordered metadata/config/overlay sources."""
+    deployment: str | None = None
+    disagg_spec: dict[str, Any] | None = None
+    for src in sources:
+        if not isinstance(src, Mapping):
+            continue
+        if disagg_spec is None:
+            raw_spec = src.get("disagg_spec")
+            if isinstance(raw_spec, Mapping) and raw_spec:
+                disagg_spec = dict(raw_spec)
+        if deployment is None:
+            raw_dep = src.get("deployment")
+            if isinstance(raw_dep, str) and raw_dep.strip():
+                deployment = raw_dep.strip().lower()
+    if disagg_spec is not None:
+        deployment = "disagg"
+    return deployment, disagg_spec
+
+
+def _extract_gpus_from_mapping(
+    data: Mapping[str, Any] | None,
+    *,
+    resolve_config_gpus: Callable[[Any], int | None] | None = None,
+) -> int | None:
     if not isinstance(data, Mapping):
         return None
+    disagg_spec = data.get("disagg_spec")
+    if isinstance(disagg_spec, Mapping):
+        val = _extract_disagg_spec_gpus(disagg_spec, resolve_config_gpus=resolve_config_gpus)
+        if val is not None:
+            return val
     for key in ("gpus", "num_gpus", "total_gpus", "world_size"):
         val = _positive_int(data.get(key))
         if val is not None:
             return val
-    ctx = _positive_int(data.get("num_ctx_gpus") or data.get("ctx_gpus")) or 0
-    gen = _positive_int(data.get("num_gen_gpus") or data.get("gen_gpus")) or 0
-    if ctx + gen > 0:
-        return ctx + gen
-    tp = _positive_int(data.get("tensor_parallel_size") or data.get("tp_size") or data.get("tp"))
-    if tp is not None:
-        pp = (
-            _positive_int(
-                data.get("pipeline_parallel_size") or data.get("pp_size") or data.get("pp")
-            )
-            or 1
-        )
-        cp = (
-            _positive_int(
-                data.get("context_parallel_size") or data.get("cp_size") or data.get("cp")
-            )
-            or 1
-        )
-        return tp * pp * cp
-    for nested_key in ("seed_config", "config", "resources"):
+    val = _extract_disagg_spec_gpus(data, resolve_config_gpus=resolve_config_gpus)
+    if val is not None:
+        return val
+    tp_pp_cp = _extract_prefixed_tp_pp_cp(data)
+    if tp_pp_cp is not None:
+        return tp_pp_cp
+    for nested_key in ("serving_config", "seed_config", "base_config", "config", "resources"):
         nested = data.get(nested_key)
         if isinstance(nested, Mapping):
-            val = _extract_gpus_from_mapping(nested)
+            val = _extract_gpus_from_mapping(nested, resolve_config_gpus=resolve_config_gpus)
             if val is not None:
                 return val
     return None
+
+
+def _extract_task_eval_spec(task: Any) -> dict[str, Any]:
+    """Extract first-class Planner eval-target fields (and legacy ``task.metadata``) from a task."""
+    out: dict[str, Any] = {}
+    if task is None:
+        return out
+    raw_meta = getattr(task, "metadata", None)
+    if isinstance(raw_meta, Mapping):
+        out.update(raw_meta)
+    for str_key in ("deployment", "point_id", "topology", "regime"):
+        val = getattr(task, str_key, None)
+        if isinstance(val, str) and val.strip():
+            out[str_key] = val.strip().lower() if str_key == "deployment" else val.strip()
+    sc = getattr(task, "serving_config", None)
+    if isinstance(sc, Mapping) and sc:
+        out["serving_config"] = copy.deepcopy(dict(sc))
+    elif isinstance(sc, (str, Path)) and str(sc).strip():
+        out["serving_config"] = str(sc).strip()
+    ds = getattr(task, "disagg_spec", None)
+    if isinstance(ds, Mapping) and ds:
+        out["disagg_spec"] = copy.deepcopy(dict(ds))
+    conc = _positive_int(getattr(task, "concurrency", None))
+    if conc is not None:
+        out["concurrency"] = conc
+    return out
+
+
+def _has_primary_eval_config(src: Mapping[str, Any] | None) -> bool:
+    if not isinstance(src, Mapping):
+        return False
+    raw_ds = src.get("disagg_spec")
+    if isinstance(raw_ds, Mapping) and raw_ds:
+        return True
+    for key in ("serving_config", "base_config", "seed_config", "base_config_path"):
+        val = src.get(key)
+        if isinstance(val, Mapping) and val:
+            return True
+        if isinstance(val, (str, Path)) and str(val).strip():
+            return True
+    return False
 
 
 def _is_bench_summary_json_path(path: Path) -> bool:
@@ -661,6 +898,22 @@ def _token_in_text(token: str, text: str) -> bool:
     return bool(re.search(rf"(?<![a-z0-9]){re.escape(cleaned)}(?![a-z0-9])", text.lower()))
 
 
+def _is_agg_seed(name: str, cfg: Mapping[str, Any]) -> bool:
+    """Return True when ``(name, cfg)`` represents an aggregated (non-disagg) serving seed."""
+    role = str(cfg.get("role") or "").strip().lower()
+    return (
+        role not in ("context", "generation")
+        and not name.strip().lower().startswith("disagg_")
+        and cfg.get("enable_chunked_prefill", True) is not False
+    )
+
+
+def _is_tep_seed(cfg: Mapping[str, Any]) -> bool:
+    """Return True when ``cfg`` uses Tensor+Expert Parallelism (EP > 1 without attention DP)."""
+    ep = _positive_int(cfg.get("moe_expert_parallel_size") or cfg.get("ep_size"))
+    return ep is not None and ep > 1 and not bool(cfg.get("enable_attention_dp"))
+
+
 def _point_matches_seed(
     pt: OperatingPoint,
     seed_name: str,
@@ -674,6 +927,18 @@ def _point_matches_seed(
     pt_is_dep = bool(_DEP_HINT_RE.search(pt_id_l) or _DEP_HINT_RE.search(pt_topo_l))
 
     if seed_is_dep is not None and seed_is_dep != pt_is_dep:
+        return False
+
+    seed_is_tep = _is_tep_seed(seed_dict) if seed_dict is not None else None
+    pt_is_tep = bool(_TEP_HINT_RE.search(pt_id_l) or _TEP_HINT_RE.search(pt_topo_l))
+    if seed_is_tep is not None and seed_is_tep != pt_is_tep:
+        return False
+
+    seed_is_disagg = (not _is_agg_seed(seed_name, seed_dict)) if seed_dict is not None else None
+    pt_is_disagg = pt.deployment.strip().lower() == "disagg" or bool(
+        _DISAGG_HINT_RE.search(pt_id_l) or _DISAGG_HINT_RE.search(pt_topo_l)
+    )
+    if seed_is_disagg is not None and seed_is_disagg != pt_is_disagg:
         return False
 
     if seed_l and seed_l != "default":
@@ -1449,6 +1714,9 @@ class PerfOptimizeV2Workflow:
                 "fix_proposal",
                 "sweep_plan",
                 "bottleneck_frontier",
+                "deployment",
+                "serving_config",
+                "disagg_spec",
                 "seed_config",
                 "base_config",
                 "base_config_path",
@@ -1456,6 +1724,7 @@ class PerfOptimizeV2Workflow:
                 "concurrency",
                 "topology",
                 "regime",
+                "gpus",
             ):
                 if key in payload and payload[key] is not None:
                     rec[key] = payload[key]
@@ -1703,21 +1972,70 @@ class PerfOptimizeV2Workflow:
             },
         )
 
-    def _seed_config_gpus(self, seed_entry: Any) -> int | None:
-        if isinstance(seed_entry, Mapping):
-            return _extract_gpus_from_mapping(seed_entry)
-        if isinstance(seed_entry, (str, Path)) and str(seed_entry).strip():
-            p = Path(seed_entry)
-            if not p.is_absolute():
-                p = Path(self.task_spec.identity.trtllm_repo_path) / p
-            if p.is_file():
-                try:
-                    loaded = yaml.safe_load(p.read_text(encoding="utf-8"))
-                except (OSError, yaml.YAMLError):
-                    return None
-                if isinstance(loaded, Mapping):
-                    return _extract_gpus_from_mapping(loaded)
+    def _config_ref_gpus(
+        self,
+        ref: Any,
+        *,
+        extra_dirs: Sequence[Path] = (),
+        _seen: frozenset[str] = frozenset(),
+    ) -> int | None:
+        """Resolve GPU count from a seed config name, YAML file path, or mapping."""
+        if ref is None:
+            return None
+        if isinstance(ref, Mapping):
+            return _extract_gpus_from_mapping(
+                ref,
+                resolve_config_gpus=lambda sub: self._config_ref_gpus(
+                    sub, extra_dirs=extra_dirs, _seen=_seen
+                ),
+            )
+        if isinstance(ref, (str, Path)):
+            raw = str(ref).strip()
+            if not raw:
+                return None
+            raw_l = raw.lower()
+            if raw_l in _seen:
+                return None
+            next_seen = _seen | {raw_l}
+            for name, cfg in self._load_seed_configs():
+                if name.lower() == raw_l:
+                    val = _extract_gpus_from_mapping(
+                        cfg,
+                        resolve_config_gpus=lambda sub: self._config_ref_gpus(
+                            sub, extra_dirs=extra_dirs, _seen=next_seen
+                        ),
+                    )
+                    if val is not None:
+                        return val
+            p = Path(raw)
+            candidates = (
+                [p]
+                if p.is_absolute()
+                else [
+                    *(d / p for d in extra_dirs),
+                    self.workspace / p,
+                    Path(self.task_spec.identity.trtllm_repo_path) / p,
+                ]
+            )
+            for cand in candidates:
+                if cand.is_file():
+                    try:
+                        loaded = yaml.safe_load(cand.read_text(encoding="utf-8"))
+                    except (OSError, yaml.YAMLError):
+                        continue
+                    if isinstance(loaded, Mapping):
+                        val = _extract_gpus_from_mapping(
+                            loaded,
+                            resolve_config_gpus=lambda sub: self._config_ref_gpus(
+                                sub, extra_dirs=extra_dirs, _seen=next_seen
+                            ),
+                        )
+                        if val is not None:
+                            return val
         return None
+
+    def _seed_config_gpus(self, seed_entry: Any) -> int | None:
+        return self._config_ref_gpus(seed_entry)
 
     def _resolve_num_gpus(
         self,
@@ -1727,20 +2045,46 @@ class PerfOptimizeV2Workflow:
         task: PerfTask | None = None,
     ) -> int | None:
         """Resolve authoritative GPU count for harness throughput normalization."""
-        for source in (point_meta, raw_res):
-            val = _extract_gpus_from_mapping(source)
+        task_eval = _extract_task_eval_spec(task)
+        meta_sources: tuple[Mapping[str, Any] | None, ...] = (
+            point_meta,
+            raw_res,
+            task_eval if task_eval else None,
+        )
+        for source in meta_sources:
+            if not isinstance(source, Mapping):
+                continue
+            disagg_spec = source.get("disagg_spec")
+            if isinstance(disagg_spec, Mapping):
+                val = _extract_disagg_spec_gpus(
+                    disagg_spec, resolve_config_gpus=self._config_ref_gpus
+                )
+                if val is not None:
+                    return val
+
+        for source in meta_sources:
+            val = _extract_gpus_from_mapping(source, resolve_config_gpus=self._config_ref_gpus)
             if val is not None:
                 return val
 
-        if task is not None:
-            task_gpus = _positive_int(getattr(task, "gpus", None))
-            if task_gpus is not None:
-                return task_gpus
+        for source in meta_sources:
+            if not isinstance(source, Mapping):
+                continue
+            for cfg_key in ("base_config_path", "serving_config", "base_config"):
+                cfg_val = source.get(cfg_key)
+                if isinstance(cfg_val, (str, Path)) and str(cfg_val).strip():
+                    val = self._config_ref_gpus(cfg_val)
+                    if val is not None:
+                        return val
+
+        task_gpus = _extract_task_gpus(task)
+        if task_gpus is not None:
+            return task_gpus
 
         seeds = self.task_spec.search_space.seed_configs
         if seeds:
             target_topo = ""
-            for source in (point_meta, raw_res):
+            for source in meta_sources:
                 if isinstance(source, Mapping):
                     topo = str(source.get("topology") or source.get("seed_name") or "").strip()
                     if topo and topo != "default":
@@ -2004,6 +2348,16 @@ class PerfOptimizeV2Workflow:
                         entries.append((name, dict(loaded)))
         return entries
 
+    def _read_overlay_mapping(self, tree: Path) -> dict[str, Any]:
+        overlay_path = tree / "candidate_overlay.yaml"
+        if not overlay_path.is_file() or overlay_path.is_symlink():
+            return {}
+        try:
+            ov_data = yaml.safe_load(overlay_path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            return {}
+        return dict(ov_data) if isinstance(ov_data, Mapping) else {}
+
     def _select_candidate_seed_config(
         self,
         task: PerfTask | None,
@@ -2058,35 +2412,61 @@ class PerfOptimizeV2Workflow:
 
         # 3. Inspect candidate_overlay.yaml serving_config_patch if present.
         overlay_dep = False
+        overlay_tep = False
         overlay_tp: int | None = None
-        overlay_path = tree / "candidate_overlay.yaml"
-        if overlay_path.is_file() and not overlay_path.is_symlink():
-            try:
-                ov_data = yaml.safe_load(overlay_path.read_text(encoding="utf-8"))
-            except (OSError, yaml.YAMLError):
-                ov_data = None
-            if isinstance(ov_data, Mapping):
-                patch = ov_data.get("serving_config_patch")
-                if isinstance(patch, Mapping):
-                    overlay_dep = patch.get("enable_attention_dp") is True
-                    overlay_tp = _positive_int(
-                        patch.get("tensor_parallel_size") or patch.get("tp_size")
-                    )
+        ov_data = self._read_overlay_mapping(tree)
+        overlay_deployment, overlay_disagg_spec = _extract_deployment_and_disagg_spec(ov_data)
+        patch = ov_data.get("serving_config_patch")
+        if isinstance(patch, Mapping):
+            overlay_dep = patch.get("enable_attention_dp") is True
+            overlay_tp = _positive_int(patch.get("tensor_parallel_size") or patch.get("tp_size"))
+            overlay_ep = _positive_int(
+                patch.get("moe_expert_parallel_size") or patch.get("ep_size")
+            )
+            overlay_tep = (
+                overlay_ep is not None
+                and overlay_ep > 1
+                and patch.get("enable_attention_dp") is False
+            )
 
-        hint_parts: list[str] = [target_task_id]
+        id_topo_parts: list[str] = [target_task_id]
         if task is not None:
-            hint_parts.extend([task.id, task.ref, *task.touches])
+            id_topo_parts.extend([task.id, task.ref, *task.tags])
         for src in (eff_payload, task_meta):
-            for key in ("topology", "point_id"):
+            for key in ("topology", "point_id", "deployment", "role"):
                 val = src.get(key)
                 if isinstance(val, str) and val.strip():
-                    hint_parts.append(val.strip())
+                    id_topo_parts.append(val.strip())
+        id_topo_text = " ".join(part for part in id_topo_parts if part)
+        hint_parts: list[str] = list(id_topo_parts)
+        if task is not None:
+            hint_parts.extend(task.touches)
         hint_text = " ".join(part for part in hint_parts if part)
 
+        is_disagg_hint = (
+            overlay_deployment == "disagg"
+            or overlay_disagg_spec is not None
+            or bool(_DISAGG_HINT_RE.search(hint_text))
+        )
+        explicit_gen_hint = is_disagg_hint or bool(_GEN_ROLE_HINT_RE.search(id_topo_text))
+        explicit_ctx_hint = is_disagg_hint or bool(_CTX_ROLE_HINT_RE.search(id_topo_text))
+
+        def _find_by_degree(
+            pool: Sequence[tuple[str, dict[str, Any]]], deg: int
+        ) -> tuple[str, dict[str, Any]] | None:
+            for name, cfg in pool:
+                cfg_tp = _positive_int(
+                    cfg.get("tensor_parallel_size") or cfg.get("moe_expert_parallel_size")
+                )
+                if cfg_tp == deg or _extract_gpus_from_mapping(cfg) == deg:
+                    return name, cfg
+            return None
+
         # 4. Direct match against a named seed_config in structured hints (longest wins).
+        named_pool = seeds if explicit_ctx_hint else (non_ctx_seeds or seeds)
         named_matches = [
             (name, cfg)
-            for name, cfg in (non_ctx_seeds or seeds)
+            for name, cfg in named_pool
             if len(name) >= 3 and name.lower() != "default" and _token_in_text(name, hint_text)
         ]
         if named_matches:
@@ -2097,19 +2477,57 @@ class PerfOptimizeV2Workflow:
         # 5. DEP topology indicator (__dep / dep4 / dep- / overlay enable_attention_dp).
         if overlay_dep or _DEP_HINT_RE.search(hint_text):
             dep_seeds = [(n, d) for n, d in non_ctx_seeds if bool(d.get("enable_attention_dp"))]
-            if dep_seeds:
-                deg_m = _DEP_DEGREE_RE.search(hint_text)
-                dep_deg = int(deg_m.group(1)) if deg_m else None
+            agg_dep_seeds = [(n, d) for n, d in dep_seeds if _is_agg_seed(n, d)]
+            disagg_dep_seeds = [(n, d) for n, d in dep_seeds if not _is_agg_seed(n, d)]
+            deg_m = _DEP_DEGREE_RE.search(hint_text)
+            dep_deg = int(deg_m.group(1)) if deg_m else None
+            if explicit_gen_hint:
+                ordered_pools = (disagg_dep_seeds, agg_dep_seeds)
                 if dep_deg is not None:
-                    for name, cfg in dep_seeds:
-                        cfg_tp = _positive_int(
-                            cfg.get("tensor_parallel_size") or cfg.get("moe_expert_parallel_size")
-                        )
-                        if cfg_tp == dep_deg or _extract_gpus_from_mapping(cfg) == dep_deg:
-                            return name, cfg, True, None
-                return dep_seeds[0][0], dep_seeds[0][1], True, None
+                    for pool in ordered_pools:
+                        found = _find_by_degree(pool, dep_deg)
+                        if found is not None:
+                            return found[0], found[1], True, None
+                for pool in ordered_pools:
+                    if pool:
+                        return pool[0][0], pool[0][1], True, None
+            else:
+                if dep_deg is not None:
+                    found = _find_by_degree(agg_dep_seeds, dep_deg)
+                    if found is not None:
+                        return found[0], found[1], True, None
+                    found_disagg = _find_by_degree(disagg_dep_seeds, dep_deg)
+                    if found_disagg is not None:
+                        return found_disagg[0], found_disagg[1], True, None
+                if agg_dep_seeds:
+                    return agg_dep_seeds[0][0], agg_dep_seeds[0][1], True, None
 
-        # 6. Explicit TP degree indicator (e.g. tp8 -> tensor_parallel_size: 8).
+        # 6. TEP topology indicator (__tep / tep4 / tep- / overlay EP > 1 with adp=False).
+        if overlay_tep or _TEP_HINT_RE.search(hint_text):
+            all_tep_seeds = [(n, d) for n, d in seeds if _is_tep_seed(d)]
+            agg_tep_seeds = [(n, d) for n, d in all_tep_seeds if _is_agg_seed(n, d)]
+            disagg_tep_seeds = [(n, d) for n, d in all_tep_seeds if not _is_agg_seed(n, d)]
+            tep_m = _TEP_DEGREE_RE.search(hint_text)
+            tep_deg = int(tep_m.group(1)) if tep_m else None
+            if explicit_ctx_hint:
+                ordered_pools = (disagg_tep_seeds, agg_tep_seeds)
+                if tep_deg is not None:
+                    for pool in ordered_pools:
+                        found = _find_by_degree(pool, tep_deg)
+                        if found is not None:
+                            return found[0], found[1], True, None
+                for pool in ordered_pools:
+                    if pool:
+                        return pool[0][0], pool[0][1], True, None
+            else:
+                if tep_deg is not None:
+                    found = _find_by_degree(agg_tep_seeds, tep_deg)
+                    if found is not None:
+                        return found[0], found[1], True, None
+                if agg_tep_seeds:
+                    return agg_tep_seeds[0][0], agg_tep_seeds[0][1], True, None
+
+        # 7. Explicit TP degree indicator (e.g. tp16 / tp8 -> tensor_parallel_size: 16 / 8).
         tp_deg = overlay_tp
         if tp_deg is None:
             tp_m = _TP_DEGREE_RE.search(hint_text)
@@ -2123,13 +2541,392 @@ class PerfOptimizeV2Workflow:
                 == tp_deg
             ]
             if tp_matches:
-                non_dep_tp = [
-                    (n, d) for n, d in tp_matches if not bool(d.get("enable_attention_dp"))
+                pure_tp = [
+                    (n, d)
+                    for n, d in tp_matches
+                    if not bool(d.get("enable_attention_dp")) and not _is_tep_seed(d)
                 ]
-                chosen_name, chosen_cfg = (non_dep_tp or tp_matches)[0]
+                candidates = (
+                    pure_tp
+                    or [(n, d) for n, d in tp_matches if not bool(d.get("enable_attention_dp"))]
+                    or tp_matches
+                )
+                preferred = [
+                    (n, d)
+                    for n, d in candidates
+                    if (not _is_agg_seed(n, d) if explicit_gen_hint else _is_agg_seed(n, d))
+                ]
+                chosen_name, chosen_cfg = (preferred or candidates)[0]
                 return chosen_name, chosen_cfg, True, None
 
         return "", None, False, None
+
+    def _load_graph_tasks(self) -> dict[str, PerfTask]:
+        graph_path = self.workspace / GRAPH_FILENAME
+        if not graph_path.is_file():
+            return {}
+        try:
+            return PerfGraph.load(graph_path).by_id()
+        except Exception:
+            return {}
+
+    def _materialize_serving_config_value(
+        self,
+        raw_val: Any,
+        *,
+        out_dir: Path,
+        tree: Path,
+    ) -> tuple[Path | None, dict[str, Any] | None, str]:
+        """Resolve an explicit serving config (mapping, file path, or seed name) to disk."""
+        if isinstance(raw_val, Mapping) and raw_val:
+            cfg_dict = copy.deepcopy(dict(raw_val))
+            serialized = _serialize_seed_config_mapping(cfg_dict)
+            cfg_path: Path | None = None
+            if serialized.strip():
+                cfg_path = out_dir / "base_serving_config.yaml"
+                write_text_atomic(cfg_path, serialized)
+            return cfg_path, cfg_dict, str(cfg_dict.get("name") or "").strip()
+
+        if isinstance(raw_val, (str, Path)) and str(raw_val).strip():
+            raw_s = str(raw_val).strip()
+            cand = Path(raw_s)
+            search_bases = (
+                tree,
+                self.workspace,
+                Path(self.task_spec.identity.trtllm_repo_path),
+            )
+            for base_dir in search_bases:
+                resolved = cand if cand.is_absolute() else (base_dir / cand)
+                if resolved.is_file():
+                    loaded_dict: dict[str, Any] | None = None
+                    try:
+                        loaded = yaml.safe_load(resolved.read_text(encoding="utf-8"))
+                        if isinstance(loaded, Mapping):
+                            loaded_dict = dict(loaded)
+                    except (OSError, yaml.YAMLError):
+                        loaded_dict = None
+                    name = (
+                        str(loaded_dict.get("name") or resolved.stem).strip()
+                        if loaded_dict is not None
+                        else resolved.stem
+                    )
+                    return resolved, loaded_dict, name
+
+            # Convenience fallback if raw_s names an entry in seed_configs.
+            seeds = self._load_seed_configs()
+            target_l = raw_s.lower()
+            for name, cfg in seeds:
+                if name.lower() == target_l:
+                    cfg_dict = dict(cfg)
+                    serialized = _serialize_seed_config_mapping(cfg_dict)
+                    cfg_path = out_dir / "base_serving_config.yaml" if serialized.strip() else None
+                    if cfg_path is not None:
+                        write_text_atomic(cfg_path, serialized)
+                    return cfg_path, cfg_dict, name
+            non_ctx = [
+                (n, d) for n, d in seeds if str(d.get("role") or "").strip().lower() != "context"
+            ]
+            for name, cfg in non_ctx or seeds:
+                if target_l in name.lower() or name.lower() in target_l:
+                    cfg_dict = dict(cfg)
+                    serialized = _serialize_seed_config_mapping(cfg_dict)
+                    cfg_path = out_dir / "base_serving_config.yaml" if serialized.strip() else None
+                    if cfg_path is not None:
+                        write_text_atomic(cfg_path, serialized)
+                    return cfg_path, cfg_dict, name
+        return None, None, ""
+
+    def _inherit_upstream_sweep_config(
+        self,
+        task: PerfTask | None,
+        target_task_id: str,
+        *,
+        graph_tasks: Mapping[str, PerfTask],
+        preferred_point_id: str = "",
+        preferred_topology: str = "",
+        preferred_deployment: str = "",
+    ) -> tuple[str, dict[str, Any]]:
+        """Walk upstream ``depends_on`` / ``depends_on_soft`` to inherit Analyst ``sweep_plan.yaml``."""
+        queue: list[str] = []
+        enqueued: set[str] = set()
+        self_ids: set[str] = set()
+        if task is not None and task.id:
+            self_ids.add(task.id)
+        if target_task_id:
+            self_ids.add(target_task_id)
+
+        def _enqueue_deps(t: PerfTask | None) -> None:
+            if t is None:
+                return
+            for dep in (*t.depends_on, *t.depends_on_soft):
+                dep_id = str(dep).strip()
+                if dep_id and dep_id not in enqueued:
+                    enqueued.add(dep_id)
+                    queue.append(dep_id)
+
+        _enqueue_deps(task)
+        if target_task_id and target_task_id in graph_tasks:
+            _enqueue_deps(graph_tasks[target_task_id])
+        if task is not None and task.ref and task.ref in graph_tasks:
+            _enqueue_deps(graph_tasks[task.ref])
+
+        visited: set[str] = set()
+        fallback_meta: tuple[str, dict[str, Any]] | None = None
+
+        while queue:
+            dep_id = queue.pop(0)
+            if dep_id in visited:
+                continue
+            visited.add(dep_id)
+            dep_task = graph_tasks.get(dep_id)
+            if dep_id in self_ids:
+                _enqueue_deps(dep_task)
+                continue
+
+            # 1. Load upstream sweep_plan from task receipt or well-known disk locations.
+            sweep_points: list[dict[str, Any]] = []
+            dep_receipt = self._read_task_receipt(dep_id)
+            if isinstance(dep_receipt, Mapping) and dep_receipt.get("sweep_plan"):
+                sweep_points = _normalize_sweep_points(dep_receipt["sweep_plan"], self.workspace)
+            if not sweep_points:
+                for rel_cand in (
+                    self.workspace / TASKS_DIRNAME / dep_id / "sweep_plan.yaml",
+                    self.workspace / TASKS_DIRNAME / dep_id / "sweep_plan.yml",
+                    self.workspace / TASKS_DIRNAME / dep_id / "sweep" / "sweep_plan.json",
+                ):
+                    if rel_cand.is_file():
+                        sweep_points = _normalize_sweep_points(rel_cand, self.workspace)
+                        if sweep_points:
+                            break
+
+            if sweep_points:
+                chosen: dict[str, Any] | None = None
+                if preferred_point_id:
+                    for pt in sweep_points:
+                        pid = str(
+                            pt.get("point_id") or pt.get("id") or pt.get("name") or ""
+                        ).strip()
+                        if pid == preferred_point_id:
+                            chosen = pt
+                            break
+                if chosen is None and preferred_topology:
+                    topo_l = preferred_topology.lower()
+                    for pt in sweep_points:
+                        pt_topo = str(pt.get("topology") or "").strip().lower()
+                        if pt_topo and (
+                            pt_topo == topo_l or topo_l in pt_topo or pt_topo in topo_l
+                        ):
+                            chosen = pt
+                            break
+                if chosen is None and preferred_deployment:
+                    dep_l = preferred_deployment.lower()
+                    for pt in sweep_points:
+                        if str(pt.get("deployment") or "").strip().lower() == dep_l:
+                            chosen = pt
+                            break
+                if chosen is None:
+                    for pt in sweep_points:
+                        if _has_primary_eval_config(pt):
+                            chosen = pt
+                            break
+                if chosen is None:
+                    chosen = sweep_points[0]
+
+                extracted: dict[str, Any] = {}
+                for key in (
+                    "deployment",
+                    "serving_config",
+                    "seed_config",
+                    "base_config",
+                    "base_config_path",
+                    "disagg_spec",
+                    "concurrency",
+                    "topology",
+                    "regime",
+                    "gpus",
+                    "num_gpus",
+                    "total_gpus",
+                    "num_ctx_gpus",
+                    "num_gen_gpus",
+                ):
+                    if key in chosen and chosen[key] is not None:
+                        extracted[key] = copy.deepcopy(chosen[key])
+                pid = str(
+                    chosen.get("point_id") or chosen.get("id") or chosen.get("name") or ""
+                ).strip()
+                if pid:
+                    extracted["point_id"] = pid
+                if _has_primary_eval_config(extracted):
+                    return f"upstream_sweep_plan:{dep_id}", extracted
+                if extracted and fallback_meta is None:
+                    fallback_meta = (f"upstream_sweep_plan:{dep_id}", extracted)
+
+            # 2. Check explicit Planner eval-target fields on the upstream task itself.
+            if dep_task is not None:
+                dep_eval = _extract_task_eval_spec(dep_task)
+                if _has_primary_eval_config(dep_eval):
+                    return f"upstream_task:{dep_id}", dep_eval
+                if dep_eval and fallback_meta is None:
+                    fallback_meta = (f"upstream_task:{dep_id}", dep_eval)
+                _enqueue_deps(dep_task)
+
+        return fallback_meta if fallback_meta is not None else ("", {})
+
+    def _resolve_eval_config_plan(
+        self,
+        task: PerfTask | None,
+        target_task_id: str,
+        tree: Path,
+        *,
+        out_dir: Path,
+        eff_payload: Mapping[str, Any],
+        ov_data: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Resolve benchmark/profile config via strict 3-tier priority (zero ``seed_configs`` lock-in).
+
+        Priority:
+          1. Explicit config from Optimizer ``CANDIDATE_READY`` / ``candidate_overlay.yaml`` /
+             Planner ``PerfTask`` (``graph.yaml``).
+          2. Inherited config from upstream ``depends_on`` Analyst ``sweep_plan.yaml``.
+          3. Minimal backward-compatible ``seed_configs`` fallback only when Tiers 1 & 2 omit config.
+        """
+        graph_tasks = self._load_graph_tasks()
+        target_graph_task = graph_tasks.get(target_task_id)
+        planner_target_eval = _extract_task_eval_spec(target_graph_task)
+        planner_task_eval = _extract_task_eval_spec(task)
+        planner_eval: dict[str, Any] = {**planner_target_eval, **planner_task_eval}
+
+        # Pre-extract preferred hints from Tier 1 to disambiguate multi-point upstream sweep plans.
+        pref_pid = ""
+        pref_topo = ""
+        pref_dep = ""
+        for src in (eff_payload, ov_data, planner_eval):
+            if not isinstance(src, Mapping):
+                continue
+            if not pref_pid and isinstance(src.get("point_id"), str) and src["point_id"].strip():
+                pref_pid = src["point_id"].strip()
+            if not pref_topo and isinstance(src.get("topology"), str) and src["topology"].strip():
+                pref_topo = src["topology"].strip()
+            if (
+                not pref_dep
+                and isinstance(src.get("deployment"), str)
+                and src["deployment"].strip()
+            ):
+                pref_dep = src["deployment"].strip().lower()
+
+        upstream_src_label, upstream_eval = self._inherit_upstream_sweep_config(
+            task,
+            target_task_id,
+            graph_tasks=graph_tasks,
+            preferred_point_id=pref_pid,
+            preferred_topology=pref_topo,
+            preferred_deployment=pref_dep,
+        )
+
+        ordered_tiers: list[tuple[str, Mapping[str, Any]]] = [
+            ("optimizer_decision", eff_payload),
+            ("candidate_overlay", ov_data),
+            ("planner_task", planner_eval),
+        ]
+        if upstream_eval:
+            ordered_tiers.append((upstream_src_label or "upstream_sweep_plan", upstream_eval))
+
+        config_source = ""
+        resolved_disagg_spec: dict[str, Any] | None = None
+        resolved_base_config_path: Path | None = None
+        resolved_serving_config: dict[str, Any] | None = None
+        matched_seed_name = ""
+        explicit_config_match = False
+        explicit_config_path: Path | None = None
+
+        # Level 1 & Level 2: First tier providing a primary config locks Agg vs Disagg cleanly.
+        for label, tier_map in ordered_tiers:
+            if not _has_primary_eval_config(tier_map):
+                continue
+            config_source = label
+            explicit_config_match = True
+            raw_ds = tier_map.get("disagg_spec")
+            if isinstance(raw_ds, Mapping) and raw_ds:
+                resolved_disagg_spec = copy.deepcopy(dict(raw_ds))
+                disagg_path = out_dir / "disagg_spec.yaml"
+                write_text_atomic(
+                    disagg_path,
+                    yaml.safe_dump(resolved_disagg_spec, sort_keys=False, allow_unicode=True),
+                )
+                self.log(
+                    f"[check-runner] resolved disagg_spec (source={label}) for "
+                    f"{target_task_id} -> {disagg_path}"
+                )
+                break
+
+            raw_cfg: Any = None
+            for cfg_key in ("base_config_path", "serving_config", "base_config", "seed_config"):
+                val = tier_map.get(cfg_key)
+                if (isinstance(val, Mapping) and val) or (
+                    isinstance(val, (str, Path)) and str(val).strip()
+                ):
+                    raw_cfg = val
+                    break
+            cfg_path, cfg_dict, cfg_name = self._materialize_serving_config_value(
+                raw_cfg, out_dir=out_dir, tree=tree
+            )
+            resolved_base_config_path = cfg_path
+            explicit_config_path = cfg_path if isinstance(raw_cfg, (str, Path)) else None
+            resolved_serving_config = cfg_dict
+            matched_seed_name = cfg_name
+            if cfg_path is not None:
+                self.log(
+                    f"[check-runner] resolved serving_config (source={label}) for "
+                    f"{target_task_id} -> {cfg_path}"
+                )
+            break
+
+        # Level 3: Minimal backward-compatible seed_configs fallback ONLY when Levels 1 & 2 omit config.
+        if not explicit_config_match:
+            (
+                matched_seed_name,
+                matched_seed_dict,
+                explicit_seed_match,
+                explicit_config_path,
+            ) = self._select_candidate_seed_config(
+                task,
+                target_task_id,
+                tree,
+                eff_payload=eff_payload,
+                task_meta=planner_eval,
+            )
+            explicit_config_match = explicit_seed_match
+            resolved_serving_config = matched_seed_dict
+            resolved_base_config_path = explicit_config_path
+            if (
+                resolved_base_config_path is None
+                and explicit_seed_match
+                and matched_seed_dict is not None
+            ):
+                serialized = _serialize_seed_config_mapping(matched_seed_dict)
+                if serialized.strip():
+                    cfg_path = out_dir / "base_serving_config.yaml"
+                    write_text_atomic(cfg_path, serialized)
+                    resolved_base_config_path = cfg_path
+                    config_source = f"seed_fallback:{matched_seed_name}"
+                    self.log(
+                        f"[check-runner] selected seed_config={matched_seed_name!r} for "
+                        f"{target_task_id} -> {cfg_path}"
+                    )
+
+        return {
+            "config_source": config_source,
+            "ordered_sources": tuple(m for _, m in ordered_tiers if isinstance(m, Mapping) and m),
+            "planner_eval": planner_eval,
+            "upstream_eval": upstream_eval,
+            "target_graph_task": target_graph_task,
+            "matched_seed_name": matched_seed_name,
+            "serving_config": resolved_serving_config,
+            "explicit_config_match": explicit_config_match,
+            "explicit_config_path": explicit_config_path,
+            "base_config_path": resolved_base_config_path,
+            "disagg_spec": resolved_disagg_spec,
+        }
 
     def _resolve_bench_target(
         self,
@@ -2141,13 +2938,17 @@ class PerfOptimizeV2Workflow:
         matched_seed_name: str,
         matched_seed_dict: Mapping[str, Any] | None,
         explicit_seed_match: bool,
+        extra_sources: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         """Resolve ``concurrency``, ``point_id``, ``topology``, and ``regime`` for benchmarking."""
         explicit_point_id = ""
         explicit_conc: int | None = None
         explicit_topo = ""
         explicit_regime = ""
-        for src in (eff_payload, task_meta):
+        all_sources = extra_sources if extra_sources else (eff_payload, task_meta)
+        for src in all_sources:
+            if not isinstance(src, Mapping):
+                continue
             if not explicit_point_id:
                 raw_pid = src.get("point_id")
                 if isinstance(raw_pid, str) and raw_pid.strip():
@@ -2208,12 +3009,12 @@ class PerfOptimizeV2Workflow:
                 id_matches.sort(key=lambda pt: len(pt.id), reverse=True)
                 chosen_pt = id_matches[0]
 
-        # 3. Topology / seed_config anchor match (lowest valid concurrency on same topology).
+        # 3. Topology / serving_config anchor match (lowest valid concurrency on same topology).
         if chosen_pt is None and anchor_points:
             seeds = self._load_seed_configs()
             eff_seed_name = matched_seed_name
             eff_seed_dict = matched_seed_dict
-            if not eff_seed_name and seeds:
+            if not eff_seed_name and eff_seed_dict is None and seeds:
                 eff_seed_name, eff_seed_dict = seeds[0]
 
             topo_matches: list[OperatingPoint] = []
@@ -2292,7 +3093,124 @@ class PerfOptimizeV2Workflow:
             out["regime"] = resolved_regime
         if matched_seed_name:
             out["seed_name"] = matched_seed_name
+        if chosen_pt is not None and chosen_pt.deployment.strip().lower() == "disagg":
+            out["deployment"] = "disagg"
         return out
+
+    def _resolve_invocation_gpus_and_disagg(
+        self,
+        *,
+        task: PerfTask | None,
+        eff_payload: Mapping[str, Any],
+        task_meta: Mapping[str, Any],
+        ov_data: Mapping[str, Any],
+        matched_seed_dict: Mapping[str, Any] | None,
+        explicit_seed_match: bool,
+        explicit_config_path: Path | None,
+        target_meta: Mapping[str, Any] | None = None,
+        ordered_sources: Sequence[Mapping[str, Any]] = (),
+        resolved_disagg_spec: Mapping[str, Any] | None = None,
+        primary_config_locked: bool = False,
+        tree: Path | None = None,
+        target_graph_task: PerfTask | None = None,
+    ) -> tuple[int | None, str | None, dict[str, Any] | None]:
+        """Compute ``(gpus, deployment, disagg_spec)`` for bench/profile execution calls."""
+        extra_dirs: tuple[Path, ...] = (tree,) if tree is not None else ()
+        resolver = lambda ref: self._config_ref_gpus(ref, extra_dirs=extra_dirs)  # noqa: E731
+        sources = tuple(ordered_sources) if ordered_sources else (eff_payload, task_meta, ov_data)
+        if isinstance(resolved_disagg_spec, Mapping) and resolved_disagg_spec:
+            deployment: str | None = "disagg"
+            disagg_spec: dict[str, Any] | None = copy.deepcopy(dict(resolved_disagg_spec))
+        elif primary_config_locked:
+            deployment = "agg"
+            disagg_spec = None
+        else:
+            deployment, disagg_spec = _extract_deployment_and_disagg_spec(
+                *sources,
+                matched_seed_dict,
+                target_meta,
+            )
+        if disagg_spec is not None:
+            gpus = _extract_disagg_spec_gpus(disagg_spec, resolve_config_gpus=resolver)
+            if gpus is None:
+                for src in (*sources, target_meta):
+                    gpus = _extract_gpus_from_mapping(src, resolve_config_gpus=resolver)
+                    if gpus is not None:
+                        break
+            if gpus is None:
+                gpus = _extract_task_gpus(task) or _extract_task_gpus(target_graph_task)
+            if gpus is None:
+                gpus = self._resolve_num_gpus(point_meta=target_meta, task=task)
+            return gpus, "disagg", disagg_spec
+
+        if deployment == "disagg":
+            gpus = None
+            for src in (*sources, target_meta):
+                gpus = _extract_gpus_from_mapping(src, resolve_config_gpus=resolver)
+                if gpus is not None:
+                    break
+            if gpus is None:
+                gpus = _extract_task_gpus(task) or _extract_task_gpus(target_graph_task)
+            if gpus is None:
+                gpus = self._resolve_num_gpus(point_meta=target_meta, task=task)
+            return gpus, "disagg", None
+
+        raw_patch = ov_data.get("serving_config_patch") if isinstance(ov_data, Mapping) else None
+        ov_patch: Mapping[str, Any] = raw_patch if isinstance(raw_patch, Mapping) else {}
+        ov_has_parallel = any(
+            k in ov_patch
+            for k in (
+                "tensor_parallel_size",
+                "tp_size",
+                "tp",
+                "pipeline_parallel_size",
+                "pp_size",
+                "pp",
+                "context_parallel_size",
+                "cp_size",
+                "cp",
+            )
+        )
+
+        def _merged_cfg_gpus(base_cfg: Mapping[str, Any] | None) -> int | None:
+            merged: dict[str, Any] = dict(base_cfg) if isinstance(base_cfg, Mapping) else {}
+            merged.update(ov_patch)
+            return _extract_gpus_from_mapping(merged, resolve_config_gpus=resolver)
+
+        base_cfg: dict[str, Any] | None = None
+        if explicit_config_path is not None and explicit_config_path.is_file():
+            try:
+                loaded = yaml.safe_load(explicit_config_path.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError):
+                loaded = None
+            if isinstance(loaded, Mapping):
+                base_cfg = dict(loaded)
+        elif matched_seed_dict is not None:
+            base_cfg = dict(matched_seed_dict)
+
+        gpus: int | None = None
+        if explicit_seed_match or ov_has_parallel:
+            if base_cfg is None:
+                seeds = self._load_seed_configs()
+                if seeds:
+                    base_cfg = dict(seeds[0][1])
+            gpus = _merged_cfg_gpus(base_cfg)
+        if gpus is None:
+            for src in sources:
+                gpus = _extract_gpus_from_mapping(src, resolve_config_gpus=resolver)
+                if gpus is not None:
+                    break
+        if gpus is None:
+            if base_cfg is None:
+                seeds = self._load_seed_configs()
+                if seeds:
+                    base_cfg = dict(seeds[0][1])
+            gpus = _merged_cfg_gpus(base_cfg)
+        if gpus is None:
+            gpus = _extract_task_gpus(task) or _extract_task_gpus(target_graph_task)
+        if gpus is None:
+            gpus = self._resolve_num_gpus(point_meta=target_meta, task=task)
+        return gpus, deployment, None
 
     def _bench_invoke_ctx(
         self,
@@ -2307,6 +3225,7 @@ class PerfOptimizeV2Workflow:
         base_payload: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         overlay_path = tree / "candidate_overlay.yaml"
+        ov_data = self._read_overlay_mapping(tree)
         bench_out_dir = (
             out_dir
             if out_dir is not None
@@ -2317,46 +3236,52 @@ class PerfOptimizeV2Workflow:
             if isinstance(base_payload, Mapping) and base_payload
             else (self._read_task_receipt(target_task_id) or {})
         )
-        raw_task_meta = getattr(task, "metadata", None) if task is not None else None
-        task_meta: Mapping[str, Any] = raw_task_meta if isinstance(raw_task_meta, Mapping) else {}
 
-        (
-            matched_seed_name,
-            matched_seed_dict,
-            explicit_seed_match,
-            explicit_config_path,
-        ) = self._select_candidate_seed_config(
+        plan = self._resolve_eval_config_plan(
             task,
             target_task_id,
             tree,
+            out_dir=bench_out_dir,
             eff_payload=eff_payload,
-            task_meta=task_meta,
+            ov_data=ov_data,
         )
-
-        resolved_base_config_path: Path | None = explicit_config_path
-        if (
-            resolved_base_config_path is None
-            and explicit_seed_match
-            and matched_seed_dict is not None
-        ):
-            serialized = _serialize_seed_config_mapping(matched_seed_dict)
-            if serialized.strip():
-                cfg_path = bench_out_dir / "base_serving_config.yaml"
-                write_text_atomic(cfg_path, serialized)
-                resolved_base_config_path = cfg_path
-                self.log(
-                    f"[check-runner] selected seed_config={matched_seed_name!r} for "
-                    f"{target_task_id} -> {cfg_path}"
-                )
+        matched_seed_name = str(plan["matched_seed_name"])
+        matched_seed_dict = plan["serving_config"]
+        explicit_config_match = bool(plan["explicit_config_match"])
+        explicit_config_path = plan["explicit_config_path"]
+        resolved_base_config_path = plan["base_config_path"]
+        ordered_sources = plan["ordered_sources"]
+        planner_eval = plan["planner_eval"]
 
         target_meta = self._resolve_bench_target(
             task,
             target_task_id,
             eff_payload=eff_payload,
-            task_meta=task_meta,
+            task_meta=planner_eval,
             matched_seed_name=matched_seed_name,
             matched_seed_dict=matched_seed_dict,
-            explicit_seed_match=explicit_seed_match,
+            explicit_seed_match=explicit_config_match,
+            extra_sources=ordered_sources,
+        )
+        resolved_gpus, resolved_deployment, resolved_disagg_spec = (
+            self._resolve_invocation_gpus_and_disagg(
+                task=task,
+                eff_payload=eff_payload,
+                task_meta=planner_eval,
+                ov_data=ov_data,
+                matched_seed_dict=matched_seed_dict,
+                explicit_seed_match=explicit_config_match,
+                explicit_config_path=explicit_config_path,
+                target_meta=target_meta,
+                ordered_sources=ordered_sources,
+                resolved_disagg_spec=plan["disagg_spec"],
+                primary_config_locked=bool(
+                    plan["config_source"]
+                    and not str(plan["config_source"]).startswith("seed_fallback:")
+                ),
+                tree=tree,
+                target_graph_task=plan["target_graph_task"],
+            )
         )
 
         ctx: dict[str, Any] = {
@@ -2378,9 +3303,21 @@ class PerfOptimizeV2Workflow:
         }
         if resolved_base_config_path is not None:
             ctx["base_config_path"] = resolved_base_config_path
+        if (
+            isinstance(matched_seed_dict, Mapping)
+            and explicit_config_match
+            and resolved_disagg_spec is None
+        ):
+            ctx["serving_config"] = copy.deepcopy(dict(matched_seed_dict))
         for key in ("concurrency", "point_id", "topology", "regime", "seed_name"):
             if key in target_meta:
                 ctx[key] = target_meta[key]
+        if resolved_gpus is not None:
+            ctx["gpus"] = resolved_gpus
+        if resolved_deployment == "disagg":
+            ctx["deployment"] = "disagg"
+        if resolved_disagg_spec is not None:
+            ctx["disagg_spec"] = copy.deepcopy(dict(resolved_disagg_spec))
         return ctx
 
     def _build_and_sign_bench_receipt(
@@ -2866,7 +3803,17 @@ class PerfOptimizeV2Workflow:
             "owner_role": owner_role,
             "base_payload": dict(base_payload or {}),
         }
-        for key in ("concurrency", "point_id", "topology", "regime", "seed_name"):
+        for key in (
+            "concurrency",
+            "point_id",
+            "topology",
+            "regime",
+            "seed_name",
+            "gpus",
+            "deployment",
+            "disagg_spec",
+            "serving_config",
+        ):
             if key in invoke_ctx:
                 saved_ctx[key] = invoke_ctx[key]
         return self._suspend_async_job(
@@ -4005,7 +4952,14 @@ class PerfOptimizeV2Workflow:
                     OperatingPoint(
                         id=pid,
                         regime=str(pt_meta.get("regime") or "default"),
-                        deployment=str(pt_meta.get("deployment") or "agg"),
+                        deployment=str(
+                            pt_meta.get("deployment")
+                            or (
+                                "disagg"
+                                if isinstance(pt_meta.get("disagg_spec"), Mapping)
+                                else "agg"
+                            )
+                        ),
                         topology=str(pt_meta.get("topology") or "default"),
                         gpus=int(resolved_gpus or parsed.num_gpus),
                         concurrency=pt_meta.get("concurrency", 1),
@@ -4234,6 +5188,95 @@ class PerfOptimizeV2Workflow:
         ):
             sweep_points = _normalize_sweep_points(payload["sweep_plan"], self.workspace)
             sweep_out_dir = self.workspace / TASKS_DIRNAME / task.id / "sweep"
+            task_eval = _extract_task_eval_spec(task)
+            sweep_deployment, sweep_disagg_spec = _extract_deployment_and_disagg_spec(
+                *sweep_points,
+                payload,
+                task_eval,
+            )
+            point_gpu_vals: list[int] = []
+            for pt in sweep_points:
+                pt_g: int | None = None
+                if isinstance(pt.get("disagg_spec"), Mapping):
+                    pt_g = _extract_disagg_spec_gpus(
+                        pt["disagg_spec"], resolve_config_gpus=self._config_ref_gpus
+                    )
+                if pt_g is None:
+                    pt_g = _extract_gpus_from_mapping(pt, resolve_config_gpus=self._config_ref_gpus)
+                if pt_g is None:
+                    topo = str(pt.get("topology") or pt.get("seed_name") or "").strip()
+                    if topo and topo != "default":
+                        pt_g = self._config_ref_gpus(topo)
+                if pt_g is not None:
+                    point_gpu_vals.append(pt_g)
+            sweep_gpus: int | None = max(point_gpu_vals) if point_gpu_vals else None
+            if sweep_gpus is None and sweep_disagg_spec is not None:
+                sweep_gpus = _extract_disagg_spec_gpus(
+                    sweep_disagg_spec, resolve_config_gpus=self._config_ref_gpus
+                )
+            if sweep_gpus is None:
+                for src in (payload, task_eval):
+                    sweep_gpus = _extract_gpus_from_mapping(
+                        src, resolve_config_gpus=self._config_ref_gpus
+                    )
+                    if sweep_gpus is not None:
+                        break
+            if sweep_gpus is None:
+                sweep_gpus = _extract_task_gpus(task)
+            if sweep_gpus is None:
+                sweep_gpus = self._resolve_num_gpus(task=task)
+
+            sweep_base_config_path: Path | None = None
+            if sweep_disagg_spec is not None:
+                write_text_atomic(
+                    sweep_out_dir / "disagg_spec.yaml",
+                    yaml.safe_dump(sweep_disagg_spec, sort_keys=False, allow_unicode=True),
+                )
+            elif sweep_deployment != "disagg":
+                first_cfg: Any = None
+                for src in (*sweep_points[:1], payload, task_eval):
+                    if not isinstance(src, Mapping):
+                        continue
+                    for cfg_key in (
+                        "base_config_path",
+                        "serving_config",
+                        "base_config",
+                        "seed_config",
+                    ):
+                        val = src.get(cfg_key)
+                        if (isinstance(val, Mapping) and val) or (
+                            isinstance(val, (str, Path)) and str(val).strip()
+                        ):
+                            first_cfg = val
+                            break
+                    if first_cfg is not None:
+                        break
+                if first_cfg is not None:
+                    sweep_base_config_path, _, _ = self._materialize_serving_config_value(
+                        first_cfg,
+                        out_dir=sweep_out_dir,
+                        tree=Path(self.task_spec.identity.trtllm_repo_path),
+                    )
+
+            sweep_invoke_kwargs: dict[str, Any] = {
+                "task": task,
+                "sweep_plan": payload["sweep_plan"],
+                "sweep_points": sweep_points,
+                "wf": self,
+                "workflow": self,
+                "workspace": self.workspace,
+                "runner_dir": self.workspace / RUNNER_DIRNAME,
+                "out_dir": sweep_out_dir,
+            }
+            if sweep_base_config_path is not None:
+                sweep_invoke_kwargs["base_config_path"] = sweep_base_config_path
+            if sweep_gpus is not None:
+                sweep_invoke_kwargs["gpus"] = sweep_gpus
+            if sweep_deployment == "disagg":
+                sweep_invoke_kwargs["deployment"] = "disagg"
+            if sweep_disagg_spec is not None:
+                sweep_invoke_kwargs["disagg_spec"] = copy.deepcopy(dict(sweep_disagg_spec))
+
             async_pair = (
                 self._async_spool_pair("submit_sweep_plan", "collect_sweep_plan")
                 if self._sweep_plan_fn is None
@@ -4241,17 +5284,7 @@ class PerfOptimizeV2Workflow:
             )
             if async_pair is not None:
                 submit_fn, _ = async_pair
-                meta_raw = _invoke_flexible(
-                    submit_fn,
-                    task=task,
-                    sweep_plan=payload["sweep_plan"],
-                    sweep_points=sweep_points,
-                    wf=self,
-                    workflow=self,
-                    workspace=self.workspace,
-                    runner_dir=self.workspace / RUNNER_DIRNAME,
-                    out_dir=sweep_out_dir,
-                )
+                meta_raw = _invoke_flexible(submit_fn, **sweep_invoke_kwargs)
                 meta = _as_result_mapping(meta_raw)
                 return self._suspend_async_job(
                     task,
@@ -4277,17 +5310,7 @@ class PerfOptimizeV2Workflow:
                 if callable(cand_sweep):
                     sweep_fn = cand_sweep
             if sweep_fn is not None:
-                sweep_raw = _invoke_flexible(
-                    sweep_fn,
-                    task=task,
-                    sweep_plan=payload["sweep_plan"],
-                    sweep_points=sweep_points,
-                    wf=self,
-                    workflow=self,
-                    workspace=self.workspace,
-                    runner_dir=self.workspace / RUNNER_DIRNAME,
-                    out_dir=sweep_out_dir,
-                )
+                sweep_raw = _invoke_flexible(sweep_fn, **sweep_invoke_kwargs)
                 return self._finalize_frontier_scout_sweep(
                     task,
                     decision=decision,
@@ -4866,20 +5889,68 @@ class PerfOptimizeV2Workflow:
             self._clear_async_job(task.id)
             return self._finalize_profile_capture_result(task, raw)
 
+        def _profile_invoke_kwargs(profile_out_dir: Path) -> dict[str, Any]:
+            ref_id = task.ref.strip() if task.ref else ""
+            ref_payload: Mapping[str, Any] = self._read_task_receipt(ref_id) or {} if ref_id else {}
+            tree = Path(self.task_spec.identity.trtllm_repo_path)
+            if self.integrator is not None and ref_id:
+                cand_tree = self.integrator.tree(ref_id)
+                if (cand_tree / ".git").exists():
+                    tree = cand_tree
+            ov_data = self._read_overlay_mapping(tree)
+            plan = self._resolve_eval_config_plan(
+                task,
+                ref_id or task.id,
+                tree,
+                out_dir=profile_out_dir,
+                eff_payload=ref_payload,
+                ov_data=ov_data,
+            )
+            profile_gpus, profile_deployment, profile_disagg_spec = (
+                self._resolve_invocation_gpus_and_disagg(
+                    task=task,
+                    eff_payload=ref_payload,
+                    task_meta=plan["planner_eval"],
+                    ov_data=ov_data,
+                    matched_seed_dict=plan["serving_config"],
+                    explicit_seed_match=bool(plan["explicit_config_match"]),
+                    explicit_config_path=plan["explicit_config_path"],
+                    ordered_sources=plan["ordered_sources"],
+                    resolved_disagg_spec=plan["disagg_spec"],
+                    primary_config_locked=bool(
+                        plan["config_source"]
+                        and not str(plan["config_source"]).startswith("seed_fallback:")
+                    ),
+                    tree=tree,
+                    target_graph_task=plan["target_graph_task"],
+                )
+            )
+            resolved_base_cfg = plan["base_config_path"] if profile_deployment != "disagg" else None
+
+            invoke_kw: dict[str, Any] = {
+                "task": task,
+                "wf": self,
+                "workflow": self,
+                "workspace": self.workspace,
+                "commit_sha": self._current_head(),
+                "runner_dir": self.workspace / RUNNER_DIRNAME,
+                "out_dir": profile_out_dir,
+            }
+            if resolved_base_cfg is not None:
+                invoke_kw["base_config_path"] = resolved_base_cfg
+            if profile_gpus is not None:
+                invoke_kw["gpus"] = profile_gpus
+            if profile_deployment == "disagg":
+                invoke_kw["deployment"] = "disagg"
+            if profile_disagg_spec is not None:
+                invoke_kw["disagg_spec"] = copy.deepcopy(dict(profile_disagg_spec))
+            return invoke_kw
+
         async_pair = self._async_spool_pair("submit_profile_capture", "collect_profile_capture")
         if async_pair is not None:
             submit_fn, _ = async_pair
             profile_out_dir = self.workspace / TASKS_DIRNAME / task.id / "profile"
-            meta_raw = _invoke_flexible(
-                submit_fn,
-                task=task,
-                wf=self,
-                workflow=self,
-                workspace=self.workspace,
-                commit_sha=self._current_head(),
-                runner_dir=self.workspace / RUNNER_DIRNAME,
-                out_dir=profile_out_dir,
-            )
+            meta_raw = _invoke_flexible(submit_fn, **_profile_invoke_kwargs(profile_out_dir))
             meta = _as_result_mapping(meta_raw)
             return self._suspend_async_job(
                 task,
@@ -4895,13 +5966,7 @@ class PerfOptimizeV2Workflow:
             profile_out_dir = self.workspace / TASKS_DIRNAME / task.id / "profile"
             raw = _invoke_flexible(
                 self.spool_executor.run_profile_capture,
-                task=task,
-                wf=self,
-                workflow=self,
-                workspace=self.workspace,
-                commit_sha=self._current_head(),
-                runner_dir=self.workspace / RUNNER_DIRNAME,
-                out_dir=profile_out_dir,
+                **_profile_invoke_kwargs(profile_out_dir),
             )
             return self._finalize_profile_capture_result(task, raw)
         script = self.workspace / RUNNER_DIRNAME / "run_profile.sh"

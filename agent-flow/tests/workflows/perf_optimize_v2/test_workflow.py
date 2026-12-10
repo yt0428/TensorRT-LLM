@@ -4167,3 +4167,959 @@ def test_collect_async_bench_candidate_timeout_returns_blocked_environment(tmp_p
     assert outcome.decision == "BLOCKED"
     assert outcome.blocked_reason == "environment"
     assert "rc=124" in outcome.summary
+
+
+def test_select_candidate_seed_config_prefers_agg_dep_tep_and_tp_degrees(tmp_path: Path) -> None:
+    """Agg DEP/TEP seeds take precedence over disagg_gen/disagg_ctx regardless of list order."""
+    repo = _make_signed_repo(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    ws = tmp_path / "ws_seed_select"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+
+    # Deliberately place disagg seeds BEFORE agg DEP/TEP/TP seeds to prove selection does not
+    # depend on seed_configs ordering.
+    task_data = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+    task_data["search_space"]["seed_configs"] = [
+        {
+            "name": "agg_tp4_mbs20",
+            "tensor_parallel_size": 4,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 1,
+            "enable_attention_dp": False,
+            "enable_chunked_prefill": True,
+        },
+        {
+            "name": "disagg_ctx_dep4_mbs128",
+            "role": "context",
+            "tensor_parallel_size": 4,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 4,
+            "enable_attention_dp": True,
+            "enable_chunked_prefill": True,
+        },
+        {
+            "name": "disagg_gen_dep8_mbs32",
+            "role": "generation",
+            "tensor_parallel_size": 8,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 8,
+            "enable_attention_dp": True,
+            "enable_chunked_prefill": False,
+        },
+        {
+            "name": "disagg_ctx_tep4_mbs128",
+            "role": "context",
+            "tensor_parallel_size": 4,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 4,
+            "enable_attention_dp": False,
+            "enable_chunked_prefill": True,
+        },
+        {
+            "name": "disagg_gen_tp4_mbs24",
+            "role": "generation",
+            "tensor_parallel_size": 4,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 1,
+            "enable_attention_dp": False,
+            "enable_chunked_prefill": False,
+        },
+        {
+            "name": "agg_dep4_mbs32",
+            "tensor_parallel_size": 4,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 4,
+            "enable_attention_dp": True,
+            "enable_chunked_prefill": True,
+        },
+        {
+            "name": "agg_tep4_mbs20",
+            "tensor_parallel_size": 4,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 4,
+            "enable_attention_dp": False,
+            "enable_chunked_prefill": True,
+        },
+        {
+            "name": "agg_tp8_mbs8",
+            "tensor_parallel_size": 8,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 1,
+            "enable_attention_dp": False,
+            "enable_chunked_prefill": True,
+        },
+        {
+            "name": "agg_tp16_mbs16",
+            "tensor_parallel_size": 16,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 1,
+            "enable_attention_dp": False,
+            "enable_chunked_prefill": True,
+        },
+    ]
+    task_yaml.write_text(yaml.safe_dump(task_data), encoding="utf-8")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    wf = PerfOptimizeV2Workflow(spec, ws, enable_challenger=False)
+    wf.preflight()
+    assert wf.integrator is not None
+    wf.blackboard.upsert_point(
+        OperatingPoint(
+            id="agg_tp4_mbs20_c4",
+            regime="ull",
+            deployment="agg",
+            topology="agg_tp4_mbs20",
+            gpus=4,
+            concurrency=4,
+            config_hash="base",
+            status="baseline",
+            x_value=170.0,
+            y_value=6000.0,
+        )
+    )
+
+    tree = wf.integrator.open("opt-seed-select")
+    (tree / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 3\n", encoding="utf-8"
+    )
+    _git(tree, "add", "models/fast_op.py")
+    _git(tree, "commit", "-s", "-m", "seed selection test commit")
+    tip_sha = _git(tree, "rev-parse", "HEAD")
+    branch = wf.integrator.branch("opt-seed-select")
+
+    # 1. DEP candidate without explicit disagg/gen/dep8 MUST pick agg_dep4_mbs32 over disagg_gen_dep8!
+    dep_task = PerfTask(
+        id="opt-dep-tier1-stack",
+        kind="optimize",
+        goal="Optimize dep stack",
+        touches=["tensorrt_llm/_torch/modeling_v2/models/my_model__dep/modeling.py"],
+    )
+    name, cfg, matched, _ = wf._select_candidate_seed_config(
+        dep_task, dep_task.id, tree, eff_payload={}, task_meta={}
+    )
+    assert matched is True
+    assert name == "agg_dep4_mbs32"
+    assert cfg is not None and cfg["tensor_parallel_size"] == 4
+    ctx_dep = wf._bench_invoke_ctx(dep_task, dep_task.id, tree, branch, tip_sha)
+    assert ctx_dep["gpus"] == 4
+    assert ctx_dep["seed_name"] == "agg_dep4_mbs32"
+    assert "deployment" not in ctx_dep
+
+    # 2. Explicit disagg/gen or dep8 still resolves disagg_gen_dep8_mbs32.
+    for task_id in ("opt-disagg-gen-dep8", "opt-dep8-moe"):
+        t = PerfTask(id=task_id, kind="optimize", goal="Optimize dep8")
+        n, c, m, _ = wf._select_candidate_seed_config(
+            t, task_id, tree, eff_payload={}, task_meta={}
+        )
+        assert m is True and n == "disagg_gen_dep8_mbs32"
+        assert c is not None and c["tensor_parallel_size"] == 8
+
+    # 3. TEP candidate (even when touching a *_ctx.py kernel!) MUST pick agg_tep4_mbs20 over disagg_ctx_tep4.
+    tep_task = PerfTask(
+        id="opt-tep-wave1",
+        kind="optimize",
+        goal="Port wave1 to tep",
+        touches=[
+            "tensorrt_llm/_torch/modeling_v2/models/my_model__tep/modeling.py",
+            "tensorrt_llm/_torch/modeling_v2/ops/attention/flash_mla_sparse_ctx.py",
+        ],
+    )
+    tep_name, tep_cfg, tep_matched, _ = wf._select_candidate_seed_config(
+        tep_task, tep_task.id, tree, eff_payload={}, task_meta={}
+    )
+    assert tep_matched is True
+    assert tep_name == "agg_tep4_mbs20"
+    assert tep_cfg is not None and tep_cfg["moe_expert_parallel_size"] == 4
+    assert tep_cfg["enable_attention_dp"] is False
+    ctx_tep = wf._bench_invoke_ctx(tep_task, tep_task.id, tree, branch, tip_sha)
+    assert ctx_tep["gpus"] == 4
+    assert ctx_tep["seed_name"] == "agg_tep4_mbs20"
+    assert "point_id" not in ctx_tep  # Must NOT borrow TP4 anchor agg_tp4_mbs20_c4!
+
+    # 4. Explicit disagg ctx TEP selects disagg_ctx_tep4_mbs128.
+    ctx_tep_task = PerfTask(id="opt-disagg-ctx-tep4", kind="optimize", goal="Optimize ctx tep4")
+    c_name, _c_cfg, c_matched, _ = wf._select_candidate_seed_config(
+        ctx_tep_task, ctx_tep_task.id, tree, eff_payload={}, task_meta={}
+    )
+    assert c_matched is True and c_name == "disagg_ctx_tep4_mbs128"
+
+    # 5. Explicit tp16 / tp8 match tensor_parallel_size == 16 / 8 Agg seeds with accurate gpus.
+    tp16_task = PerfTask(id="opt-tp16-enable", kind="optimize", goal="Enable tp16")
+    ctx_tp16 = wf._bench_invoke_ctx(tp16_task, tp16_task.id, tree, branch, tip_sha)
+    assert ctx_tp16["seed_name"] == "agg_tp16_mbs16"
+    assert ctx_tp16["gpus"] == 16
+
+    tp8_task = PerfTask(id="opt-tp8-allreduce", kind="optimize", goal="Optimize tp8")
+    ctx_tp8 = wf._bench_invoke_ctx(tp8_task, tp8_task.id, tree, branch, tip_sha)
+    assert ctx_tp8["seed_name"] == "agg_tp8_mbs8"
+    assert ctx_tp8["gpus"] == 8
+
+    # 6. If no agg DEP seed exists at all, a non-disagg DEP task must NOT hijack disagg_gen_dep8.
+    task_data_no_agg_dep = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+    task_data_no_agg_dep["search_space"]["seed_configs"] = [
+        s
+        for s in task_data_no_agg_dep["search_space"]["seed_configs"]
+        if s["name"] in ("agg_tp4_mbs20", "disagg_gen_dep8_mbs32")
+    ]
+    task_yaml_2 = tmp_path / "task_no_agg_dep.yaml"
+    task_yaml_2.write_text(yaml.safe_dump(task_data_no_agg_dep), encoding="utf-8")
+    spec2 = load_and_validate_task_yaml(task_yaml_2, site_path=site_yaml)
+    wf2 = PerfOptimizeV2Workflow(spec2, tmp_path / "ws_no_agg_dep", enable_challenger=False)
+    wf2.preflight()
+    n2, c2, m2, _ = wf2._select_candidate_seed_config(
+        dep_task, dep_task.id, tree, eff_payload={}, task_meta={}
+    )
+    assert m2 is False and n2 == "" and c2 is None
+
+
+def test_multinode_and_disagg_resolve_num_gpus_and_passthrough(tmp_path: Path) -> None:
+    """Verify Disagg CTX+GEN total GPUs (1P1D..4P1D) and gpus/deployment/disagg_spec passthrough."""
+    repo = _make_signed_repo(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    ws = tmp_path / "ws_disagg_pass"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+
+    task_data = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+    task_data["search_space"]["seed_configs"] = [
+        {"name": "agg_tp4_mbs20", "tensor_parallel_size": 4, "pipeline_parallel_size": 1},
+        {"name": "agg_tp8_mbs8", "tensor_parallel_size": 8, "pipeline_parallel_size": 1},
+        {"name": "agg_tp16_mbs16", "tensor_parallel_size": 16, "pipeline_parallel_size": 1},
+        {
+            "name": "disagg_ctx_dep4_mbs128",
+            "role": "context",
+            "tensor_parallel_size": 4,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 4,
+            "enable_attention_dp": True,
+        },
+        {
+            "name": "disagg_gen_dep8_mbs32",
+            "role": "generation",
+            "tensor_parallel_size": 8,
+            "pipeline_parallel_size": 1,
+            "moe_expert_parallel_size": 8,
+            "enable_attention_dp": True,
+            "enable_chunked_prefill": False,
+        },
+    ]
+    task_yaml.write_text(yaml.safe_dump(task_data), encoding="utf-8")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    captured: dict[str, list[dict[str, Any]]] = {"sweep": [], "bench": [], "profile": []}
+
+    class _RecordingAsyncSpool:
+        def submit_sweep_plan(
+            self,
+            task: Any,
+            *,
+            sweep_points: Any,
+            runner_dir: Path,
+            out_dir: Path,
+            gpus: int | None = None,
+            deployment: str | None = None,
+            disagg_spec: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            captured["sweep"].append(
+                {
+                    "task_id": task.id,
+                    "gpus": gpus,
+                    "deployment": deployment,
+                    "disagg_spec": disagg_spec,
+                    "num_points": len(sweep_points),
+                }
+            )
+            return {"job_id": f"sweep-{task.id}", "spool": str(spool)}
+
+        def collect_sweep_plan(
+            self, _meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            return {"ok": rc == 0, "rc": rc, "raw_result_paths": []}
+
+        def submit_bench_candidate(
+            self,
+            task: Any,
+            *,
+            commit_sha: str,
+            runner_dir: Path,
+            out_dir: Path,
+            gpus: int | None = None,
+            deployment: str | None = None,
+            disagg_spec: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            captured["bench"].append(
+                {
+                    "task_id": task.id,
+                    "commit_sha": commit_sha,
+                    "gpus": gpus,
+                    "deployment": deployment,
+                    "disagg_spec": disagg_spec,
+                }
+            )
+            return {"job_id": f"bench-{task.id}", "spool": str(spool)}
+
+        def collect_bench_candidate(
+            self, _meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            return {"ok": rc == 0, "rc": rc, "raw_result_paths": []}
+
+        def submit_profile_capture(
+            self,
+            task: Any,
+            *,
+            runner_dir: Path,
+            out_dir: Path,
+            gpus: int | None = None,
+            deployment: str | None = None,
+            disagg_spec: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            captured["profile"].append(
+                {
+                    "task_id": task.id,
+                    "gpus": gpus,
+                    "deployment": deployment,
+                    "disagg_spec": disagg_spec,
+                }
+            )
+            return {"job_id": f"profile-{task.id}", "spool": str(spool)}
+
+        def collect_profile_capture(
+            self, _meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            return {"ok": rc == 0, "rc": rc}
+
+        def poll_job(self, *_args: Any, **_kwargs: Any) -> JobPollResult:
+            return JobPollResult(done=False, detail="running")
+
+    active_sweep_plan: dict[str, Any] = {}
+
+    def _analyst_agent(_meta: dict[str, Any], prompt: str) -> str:
+        dec_path = _extract_decision_path(prompt)
+        dec_path.write_text(
+            yaml.safe_dump(
+                {
+                    "decision": "ANALYSIS_READY",
+                    "summary": "sweep ready",
+                    "sweep_plan": active_sweep_plan["value"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return "ready"
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_analyst_agent),
+        spool_executor=_RecordingAsyncSpool(),
+        enable_challenger=False,
+        skip_access_check=True,
+    )
+    wf.preflight()
+    assert wf.integrator is not None
+
+    # 1. _resolve_num_gpus accurately sums CTX+GEN GPUs for 1P1D=12G, 2P1D=16G, 3P1D=20G, 4P1D=24G
+    #    using either seed-name refs or inline dict configs (and overrides stale gpus=4).
+    for ctx_n, expected_gpus in ((1, 12), (2, 16), (3, 20), (4, 24)):
+        disagg_by_seed = {
+            "deployment": "disagg",
+            "gpus": 4,  # Stale default must be overridden by disagg_spec CTX+GEN sum.
+            "disagg_spec": {
+                "ctx_instances": ctx_n,
+                "gen_instances": 1,
+                "ctx_config": "disagg_ctx_dep4_mbs128",
+                "gen_config": "disagg_gen_dep8_mbs32",
+            },
+        }
+        assert wf._resolve_num_gpus(point_meta=disagg_by_seed) == expected_gpus
+
+        disagg_inline = {
+            "deployment": "disagg",
+            "disagg_spec": {
+                "ctx_instances": ctx_n,
+                "gen_instances": 1,
+                "ctx_config": {"tensor_parallel_size": 4, "pipeline_parallel_size": 1},
+                "gen_config": {"tensor_parallel_size": 8, "pipeline_parallel_size": 1},
+            },
+        }
+        assert wf._resolve_num_gpus(point_meta=disagg_inline) == expected_gpus
+
+    # 2. Verify y = total_tokens / (duration_s * total_gpus) normalization for 4P1D (24G) in
+    #    _finalize_frontier_scout_sweep.
+    raw_4p1d = tmp_path / "disagg_4p1d_c512.json"
+    raw_4p1d.write_text(
+        json.dumps(
+            {
+                "duration_s": 1000.0,
+                "total_usage_prompt_tokens": 237_600_000,
+                "total_usage_completion_tokens": 2_400_000,
+                "interactivity_tok_s_user": 118.0,
+                "failed_requests": 0,
+                "fatal_errors": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    disagg_4p1d_spec = {
+        "ctx_instances": 4,
+        "gen_instances": 1,
+        "ctx_config": "disagg_ctx_dep4_mbs128",
+        "gen_config": "disagg_gen_dep8_mbs32",
+    }
+    wf._finalize_frontier_scout_sweep(
+        PerfTask(id="scout-4p1d", kind="frontier_scout", goal="Scout 4P1D"),
+        decision="ANALYSIS_READY",
+        summary="4P1D done",
+        payload={},
+        sweep_points=[
+            {
+                "point_id": "disagg_4p1d_c512",
+                "regime": "max_tput",
+                "deployment": "disagg",
+                "topology": "4p1d_dep4_dep8",
+                "concurrency": 512,
+                "disagg_spec": disagg_4p1d_spec,
+            }
+        ],
+        sweep_raw={"ok": True, "rc": 0, "raw_result_paths": [str(raw_4p1d)]},
+    )
+    pt_4p1d = next(pt for pt in wf.blackboard.load_frontier().points if pt.id == "disagg_4p1d_c512")
+    assert pt_4p1d.deployment == "disagg"
+    assert pt_4p1d.gpus == 24
+    assert pt_4p1d.y_value == pytest.approx(10_000.0, rel=1e-4)
+
+    # 3. submit_bench_candidate receives Agg tp*pp (TP16=16G) and Disagg (2P1D=16G + deployment + disagg_spec).
+    tree_tp16 = wf.integrator.open("opt-tp16-bench")
+    (tree_tp16 / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 4\n", encoding="utf-8"
+    )
+    _git(tree_tp16, "add", "models/fast_op.py")
+    _git(tree_tp16, "commit", "-s", "-m", "tp16 candidate")
+    branch_tp16 = wf.integrator.branch("opt-tp16-bench")
+
+    out_tp16 = wf._maybe_submit_async_bench_candidate(
+        PerfTask(id="land-tp16", kind="verify_and_land", goal="verify tp16", ref="opt-tp16-bench"),
+        "opt-tp16-bench",
+        tree_tp16,
+        branch_tp16,
+    )
+    assert out_tp16 is not None and out_tp16.decision == "WAITING_JOB"
+    assert captured["bench"][-1]["gpus"] == 16
+    assert captured["bench"][-1]["deployment"] is None
+    assert captured["bench"][-1]["disagg_spec"] is None
+
+    disagg_2p1d_spec = {
+        "ctx_instances": 2,
+        "gen_instances": 1,
+        "ctx_config": "disagg_ctx_dep4_mbs128",
+        "gen_config": "disagg_gen_dep8_mbs32",
+    }
+    out_disagg = wf._maybe_submit_async_bench_candidate(
+        PerfTask(
+            id="land-disagg-2p1d",
+            kind="verify_and_land",
+            goal="verify disagg 2p1d",
+            ref="opt-tp16-bench",
+        ),
+        "opt-tp16-bench",
+        tree_tp16,
+        branch_tp16,
+        base_payload={"deployment": "disagg", "disagg_spec": disagg_2p1d_spec},
+    )
+    assert out_disagg is not None and out_disagg.decision == "WAITING_JOB"
+    assert captured["bench"][-1]["gpus"] == 16
+    assert captured["bench"][-1]["deployment"] == "disagg"
+    assert captured["bench"][-1]["disagg_spec"] == disagg_2p1d_spec
+
+    # 4. frontier_scout submit_sweep_plan receives Disagg 3P1D (20G, deployment="disagg", disagg_spec)
+    #    and Agg TP8 (8G).
+    disagg_3p1d_spec = {
+        "ctx_instances": 3,
+        "gen_instances": 1,
+        "ctx_config": "disagg_ctx_dep4_mbs128",
+        "gen_config": "disagg_gen_dep8_mbs32",
+    }
+    scout_plan_3p1d = ws / "tasks" / "scout-3p1d" / "sweep_plan.yaml"
+    scout_plan_3p1d.parent.mkdir(parents=True, exist_ok=True)
+    scout_plan_3p1d.write_text(
+        yaml.safe_dump(
+            {
+                "deployment": "disagg",
+                "disagg_spec": disagg_3p1d_spec,
+                "points": [{"point_id": "disagg_3p1d_c384", "concurrency": 384}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    active_sweep_plan["value"] = str(scout_plan_3p1d)
+    out_scout = wf._run_analyst_task(
+        PerfTask(id="scout-3p1d", kind="frontier_scout", goal="Scout 3P1D", gpus=4),
+        resume_context=None,
+    )
+    assert out_scout.decision == "WAITING_JOB"
+    assert captured["sweep"][-1]["gpus"] == 20
+    assert captured["sweep"][-1]["deployment"] == "disagg"
+    assert captured["sweep"][-1]["disagg_spec"] == disagg_3p1d_spec
+
+    active_sweep_plan["value"] = {
+        "points": [
+            {
+                "point_id": "agg_tp8_c4",
+                "concurrency": 4,
+                "seed_config": {"tensor_parallel_size": 8, "pipeline_parallel_size": 1},
+            }
+        ]
+    }
+    out_scout_tp8 = wf._run_analyst_task(
+        PerfTask(id="scout-tp8", kind="frontier_scout", goal="Scout TP8", gpus=4),
+        resume_context=None,
+    )
+    assert out_scout_tp8.decision == "WAITING_JOB"
+    assert captured["sweep"][-1]["gpus"] == 8
+    assert captured["sweep"][-1]["deployment"] is None
+    assert captured["sweep"][-1]["disagg_spec"] is None
+
+    # 5. profile_capture submit_profile_capture passes Agg TP8 (8G) and Disagg 1P1D (12G).
+    out_prof_tp8 = wf._run_profile_capture(
+        PerfTask(id="prof-tp8", kind="profile_capture", goal="Profile tp8")
+    )
+    assert out_prof_tp8.decision == "WAITING_JOB"
+    assert captured["profile"][-1]["gpus"] == 8
+    assert captured["profile"][-1]["deployment"] is None
+
+    disagg_1p1d_spec = {
+        "ctx_instances": 1,
+        "gen_instances": 1,
+        "ctx_config": "disagg_ctx_dep4_mbs128",
+        "gen_config": "disagg_gen_dep8_mbs32",
+    }
+    prof_disagg_task: Any = PerfTask(
+        id="prof-disagg-1p1d", kind="profile_capture", goal="Profile 1P1D"
+    )
+    prof_disagg_task.metadata = {"deployment": "disagg", "disagg_spec": disagg_1p1d_spec}
+    out_prof_disagg = wf._run_profile_capture(prof_disagg_task)
+    assert out_prof_disagg.decision == "WAITING_JOB"
+    assert captured["profile"][-1]["gpus"] == 12
+    assert captured["profile"][-1]["deployment"] == "disagg"
+    assert captured["profile"][-1]["disagg_spec"] == disagg_1p1d_spec
+
+    # 6. Fallback to task.resources.gpus / task.gpus when no seed_configs exist, AND legacy
+    #    executor without gpus/deployment/disagg_spec kwargs remains compatible via _invoke_flexible.
+    task_data_no_seeds = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+    task_data_no_seeds["search_space"]["seed_configs"] = []
+    task_yaml_no_seeds = tmp_path / "task_no_seeds.yaml"
+    task_yaml_no_seeds.write_text(yaml.safe_dump(task_data_no_seeds), encoding="utf-8")
+    spec_no_seeds = load_and_validate_task_yaml(task_yaml_no_seeds, site_path=site_yaml)
+
+    legacy_seen: list[str] = []
+
+    class _LegacyNarrowSpool:
+        def submit_profile_capture(
+            self, task: Any, *, runner_dir: Path, out_dir: Path
+        ) -> dict[str, Any]:
+            legacy_seen.append(task.id)
+            return {"job_id": f"legacy-{task.id}", "spool": str(spool)}
+
+        def collect_profile_capture(
+            self, _meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            return {"ok": rc == 0, "rc": rc}
+
+    wf_no_seeds = PerfOptimizeV2Workflow(
+        spec_no_seeds,
+        tmp_path / "ws_no_seeds",
+        spool_executor=_RecordingAsyncSpool(),
+        enable_challenger=False,
+        skip_access_check=True,
+    )
+    wf_no_seeds.preflight()
+    fallback_task = PerfTask(
+        id="prof-fallback", kind="profile_capture", goal="Profile fallback", gpus=16
+    )
+    out_fb = wf_no_seeds._run_profile_capture(fallback_task)
+    assert out_fb.decision == "WAITING_JOB"
+    assert captured["profile"][-1]["gpus"] == 16
+
+    wf_legacy = PerfOptimizeV2Workflow(
+        spec,
+        tmp_path / "ws_legacy_sig",
+        spool_executor=_LegacyNarrowSpool(),
+        enable_challenger=False,
+        skip_access_check=True,
+    )
+    wf_legacy.preflight()
+    out_legacy = wf_legacy._run_profile_capture(prof_disagg_task)
+    assert out_legacy.decision == "WAITING_JOB"
+    assert legacy_seen == ["prof-disagg-1p1d"]
+
+
+def test_three_tier_explicit_config_resolution_zero_seed_configs(tmp_path: Path) -> None:
+    """Zero seed_configs: resolve configs from Optimizer -> Planner -> upstream sweep_plan.yaml."""
+    from agent_flow.workflows.perf_optimize_v2.agents.decisions import validate_decision_payload
+    from agent_flow.workflows.perf_optimize_v2.run.graph import PerfGraph
+
+    repo = _make_signed_repo(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    ws = tmp_path / "ws_zero_seeds"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+
+    # Explicitly clear seed_configs to prove zero dependency on pre-authored task.yaml seeds.
+    task_data = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+    task_data["search_space"]["seed_configs"] = []
+    task_yaml.write_text(yaml.safe_dump(task_data), encoding="utf-8")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    sweep_calls: list[dict[str, Any]] = []
+    profile_calls: list[dict[str, Any]] = []
+
+    class _RecordingSpool:
+        def submit_sweep_plan(
+            self,
+            task: Any,
+            *,
+            sweep_points: Any,
+            runner_dir: Path,
+            out_dir: Path,
+            base_config_path: Path | str | None = None,
+            gpus: int | None = None,
+            deployment: str | None = None,
+            disagg_spec: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            sweep_calls.append(
+                {
+                    "task_id": task.id,
+                    "base_config_path": base_config_path,
+                    "gpus": gpus,
+                    "deployment": deployment,
+                    "disagg_spec": disagg_spec,
+                }
+            )
+            return {"job_id": f"sweep-{task.id}", "spool": str(spool)}
+
+        def collect_sweep_plan(
+            self, _meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            return {"ok": rc == 0, "rc": rc, "raw_result_paths": []}
+
+        def submit_profile_capture(
+            self,
+            task: Any,
+            *,
+            runner_dir: Path,
+            out_dir: Path,
+            base_config_path: Path | str | None = None,
+            gpus: int | None = None,
+            deployment: str | None = None,
+            disagg_spec: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            profile_calls.append(
+                {
+                    "task_id": task.id,
+                    "base_config_path": base_config_path,
+                    "gpus": gpus,
+                    "deployment": deployment,
+                    "disagg_spec": disagg_spec,
+                }
+            )
+            return {"job_id": f"prof-{task.id}", "spool": str(spool)}
+
+        def collect_profile_capture(
+            self, _meta: dict[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            return {"ok": rc == 0, "rc": rc}
+
+        def poll_job(self, *_args: Any, **_kwargs: Any) -> JobPollResult:
+            return JobPollResult(done=False, detail="running")
+
+    active_plan: dict[str, Any] = {}
+
+    def _analyst_agent(_meta: dict[str, Any], prompt: str) -> str:
+        dec_path = _extract_decision_path(prompt)
+        dec_path.write_text(
+            yaml.safe_dump(
+                {
+                    "decision": "ANALYSIS_READY",
+                    "summary": "autonomous sweep plan",
+                    "sweep_plan": active_plan["value"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return "ready"
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_analyst_agent),
+        spool_executor=_RecordingSpool(),
+        enable_challenger=False,
+        skip_access_check=True,
+    )
+    wf.preflight()
+    assert wf.integrator is not None
+
+    tree = wf.integrator.open("opt-zero-seed")
+    (tree / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 5\n", encoding="utf-8"
+    )
+    _git(tree, "add", "models/fast_op.py")
+    _git(tree, "commit", "-s", "-m", "zero-seed candidate")
+    tip_sha = _git(tree, "rev-parse", "HEAD")
+    branch = wf.integrator.branch("opt-zero-seed")
+
+    # 1. Level 1a: Optimizer CANDIDATE_READY explicitly specifies Disagg 3P1D (3x4 + 8 = 20 GPUs)
+    #    persisted through _write_task_receipt and consumed by downstream verify_and_land!
+    disagg_3p1d = {
+        "ctx_instances": 3,
+        "gen_instances": 1,
+        "ctx_config": {"tensor_parallel_size": 4, "pipeline_parallel_size": 1},
+        "gen_config": {"tensor_parallel_size": 8, "pipeline_parallel_size": 1},
+        "proxy_config": {"ctx_router_config": {"type": "conversation"}},
+    }
+    opt_decision = validate_decision_payload(
+        "optimizer",
+        {
+            "decision": "CANDIDATE_READY",
+            "summary": "3P1D disagg candidate",
+            "deployment": "disagg",
+            "disagg_spec": disagg_3p1d,
+            "concurrency": 256,
+            "point_id": "disagg_3p1d_c256",
+            "topology": "3p1d_dep4_dep8",
+            "regime": "max_tput",
+            "gpus": 20,
+        },
+    )
+    opt_3p1d_task = PerfTask(id="opt-zero-3p1d", kind="optimize", goal="Optimize 3P1D")
+    wf._write_task_receipt(
+        opt_3p1d_task,
+        decision="CANDIDATE_READY",
+        summary=opt_decision["summary"],
+        payload=opt_decision,
+    )
+    land_3p1d = PerfTask(
+        id="land-zero-3p1d",
+        kind="verify_and_land",
+        goal="Verify 3P1D candidate",
+        ref="opt-zero-3p1d",
+        depends_on=["opt-zero-3p1d"],
+    )
+    ctx_3p1d = wf._bench_invoke_ctx(land_3p1d, "opt-zero-3p1d", tree, branch, tip_sha)
+    assert ctx_3p1d["deployment"] == "disagg"
+    assert ctx_3p1d["disagg_spec"] == disagg_3p1d
+    assert ctx_3p1d["gpus"] == 20
+    assert ctx_3p1d["concurrency"] == 256
+    assert ctx_3p1d["point_id"] == "disagg_3p1d_c256"
+    assert (Path(ctx_3p1d["out_dir"]) / "disagg_spec.yaml").is_file()
+
+    # 2. Level 1a beats Level 1b: Optimizer Agg serving_config overrides Planner disagg_spec
+    #    with zero cross-tier leakage (no disagg_spec, no deployment="disagg").
+    planner_disagg_task = PerfTask(
+        id="opt-override-agg",
+        kind="optimize",
+        goal="Override with Agg TP8",
+        deployment="disagg",
+        disagg_spec=disagg_3p1d,
+        concurrency=256,
+    )
+    ctx_override = wf._bench_invoke_ctx(
+        planner_disagg_task,
+        "opt-override-agg",
+        tree,
+        branch,
+        tip_sha,
+        base_payload={
+            "deployment": "agg",
+            "serving_config": {
+                "tensor_parallel_size": 8,
+                "pipeline_parallel_size": 1,
+                "max_batch_size": 16,
+            },
+            "concurrency": 8,
+            "point_id": "agg_tp8_c8",
+        },
+    )
+    assert ctx_override["gpus"] == 8
+    assert ctx_override["concurrency"] == 8
+    assert ctx_override["point_id"] == "agg_tp8_c8"
+    assert "disagg_spec" not in ctx_override
+    assert ctx_override.get("deployment") != "disagg"
+    override_cfg = yaml.safe_load(
+        Path(ctx_override["base_config_path"]).read_text(encoding="utf-8")
+    )
+    assert override_cfg["tensor_parallel_size"] == 8
+    assert override_cfg["max_batch_size"] == 16
+
+    # 3. Level 1b & Level 2 via graph.yaml:
+    #    - Planner PerfTask supplies Agg serving_config directly (inherited by verify_and_land).
+    #    - Upstream depends_on Analyst sweep_plan.yaml supplies Agg DEP4 (4G) and Disagg 3P1D (20G).
+    scout_dep4_plan = ws / "tasks" / "scout-dep4" / "sweep_plan.yaml"
+    scout_dep4_plan.parent.mkdir(parents=True, exist_ok=True)
+    scout_dep4_plan.write_text(
+        yaml.safe_dump(
+            {
+                "deployment": "agg",
+                "topology": "agg_dep4_mbs32",
+                "points": [
+                    {
+                        "point_id": "agg_dep4_mbs32_c64",
+                        "regime": "mid_knee",
+                        "concurrency": 64,
+                        "seed_config": {
+                            "tensor_parallel_size": 4,
+                            "pipeline_parallel_size": 1,
+                            "moe_expert_parallel_size": 4,
+                            "enable_attention_dp": True,
+                            "max_batch_size": 32,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    scout_3p1d_plan = ws / "tasks" / "scout-3p1d" / "sweep_plan.yaml"
+    scout_3p1d_plan.parent.mkdir(parents=True, exist_ok=True)
+    scout_3p1d_plan.write_text(
+        yaml.safe_dump(
+            {
+                "deployment": "disagg",
+                "disagg_spec": disagg_3p1d,
+                "points": [
+                    {
+                        "point_id": "disagg_3p1d_c384",
+                        "regime": "max_tput",
+                        "topology": "3p1d_dep4_dep8",
+                        "concurrency": 384,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    graph = PerfGraph(
+        tasks=[
+            PerfTask(id="scout-dep4", kind="frontier_scout", goal="Scout DEP4", status="done"),
+            PerfTask(id="scout-3p1d", kind="frontier_scout", goal="Scout 3P1D", status="done"),
+            PerfTask(
+                id="opt-planner-agg",
+                kind="optimize",
+                goal="Planner-configured Agg TEP4",
+                deployment="agg",
+                serving_config={
+                    "tensor_parallel_size": 4,
+                    "pipeline_parallel_size": 1,
+                    "moe_expert_parallel_size": 4,
+                    "enable_attention_dp": False,
+                    "max_batch_size": 20,
+                },
+                concurrency=16,
+                point_id="agg_tep4_c16",
+                topology="agg_tep4_mbs20",
+            ),
+            PerfTask(
+                id="opt-inherit-dep4",
+                kind="optimize",
+                goal="Inherit DEP4 config from upstream scout",
+                depends_on=["scout-dep4"],
+            ),
+            PerfTask(
+                id="opt-inherit-3p1d",
+                kind="optimize",
+                goal="Inherit 3P1D config from upstream scout",
+                depends_on=["scout-3p1d"],
+            ),
+        ]
+    )
+    graph.save(ws / "graph.yaml")
+
+    # 3a. verify_and_land inherits Planner PerfTask.serving_config from opt-planner-agg.
+    land_planner = PerfTask(
+        id="land-planner-agg",
+        kind="verify_and_land",
+        goal="Verify Planner TEP4",
+        ref="opt-planner-agg",
+        depends_on=["opt-planner-agg"],
+    )
+    ctx_planner = wf._bench_invoke_ctx(land_planner, "opt-planner-agg", tree, branch, tip_sha)
+    assert ctx_planner["gpus"] == 4
+    assert ctx_planner["concurrency"] == 16
+    assert ctx_planner["point_id"] == "agg_tep4_c16"
+    planner_cfg = yaml.safe_load(Path(ctx_planner["base_config_path"]).read_text(encoding="utf-8"))
+    assert planner_cfg["moe_expert_parallel_size"] == 4
+    assert planner_cfg["enable_attention_dp"] is False
+
+    # 3b. verify_and_land -> opt-inherit-dep4 -> scout-dep4/sweep_plan.yaml (zero seed_configs!).
+    land_dep4 = PerfTask(
+        id="land-inherit-dep4",
+        kind="verify_and_land",
+        goal="Verify inherited DEP4",
+        ref="opt-inherit-dep4",
+        depends_on=["opt-inherit-dep4"],
+    )
+    ctx_inh_dep4 = wf._bench_invoke_ctx(land_dep4, "opt-inherit-dep4", tree, branch, tip_sha)
+    assert ctx_inh_dep4["gpus"] == 4
+    assert ctx_inh_dep4["concurrency"] == 64
+    assert ctx_inh_dep4["point_id"] == "agg_dep4_mbs32_c64"
+    assert ctx_inh_dep4["topology"] == "agg_dep4_mbs32"
+    inh_dep4_cfg = yaml.safe_load(
+        Path(ctx_inh_dep4["base_config_path"]).read_text(encoding="utf-8")
+    )
+    assert inh_dep4_cfg["enable_attention_dp"] is True
+    assert inh_dep4_cfg["max_batch_size"] == 32
+
+    # 3c. opt-inherit-3p1d inherits Disagg 3P1D (20 GPUs) from scout-3p1d/sweep_plan.yaml!
+    ctx_inh_3p1d = wf._bench_invoke_ctx(
+        graph.by_id()["opt-inherit-3p1d"], "opt-inherit-3p1d", tree, branch, tip_sha
+    )
+    assert ctx_inh_3p1d["deployment"] == "disagg"
+    assert ctx_inh_3p1d["disagg_spec"] == disagg_3p1d
+    assert ctx_inh_3p1d["gpus"] == 20
+    assert ctx_inh_3p1d["concurrency"] == 384
+    assert ctx_inh_3p1d["point_id"] == "disagg_3p1d_c384"
+
+    # 4. profile_capture with Planner PerfTask disagg_spec (zero seed_configs) passes 20 GPUs.
+    prof_3p1d = PerfTask(
+        id="prof-3p1d",
+        kind="profile_capture",
+        goal="Profile 3P1D",
+        deployment="disagg",
+        disagg_spec=disagg_3p1d,
+    )
+    out_prof = wf._run_profile_capture(prof_3p1d)
+    assert out_prof.decision == "WAITING_JOB"
+    assert profile_calls[-1]["gpus"] == 20
+    assert profile_calls[-1]["deployment"] == "disagg"
+    assert profile_calls[-1]["disagg_spec"] == disagg_3p1d
+
+    # 5. frontier_scout with Analyst serving_config (zero seed_configs) materializes base_config_path.
+    active_plan["value"] = {
+        "deployment": "agg",
+        "points": [
+            {
+                "point_id": "agg_tp8_custom_c4",
+                "concurrency": 4,
+                "serving_config": {
+                    "tensor_parallel_size": 8,
+                    "pipeline_parallel_size": 1,
+                    "max_batch_size": 8,
+                },
+            }
+        ],
+    }
+    out_scout = wf._run_analyst_task(
+        PerfTask(id="scout-custom-tp8", kind="frontier_scout", goal="Scout custom TP8"),
+        resume_context=None,
+    )
+    assert out_scout.decision == "WAITING_JOB"
+    assert sweep_calls[-1]["gpus"] == 8
+    assert sweep_calls[-1]["base_config_path"] is not None
+    scout_cfg = yaml.safe_load(
+        Path(sweep_calls[-1]["base_config_path"]).read_text(encoding="utf-8")
+    )
+    assert scout_cfg["tensor_parallel_size"] == 8
+    assert scout_cfg["max_batch_size"] == 8

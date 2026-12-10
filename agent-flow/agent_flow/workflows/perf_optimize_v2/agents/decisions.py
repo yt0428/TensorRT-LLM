@@ -54,7 +54,10 @@ DECISIONS: dict[str, tuple[Decision, ...]] = {
             name="CANDIDATE_READY",
             when=(
                 "the candidate change is committed with `git commit -s` in the task worktree "
-                "along with `candidate_overlay.yaml` and optional experimental artifact paths "
+                "along with `candidate_overlay.yaml`, optional experimental artifact paths, and "
+                "explicit evaluation target config (`deployment`, `serving_config` or "
+                "`disagg_spec`, `concurrency`, `point_id`, `gpus`) so Python's `CheckRunner` "
+                "benchmarks the intended configuration directly "
                 "(do NOT self-sign or write `BenchReceipt` files; Python's `CheckRunner` "
                 "independently benchmarks, gates, and signs HMAC receipts under `receipts/`)"
             ),
@@ -64,7 +67,21 @@ DECISIONS: dict[str, tuple[Decision, ...]] = {
             ),
             finishes=True,
             urgent=False,
-            optional_keys=("commit_sha", "overlay_path", "bench_receipt_path", "note", "artifacts"),
+            optional_keys=(
+                "commit_sha",
+                "overlay_path",
+                "bench_receipt_path",
+                "note",
+                "artifacts",
+                "deployment",
+                "serving_config",
+                "disagg_spec",
+                "concurrency",
+                "point_id",
+                "topology",
+                "regime",
+                "gpus",
+            ),
         ),
         Decision(
             name="WAITING_JOB",
@@ -419,6 +436,38 @@ def validate_decision_payload(role: str, payload: Any) -> dict[str, Any]:
         if not isinstance(br, str) or not br.strip():
             errors.append(f"'{role}.{decision_name}.blocked_reason' must be a non-empty string")
 
+    if "deployment" in payload and payload["deployment"] is not None:
+        dep = payload["deployment"]
+        if not isinstance(dep, str) or dep.strip().lower() not in ("agg", "disagg"):
+            errors.append(f"'{role}.{decision_name}.deployment' must be 'agg' or 'disagg'")
+
+    if "serving_config" in payload and payload["serving_config"] is not None:
+        sc = payload["serving_config"]
+        if isinstance(sc, Mapping):
+            if not sc:
+                errors.append(f"'{role}.{decision_name}.serving_config' mapping must be non-empty")
+        elif not isinstance(sc, str) or not sc.strip():
+            errors.append(
+                f"'{role}.{decision_name}.serving_config' must be a non-empty mapping or path string"
+            )
+
+    if "disagg_spec" in payload and payload["disagg_spec"] is not None:
+        ds = payload["disagg_spec"]
+        if not isinstance(ds, Mapping) or not ds:
+            errors.append(f"'{role}.{decision_name}.disagg_spec' must be a non-empty YAML mapping")
+
+    for int_key in ("concurrency", "gpus"):
+        if int_key in payload and payload[int_key] is not None:
+            iv = payload[int_key]
+            if isinstance(iv, bool) or not isinstance(iv, int) or iv <= 0:
+                errors.append(f"'{role}.{decision_name}.{int_key}' must be a positive integer")
+
+    for str_key in ("point_id", "topology", "regime"):
+        if str_key in payload and payload[str_key] is not None:
+            sv = payload[str_key]
+            if not isinstance(sv, str) or not sv.strip():
+                errors.append(f"'{role}.{decision_name}.{str_key}' must be a non-empty string")
+
     if errors:
         raise DecisionValidationError(
             f"invalid decision payload for {role}/{decision_name}:\n  - " + "\n  - ".join(errors)
@@ -431,6 +480,18 @@ def validate_decision_payload(role: str, payload: Any) -> dict[str, Any]:
         normalized["job_id"] = normalized["job_id"].strip()
     if "blocked_reason" in normalized and isinstance(normalized["blocked_reason"], str):
         normalized["blocked_reason"] = normalized["blocked_reason"].strip()
+    if "deployment" in normalized and isinstance(normalized["deployment"], str):
+        normalized["deployment"] = normalized["deployment"].strip().lower()
+    if "serving_config" in normalized:
+        if isinstance(normalized["serving_config"], Mapping):
+            normalized["serving_config"] = dict(normalized["serving_config"])
+        elif isinstance(normalized["serving_config"], str):
+            normalized["serving_config"] = normalized["serving_config"].strip()
+    if "disagg_spec" in normalized and isinstance(normalized["disagg_spec"], Mapping):
+        normalized["disagg_spec"] = dict(normalized["disagg_spec"])
+    for str_key in ("point_id", "topology", "regime"):
+        if str_key in normalized and isinstance(normalized[str_key], str):
+            normalized[str_key] = normalized[str_key].strip()
     return normalized
 
 

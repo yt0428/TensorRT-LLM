@@ -107,10 +107,41 @@ class PerfTask:
     waiting_approval_id: str = ""
     fork_from: str = ""
     resume_hint: str = ""
+    #: Optional structured evaluation target fields (first-class Agg or Disagg xPyD config).
+    deployment: str = ""
+    serving_config: dict[str, Any] | str | None = None
+    disagg_spec: dict[str, Any] | None = None
+    concurrency: int | None = None
+    point_id: str = ""
+    topology: str = ""
+    regime: str = ""
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PerfTask:
         resources = dict(data.get("resources") or {})
+        raw_serving = data.get("serving_config")
+        serving_config: dict[str, Any] | str | None
+        if isinstance(raw_serving, Mapping):
+            serving_config = copy.deepcopy(dict(raw_serving))
+        elif isinstance(raw_serving, (str, Path)) and str(raw_serving).strip():
+            serving_config = str(raw_serving).strip()
+        else:
+            serving_config = None
+
+        raw_disagg = data.get("disagg_spec")
+        disagg_spec: dict[str, Any] | None = (
+            copy.deepcopy(dict(raw_disagg))
+            if isinstance(raw_disagg, Mapping) and raw_disagg
+            else None
+        )
+
+        raw_conc = data.get("concurrency")
+        concurrency: int | None = None
+        if isinstance(raw_conc, int) and not isinstance(raw_conc, bool):
+            concurrency = raw_conc
+        elif isinstance(raw_conc, str) and raw_conc.strip().lstrip("-").isdigit():
+            concurrency = int(raw_conc.strip())
+
         return cls(
             id=str(data.get("id", "")),
             kind=str(data.get("kind", "")),
@@ -133,6 +164,13 @@ class PerfTask:
             waiting_approval_id=str(data.get("waiting_approval_id", "")),
             fork_from=str(data.get("fork_from", "")),
             resume_hint=str(data.get("resume_hint", "")),
+            deployment=str(data.get("deployment") or "").strip().lower(),
+            serving_config=serving_config,
+            disagg_spec=disagg_spec,
+            concurrency=concurrency,
+            point_id=str(data.get("point_id") or "").strip(),
+            topology=str(data.get("topology") or "").strip(),
+            regime=str(data.get("regime") or "").strip(),
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -150,8 +188,16 @@ class PerfTask:
             "waiting_approval_id",
             "fork_from",
             "resume_hint",
+            "deployment",
+            "serving_config",
+            "disagg_spec",
+            "concurrency",
+            "point_id",
+            "topology",
+            "regime",
         ):
-            if not out[optional_key]:
+            val = out[optional_key]
+            if val is None or val == "" or val == [] or val == {}:
                 del out[optional_key]
         return out
 
@@ -267,6 +313,16 @@ def validate_graph(
             errors.append(f"{where}: gpus must be >= 0")
         if max_gpus is not None and task.gpus > max_gpus:
             errors.append(f"{where}: asks for {task.gpus} GPUs; site maximum is {max_gpus}")
+        if task.deployment and task.deployment.strip().lower() not in ("agg", "disagg"):
+            errors.append(f"{where}: deployment {task.deployment!r} must be 'agg' or 'disagg'")
+        if task.concurrency is not None and (
+            isinstance(task.concurrency, bool) or task.concurrency <= 0
+        ):
+            errors.append(f"{where}: concurrency must be a positive integer")
+        if task.serving_config is not None and not isinstance(task.serving_config, (dict, str)):
+            errors.append(f"{where}: serving_config must be a mapping or config path string")
+        if task.disagg_spec is not None and not isinstance(task.disagg_spec, dict):
+            errors.append(f"{where}: disagg_spec must be a YAML mapping")
 
         valid_tag_set = set(VALID_TAGS)
         for raw_tag in task.tags:
@@ -451,6 +507,17 @@ def apply_revision(
                 task.resume_hint = prev.resume_hint
             elif prev.status == "waiting_approval":
                 task.waiting_approval_id = prev.waiting_approval_id
+            for attr in (
+                "deployment",
+                "serving_config",
+                "disagg_spec",
+                "concurrency",
+                "point_id",
+                "topology",
+                "regime",
+            ):
+                if not getattr(task, attr) and getattr(prev, attr):
+                    setattr(task, attr, copy.deepcopy(getattr(prev, attr)))
         elif task.status in ORCHESTRATOR_STATUSES:
             task.status = "pending"
 
