@@ -160,8 +160,11 @@ DEFAULT_JOB_TIMEOUT_BUFFER_S: float = 900.0
 DEFAULT_ORPHAN_RUNNING_GRACE_S: float = 900.0
 DEFAULT_ORPHAN_WATCHER_STALE_S: float = 900.0
 DEFAULT_ORPHAN_REAP_MIN_STRIKES: int = 3
+DEFAULT_ORPHAN_MISSING_GRACE_S: float = 300.0
+DEFAULT_ORPHAN_MISSING_MIN_STRIKES: int = 5
 RC_ORPHANED_RUNNING_LEASE_LOST: int = 137
 ORPHANED_RUNNING_LEASE_LOST_REASON: str = "orphaned_running_lease_lost"
+JOB_DISAPPEARED_FROM_SPOOL_REASON: str = "job_disappeared_from_spool"
 LONG_BENCH_DURATION_THRESHOLD_S: int = 600
 LONG_BENCH_POINT_BUFFER_S: int = 1200
 LONG_BENCH_STARTUP_BUFFER_S: int = 1800
@@ -3085,6 +3088,96 @@ def reap_orphaned_running_job(
     return result
 
 
+def _live_watchers_claim_job(
+    spool_local_dir: Path,
+    job_id: str,
+    *,
+    now_ts: float,
+    watcher_stale_s: float,
+) -> bool | None:
+    """Return True if any live watcher claims ``job_id`` in ``running`` or ``pending``.
+
+    Returns ``False`` when all watcher snapshots are readable and no live watcher claims
+    ``job_id`` (or a gang node member ``<job_id>.node<N>``), or ``None`` conservatively if
+    any watcher file contains invalid JSON. Lets ``OSError`` propagate so mount failures
+    clear strike state cleanly.
+    """
+    watchers_dir = spool_local_dir / "watchers"
+    candidate_files: list[Path] = []
+    seen_candidates: set[Path] = set()
+    if watchers_dir.is_dir():
+        for wpath in sorted(watchers_dir.glob("*.json")):
+            if wpath.name.startswith("."):
+                continue
+            candidate_files.append(wpath)
+            seen_candidates.add(wpath)
+    elif watchers_dir.exists():
+        return None
+    status_path = spool_local_dir / "status.json"
+    if status_path.is_file() and status_path not in seen_candidates:
+        candidate_files.append(status_path)
+        seen_candidates.add(status_path)
+
+    eff_stale_s = max(0.0, float(watcher_stale_s))
+    records_by_key: dict[str, tuple[float, dict[str, Any]]] = {}
+    for wpath in candidate_files:
+        wstat = wpath.stat()
+        try:
+            loaded = json.loads(wpath.read_text(encoding="utf-8"))
+        except ValueError:
+            return None
+        if not isinstance(loaded, dict):
+            return None
+        raw_mtime = float(wstat.st_mtime)
+        mtime_ts = raw_mtime if math.isfinite(raw_mtime) else None
+        raw_alive = loaded.get("alive_epoch")
+        alive_ts: float | None = None
+        if (
+            raw_alive is not None
+            and not isinstance(raw_alive, bool)
+            and isinstance(raw_alive, (int, float))
+            and math.isfinite(float(raw_alive))
+        ):
+            alive_ts = float(raw_alive)
+        if alive_ts is None:
+            if mtime_ts is None:
+                continue
+            effective_alive_ts = mtime_ts
+        elif mtime_ts is not None:
+            effective_alive_ts = max(alive_ts, mtime_ts)
+        else:
+            effective_alive_ts = alive_ts
+        wkey = str(loaded.get("watcher") or wpath.stem).strip()
+        if not wkey:
+            continue
+        prev = records_by_key.get(wkey)
+        if prev is None or effective_alive_ts > prev[0]:
+            records_by_key[wkey] = (effective_alive_ts, loaded)
+
+    gang_prefix = f"{job_id}.node"
+    for _wkey, (effective_alive_ts, rec) in records_by_key.items():
+        if (now_ts - effective_alive_ts) > eff_stale_s:
+            continue
+        for list_field in ("running", "pending"):
+            raw_entries = rec.get(list_field)
+            if not isinstance(raw_entries, list):
+                continue
+            for item in raw_entries:
+                if isinstance(item, Mapping):
+                    ename = str(item.get("name") or item.get("job_id") or "").strip()
+                elif isinstance(item, str):
+                    ename = item.strip()
+                else:
+                    ename = ""
+                if not ename:
+                    continue
+                if ename == job_id or (
+                    ename.startswith(gang_prefix) and ename[len(gang_prefix) :].isdigit()
+                ):
+                    return True
+    return False
+
+
 @dataclass(frozen=True)
 class MountPathMapper:
     """Bidirectional prefix mapper between remote shared-FS paths and local mount points.
@@ -5191,17 +5284,93 @@ def _select_py_rsh_port(job_id: str) -> int:
     return DEFAULT_PY_RSH_PORT + offset
 
 
-def _render_gang_rank_cache_shim(*, triton_tag: str, gpus_per_node: int) -> str:
-    """Render per-MPI-rank bash wrapper setting RANK/LOCAL_RANK/WORLD_SIZE and isolated caches."""
+_GANG_PROPAGATED_ENV_PATTERNS: str = (
+    "UCX_*|NCCL_*|TLLM_*|TRTLLM_*|CUDA_*|CUDNN_*|HF_*|HUGGINGFACE_*|"
+    "TRITON_*|FLASHINFER_*|TORCH_*|PYTHON*|LD_PRELOAD|LD_LIBRARY_PATH|"
+    "OMPI_MCA_*|FI_*|GLOO_*|VLLM_*|AIPERF_*"
+)
+_GANG_EXCLUDED_COMMON_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "CUDA_VISIBLE_DEVICES",
+        "TRITON_CACHE_DIR",
+        "PATH",
+        "RANK",
+        "LOCAL_RANK",
+        "WORLD_SIZE",
+        "MASTER_ADDR",
+        "MASTER_PORT",
+    }
+)
+
+
+def _render_gang_common_env_dump_lines(
+    common_env_file: str,
+    *,
+    extra_keys: Collection[str] = (),
+) -> list[str]:
+    """Render node-0 lines atomically exporting resolved base/setup env to ``common_env_file``."""
+    cleaned_path = common_env_file.strip()
+    if not cleaned_path:
+        return []
+    parent_dir = posixpath.dirname(cleaned_path) or "."
+    extra_valid = sorted(
+        {
+            str(k).strip()
+            for k in extra_keys
+            if str(k).strip()
+            and _SAFE_ENV_KEY_RE.match(str(k).strip())
+            and str(k).strip() not in _GANG_EXCLUDED_COMMON_ENV_VARS
+        }
+    )
+    match_pattern = (
+        f"{_GANG_PROPAGATED_ENV_PATTERNS}|{'|'.join(extra_valid)}"
+        if extra_valid
+        else _GANG_PROPAGATED_ENV_PATTERNS
+    )
+    excluded_pattern = "|".join(sorted(_GANG_EXCLUDED_COMMON_ENV_VARS))
+    return [
+        'if [[ "$NODE_RANK" == "0" ]]; then',
+        f"  mkdir -p {shlex.quote(parent_dir)} 2>/dev/null || true",
+        f'  _gang_env_tmp={shlex.quote(cleaned_path)}".tmp.$$"',
+        '  : > "$_gang_env_tmp"',
+        "  while IFS= read -r _ev; do",
+        '    [[ "$_ev" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue',
+        '    [[ -v "$_ev" ]] || continue',
+        '    case "$_ev" in',
+        f"      {excluded_pattern})",
+        "        continue ;;",
+        f"      {match_pattern})",
+        '        printf \'export %s=%q\\n\' "$_ev" "${!_ev}" >> "$_gang_env_tmp" ;;',
+        "    esac",
+        '  done <<< "$(compgen -e)"',
+        f'  mv -f "$_gang_env_tmp" {shlex.quote(cleaned_path)}',
+        "fi",
+    ]
+
+
+def _render_gang_rank_cache_shim(
+    *,
+    triton_tag: str,
+    gpus_per_node: int,
+    role_env_lines: Sequence[str] = (),
+    common_env_file: str = "",
+) -> str:
+    """Render per-MPI-rank bash wrapper setting RANK/LOCAL_RANK/WORLD_SIZE, env, and caches."""
     default_gpn = max(1, int(gpus_per_node))
-    return "\n".join(
+    lines: list[str] = [
+        '_RANK="${OMPI_COMM_WORLD_RANK:-${PMIX_RANK:-${SLURM_PROCID:-0}}}"',
+        '_WS="${OMPI_COMM_WORLD_SIZE:-${PMIX_SIZE:-${PERFOPT_WORLD_SIZE:-1}}}"',
+        f'_GPN="${{PERFOPT_GPUS_PER_NODE:-${{GPUS_PER_NODE:-{default_gpn}}}}}"',
+        'if ! [[ "$_GPN" =~ ^[1-9][0-9]*$ ]]; then _GPN=1; fi',
+        '_LOCAL_RANK="${OMPI_COMM_WORLD_LOCAL_RANK:-${SLURM_LOCALID:-${PMI_LOCAL_RANK:-}}}"',
+        'if [[ -z "$_LOCAL_RANK" ]]; then _LOCAL_RANK=$(( _RANK % _GPN )); fi',
+    ]
+    if common_env_file.strip():
+        quoted_common = shlex.quote(common_env_file.strip())
+        lines.append(f"if [[ -f {quoted_common} ]]; then source {quoted_common}; fi")
+    lines.extend(
         [
-            '_RANK="${OMPI_COMM_WORLD_RANK:-${PMIX_RANK:-${SLURM_PROCID:-0}}}"',
-            '_WS="${OMPI_COMM_WORLD_SIZE:-${PMIX_SIZE:-${PERFOPT_WORLD_SIZE:-1}}}"',
-            f'_GPN="${{PERFOPT_GPUS_PER_NODE:-${{GPUS_PER_NODE:-{default_gpn}}}}}"',
-            'if ! [[ "$_GPN" =~ ^[1-9][0-9]*$ ]]; then _GPN=1; fi',
-            '_LOCAL_RANK="${OMPI_COMM_WORLD_LOCAL_RANK:-${SLURM_LOCALID:-${PMI_LOCAL_RANK:-}}}"',
-            'if [[ -z "$_LOCAL_RANK" ]]; then _LOCAL_RANK=$(( _RANK % _GPN )); fi',
+            *role_env_lines,
             'export MASTER_ADDR="${PERFOPT_MASTER_ADDR:-127.0.0.1}"',
             'export MASTER_PORT="${PERFOPT_MASTER_PORT:-29500}"',
             'export RANK="$_RANK"',
@@ -5212,6 +5381,7 @@ def _render_gang_rank_cache_shim(*, triton_tag: str, gpus_per_node: int) -> str:
             'exec "$@"',
         ]
     )
+    return "\n".join(lines)
 
 
 def _render_gang_instance_launch_subshell(
@@ -5228,9 +5398,15 @@ def _render_gang_instance_launch_subshell(
     pre_launch_hooks: Sequence[str] = (),
     devices: Sequence[int] | None = None,
     role_env_lines: Sequence[str] = (),
+    common_env_file: str = "",
 ) -> str:
     """Render the ``setsid bash -c`` command launching one Agg or Disagg instance via ``mpirun``."""
-    rank_shim = _render_gang_rank_cache_shim(triton_tag=triton_tag, gpus_per_node=gpus_per_node)
+    rank_shim = _render_gang_rank_cache_shim(
+        triton_tag=triton_tag,
+        gpus_per_node=gpus_per_node,
+        role_env_lines=role_env_lines,
+        common_env_file=common_env_file,
+    )
     status_file = f"{service_status_dir.rstrip('/')}/{inst_name}.rc"
     device_lines = (
         _render_subnode_cuda_visible_devices_lines(devices)
@@ -5256,11 +5432,41 @@ def _render_gang_instance_launch_subshell(
             f"bash -c {shlex.quote(rank_shim)} _ {serve_cmd}"
         )
     else:
-        lines.append(
-            f'mpirun --allow-run-as-root --oversubscribe -H "$INST_HOSTS" -np {int(inst_gpus)} '
-            "-x PATH -x PYTHONPATH -x PERFOPT_MASTER_ADDR -x PERFOPT_MASTER_PORT "
-            "-x PERFOPT_WORLD_SIZE -x PERFOPT_GPUS_PER_NODE "
-            f"bash -c {shlex.quote(rank_shim)} _ {serve_cmd}"
+        per_node_ranks = max(1, (int(inst_gpus) + int(inst_nodes) - 1) // int(inst_nodes))
+        lines.extend(
+            [
+                f"_PER_NODE_RANKS={per_node_ranks}",
+                'INST_HOSTS_SLOTS=""',
+                'IFS="," read -r -a _inst_host_arr <<< "${INST_HOSTS:-}"',
+                'for _ih in "${_inst_host_arr[@]}"; do',
+                '  [[ -z "$_ih" ]] && continue',
+                '  _ih_host="${_ih%%:*}"',
+                '  _ih_slots="${_ih#*:}"',
+                '  if [[ "$_ih_host" == "$_ih" || ! "$_ih_slots" =~ ^[1-9][0-9]*$ ]]; then',
+                '    _ih_slots="$_PER_NODE_RANKS"',
+                "  fi",
+                '  INST_HOSTS_SLOTS="${INST_HOSTS_SLOTS:+${INST_HOSTS_SLOTS},}${_ih_host}:${_ih_slots}"',
+                "done",
+                "_MPIRUN_X_ARGS=("
+                "-x PATH -x PYTHONPATH -x PERFOPT_MASTER_ADDR -x PERFOPT_MASTER_PORT "
+                "-x PERFOPT_WORLD_SIZE -x PERFOPT_GPUS_PER_NODE)",
+                "while IFS= read -r _ev; do",
+                '  [[ "$_ev" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue',
+                '  [[ -v "$_ev" ]] || continue',
+                '  case "$_ev" in',
+                "    CUDA_VISIBLE_DEVICES|TRITON_CACHE_DIR|PATH|PYTHONPATH|"
+                "PERFOPT_MASTER_ADDR|PERFOPT_MASTER_PORT|PERFOPT_WORLD_SIZE|"
+                "PERFOPT_GPUS_PER_NODE)",
+                "      continue ;;",
+                f"    {_GANG_PROPAGATED_ENV_PATTERNS})",
+                '      _MPIRUN_X_ARGS+=(-x "$_ev") ;;',
+                "  esac",
+                'done <<< "$(compgen -e)"',
+                f'mpirun --allow-run-as-root -H "$INST_HOSTS_SLOTS" '
+                f"--map-by ppr:{per_node_ranks}:node --bind-to none -np {int(inst_gpus)} "
+                '"${_MPIRUN_X_ARGS[@]}" '
+                f"bash -c {shlex.quote(rank_shim)} _ {serve_cmd}",
+            ]
         )
     lines.extend(
         [
@@ -5452,6 +5658,7 @@ def build_gang_job_script(
     py_rsh_path = f"{spool_dir}/{COMPUTE_RUNTIME_DIRNAME}/py_rsh.py"
     harness_driver_path = f"{spool_dir}/{COMPUTE_RUNTIME_DIRNAME}/harness_driver.py"
     harness_spec_path = f"{run_dir}/config/harness_driver_spec.json"
+    gang_common_env_file = f"{run_dir}/config/gang_common_env.sh"
     py_rsh_token_file = f"{run_dir}/py_rsh.token"
     gang_ready_dir = f"{run_dir}/gang_ready"
     gang_done_file = f"{run_dir}/gang_done"
@@ -5739,6 +5946,14 @@ def build_gang_job_script(
         else:
             launch_serve_cmd = serve_args
 
+        agg_inst_env_lines = [
+            *agg_role_env_lines,
+            *(
+                ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+                if unset_forced_al
+                else []
+            ),
+        ]
         agg_subshell_cmd = _render_gang_instance_launch_subshell(
             inst_name="agg_server",
             inst_nodes=nodes,
@@ -5750,6 +5965,8 @@ def build_gang_job_script(
             service_status_dir=service_status_dir,
             gang_done_file=gang_done_file,
             pre_launch_hooks=agg_pre_launch_hooks,
+            role_env_lines=agg_inst_env_lines,
+            common_env_file=gang_common_env_file,
         )
         agg_driver_spec = {
             "mode": "agg",
@@ -5821,6 +6038,9 @@ def build_gang_job_script(
             *_build_common_preamble(num_nodes=nodes, dep="agg", resolved_gpus=inferred_gpus),
             *agg_base_env_lines,
             *setup_lines,
+            *_render_gang_common_env_dump_lines(
+                gang_common_env_file, extra_keys=agg_base_env.keys()
+            ),
             *agg_role_env_lines,
             *(
                 ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
@@ -6051,23 +6271,14 @@ def build_gang_job_script(
     gen_endpoint_files: list[str] = []
     master_port_cursor = 29500
 
-    ctx_subshell_env_lines = (
-        [*ctx_role_env_lines, "unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
-        if has_subnode_packing
-        else []
-    )
-    gen_subshell_env_lines = (
-        [
-            *gen_role_env_lines,
-            *(
-                ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
-                if unset_forced_al
-                else []
-            ),
-        ]
-        if has_subnode_packing
-        else []
-    )
+    ctx_subshell_env_lines = [
+        *ctx_role_env_lines,
+        "unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true",
+    ]
+    gen_subshell_env_lines = [
+        *gen_role_env_lines,
+        *(["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"] if unset_forced_al else []),
+    ]
 
     for p_idx in range(num_ctx):
         inst_name = f"ctx_{p_idx}"
@@ -6126,6 +6337,7 @@ def build_gang_job_script(
                     pre_launch_hooks=ctx_pre_launch_hooks,
                     devices=slot.devices,
                     role_env_lines=ctx_subshell_env_lines,
+                    common_env_file=gang_common_env_file,
                 ),
             }
         )
@@ -6196,6 +6408,7 @@ def build_gang_job_script(
                     pre_launch_hooks=gen_pre_launch_hooks,
                     devices=slot.devices,
                     role_env_lines=gen_subshell_env_lines,
+                    common_env_file=gang_common_env_file,
                 ),
             }
         )
@@ -6444,6 +6657,9 @@ def build_gang_job_script(
         ),
         *disagg_base_env_lines,
         *setup_lines,
+        *_render_gang_common_env_dump_lines(
+            gang_common_env_file, extra_keys=disagg_base_env.keys()
+        ),
         *role_env_branch_lines,
         *python_path_lines,
         *render_triton_local_cache_lines(triton_job_tag, rank_expr="$NODE_RANK"),
@@ -6775,6 +6991,8 @@ class _BaseRemoteSpoolExecutor:
     orphan_running_grace_s: float = DEFAULT_ORPHAN_RUNNING_GRACE_S
     orphan_watcher_stale_s: float = DEFAULT_ORPHAN_WATCHER_STALE_S
     orphan_reap_min_strikes: int = DEFAULT_ORPHAN_REAP_MIN_STRIKES
+    orphan_missing_grace_s: float = DEFAULT_ORPHAN_MISSING_GRACE_S
+    orphan_missing_min_strikes: int = DEFAULT_ORPHAN_MISSING_MIN_STRIKES
 
     def _reap_orphaned_running_job_local(
         self,
@@ -10355,10 +10573,13 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         orphan_running_grace_s: float = DEFAULT_ORPHAN_RUNNING_GRACE_S,
         orphan_watcher_stale_s: float = DEFAULT_ORPHAN_WATCHER_STALE_S,
         orphan_reap_min_strikes: int = DEFAULT_ORPHAN_REAP_MIN_STRIKES,
+        orphan_missing_grace_s: float = DEFAULT_ORPHAN_MISSING_GRACE_S,
+        orphan_missing_min_strikes: int = DEFAULT_ORPHAN_MISSING_MIN_STRIKES,
     ) -> None:
         for attr_name, raw_val in (
             ("orphan_running_grace_s", orphan_running_grace_s),
             ("orphan_watcher_stale_s", orphan_watcher_stale_s),
+            ("orphan_missing_grace_s", orphan_missing_grace_s),
         ):
             if (
                 isinstance(raw_val, bool)
@@ -10369,14 +10590,12 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
                 raise ValueError(
                     f"{attr_name} must be a non-negative finite number, got {raw_val!r}"
                 )
-        if (
-            isinstance(orphan_reap_min_strikes, bool)
-            or not isinstance(orphan_reap_min_strikes, int)
-            or orphan_reap_min_strikes < 1
+        for strike_attr, raw_strikes in (
+            ("orphan_reap_min_strikes", orphan_reap_min_strikes),
+            ("orphan_missing_min_strikes", orphan_missing_min_strikes),
         ):
-            raise ValueError(
-                f"orphan_reap_min_strikes must be an integer >= 1, got {orphan_reap_min_strikes!r}"
-            )
+            if isinstance(raw_strikes, bool) or not isinstance(raw_strikes, int) or raw_strikes < 1:
+                raise ValueError(f"{strike_attr} must be an integer >= 1, got {raw_strikes!r}")
         self.config = config
         if isinstance(mount_map, MountPathMapper):
             self.mount_map = (
@@ -10424,8 +10643,11 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         self.orphan_running_grace_s = float(orphan_running_grace_s)
         self.orphan_watcher_stale_s = float(orphan_watcher_stale_s)
         self.orphan_reap_min_strikes = int(orphan_reap_min_strikes)
+        self.orphan_missing_grace_s = float(orphan_missing_grace_s)
+        self.orphan_missing_min_strikes = int(orphan_missing_min_strikes)
         self._orphan_strike_lock = threading.Lock()
         self._orphan_reap_strikes: dict[tuple[str, str], int] = {}
+        self._orphan_missing_strikes: dict[tuple[str, str, str], tuple[int, float]] = {}
         self._deferred_staged_commits: dict[str, dict[str, Any]] = {}
         self._submitted_jobs: dict[str, RemoteJobHandle] = {}
         self._job_tokens: dict[str, str] = {}
@@ -11457,6 +11679,40 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
             self._orphan_reap_strikes[strike_key] = strikes
             return strikes
 
+    def _clear_orphan_missing(self, job_id: str, spool_key: str | None = None) -> None:
+        with self._orphan_strike_lock:
+            for key in [
+                k
+                for k in self._orphan_missing_strikes
+                if k[1] == job_id and (spool_key is None or k[0] == spool_key)
+            ]:
+                self._orphan_missing_strikes.pop(key, None)
+
+    def _record_orphan_missing(
+        self,
+        spool_key: str,
+        job_id: str,
+        token: str,
+        now_ts: float,
+    ) -> tuple[int, float]:
+        missing_key = (spool_key, job_id, token)
+        with self._orphan_strike_lock:
+            for key in [
+                k
+                for k in self._orphan_missing_strikes
+                if k[0] == spool_key and k[1] == job_id and k != missing_key
+            ]:
+                self._orphan_missing_strikes.pop(key, None)
+            prev = self._orphan_missing_strikes.get(missing_key)
+            if prev is None:
+                strikes = 1
+                first_seen_ts = now_ts
+            else:
+                strikes = prev[0] + 1
+                first_seen_ts = min(prev[1], now_ts)
+            self._orphan_missing_strikes[missing_key] = (strikes, first_seen_ts)
+            return strikes, first_seen_ts
+
     def poll_job(
         self,
         task: Any,
@@ -11475,13 +11731,111 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         else:
             spool_dir = self.default_spool_dir
 
+        spool_key: str | None = None
         try:
             local_spool = self._to_local(spool_dir)
+            spool_key = str(local_spool)
             expected_token = self._job_tokens.get(safe_id)
+            token_key = str(expected_token or "").strip()
+            now_ts = time.time() if now is None else float(now)
             polled = poll_spool_job(local_spool, safe_id, token=expected_token)
             if polled.done:
                 self._clear_orphan_strikes(safe_id)
+                self._clear_orphan_missing(safe_id, spool_key)
                 return polled
+
+            rc_path = local_spool / "done" / f"{safe_id}.rc"
+            running_sh = local_spool / "running" / f"{safe_id}.sh"
+            running_json = local_spool / "running" / f"{safe_id}.json"
+            pending_sh = local_spool / "pending" / f"{safe_id}.sh"
+            in_any_spool_dir = (
+                rc_path.is_file()
+                or running_sh.is_file()
+                or running_json.is_file()
+                or pending_sh.is_file()
+            )
+            if not in_any_spool_dir:
+                self._clear_orphan_strikes(safe_id)
+                spool_dirs_ready = (
+                    (local_spool / "pending").is_dir()
+                    and (local_spool / "running").is_dir()
+                    and (local_spool / "done").is_dir()
+                )
+                if not spool_dirs_ready:
+                    self._clear_orphan_missing(safe_id, spool_key)
+                    return polled
+                watcher_claims = _live_watchers_claim_job(
+                    local_spool,
+                    safe_id,
+                    now_ts=now_ts,
+                    watcher_stale_s=self.orphan_watcher_stale_s,
+                )
+                if watcher_claims is not False:
+                    self._clear_orphan_missing(safe_id, spool_key)
+                    return polled
+                if (
+                    rc_path.is_file()
+                    or running_sh.is_file()
+                    or running_json.is_file()
+                    or pending_sh.is_file()
+                ):
+                    self._clear_orphan_missing(safe_id, spool_key)
+                    return polled
+                missing_strikes, first_missing_ts = self._record_orphan_missing(
+                    spool_key, safe_id, token_key, now_ts
+                )
+                elapsed_s = max(0.0, now_ts - first_missing_ts)
+                min_missing_strikes = max(1, int(self.orphan_missing_min_strikes))
+                missing_grace_s = max(0.0, float(self.orphan_missing_grace_s))
+                if missing_strikes < min_missing_strikes or elapsed_s < missing_grace_s:
+                    if missing_strikes == 1 or missing_strikes == min_missing_strikes:
+                        logger.info(
+                            "spool job %s absent from pending/running/done under %s "
+                            "(strike %d/%d, %.0fs/%.0fs; deferring disappearance)",
+                            safe_id,
+                            local_spool,
+                            missing_strikes,
+                            min_missing_strikes,
+                            elapsed_s,
+                            missing_grace_s,
+                        )
+                    return polled
+                self._clear_orphan_missing(safe_id, spool_key)
+                detail_text = (
+                    f"job {safe_id!r} absent from pending/, running/, done/, and live watchers "
+                    f"for {missing_strikes} consecutive polls over {elapsed_s:.0f}s"
+                )
+                logger.warning(
+                    "job %s disappeared from spool %s: %s",
+                    safe_id,
+                    local_spool,
+                    detail_text,
+                )
+                return SpoolJobPollResult(
+                    done=True,
+                    rc=RC_ORPHANED_RUNNING_LEASE_LOST,
+                    detail=(
+                        f"rc={RC_ORPHANED_RUNNING_LEASE_LOST} "
+                        f"reason={JOB_DISAPPEARED_FROM_SPOOL_REASON} ({detail_text})"
+                    ),
+                    job_id=safe_id,
+                    spool=str(local_spool),
+                    reason=JOB_DISAPPEARED_FROM_SPOOL_REASON,
+                    timed_out=False,
+                    session_lost=True,
+                    log_path=str(local_spool / "logs" / f"{safe_id}.log"),
+                    record={
+                        "name": safe_id,
+                        "rc": RC_ORPHANED_RUNNING_LEASE_LOST,
+                        "reason": JOB_DISAPPEARED_FROM_SPOOL_REASON,
+                        "token": token_key,
+                        "detail": detail_text,
+                        "strikes": missing_strikes,
+                        "missing_duration_s": round(elapsed_s, 3),
+                    },
+                )
+
+            self._clear_orphan_missing(safe_id, spool_key)
             min_strikes = max(1, int(self.orphan_reap_min_strikes))
             if min_strikes == 1:
                 reaped = self._reap_orphaned_running_job_local(
@@ -11525,6 +11879,7 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
             return reaped if reaped is not None else polled
         except OSError as exc:
             self._clear_orphan_strikes(safe_id)
+            self._clear_orphan_missing(safe_id, spool_key)
             logger.warning(
                 "mount unreachable while polling job %s under %s: %s",
                 safe_id,
@@ -11644,6 +11999,8 @@ __all__ = [
     "DEFAULT_MULTISTEP_SERVER_PORT",
     "DEFAULT_NCCL_LD_PRELOAD",
     "DEFAULT_OFFICIAL_METADATA_NFS",
+    "DEFAULT_ORPHAN_MISSING_GRACE_S",
+    "DEFAULT_ORPHAN_MISSING_MIN_STRIKES",
     "DEFAULT_ORPHAN_REAP_MIN_STRIKES",
     "DEFAULT_ORPHAN_RUNNING_GRACE_S",
     "DEFAULT_ORPHAN_WATCHER_STALE_S",
@@ -11672,6 +12029,7 @@ __all__ = [
     "ENV_REMOTE_ROOT",
     "ENV_WARM_CACHE_NFS",
     "FORBIDDEN_COMPUTE_MOUNT_PREFIXES",
+    "JOB_DISAPPEARED_FROM_SPOOL_REASON",
     "LONG_BENCH_DURATION_THRESHOLD_S",
     "LONG_BENCH_POINT_BUFFER_S",
     "LONG_BENCH_STARTUP_BUFFER_S",

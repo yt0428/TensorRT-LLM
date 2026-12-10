@@ -97,18 +97,23 @@ _PERFOPT_SCHEDULER_WRAPPER = r'''#!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Self-contained perf_optimize_v2 spool scheduler wrapper over ``_base_scheduler``.
 
-Adds three multi-lease pool guards on top of the stdlib compute scheduler:
+Adds four multi-lease pool guards on top of the stdlib compute scheduler:
 1. Elastic multi-lease handover guard (``PERFOPT_ELASTIC_POOL``, default ``1``): disables
    peer-triggered ``handover.successor`` preemption/self-exit when parallel leases share one
    spool, only setting ``handover={"since": ...}`` (without ``successor``) once this lease is
    within ``handover_lead_s`` of ``ends_at`` so short jobs can still finish. Set
    ``PERFOPT_ELASTIC_POOL=0`` to use single-lease successor handover.
-2. Multi-node 1N admission guard: rejects sub-node GPU jobs (``req_gpus < gpus_per_node``)
+2. Per-lease gang isolation (under ``PERFOPT_ELASTIC_POOL=1``): scopes ``gangs/`` mutual
+   exclusion and simultaneous-formation tie-breaking to the watcher's own ``slurm_job``
+   (plus member/live-watcher fallback) and skips gangs already claimed by another live lease,
+   allowing independent multi-node leases on the same spool to run gang jobs in parallel while
+   preserving strict intra-lease mutual exclusion.
+3. Multi-node 1N admission guard: rejects sub-node GPU jobs (``req_gpus < gpus_per_node``)
    on multi-node leases (``lease_nodes >= 2``), yields full-node 1N GPU jobs to idle 1N
    leases for one poll cycle, and enforces strict 100% full-node occupancy before breaking
    a multi-node lease for 1N jobs (``running_nodes + fitting_gang_nodes +
    eligible_pending_1n_jobs >= lease_nodes``).
-3. Container-side idle self-exit guard (``PERFOPT_IDLE_EXIT_S``, default 420s for
+4. Container-side idle self-exit guard (``PERFOPT_IDLE_EXIT_S``, default 420s for
    multi-node leases / 720s for single-node leases): when all watchers of a Slurm
    lease remain 100% idle with an empty pending queue, the coordinator writes
    ``lease.stop.<SLURM_JOB_ID>`` and all idle watchers exit cleanly.
@@ -117,11 +122,12 @@ Adds three multi-lease pool guards on top of the stdlib compute scheduler:
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
@@ -131,6 +137,9 @@ import _base_scheduler  # noqa: E402
 from _base_scheduler import *  # noqa: E402, F403
 from _base_scheduler import (  # noqa: E402
     FULL_FILESYSTEM_ERRNOS,
+    GANG_GO,
+    GANG_READY,
+    GANG_RECORD,
     HANDOVER_MARGIN_S,
     POLL_S,
     WATCHER_STALE_S,
@@ -140,6 +149,7 @@ from _base_scheduler import (  # noqa: E402
     parse_duration,
     read_json,
     utc_iso,
+    write_json_atomic,
     write_text_atomic,
 )
 
@@ -149,6 +159,11 @@ DEFAULT_IDLE_EXIT_MULTINODE_S = 420.0
 DEFAULT_IDLE_EXIT_SINGLENODE_S = 720.0
 _IDLE_EXIT_DISABLE_TOKENS = frozenset({"0", "0s", "off", "false", "no", "none", "disabled"})
 _ELASTIC_POOL_DISABLE_TOKENS = frozenset({"0", "off", "false", "no", "none", "disabled"})
+
+
+def _normalize_slurm_job(value: object) -> str:
+    text = str(value or "").strip()
+    return "" if text in ("", "unknown") else text
 
 
 def _has_deferred_stage_artifact(tree_path: Path) -> bool:
@@ -176,6 +191,7 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
         self._current_pending: list[JobSpec] = []
         self._live_watchers_cache: list[dict[str, Any]] = []
         self._yielded_1n: set[str] = set()
+        self._yielded_gang: set[str] = set()
         self._all_idle_since: float | None = None
         self._should_idle_exit: bool = False
         self._idle_exit_reason: str = ""
@@ -315,26 +331,352 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                 busy.add(watcher or rpath.stem)
         return busy
 
-    def _active_gang_for_job(self, slurm_job: str, live_ids: set[str]) -> bool:
+    def _resolve_gang_slurm_job(
+        self,
+        record: Mapping[str, Any],
+        live_by_id: Mapping[str, Mapping[str, Any]],
+    ) -> tuple[str, bool]:
+        saw_non_slurm = False
+        for key in ("slurm_job", "allocation"):
+            raw = str(record.get(key) or "").strip()
+            norm = _normalize_slurm_job(raw)
+            if norm:
+                return norm, False
+            if raw == "unknown":
+                saw_non_slurm = True
+        leader = str(record.get("leader") or "").strip()
+        members = [str(m).strip() for m in (record.get("members") or []) if str(m).strip()]
+        for wid in ([leader] if leader else []) + members:
+            watcher = live_by_id.get(wid)
+            if watcher is None:
+                continue
+            raw = str(watcher.get("slurm_job") or "").strip()
+            norm = _normalize_slurm_job(raw)
+            if norm:
+                return norm, False
+            if raw == "unknown":
+                saw_non_slurm = True
+        return "", saw_non_slurm
+
+    def _gang_conflicts_with_lease(
+        self,
+        record: Mapping[str, Any],
+        live_by_id: Mapping[str, Mapping[str, Any]],
+    ) -> bool:
+        leader = str(record.get("leader") or "").strip()
+        members = [str(m).strip() for m in (record.get("members") or []) if str(m).strip()]
+        participants = ([leader] if leader else []) + members
+        if self.watcher_id in participants:
+            return True
+        self_job = _normalize_slurm_job(self.slurm_job)
+        if self_job:
+            for wid in participants:
+                watcher = live_by_id.get(wid)
+                if (
+                    watcher is not None
+                    and _normalize_slurm_job(watcher.get("slurm_job")) == self_job
+                ):
+                    return True
+        other_job, other_is_non_slurm = self._resolve_gang_slurm_job(record, live_by_id)
+        if self_job:
+            if other_job:
+                return other_job == self_job
+            return not other_is_non_slurm
+        return not other_job
+
+    def _gang_claimed_by_other_lease_hold(
+        self,
+        spec: JobSpec,
+        now: float,
+        *,
+        live_watchers: list[dict[str, Any]] | None = None,
+    ) -> Hold | None:
+        if not spec.gang:
+            return None
+        record = read_json(self.paths.gangs / spec.name / GANG_RECORD)
+        if not isinstance(record, dict):
+            return None
+        leader = str(record.get("leader") or "").strip()
+        if not leader or leader == self.watcher_id:
+            return None
+        watchers = self._live_watchers_with_self(now) if live_watchers is None else live_watchers
+        live_by_id = {
+            str(w.get("watcher") or ""): w for w in watchers if str(w.get("watcher") or "")
+        }
+        if leader not in live_by_id:
+            return None
+        if self._gang_conflicts_with_lease(record, live_by_id):
+            return None
+        other_job, _ = self._resolve_gang_slurm_job(record, live_by_id)
+        lease_desc = f"lease {other_job} ({leader})" if other_job else leader
+        return Hold(f"multi-node job {spec.name} is formed by {lease_desc}")
+
+    def _smaller_gang_hold(
+        self,
+        spec: JobSpec,
+        now: float,
+        *,
+        own_gpu_nodes: int,
+        live_watchers: list[dict[str, Any]],
+        live_by_id: Mapping[str, Mapping[str, Any]],
+        live_ids: set[str],
+    ) -> Hold | None:
+        self_job = _normalize_slurm_job(self.slurm_job)
+        if not self_job or int(spec.nodes) >= own_gpu_nodes:
+            return None
+
+        pending_specs = self._current_pending or self._scan_pending()
+        for other in pending_specs:
+            if other.name == spec.name or not other.gang:
+                continue
+            if bool(other.lead) != bool(self.config.lead):
+                continue
+            if not (int(spec.nodes) < int(other.nodes) <= own_gpu_nodes):
+                continue
+            if (
+                other.errors
+                or (self.paths.cancel / other.name).exists()
+                or (self.paths.running / f"{other.name}.sh").exists()
+            ):
+                continue
+            if self._admission_hold(other, now) is not None:
+                continue
+            return Hold(
+                f"deferring {spec.nodes}-node gang {spec.name} for larger fitting gang "
+                f"{other.name} ({other.nodes} nodes)"
+            )
+
+        if spec.name in self._yielded_gang:
+            return None
+
+        by_job_gpu: dict[str, list[dict[str, Any]]] = {}
+        jobs_with_lead: set[str] = set()
+        for watcher in live_watchers:
+            jid = _normalize_slurm_job(watcher.get("slurm_job"))
+            if not jid or jid == self_job:
+                continue
+            if watcher.get("lead"):
+                jobs_with_lead.add(jid)
+            else:
+                by_job_gpu.setdefault(jid, []).append(watcher)
+
+        for other_job, other_gpu in sorted(by_job_gpu.items()):
+            other_nodes = len(other_gpu)
+            if not (int(spec.nodes) <= other_nodes < own_gpu_nodes):
+                continue
+            if spec.lead and other_job not in jobs_with_lead:
+                continue
+            if (self.paths.root / f"lease.stop.{other_job}").is_file():
+                continue
+            if self._active_gang_for_job(other_job, live_ids, live_by_id):
+                continue
+            if self._running_watchers_for_job(other_job, live_ids):
+                continue
+            all_ready = True
+            for ow in other_gpu:
+                handover = ow.get("handover")
+                if isinstance(handover, dict) and handover.get("successor"):
+                    all_ready = False
+                    break
+                if spec.wall_s and float(spec.wall_s) > 0.0:
+                    ends = ow.get("ends_at_epoch")
+                    if ends is not None:
+                        try:
+                            if float(ends) - now < float(spec.wall_s) + HANDOVER_MARGIN_S:
+                                all_ready = False
+                                break
+                        except (TypeError, ValueError):
+                            pass
+                devs = ow.get("devices") or []
+                free = ow.get("free") or []
+                if ow.get("running") or ow.get("quarantined") or not devs or len(free) != len(devs):
+                    all_ready = False
+                    break
+            if all_ready:
+                self._yielded_gang.add(spec.name)
+                return Hold(
+                    f"yielding {spec.nodes}-node gang {spec.name} to idle "
+                    f"{other_nodes}-node lease {other_job}"
+                )
+        return None
+
+    def _active_gang_for_job(
+        self,
+        slurm_job: str,
+        live_ids: set[str],
+        live_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> bool:
         if not self.paths.gangs.is_dir():
             return False
+        target_job = _normalize_slurm_job(slurm_job)
+        if not target_job:
+            return False
+        lookup = live_by_id or {}
         for gang_dir in self.paths.gangs.iterdir():
             if not gang_dir.is_dir():
                 continue
-            record = read_json(gang_dir / _base_scheduler.GANG_RECORD)
+            record = read_json(gang_dir / GANG_RECORD)
             if not isinstance(record, dict):
                 continue
-            alloc = str(record.get("allocation") or "").strip()
             leader = str(record.get("leader") or "").strip()
-            if alloc == slurm_job and (not leader or leader in live_ids):
+            if leader and leader not in live_ids:
+                continue
+            other_job, _ = self._resolve_gang_slurm_job(record, lookup)
+            if other_job == target_job:
                 return True
         return False
+
+    def _gang_step(self, spec: JobSpec, now: float) -> Hold | None:
+        if not self._is_elastic_pool_enabled():
+            return super()._gang_step(spec, now)
+
+        once = self.config.lead
+        others_needed = spec.nodes - (0 if once else 1)
+        root = self.paths.gangs / spec.name
+        record = read_json(root / GANG_RECORD)
+        live_watchers = self._live_watchers_with_self(now)
+        live_by_id = {
+            str(w.get("watcher") or ""): w for w in live_watchers if str(w.get("watcher") or "")
+        }
+        live = set(live_by_id) | {self.watcher_id}
+
+        if record is not None and record.get("leader") not in live:
+            shutil.rmtree(root, ignore_errors=True)
+            record = None
+        elif record is None and root.is_dir():
+            try:
+                empty_age = time.time() - root.stat().st_mtime
+            except OSError:
+                empty_age = 0.0
+            if empty_age >= WATCHER_STALE_S:
+                shutil.rmtree(root, ignore_errors=True)
+            else:
+                return Hold("another watcher is forming it")
+
+        if record is None:
+            others: list[str] = []
+            for other in sorted(p for p in self.paths.gangs.iterdir() if p.is_dir()):
+                if other.name == spec.name:
+                    continue
+                formed = read_json(other / GANG_RECORD)
+                if formed is not None and formed.get("leader") not in live:
+                    shutil.rmtree(other, ignore_errors=True)
+                    continue
+                if formed is None:
+                    try:
+                        empty_age = time.time() - other.stat().st_mtime
+                    except OSError:
+                        empty_age = 0.0
+                    if empty_age >= WATCHER_STALE_S:
+                        shutil.rmtree(other, ignore_errors=True)
+                        continue
+                    others.append(other.name)
+                    continue
+                if self._gang_conflicts_with_lease(formed, live_by_id):
+                    others.append(other.name)
+            if others:
+                return Hold(f"the multi-node job {others[0]} holds this lease's nodes")
+
+            all_peers = sorted(
+                (
+                    w
+                    for w in live_watchers
+                    if str(w.get("slurm_job") or "") == str(self.slurm_job or "")
+                    and str(w.get("watcher") or "") != self.watcher_id
+                    and not w.get("lead")
+                    and (once or w.get("host") != self.host)
+                ),
+                key=lambda w: (str(w.get("host")), str(w.get("watcher"))),
+            )
+            peers = all_peers[:others_needed]
+            if len(peers) < others_needed:
+                return Hold(
+                    f"asks for {spec.nodes} nodes; allocation {self.slurm_job} has "
+                    f"{spec.nodes - others_needed + len(peers)} live on this spool"
+                )
+            own_gpu_nodes = len(all_peers) + (0 if once else 1)
+            smaller_hold = self._smaller_gang_hold(
+                spec,
+                now,
+                own_gpu_nodes=own_gpu_nodes,
+                live_watchers=live_watchers,
+                live_by_id=live_by_id,
+                live_ids=live,
+            )
+            if smaller_hold is not None:
+                return smaller_hold
+            try:
+                root.mkdir(parents=False, exist_ok=False)
+            except FileExistsError:
+                existing = read_json(root / GANG_RECORD)
+                if existing is not None:
+                    return Hold(f"its nodes are formed by {existing.get('leader')}")
+                return Hold("another watcher is forming it")
+
+            record = {
+                "name": spec.name,
+                "leader": self.watcher_id,
+                "allocation": self.slurm_job,
+                "slurm_job": self.slurm_job,
+                "members": [self.watcher_id, *(str(w["watcher"]) for w in peers)],
+                "hosts": [self.host, *(str(w.get("host")) for w in peers)],
+                "formed": utc_iso(now),
+                "once": once,
+            }
+            try:
+                write_json_atomic(root / GANG_RECORD, record)
+            except OSError:
+                shutil.rmtree(root, ignore_errors=True)
+                raise
+
+            for other in sorted(p for p in self.paths.gangs.iterdir() if p.is_dir()):
+                if other.name == spec.name:
+                    continue
+                formed = read_json(other / GANG_RECORD)
+                if formed is not None and formed.get("leader") not in live:
+                    continue
+                if formed is None or self._gang_conflicts_with_lease(formed, live_by_id):
+                    shutil.rmtree(root, ignore_errors=True)
+                    return Hold(f"{other.name} was formed in the same moment")
+
+        if record.get("leader") != self.watcher_id:
+            return Hold(f"its nodes are formed by {record.get('leader')}")
+        members, hosts = list(record["members"]), list(record["hosts"])
+        lost = [h for m, h in zip(members[1:], hosts[1:]) if m not in live]
+        if lost:
+            shutil.rmtree(root, ignore_errors=True)
+            return Hold(f"{', '.join(lost)} stopped heart-beating; its nodes are formed again")
+        placed = self._place(spec, now)
+        if isinstance(placed, Hold):
+            return Hold(f"this node: {placed.reason}")
+        waiting = [
+            h for m, h in zip(members[1:], hosts[1:]) if not (root / GANG_READY / m).exists()
+        ]
+        if waiting:
+            return Hold(f"waiting for {', '.join(waiting)} to drain for it")
+        pending = self.paths.pending / f"{spec.name}.sh"
+        running = self.paths.running / f"{spec.name}.sh"
+        try:
+            os.rename(pending, running)
+        except OSError:
+            return None
+        self._spec_cache.pop(spec.name, None)
+        self.paths.archive(spec.name)
+        write_json_atomic(root / GANG_GO, {"hosts": hosts, "started": utc_iso(now)})
+        if once:
+            members, hosts = members[:1], hosts[1:]
+        gang = {"name": spec.name, "rank": 0, "nodes": len(hosts), "hosts": hosts}
+        self._launch(spec, running, placed, now, gang={**gang, "members": members})
+        if once and spec.name not in self.jobs:
+            shutil.rmtree(root, ignore_errors=True)
+        return None
 
     def _admit(self, now: float) -> None:
         self._current_pending = self._scan_pending()
         self._live_watchers_cache = self._live_watchers_with_self(now)
         active_names = {spec.name for spec in self._current_pending}
         self._yielded_1n &= active_names
+        self._yielded_gang &= active_names
         super()._admit(now)
 
     def _admission_hold(self, spec: JobSpec, now: float) -> Hold | None:
@@ -346,6 +688,14 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
         base_hold = super()._admission_hold(spec, now)
         if base_hold is not None:
             return base_hold
+        if self._is_elastic_pool_enabled() and spec.gang:
+            other_gang_hold = self._gang_claimed_by_other_lease_hold(
+                spec,
+                now,
+                live_watchers=self._live_watchers_cache or None,
+            )
+            if other_gang_hold is not None:
+                return other_gang_hold
         return self._multinode_1n_hold(spec, now)
 
     def _multinode_1n_hold(self, spec: JobSpec, now: float) -> Hold | None:
@@ -436,6 +786,14 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
             ):
                 continue
             if s.gang:
+                if (
+                    self._is_elastic_pool_enabled()
+                    and self._gang_claimed_by_other_lease_hold(
+                        s, now, live_watchers=self._live_watchers_cache
+                    )
+                    is not None
+                ):
+                    continue
                 if int(s.nodes) <= lease_nodes:
                     fitting_gang_nodes += int(s.nodes)
                 continue
@@ -551,9 +909,12 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
             self._all_idle_since = None
             return
 
-        live_ids = {str(w.get("watcher") or "") for w in live}
+        live_by_id = {
+            str(w.get("watcher") or ""): w for w in live if str(w.get("watcher") or "")
+        }
+        live_ids = set(live_by_id)
         if self.slurm_job not in ("", "unknown"):
-            if self._active_gang_for_job(self.slurm_job, live_ids):
+            if self._active_gang_for_job(self.slurm_job, live_ids, live_by_id):
                 self._all_idle_since = None
                 return
             if self._running_watchers_for_job(self.slurm_job, live_ids):

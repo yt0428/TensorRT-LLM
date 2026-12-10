@@ -1545,3 +1545,411 @@ def test_staged_scheduler_elastic_pool_handover_prevents_parallel_self_exit(
     )
     assert legacy_old.serve() == 0
     assert not (spool_legacy / "watchers" / "legacy-old-9001.json").exists()
+
+
+def _load_staged_scheduler_module(spool: Path, module_name: str):
+    import importlib.util
+
+    compute_dir = stage_compute_runtime(spool)
+    spec = importlib.util.spec_from_file_location(module_name, compute_dir / "scheduler.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    saved_path = list(sys.path)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path[:] = saved_path
+    return mod
+
+
+def _make_multinode_lease_watchers(
+    mod: object,
+    spool: Path,
+    *,
+    slurm_job: str,
+    hosts: tuple[str, ...],
+    extra_env: dict[str, str] | None = None,
+) -> list[object]:
+    watchers: list[object] = []
+    for idx, host in enumerate(hosts):
+        env = {
+            "SLURM_JOB_ID": slurm_job,
+            "SLURM_JOB_NUM_NODES": str(len(hosts)),
+            "SLURM_NODEID": str(idx),
+            "PERFOPT_IDLE_EXIT_S": "0",
+        }
+        if extra_env:
+            env.update(extra_env)
+        sched = mod.PerfOptScheduler(  # type: ignore[attr-defined]
+            spool,
+            mod.SchedulerConfig(  # type: ignore[attr-defined]
+                devices=("0", "1", "2", "3"),
+                session="bench",
+                leftover_grace_s=0.0,
+            ),
+            environ=env,
+            watcher_id=f"{host}-{slurm_job}",
+        )
+        sched.host = host
+        sched.device_memory_mib = lambda: None
+        sched.heartbeat()
+        watchers.append(sched)
+    return watchers
+
+
+def test_staged_scheduler_multilease_parallel_gang_isolation_and_intra_lease_mutex(
+    tmp_path: Path,
+) -> None:
+    """Three independent multi-node leases run gang jobs in parallel while each lease stays mutex."""
+    spool = tmp_path / "spool-multilease-gang"
+    mod = _load_staged_scheduler_module(spool, "perfopt_staged_multilease_gang_test")
+
+    lease_a = _make_multinode_lease_watchers(mod, spool, slurm_job="1001", hosts=("h1", "h2", "h3"))
+    lease_b = _make_multinode_lease_watchers(mod, spool, slurm_job="1002", hosts=("h4", "h5", "h6"))
+    lease_c = _make_multinode_lease_watchers(mod, spool, slurm_job="1003", hosts=("h7", "h8"))
+    all_watchers = [*lease_a, *lease_b, *lease_c]
+
+    release_gate = tmp_path / "release.gate"
+    blocking_body = f'while [ ! -f "{release_gate}" ]; do sleep 0.02; done\nexit 0\n'
+    for name, nodes in (("gang-3n-a", 3), ("gang-3n-b", 3), ("gang-2n-c", 2)):
+        (spool / "pending" / f"{name}.sh").write_text(
+            f"#!/bin/bash\n#spool: nodes={nodes} wall=60\n{blocking_body}",
+            encoding="utf-8",
+        )
+
+    def _lease_running_gangs(lease_watchers: list[object]) -> set[str]:
+        names: set[str] = set()
+        for watcher in lease_watchers:
+            for job in watcher.jobs.values():  # type: ignore[attr-defined]
+                if job.gang:
+                    names.add(str(job.gang["name"]))
+        return names
+
+    def _lease_node_count(lease_watchers: list[object], gang_name: str) -> int:
+        return sum(
+            1
+            for watcher in lease_watchers
+            if any(
+                job.gang and job.gang.get("name") == gang_name
+                for job in watcher.jobs.values()  # type: ignore[attr-defined]
+            )
+        )
+
+    try:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            for watcher in all_watchers:
+                watcher.tick()  # type: ignore[attr-defined]
+                for reason in watcher.pending_reasons.values():  # type: ignore[attr-defined]
+                    assert "holds this session's nodes" not in reason
+            if (
+                len(_lease_running_gangs(lease_a)) == 1
+                and len(_lease_running_gangs(lease_b)) == 1
+                and len(_lease_running_gangs(lease_c)) == 1
+                and all(
+                    _lease_node_count(lease, next(iter(_lease_running_gangs(lease)))) == len(lease)
+                    for lease in (lease_a, lease_b, lease_c)
+                )
+            ):
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError(
+                "3 leases did not run gang jobs in parallel; "
+                f"a={_lease_running_gangs(lease_a)}, "
+                f"b={_lease_running_gangs(lease_b)}, "
+                f"c={_lease_running_gangs(lease_c)}, "
+                f"reasons={[w.pending_reasons for w in all_watchers]}"  # type: ignore[attr-defined]
+            )
+
+        a_job = next(iter(_lease_running_gangs(lease_a)))
+        b_job = next(iter(_lease_running_gangs(lease_b)))
+        c_job = next(iter(_lease_running_gangs(lease_c)))
+        assert {a_job, b_job} == {"gang-3n-a", "gang-3n-b"}
+        assert c_job == "gang-2n-c"
+        assert _lease_node_count(lease_a, a_job) == 3
+        assert _lease_node_count(lease_b, b_job) == 3
+        assert _lease_node_count(lease_c, c_job) == 2
+
+        # Each formed gang record tags both slurm_job and allocation with its owning lease.
+        for job_name, expected_slurm in ((a_job, "1001"), (b_job, "1002"), (c_job, "1003")):
+            rec = json.loads((spool / "gangs" / job_name / "record.json").read_text("utf-8"))
+            assert rec["slurm_job"] == expected_slurm
+            assert rec["allocation"] == expected_slurm
+
+        # Control check: same slurm_job ("1001") MUST NOT run a second overlapping gang job.
+        (spool / "pending" / "gang-3n-extra.sh").write_text(
+            "#!/bin/bash\n#spool: nodes=3 wall=60\nexit 0\n",
+            encoding="utf-8",
+        )
+        for _ in range(3):
+            for watcher in all_watchers:
+                watcher.tick()  # type: ignore[attr-defined]
+        assert not (spool / "gangs" / "gang-3n-extra").exists()
+        assert (spool / "pending" / "gang-3n-extra.sh").is_file()
+        assert _lease_running_gangs(lease_a) == {a_job}
+        for watcher in lease_a:
+            reason = watcher.pending_reasons.get("gang-3n-extra", "")  # type: ignore[attr-defined]
+            assert f"the multi-node job {a_job} holds this lease's nodes" in reason
+            assert "holds this session's nodes" not in reason
+
+        # Release the 3 concurrent gang jobs -> all complete rc=0 and gang-3n-extra then runs.
+        release_gate.write_text("go\n", encoding="utf-8")
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            for watcher in all_watchers:
+                watcher.tick()  # type: ignore[attr-defined]
+            if all(
+                (spool / "done" / f"{name}.rc").is_file()
+                for name in ("gang-3n-a", "gang-3n-b", "gang-2n-c", "gang-3n-extra")
+            ) and all(not w.jobs for w in all_watchers):  # type: ignore[attr-defined]
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("gang jobs did not complete cleanly after release")
+
+        for name in ("gang-3n-a", "gang-3n-b", "gang-2n-c", "gang-3n-extra"):
+            assert (spool / "done" / f"{name}.rc").read_text("utf-8").strip() == "0"
+    finally:
+        release_gate.write_text("go\n", encoding="utf-8")
+        for watcher in all_watchers:
+            for job in list(watcher.jobs.values()):  # type: ignore[attr-defined]
+                if job.proc.poll() is None:
+                    job.proc.terminate()
+                    try:
+                        job.proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        job.proc.kill()
+
+    # Intra-lease mutex also holds on a 4N lease: idle nodes h3/h4 of slurm_job=2001
+    # must NOT launch a second 2N gang while h1/h2 of slurm_job=2001 run a 2N gang.
+    spool_4n = tmp_path / "spool-4n-mutex"
+    stage_compute_runtime(spool_4n)
+    lease_4n = _make_multinode_lease_watchers(
+        mod, spool_4n, slurm_job="2001", hosts=("n1", "n2", "n3", "n4")
+    )
+    gate_4n = tmp_path / "release-4n.gate"
+    (spool_4n / "pending" / "gang-2n-one.sh").write_text(
+        f'#!/bin/bash\n#spool: nodes=2 wall=60\nwhile [ ! -f "{gate_4n}" ]; do sleep 0.02; done\n',
+        encoding="utf-8",
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            for watcher in lease_4n:
+                watcher.tick()  # type: ignore[attr-defined]
+            if _lease_node_count(lease_4n, "gang-2n-one") == 2:
+                break
+            time.sleep(0.02)
+        assert _lease_node_count(lease_4n, "gang-2n-one") == 2
+
+        (spool_4n / "pending" / "gang-2n-two.sh").write_text(
+            "#!/bin/bash\n#spool: nodes=2 wall=60\nexit 0\n", encoding="utf-8"
+        )
+        for _ in range(3):
+            for watcher in lease_4n:
+                watcher.tick()  # type: ignore[attr-defined]
+        assert not (spool_4n / "gangs" / "gang-2n-two").exists()
+        assert (spool_4n / "pending" / "gang-2n-two.sh").is_file()
+        # Even the 2 idle nodes (n3, n4) in slurm_job=2001 enforce intra-lease mutex.
+        for idle_watcher in lease_4n[2:]:
+            assert not idle_watcher.jobs  # type: ignore[attr-defined]
+            assert (
+                "the multi-node job gang-2n-one holds this lease's nodes"
+                in idle_watcher.pending_reasons.get("gang-2n-two", "")  # type: ignore[attr-defined]
+            )
+    finally:
+        gate_4n.write_text("go\n", encoding="utf-8")
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            for watcher in lease_4n:
+                watcher.tick()  # type: ignore[attr-defined]
+            if (
+                all(not w.jobs for w in lease_4n)
+                and (spool_4n / "done" / "gang-2n-two.rc").is_file()
+            ):  # type: ignore[attr-defined]
+                break
+            time.sleep(0.02)
+        for watcher in lease_4n:
+            for job in list(watcher.jobs.values()):  # type: ignore[attr-defined]
+                if job.proc.poll() is None:
+                    job.proc.kill()
+        assert (spool_4n / "done" / "gang-2n-one.rc").read_text("utf-8").strip() == "0"
+        assert (spool_4n / "done" / "gang-2n-two.rc").read_text("utf-8").strip() == "0"
+
+
+def test_staged_scheduler_multilease_gang_hol_skip_race_and_legacy_fallback(
+    tmp_path: Path,
+) -> None:
+    """Verify head-of-line skip, live-watcher fallback, atomic race, and PERFOPT_ELASTIC_POOL=0."""
+    import threading
+
+    spool = tmp_path / "spool-hol-race"
+    mod = _load_staged_scheduler_module(spool, "perfopt_staged_hol_race_test")
+
+    lease_a = _make_multinode_lease_watchers(mod, spool, slurm_job="1001", hosts=("h1", "h2", "h3"))
+    lease_b = _make_multinode_lease_watchers(mod, spool, slurm_job="1002", hosts=("h4", "h5", "h6"))
+
+    # 1. Head-of-line non-blocking: Lease A forms gang-1 (still draining in pending/),
+    #    and Lease B immediately skips gang-1 and forms gang-2 in a SINGLE tick.
+    (spool / "pending" / "gang-1.sh").write_text(
+        "#!/bin/bash\n#spool: nodes=3 wall=60\nexit 0\n", encoding="utf-8"
+    )
+    (spool / "pending" / "gang-2.sh").write_text(
+        "#!/bin/bash\n#spool: nodes=3 wall=60\nexit 0\n", encoding="utf-8"
+    )
+    lease_a[0].tick()  # type: ignore[attr-defined]
+    assert (spool / "gangs" / "gang-1" / "record.json").is_file()
+    assert (spool / "pending" / "gang-1.sh").is_file()  # still draining
+
+    lease_b[0].tick()  # type: ignore[attr-defined]
+    assert (spool / "gangs" / "gang-2" / "record.json").is_file()
+    rec_1 = json.loads((spool / "gangs" / "gang-1" / "record.json").read_text("utf-8"))
+    rec_2 = json.loads((spool / "gangs" / "gang-2" / "record.json").read_text("utf-8"))
+    assert rec_1["slurm_job"] == "1001"
+    assert rec_2["slurm_job"] == "1002"
+    assert "holds this session's nodes" not in lease_b[0].pending_reasons.get("gang-2", "")  # type: ignore[attr-defined]
+
+    # 2. Legacy record without slurm_job/allocation resolves via live_watchers + zombie cleanup.
+    spool_rev = tmp_path / "spool-reverse-lookup"
+    stage_compute_runtime(spool_rev)
+    rev_a = _make_multinode_lease_watchers(
+        mod, spool_rev, slurm_job="1001", hosts=("h1", "h2", "h3")
+    )
+    rev_b = _make_multinode_lease_watchers(
+        mod, spool_rev, slurm_job="1002", hosts=("h4", "h5", "h6")
+    )
+    (spool_rev / "gangs" / "legacy-live").mkdir(parents=True)
+    (spool_rev / "gangs" / "legacy-live" / "record.json").write_text(
+        json.dumps(
+            {
+                "name": "legacy-live",
+                "leader": "h1-1001",
+                "members": ["h1-1001", "h2-1001", "h3-1001"],
+                "hosts": ["h1", "h2", "h3"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (spool_rev / "gangs" / "zombie-dead").mkdir(parents=True)
+    (spool_rev / "gangs" / "zombie-dead" / "record.json").write_text(
+        json.dumps({"name": "zombie-dead", "leader": "ghost-9999", "slurm_job": "9999"}),
+        encoding="utf-8",
+    )
+    (spool_rev / "pending" / "gang-next.sh").write_text(
+        "#!/bin/bash\n#spool: nodes=3 wall=60\nexit 0\n", encoding="utf-8"
+    )
+    # Lease A (1001) is still blocked by legacy-live via live_watchers reverse lookup.
+    rev_a[1].tick()  # type: ignore[attr-defined]
+    assert not (spool_rev / "gangs" / "gang-next").exists()
+    assert not (spool_rev / "gangs" / "zombie-dead").exists()
+    assert "legacy-live holds this lease's nodes" in rev_a[1].pending_reasons.get("gang-next", "")  # type: ignore[attr-defined]
+
+    # Lease B (1002) resolves legacy-live -> slurm_job 1001, ignores it, and forms gang-next.
+    rev_b[0].tick()  # type: ignore[attr-defined]
+    rec_next = json.loads((spool_rev / "gangs" / "gang-next" / "record.json").read_text("utf-8"))
+    assert rec_next["slurm_job"] == "1002"
+    assert rec_next["leader"] == "h4-1002"
+
+    # 3. Concurrent atomic race: Lease A & Lease B race on the same pending gang-race-a
+    #    with gang-race-b queued behind it -> distinct leases win without corruption.
+    spool_race = tmp_path / "spool-atomic-race"
+    stage_compute_runtime(spool_race)
+    race_a = _make_multinode_lease_watchers(
+        mod, spool_race, slurm_job="1001", hosts=("h1", "h2", "h3")
+    )
+    race_b = _make_multinode_lease_watchers(
+        mod, spool_race, slurm_job="1002", hosts=("h4", "h5", "h6")
+    )
+    for name in ("gang-race-a", "gang-race-b"):
+        (spool_race / "pending" / f"{name}.sh").write_text(
+            "#!/bin/bash\n#spool: nodes=3 wall=60\nexit 0\n", encoding="utf-8"
+        )
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def _race_tick(watcher: object) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            watcher.tick()  # type: ignore[attr-defined]
+            watcher.tick()  # type: ignore[attr-defined]
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_race_tick, args=(race_a[0],)),
+        threading.Thread(target=_race_tick, args=(race_b[0],)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    assert not errors
+    rec_ra = json.loads((spool_race / "gangs" / "gang-race-a" / "record.json").read_text("utf-8"))
+    rec_rb = json.loads((spool_race / "gangs" / "gang-race-b" / "record.json").read_text("utf-8"))
+    assert {rec_ra["slurm_job"], rec_rb["slurm_job"]} == {"1001", "1002"}
+
+    # 4. PERFOPT_ELASTIC_POOL=0 falls back to _base_scheduler single-lease global lock.
+    spool_off = tmp_path / "spool-elastic-off"
+    stage_compute_runtime(spool_off)
+    off_a = _make_multinode_lease_watchers(
+        mod,
+        spool_off,
+        slurm_job="3001",
+        hosts=("h1", "h2"),
+        extra_env={"PERFOPT_ELASTIC_POOL": "0"},
+    )
+    off_b = _make_multinode_lease_watchers(
+        mod,
+        spool_off,
+        slurm_job="3002",
+        hosts=("h3", "h4"),
+        extra_env={"PERFOPT_ELASTIC_POOL": "0"},
+    )
+    (spool_off / "gangs" / "existing-gang").mkdir(parents=True)
+    (spool_off / "gangs" / "existing-gang" / "record.json").write_text(
+        json.dumps(
+            {
+                "name": "existing-gang",
+                "leader": "h1-3001",
+                "allocation": "3001",
+                "slurm_job": "3001",
+                "members": ["h1-3001", "h2-3001"],
+                "hosts": ["h1", "h2"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (spool_off / "pending" / "second-gang.sh").write_text(
+        "#!/bin/bash\n#spool: nodes=2 wall=60\nexit 0\n", encoding="utf-8"
+    )
+    off_b[0].tick()  # type: ignore[attr-defined]
+    assert not (spool_off / "gangs" / "second-gang").exists()
+    assert (
+        "the multi-node job existing-gang holds this session's nodes"
+        in off_b[0].pending_reasons.get("second-gang", "")  # type: ignore[attr-defined]
+    )
+    del off_a
+
+    # 5. Idle 3N lease yields a lone 2N gang job to an idle 2N lease on the first tick.
+    spool_yield = tmp_path / "spool-gang-yield"
+    stage_compute_runtime(spool_yield)
+    yield_3n = _make_multinode_lease_watchers(
+        mod, spool_yield, slurm_job="4001", hosts=("h1", "h2", "h3")
+    )
+    yield_2n = _make_multinode_lease_watchers(
+        mod, spool_yield, slurm_job="4002", hosts=("h4", "h5")
+    )
+    (spool_yield / "pending" / "only-2n.sh").write_text(
+        "#!/bin/bash\n#spool: nodes=2 wall=60\nexit 0\n", encoding="utf-8"
+    )
+    yield_3n[0].tick()  # type: ignore[attr-defined]
+    assert not (spool_yield / "gangs" / "only-2n").exists()
+    assert (
+        "yielding 2-node gang only-2n to idle 2-node lease 4002"
+        in yield_3n[0].pending_reasons.get("only-2n", "")  # type: ignore[attr-defined]
+    )
+    yield_2n[0].tick()  # type: ignore[attr-defined]
+    rec_y = json.loads((spool_yield / "gangs" / "only-2n" / "record.json").read_text("utf-8"))
+    assert rec_y["slurm_job"] == "4002"
+    assert rec_y["leader"] == "h4-4002"

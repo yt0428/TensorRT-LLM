@@ -55,11 +55,15 @@ from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
     _DONE_RECEIPT_PY,
     _SLURM_FIRST_HOST_PY,
     DEFAULT_JOB_TIMEOUT_S,
+    DEFAULT_ORPHAN_MISSING_GRACE_S,
+    DEFAULT_ORPHAN_MISSING_MIN_STRIKES,
     DEFAULT_ORPHAN_REAP_MIN_STRIKES,
     DEFAULT_ORPHAN_RUNNING_GRACE_S,
     DEFAULT_ORPHAN_WATCHER_STALE_S,
+    JOB_DISAPPEARED_FROM_SPOOL_REASON,
     _infer_required_gpus,
     _render_env_exports_with_pythonpath,
+    _render_gang_instance_launch_subshell,
     _resolve_job_wall_bounds,
     _resolve_job_wall_s,
     assess_wall_time_budget,
@@ -5066,7 +5070,10 @@ def test_build_gang_job_script_agg_and_disagg_including_4p2d_and_6p2d(tmp_path: 
     assert "/shared/runs/gang-agg-tp8/py_rsh.token" in agg_plan.script
     assert "node_${NODE_RANK}.ready" in agg_plan.script
     assert "SLURM_ PMIX_ PMI_ SRUN_" in agg_plan.script
-    assert "mpirun --allow-run-as-root --oversubscribe -H" in agg_plan.script
+    assert (
+        'mpirun --allow-run-as-root -H "$INST_HOSTS_SLOTS" --map-by ppr:4:node --bind-to none -np 8'
+    ) in agg_plan.script
+    assert "--oversubscribe" not in agg_plan.script
     assert "--tp_size 8 --ep_size 8 --pp_size 1" in agg_plan.script
     assert "--extra_llm_api_options " in agg_plan.script
     assert "perfopt-triton-" in agg_plan.script
@@ -5170,7 +5177,10 @@ def test_build_gang_job_script_agg_and_disagg_including_4p2d_and_6p2d(tmp_path: 
     assert "  7)" not in disagg_4p2d.script
     assert 'export INST_MASTER_ADDR="127.0.0.1" INST_HOSTS="" SELF_HOST' in disagg_4p2d.script
     assert "mpirun --allow-run-as-root --oversubscribe -np 4" in disagg_4p2d.script
-    assert 'mpirun --allow-run-as-root --oversubscribe -H "$INST_HOSTS" -np 8' in disagg_4p2d.script
+    assert (
+        'mpirun --allow-run-as-root -H "$INST_HOSTS_SLOTS" --map-by ppr:4:node --bind-to none -np 8'
+    ) in disagg_4p2d.script
+    assert "--oversubscribe -H" not in disagg_4p2d.script
 
     # 4. 10N Disagg 6P2D (6x1N CTX + 2x2N DEP8 GEN = 8 instances, breaks broker 8-step cap in 1 script!).
     disagg_6p2d = build_gang_job_script(
@@ -7051,3 +7061,479 @@ def test_reap_orphaned_running_job_five_layer_anti_false_kill_guards(
     assert not run_json.exists()
     assert (local_spool / "done" / f"{job_id}.rc").read_text(encoding="utf-8").strip() == "137"
     assert executor._orphan_reap_strikes == {}
+
+
+def test_gang_multinode_mpirun_rank_mapping_and_cross_node_env_propagation(
+    tmp_path: Path,
+) -> None:
+    """Verify >=2N gang scripts map ppr:<gpn>:node without --oversubscribe and propagate env to all ranks."""
+    import socket
+
+    # 1. Agg TP8 2N: strict --map-by ppr:4:node, --bind-to none, INST_HOSTS_SLOTS, zero --oversubscribe,
+    #    and gang_common_env.sh + role_env_lines inside rank_shim.
+    agg_plan = build_gang_job_script(
+        job_id="gang-agg-tp8-map",
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/gang-agg-tp8-map",
+        container_out_dir="/shared/runs/gang-agg-tp8-map/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        overlay_mapping={
+            "env": {
+                "UCX_TLS": "rc,cuda_copy",
+                "CUDA_DEVICE_MAX_CONNECTIONS": "8",
+            }
+        },
+        env={
+            "HF_HOME": "/shared/hf-cache",
+            "NCCL_IB_DISABLE": "0",
+            "TLLM_AUTOTUNER_CACHE_DIR": "/shared/at-cache",
+            "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "2.25",
+            "FLASHINFER_WORKSPACE_BASE": "/shared/flashinfer",
+        },
+        python_bin="/opt/venv/bin/python",
+        wall_s=3600,
+    )
+    _check_shell_syntax(agg_plan.script, tmp_path, "gang_agg_tp8_map.sh")
+    assert (
+        'mpirun --allow-run-as-root -H "$INST_HOSTS_SLOTS" --map-by ppr:4:node --bind-to none -np 8'
+    ) in agg_plan.script
+    assert "--oversubscribe" not in agg_plan.script
+    assert (
+        'INST_HOSTS_SLOTS="${INST_HOSTS_SLOTS:+${INST_HOSTS_SLOTS},}${_ih_host}:${_ih_slots}"'
+        in agg_plan.script
+    )
+    assert "/shared/runs/gang-agg-tp8-map/config/gang_common_env.sh" in agg_plan.script
+
+    # 2. Disagg 1P1D TEP4 (1N ctx_0) -> TP8 (2N gen_0) = 3N:
+    #    gen_0 uses --map-by ppr:4:node --bind-to none -H "$INST_HOSTS_SLOTS" without --oversubscribe,
+    #    and rank_shim embeds role_env_lines for both ctx_0 (CDMC=32, unset forced AL) and gen_0 (CDMC=8, forced AL).
+    disagg_1p1d = build_gang_job_script(
+        job_id="gang-disagg-1p1d-tep4-tp8",
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/gang-disagg-1p1d",
+        container_out_dir="/shared/runs/gang-disagg-1p1d/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={
+            "ctx_instances": 1,
+            "ctx_nodes": 1,
+            "gen_instances": 1,
+            "gen_nodes": 2,
+            "ctx_config": {
+                "tensor_parallel_size": 4,
+                "moe_expert_parallel_size": 4,
+                "enable_attention_dp": True,
+            },
+            "gen_config": {
+                "tensor_parallel_size": 8,
+                "moe_expert_parallel_size": 8,
+            },
+            "forced_acceptance_length": "1.772",
+        },
+        overlay_mapping={"env": {"UCX_TLS": "rc,cuda_copy"}},
+        env={
+            "HF_HOME": "/shared/hf-cache",
+            "NCCL_DEBUG": "WARN",
+            "TLLM_AUTOTUNER_CACHE_DIR": "/shared/at-cache",
+        },
+        python_bin="/opt/venv/bin/python",
+        wall_s=3600,
+    )
+    assert disagg_1p1d.nodes == 3
+    assert disagg_1p1d.total_gpus == 12
+    assert disagg_1p1d.topology_label == "1P1D"
+    _check_shell_syntax(disagg_1p1d.script, tmp_path, "gang_disagg_1p1d.sh")
+    assert (
+        'mpirun --allow-run-as-root -H "$INST_HOSTS_SLOTS" --map-by ppr:4:node --bind-to none -np 8'
+    ) in disagg_1p1d.script
+    assert "--oversubscribe -H" not in disagg_1p1d.script
+    assert "/shared/runs/gang-disagg-1p1d/config/gang_common_env.sh" in disagg_1p1d.script
+
+    # Direct subshell inspection: verify plain INST_HOSTS="host0,host1" expands to host0:4,host1:4
+    # and rank_shim includes role_env_lines and common_env_file.
+    direct_subshell = _render_gang_instance_launch_subshell(
+        inst_name="gen_0",
+        inst_nodes=2,
+        inst_gpus=8,
+        gpus_per_node=4,
+        master_port=29501,
+        serve_cmd="echo serve",
+        triton_tag="gang-gen0",
+        service_status_dir=str(tmp_path / "svc-status"),
+        gang_done_file=str(tmp_path / "gang_done"),
+        role_env_lines=(
+            "export CUDA_DEVICE_MAX_CONNECTIONS=8",
+            "export TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772",
+            "export UCX_TLS=rc,cuda_copy",
+        ),
+        common_env_file=str(tmp_path / "common_env.sh"),
+    )
+    assert "--oversubscribe" not in direct_subshell
+    assert (
+        'mpirun --allow-run-as-root -H "$INST_HOSTS_SLOTS" --map-by ppr:4:node --bind-to none -np 8'
+    ) in direct_subshell
+    # Extract the bash -c '<rank_shim>' portion after mpirun to verify role_env_lines live inside rank_shim.
+    mpirun_part = direct_subshell.split("mpirun --allow-run-as-root", 1)[1]
+    assert "export CUDA_DEVICE_MAX_CONNECTIONS=8" in mpirun_part
+    assert "export TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772" in mpirun_part
+    assert "export UCX_TLS=rc,cuda_copy" in mpirun_part
+    assert "common_env.sh" in mpirun_part
+
+    fake_bin_direct = tmp_path / "fake-bin-direct"
+    fake_bin_direct.mkdir()
+    direct_capture = tmp_path / "direct_mpirun_capture.json"
+    (fake_bin_direct / "mpirun").write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(direct_capture)!r}).write_text(json.dumps({{'argv': sys.argv[1:]}}), encoding='utf-8')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    (fake_bin_direct / "mpirun").chmod(0o755)
+    (tmp_path / "gang_done").write_text("0\n", encoding="utf-8")
+    direct_res = subprocess.run(
+        ["bash", "-c", direct_subshell],
+        env={
+            "PATH": f"{fake_bin_direct}:/usr/bin:/bin",
+            "INST_HOSTS": "host0,host1",
+            "INST_MASTER_ADDR": "host0",
+            "HF_HOME": "/shared/hf-direct",
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert direct_res.returncode == 0, direct_res.stderr
+    direct_argv = json.loads(direct_capture.read_text(encoding="utf-8"))["argv"]
+    assert direct_argv[direct_argv.index("-H") + 1] == "host0:4,host1:4"
+    assert direct_argv[direct_argv.index("--map-by") + 1] == "ppr:4:node"
+    assert direct_argv[direct_argv.index("--bind-to") + 1] == "none"
+    assert direct_argv[direct_argv.index("-np") + 1] == "8"
+    assert "--oversubscribe" not in direct_argv
+
+    # 3. Real bash end-to-end execution of 2N Agg TP8 gang script:
+    #    fake mpirun verifies argv AND executes rank_shim in a stripped remote-node environment
+    #    (simulating node 1 launched via py_rsh) to prove remote rank 4 gets identical env vars!
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = int(s.getsockname()[1])
+
+    spool_dir = tmp_path / "spool-env"
+    stage_compute_runtime(spool_dir)
+    run_dir = tmp_path / "run-gang-env"
+    out_dir = run_dir / "out"
+    workdir = tmp_path / "repo-env"
+    workdir.mkdir()
+    local_tmp = tmp_path / "tmp-env"
+    local_tmp.mkdir()
+    at_dir = tmp_path / "at-env"
+    at_dir.mkdir()
+    fake_bin = tmp_path / "fake-bin-env"
+    fake_bin.mkdir()
+    mpirun_capture = tmp_path / "mpirun_env_capture.json"
+    remote_rank_capture = tmp_path / "remote_rank_env.json"
+
+    probe_py = (
+        "import json, os; "
+        f"open({str(remote_rank_capture)!r}, 'w', encoding='utf-8').write(json.dumps({{"
+        "k: os.environ.get(k) for k in ("
+        "'RANK', 'LOCAL_RANK', 'WORLD_SIZE', 'UCX_TLS', 'NCCL_IB_DISABLE', 'HF_HOME', "
+        "'TLLM_AUTOTUNER_CACHE_DIR', 'CUDA_DEVICE_MAX_CONNECTIONS', "
+        "'TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS', 'FLASHINFER_WORKSPACE_BASE', "
+        "'TRITON_CACHE_DIR', 'CUSTOM_SITE_TOKEN', 'CUDA_VISIBLE_DEVICES'"
+        ")}))"
+    )
+    (fake_bin / "mpirun").write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "x_vars = [argv[i + 1] for i, a in enumerate(argv) if a == '-x' and i + 1 < len(argv)]\n"
+        f"Path({str(mpirun_capture)!r}).write_text(json.dumps({{'argv': argv, 'x_vars': x_vars}}), encoding='utf-8')\n"
+        "idx = argv.index('bash')\n"
+        "shim_cmd = argv[idx : idx + 4]\n"
+        "# Launch rank 4 with a stripped env simulating a clean remote node spawned via py_rsh.\n"
+        "remote_env = {\n"
+        "    'PATH': os.environ['PATH'],\n"
+        "    'HOME': os.environ['HOME'],\n"
+        "    'TMPDIR': os.environ['TMPDIR'],\n"
+        "    'OMPI_COMM_WORLD_RANK': '4',\n"
+        "    'OMPI_COMM_WORLD_LOCAL_RANK': '0',\n"
+        "    'OMPI_COMM_WORLD_SIZE': '8',\n"
+        "    'PERFOPT_MASTER_ADDR': os.environ['PERFOPT_MASTER_ADDR'],\n"
+        "    'PERFOPT_MASTER_PORT': os.environ['PERFOPT_MASTER_PORT'],\n"
+        "    'PERFOPT_WORLD_SIZE': os.environ['PERFOPT_WORLD_SIZE'],\n"
+        "    'PERFOPT_GPUS_PER_NODE': os.environ['PERFOPT_GPUS_PER_NODE'],\n"
+        "}\n"
+        f"subprocess.run(shim_cmd + [{sys.executable!r}, '-c', {probe_py!r}], env=remote_env, check=True)\n"
+        "sys.exit(42)\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "mpirun").chmod(0o755)
+
+    real_plan = build_gang_job_script(
+        job_id="gang-env-e2e",
+        container_workdir=str(workdir),
+        container_run_dir=str(run_dir),
+        container_out_dir=str(out_dir),
+        container_spool_dir=str(spool_dir),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        overlay_mapping={
+            "env": {
+                "UCX_TLS": "rc,cuda_copy",
+                "CUDA_DEVICE_MAX_CONNECTIONS": "8",
+            }
+        },
+        env={
+            "UCX_TLS": "stale_base_tls",
+            "HF_HOME": "/shared/hf-e2e",
+            "NCCL_IB_DISABLE": "0",
+            "TLLM_AUTOTUNER_CACHE_DIR": str(at_dir),
+            "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "2.25",
+            "FLASHINFER_WORKSPACE_BASE": "/shared/flashinfer-e2e",
+            "TRITON_CACHE_DIR": "/shared/forbidden-triton",
+            "CUSTOM_SITE_TOKEN": "site-custom-ok",
+        },
+        setup=("unset UCX_TLS",),
+        ready_timeout_s=1800,
+        python_bin=sys.executable,
+        token="tok-gang-env-e2e",
+        py_rsh_port=free_port,
+    )
+    run_dir.mkdir(parents=True, exist_ok=True)
+    tok_file = run_dir / "py_rsh.token"
+    tok_file.write_text(real_plan.py_rsh_token + "\n", encoding="utf-8")
+    tok_file.chmod(0o600)
+    (run_dir / "gang_ready").mkdir(parents=True, exist_ok=True)
+    (run_dir / "gang_ready" / "node_1.ready").write_text("node-peer-1\n", encoding="utf-8")
+
+    res = subprocess.run(
+        ["bash", "-c", real_plan.script],
+        env={
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "TMPDIR": str(local_tmp),
+            "MV2FLOW_JOB_NODE_RANK": "0",
+            "MV2FLOW_JOB_NODES": "2",
+            "MV2FLOW_JOB_HOSTS": "node-lead-0,node-peer-1",
+            "MV2FLOW_JOB_MASTER": "node-lead-0",
+        },
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode == 42, res.stderr
+    captured = json.loads(mpirun_capture.read_text(encoding="utf-8"))
+    argv = captured["argv"]
+    x_vars = set(captured["x_vars"])
+    assert argv[argv.index("-H") + 1] == "node-lead-0:4,node-peer-1:4"
+    assert argv[argv.index("--map-by") + 1] == "ppr:4:node"
+    assert argv[argv.index("--bind-to") + 1] == "none"
+    assert argv[argv.index("-np") + 1] == "8"
+    assert "--oversubscribe" not in argv
+    assert {
+        "PATH",
+        "PYTHONPATH",
+        "UCX_TLS",
+        "NCCL_IB_DISABLE",
+        "HF_HOME",
+        "TLLM_AUTOTUNER_CACHE_DIR",
+        "CUDA_DEVICE_MAX_CONNECTIONS",
+        "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS",
+        "FLASHINFER_WORKSPACE_BASE",
+    } <= x_vars
+    assert "CUDA_VISIBLE_DEVICES" not in x_vars
+    assert "TRITON_CACHE_DIR" not in x_vars
+
+    remote_env_seen = json.loads(remote_rank_capture.read_text(encoding="utf-8"))
+    assert remote_env_seen["RANK"] == "4"
+    assert remote_env_seen["LOCAL_RANK"] == "0"
+    assert remote_env_seen["WORLD_SIZE"] == "8"
+    assert remote_env_seen["UCX_TLS"] == "rc,cuda_copy"
+    assert remote_env_seen["NCCL_IB_DISABLE"] == "0"
+    assert remote_env_seen["HF_HOME"] == "/shared/hf-e2e"
+    assert remote_env_seen["TLLM_AUTOTUNER_CACHE_DIR"] == str(at_dir)
+    assert remote_env_seen["CUDA_DEVICE_MAX_CONNECTIONS"] == "8"
+    assert remote_env_seen["TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"] == "2.25"
+    assert remote_env_seen["FLASHINFER_WORKSPACE_BASE"] == "/shared/flashinfer-e2e"
+    assert remote_env_seen["CUSTOM_SITE_TOKEN"] == "site-custom-ok"
+    assert remote_env_seen["CUDA_VISIBLE_DEVICES"] is None
+    assert str(remote_env_seen["TRITON_CACHE_DIR"]).startswith(str(local_tmp))
+
+
+def test_mounted_spool_poll_job_missing_from_all_three_dirs_self_heals_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """poll_job self-heals ghost jobs missing from pending/running/done only after >=5 strikes and >=300s."""
+    assert DEFAULT_ORPHAN_MISSING_MIN_STRIKES == 5
+    assert DEFAULT_ORPHAN_MISSING_GRACE_S == pytest.approx(300.0)
+    assert JOB_DISAPPEARED_FROM_SPOOL_REASON == "job_disappeared_from_spool"
+
+    local_root = tmp_path / "mnt-ghost"
+    remote_root = "/shared/site-ghost/perf-opt"
+    remote_spool = f"{remote_root}/spools/bench"
+    local_spool = local_root / "spools" / "bench"
+    for sub in ("pending", "running", "done", "logs", "watchers"):
+        (local_spool / sub).mkdir(parents=True, exist_ok=True)
+
+    mapper = MountPathMapper(((remote_root, str(local_root)),))
+    cfg = RemoteSpoolConfig(
+        lease_job_id="66001",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        gpus_per_node=4,
+        storage_mode="shared_fs",
+        mount_map={remote_root: str(local_root)},
+    )
+
+    with pytest.raises(ValueError, match="orphan_missing_grace_s"):
+        MountedSharedSpoolExecutor(cfg, mount_map=mapper, orphan_missing_grace_s=-1.0)
+    with pytest.raises(ValueError, match="orphan_missing_grace_s"):
+        MountedSharedSpoolExecutor(cfg, mount_map=mapper, orphan_missing_grace_s=True)
+    with pytest.raises(ValueError, match="orphan_missing_min_strikes"):
+        MountedSharedSpoolExecutor(cfg, mount_map=mapper, orphan_missing_min_strikes=0)
+    with pytest.raises(ValueError, match="orphan_missing_min_strikes"):
+        MountedSharedSpoolExecutor(cfg, mount_map=mapper, orphan_missing_min_strikes=False)
+
+    executor = MountedSharedSpoolExecutor(cfg, mount_map=mapper, spool_dir=remote_spool)
+    assert executor.orphan_missing_grace_s == pytest.approx(300.0)
+    assert executor.orphan_missing_min_strikes == 5
+
+    job_id = "ghost-job-1"
+    executor._job_tokens[job_id] = "tok-ghost-1"
+    t0 = 800_000.0
+
+    # 1. Fast polling (10 strikes within 120s < 300s) MUST NOT kill newly submitted / SSHFS-lagging jobs!
+    for i in range(10):
+        res = executor.poll_job(None, job_id, now=t0 + i * 12.0)
+        assert res.done is False
+
+    # 2. Recovery in pending/ resets counter & timer immediately!
+    pending_sh = local_spool / "pending" / f"{job_id}.sh"
+    pending_sh.write_text("#!/bin/bash\necho alive\n", encoding="utf-8")
+    assert executor.poll_job(None, job_id, now=t0 + 200.0).done is False
+    assert executor._orphan_missing_strikes == {}
+    pending_sh.unlink()
+
+    # 3. Slow polling (4 strikes over 500s, < 5 strikes) MUST NOT declare disappeared yet!
+    t1 = t0 + 1000.0
+    for offset in (0.0, 150.0, 300.0, 500.0):
+        res = executor.poll_job(None, job_id, now=t1 + offset)
+        assert res.done is False
+
+    # 4. 5th consecutive missing strike at elapsed >= 300s triggers self-healing rc=137!
+    healed = executor.poll_job(None, job_id, now=t1 + 515.0)
+    assert healed.done is True
+    assert healed.rc == 137
+    assert getattr(healed, "reason", "") == "job_disappeared_from_spool"
+    assert getattr(healed, "session_lost", False) is True
+    assert not (local_spool / "done" / f"{job_id}.rc").exists()
+    assert executor._orphan_missing_strikes == {}
+
+    # 5. Live watcher claiming job in pending or running (or gang member .node1) resets strikes and blocks!
+    live_watcher = local_spool / "watchers" / "worker-live-01.json"
+    t2 = t0 + 5000.0
+    for i in range(4):
+        assert executor.poll_job(None, job_id, now=t2 + i * 100.0).done is False
+    live_watcher.write_text(
+        json.dumps(
+            {
+                "watcher": "worker-live-01",
+                "alive_epoch": t2 + 390.0,
+                "pending": [{"name": job_id}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(live_watcher, (t2 + 390.0, t2 + 390.0))
+    assert executor.poll_job(None, job_id, now=t2 + 400.0).done is False
+    assert executor._orphan_missing_strikes == {}
+
+    # Live watcher claiming gang member <job_id>.node1 in running also blocks!
+    live_watcher.write_text(
+        json.dumps(
+            {
+                "watcher": "worker-live-01",
+                "alive_epoch": t2 + 410.0,
+                "running": [{"name": f"{job_id}.node1"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(live_watcher, (t2 + 410.0, t2 + 410.0))
+    for i in range(6):
+        assert executor.poll_job(None, job_id, now=t2 + 415.0 + i * 70.0).done is False
+    assert executor._orphan_missing_strikes == {}
+
+    # Corrupted watcher JSON resets strikes conservatively!
+    live_watcher.write_text("{corrupt", encoding="utf-8")
+    os.utime(live_watcher, (t2 + 900.0, t2 + 900.0))
+    for i in range(6):
+        assert executor.poll_job(None, job_id, now=t2 + 910.0 + i * 70.0).done is False
+    assert executor._orphan_missing_strikes == {}
+
+    # Dead watcher (both alive_epoch and mtime stale > 900s) does NOT protect a disappeared job!
+    t3 = t0 + 10_000.0
+    live_watcher.write_text(
+        json.dumps(
+            {
+                "watcher": "worker-live-01",
+                "alive_epoch": t3 - 2000.0,
+                "running": [{"name": job_id}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(live_watcher, (t3 - 2000.0, t3 - 2000.0))
+    for i in range(4):
+        assert executor.poll_job(None, job_id, now=t3 + i * 80.0).done is False
+
+    # 6. OSError (EIO) mid-window clears missing strikes back to 0!
+    orig_stat = Path.stat
+
+    def _eio_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if str(self).startswith(str(local_spool)):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return orig_stat(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "stat", _eio_stat)
+        err_res = executor.poll_job(None, job_id, now=t3 + 400.0)
+        assert err_res.done is False
+        assert "mount unreachable" in err_res.detail
+    assert executor._orphan_missing_strikes == {}
+
+    # 7. After EIO clears state, fresh 5 strikes + 300s are required before self-healing!
+    t4 = t3 + 1000.0
+    for i in range(4):
+        assert executor.poll_job(None, job_id, now=t4 + i * 80.0).done is False
+    healed_after_eio = executor.poll_job(None, job_id, now=t4 + 320.0)
+    assert healed_after_eio.done is True
+    assert healed_after_eio.rc == 137
+    assert getattr(healed_after_eio, "reason", "") == "job_disappeared_from_spool"
+
+    # 8. Unmounted empty mountpoint (pending/running/done subdirs absent) never triggers disappearance!
+    empty_spool = tmp_path / "mnt-empty-unmounted" / "spools" / "bench"
+    empty_spool.mkdir(parents=True, exist_ok=True)
+    empty_mapper = MountPathMapper((("/shared/empty", str(tmp_path / "mnt-empty-unmounted")),))
+    empty_exec = MountedSharedSpoolExecutor(
+        cfg,
+        mount_map=empty_mapper,
+        spool_dir="/shared/empty/spools/bench",
+        orphan_missing_min_strikes=1,
+        orphan_missing_grace_s=0.0,
+    )
+    for i in range(6):
+        assert empty_exec.poll_job(None, job_id, now=t4 + 2000.0 + i * 100.0).done is False
+    assert empty_exec._orphan_missing_strikes == {}
