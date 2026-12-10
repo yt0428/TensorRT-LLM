@@ -53,10 +53,27 @@ CACHE_ENV_MAPPING: dict[str, str] = {
 DEFAULT_WATCHER_STALE_S: float = 180.0
 
 #: Verdict reasons indicating session loss rather than job failure.
-SESSION_LOSS_REASONS: frozenset[str] = frozenset({"orphaned", "node_lost"})
+SESSION_LOSS_REASONS: frozenset[str] = frozenset(
+    {"orphaned", "node_lost", "orphaned_running_lease_lost"}
+)
 
 #: Subdirectory staged inside each spool holding the stdlib-only scheduler runtime.
 COMPUTE_RUNTIME_DIRNAME: str = "_compute"
+
+#: Standard spool subdirectories pre-created when staging or installing a spool.
+SPOOL_STANDARD_SUBDIRS: tuple[str, ...] = (
+    "pending",
+    "running",
+    "done",
+    "cancel",
+    "logs",
+    "watchers",
+    "gangs",
+    "history",
+    "lease-logs",
+    "_stage",
+    "_compute",
+)
 
 #: Environment variable controlling container-side defense-in-depth idle self-exit.
 ENV_IDLE_EXIT_S: str = "PERFOPT_IDLE_EXIT_S"
@@ -871,6 +888,15 @@ def _write_executable_atomic(path: Path, text: str) -> Path:
     return _write_bytes_atomic(path, text.encode("utf-8"), mode=0o755)
 
 
+def ensure_spool_subdirs(spool_local_dir: str | Path) -> Path:
+    """Create ``spool_local_dir`` and all :data:`SPOOL_STANDARD_SUBDIRS` idempotently."""
+    root = Path(spool_local_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    for subdir in SPOOL_STANDARD_SUBDIRS:
+        (root / subdir).mkdir(parents=True, exist_ok=True)
+    return root
+
+
 def stage_compute_runtime(spool_local_dir: str | Path) -> Path:
     """Copy the stdlib-only compute runtime into ``<spool_local_dir>/_compute/``.
 
@@ -879,12 +905,13 @@ def stage_compute_runtime(spool_local_dir: str | Path) -> Path:
     ``resolvehook/`` atomically without importing ``trtllm_modeling_v2``, so
     compute nodes on any shared filesystem can launch ``session_entry.sh``,
     cross-node ``py_rsh``, and the stdlib Python ``harness_driver`` with zero
-    control-host path dependencies.
+    control-host path dependencies. Also ensures all :data:`SPOOL_STANDARD_SUBDIRS`
+    exist under ``spool_local_dir``.
     """
     infra_dir = Path(__file__).resolve().parents[2] / "trtllm_modeling_v2" / "infra"
     compute_src = infra_dir / "compute"
-    target_dir = Path(spool_local_dir) / COMPUTE_RUNTIME_DIRNAME
-    target_dir.mkdir(parents=True, exist_ok=True)
+    spool_root = ensure_spool_subdirs(spool_local_dir)
+    target_dir = spool_root / COMPUTE_RUNTIME_DIRNAME
 
     files_src = infra_dir / "files.py"
     if not files_src.is_file():
@@ -1286,6 +1313,7 @@ def install_session_scripts(
         self_contained_spool=self_contained_spool,
     )
     target_dir = Path(out_dir) if out_dir is not None else Path(rendered.spool)
+    ensure_spool_subdirs(target_dir)
     written: dict[str, Path] = {
         "entry": _write_executable_atomic(target_dir / "session_entry.sh", rendered.entry_script),
         "env": _write_executable_atomic(target_dir / "session_env.sh", rendered.env_script),
@@ -2081,6 +2109,7 @@ __all__ = [
     "ENV_IDLE_EXIT_S",
     "POOL_TO_SPOOL_ROLE",
     "SESSION_LOSS_REASONS",
+    "SPOOL_STANDARD_SUBDIRS",
     "SPOOL_TO_POOL_ROLE",
     "RenderedSessionScripts",
     "SessionHealthStatus",
@@ -2092,6 +2121,7 @@ __all__ = [
     "check_session_ending",
     "default_spoolctl_path",
     "describe_compute_environment",
+    "ensure_spool_subdirs",
     "install_session_scripts",
     "map_pool_role",
     "poll_spool_job",

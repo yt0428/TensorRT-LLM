@@ -42,6 +42,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     ENV_SLURM_HELPER_ARGS,
     ENV_SLURM_PYTHON,
     MAINTENANCE_REASON_TOKENS,
+    SITE_MAINTENANCE_FILENAME,
     AccessPreflightResult,
     BrokerLeaseBackend,
     BrokerStepSpec,
@@ -3844,3 +3845,189 @@ def test_render_multistep_sbatch_kill_on_bad_exit_and_pgid_cleanup(tmp_path: Pat
     for pid in gc_pids:
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+
+
+def test_lease_supervisor_persists_maintenance_across_restart_and_exponential_backoff(
+    tmp_path: Path,
+) -> None:
+    """LeaseSupervisor persists .site_maintenance.json across restart with 600->1800->3600s backoff."""
+    spool = tmp_path / "spool-maint-persist"
+    pdir = spool / "pending"
+    pdir.mkdir(parents=True)
+    entry = spool / "session_entry.sh"
+    entry.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+
+    spec = LeaseSpec(
+        cluster="site-b",
+        role="bench",
+        spool=str(spool),
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="04:00:00",
+        container_image="/raid/images/trtllm.sqsh",
+        storage_mode="shared_fs",
+        max_concurrent_leases=4,
+    )
+
+    state: dict[str, Any] = {
+        "in_maint": True,
+        "jobs": [
+            {
+                "job_id": "9101",
+                "job_name": "perfopt-bench-lease-1n-init",
+                "state": "PENDING",
+                "nodes": 1,
+                "reason": "(ReqNodeNotAvail, Reserved for maintenance)",
+            }
+        ],
+        "squeue_calls": 0,
+        "sbatch_calls": 0,
+        "next_id": 9102,
+    }
+
+    def _runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if cmd[0] == "squeue":
+            state["squeue_calls"] += 1
+            lines = [
+                f"{j['job_id']}|{j['state']}|{j['nodes']}|4:00:00|4:00:00|{j['job_name']}|{j['reason']}"
+                for j in state["jobs"]
+            ]
+            return CommandOutput(0, stdout="\n".join(lines) + ("\n" if lines else ""))
+        if cmd[0] == "scancel":
+            jid = cmd[1]
+            state["jobs"] = [j for j in state["jobs"] if j["job_id"] != jid]
+            return CommandOutput(0, stdout="")
+        if cmd[0] == "sbatch" or (cmd[0] in ("sh", "bash") and "sbatch" in " ".join(cmd)):
+            state["sbatch_calls"] += 1
+            jid = str(state["next_id"])
+            state["next_id"] += 1
+            state["jobs"].append(
+                {
+                    "job_id": jid,
+                    "job_name": f"perfopt-bench-lease-1n-j{jid}",
+                    "state": "PENDING",
+                    "nodes": 1,
+                    "reason": "(ReqNodeNotAvail, Reserved for maintenance)"
+                    if state["in_maint"]
+                    else "(Resources)",
+                }
+            )
+            return CommandOutput(0, stdout=f"{jid};site-b\n")
+        return CommandOutput(1, stderr=f"unexpected command: {cmd}")
+
+    clock_now = [200_000.0]
+    t0 = clock_now[0]
+    sup1 = LeaseSupervisor(spec, entry, runner=_runner, clock=lambda: clock_now[0])
+
+    (pdir / "job-h1.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-h1 wall=1800\necho h1\n", encoding="utf-8"
+    )
+    # Hit #1 -> 600s cooldown persisted to .site_maintenance.json.
+    d1 = sup1.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=t0)
+    assert d1.action == "MAINTENANCE_BLOCKED"
+    assert sup1._maintenance_blocked_until == pytest.approx(t0 + 600.0)
+    maint_file = spool / SITE_MAINTENANCE_FILENAME
+    assert maint_file.is_file()
+    disk1 = json.loads(maint_file.read_text(encoding="utf-8"))
+    assert disk1["streak"] == 1
+    assert disk1["until_epoch"] == pytest.approx(t0 + 600.0)
+
+    # Simulate hot restart at t0 + 45s with brand-new LeaseSupervisor!
+    clock_now[0] = t0 + 45.0
+    sup2 = LeaseSupervisor(spec, entry, runner=_runner, clock=lambda: clock_now[0])
+    assert sup2._maintenance_blocked_until == pytest.approx(t0 + 600.0)
+    assert sup2._maintenance_streak == 1
+
+    # Inside inherited cooldown: 0 squeue / 0 sbatch calls, immediately returns MAINTENANCE_BLOCKED!
+    (pdir / "job-during-restart.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-r1 wall=1800\necho r1\n", encoding="utf-8"
+    )
+    squeue_before = state["squeue_calls"]
+    d_restarted = sup2.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=clock_now[0])
+    assert d_restarted.action == "MAINTENANCE_BLOCKED"
+    assert "maintenance cooldown active" in d_restarted.reason
+    assert state["squeue_calls"] == squeue_before
+    assert state["sbatch_calls"] == 0
+    assert not (pdir / "job-during-restart.sh").exists()
+
+    # Hit #2 after 600s expires: Slurm still reports maintenance -> backoff escalates to 1800s!
+    t1 = t0 + 600.0
+    clock_now[0] = t1
+    state["jobs"].append(
+        {
+            "job_id": "9150",
+            "job_name": "perfopt-bench-lease-1n-m2",
+            "state": "PENDING",
+            "nodes": 1,
+            "reason": "(ReqNodeNotAvail, Reserved for maintenance)",
+        }
+    )
+    (pdir / "job-h2.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-h2 wall=1800\necho h2\n", encoding="utf-8"
+    )
+    d2 = sup2.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=t1)
+    assert d2.action == "MAINTENANCE_BLOCKED"
+    assert sup2._maintenance_blocked_until == pytest.approx(t1 + 1800.0)
+    disk2 = json.loads(maint_file.read_text(encoding="utf-8"))
+    assert disk2["streak"] == 2
+    assert disk2["until_epoch"] == pytest.approx(t1 + 1800.0)
+
+    # Hit #3 after 1800s expires: escalates to 3600s cap!
+    t2 = t1 + 1800.0
+    clock_now[0] = t2
+    state["jobs"].append(
+        {
+            "job_id": "9151",
+            "job_name": "perfopt-bench-lease-1n-m3",
+            "state": "PENDING",
+            "nodes": 1,
+            "reason": "(ReqNodeNotAvail, Reserved for maintenance)",
+        }
+    )
+    (pdir / "job-h3.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-h3 wall=1800\necho h3\n", encoding="utf-8"
+    )
+    d3 = sup2.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=t2)
+    assert d3.action == "MAINTENANCE_BLOCKED"
+    assert sup2._maintenance_blocked_until == pytest.approx(t2 + 3600.0)
+    disk3 = json.loads(maint_file.read_text(encoding="utf-8"))
+    assert disk3["streak"] == 3
+    assert disk3["until_epoch"] == pytest.approx(t2 + 3600.0)
+
+    # Hit #4 after 3600s expires: stays capped at 3600s!
+    t3 = t2 + 3600.0
+    clock_now[0] = t3
+    state["jobs"].append(
+        {
+            "job_id": "9152",
+            "job_name": "perfopt-bench-lease-1n-m4",
+            "state": "PENDING",
+            "nodes": 1,
+            "reason": "(ReqNodeNotAvail, Reserved for maintenance)",
+        }
+    )
+    (pdir / "job-h4.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-h4 wall=1800\necho h4\n", encoding="utf-8"
+    )
+    d4 = sup2.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=t3)
+    assert d4.action == "MAINTENANCE_BLOCKED"
+    assert sup2._maintenance_blocked_until == pytest.approx(t3 + 3600.0)
+    disk4 = json.loads(maint_file.read_text(encoding="utf-8"))
+    assert disk4["streak"] == 4
+    assert disk4["until_epoch"] == pytest.approx(t3 + 3600.0)
+
+    # After maintenance ends & TTL expires -> PROVISIONED clears streak=0 and deletes .site_maintenance.json!
+    state["in_maint"] = False
+    t4 = t3 + 3600.0
+    clock_now[0] = t4
+    (pdir / "job-recovered.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-ok wall=1800\necho ok\n", encoding="utf-8"
+    )
+    d_ok = sup2.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=t4)
+    assert d_ok.action == "PROVISIONED"
+    assert sup2._maintenance_blocked_until == 0.0
+    assert sup2._maintenance_streak == 0
+    assert not maint_file.exists()
