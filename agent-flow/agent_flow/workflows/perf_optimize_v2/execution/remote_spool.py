@@ -216,6 +216,7 @@ def default_remote_env(
         "OMPI_ALLOW_RUN_AS_ROOT": "1",
         "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
         "CUDA_DEVICE_MAX_CONNECTIONS": "8",
+        "AIPERF_HTTP_KEEPALIVE_TIMEOUT": "4",
         "UCX_TLS": "cuda_ipc,cuda_copy,sm,self,tcp",
         "UCX_TCP_AF_PRIO": "inet",
     }
@@ -1312,6 +1313,8 @@ class RemoteSpoolConfig:
     cuda_architectures: str = ""
     required_build_artifacts: tuple[str, ...] = DEFAULT_REQUIRED_BUILD_ARTIFACTS
     use_gres: bool = True
+    segment: int | None = None
+    use_segment: bool = False
     helper_extra_args: tuple[str, ...] = ()
     storage_mode: StorageMode = "node_local"
     extra_build_args: tuple[str, ...] = ()
@@ -1348,6 +1351,12 @@ class RemoteSpoolConfig:
             raise ValueError(
                 f"invalid storage_mode {self.storage_mode!r}; expected one of {STORAGE_MODES}"
             )
+        if self.segment is not None and (
+            isinstance(self.segment, bool) or not isinstance(self.segment, int) or self.segment < 1
+        ):
+            raise ValueError(f"segment must be an integer >= 1, got {self.segment!r}")
+        if not isinstance(self.use_segment, bool):
+            raise ValueError(f"use_segment must be a bool, got {self.use_segment!r}")
         _validate_compute_host_path(
             self.remote_root,
             label="remote_root",
@@ -1643,6 +1652,16 @@ class RemoteSpoolConfig:
         resolved_use_gres = (
             bool(use_gres) if use_gres is not None else bool(lease_cfg.get("use_gres", True))
         )
+        raw_segment = lease_cfg.get("segment")
+        resolved_segment = (
+            int(raw_segment)
+            if isinstance(raw_segment, int)
+            and not isinstance(raw_segment, bool)
+            and raw_segment >= 1
+            else None
+        )
+        raw_use_segment = lease_cfg.get("use_segment", False)
+        resolved_use_segment = bool(raw_use_segment) if isinstance(raw_use_segment, bool) else False
         access_cfg = env_cfg.get("access") if isinstance(env_cfg.get("access"), Mapping) else {}
         access_helper_cmd = tuple(
             str(a).strip() for a in (access_cfg.get("helper_cmd") or ()) if str(a).strip()
@@ -1809,6 +1828,8 @@ class RemoteSpoolConfig:
                 else DEFAULT_REQUIRED_BUILD_ARTIFACTS
             ),
             use_gres=resolved_use_gres,
+            segment=resolved_segment,
+            use_segment=resolved_use_segment,
             helper_extra_args=resolved_helper_extra,
             storage_mode=resolved_storage_mode,
             extra_build_args=tuple(str(a) for a in extra_build_args if str(a).strip()),
@@ -3158,7 +3179,7 @@ def build_multinode_or_disagg_steps(
 
     if eff_deployment == "agg":
         base_cfg = _load_yaml_mapping(base_config_yaml)
-        merged_env = dict(base_env)
+        agg_overlay_env: dict[str, str] = {}
         if overlay_mapping is not None:
             patch = overlay_mapping.get("serving_config_patch")
             if isinstance(patch, Mapping):
@@ -3166,7 +3187,7 @@ def build_multinode_or_disagg_steps(
             ov_env = overlay_mapping.get("env")
             if isinstance(ov_env, Mapping):
                 for rk, rv in ov_env.items():
-                    merged_env[str(rk)] = str(rv)
+                    agg_overlay_env[str(rk)] = str(rv)
         merged_yaml = yaml.safe_dump(base_cfg, sort_keys=True)
         staged_files["config/merged_serving_config.yaml"] = merged_yaml.encode("utf-8")
 
@@ -3195,7 +3216,16 @@ def build_multinode_or_disagg_steps(
         agg_ep_file = f"{run_dir}/endpoints/agg_server.endpoint"
         port = int(server_port)
 
-        srv_env_lines = _render_env_exports_with_pythonpath(merged_env, prepend_pythonpath=workdir)
+        agg_base_env = dict(base_env)
+        if unset_forced_al:
+            agg_base_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+            agg_overlay_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+        agg_base_env_lines = _render_env_exports_with_pythonpath(
+            agg_base_env, prepend_pythonpath=""
+        )
+        agg_role_env_lines = _render_env_exports_with_pythonpath(
+            agg_overlay_env, prepend_pythonpath=workdir
+        )
         serve_args = (
             f"trtllm-llmapi-launch trtllm-serve {shlex.quote(ckpt)} "
             f'--host "$STEP_HOST" --port {port} '
@@ -3218,9 +3248,10 @@ def build_multinode_or_disagg_steps(
                 step_name="agg_server",
             ),
             f"cd {shlex.quote(workdir)} || exit 1",
-            *srv_env_lines,
-            *python_path_lines,
+            *agg_base_env_lines,
             *setup_lines,
+            *agg_role_env_lines,
+            *python_path_lines,
             *(
                 ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
                 if unset_forced_al
@@ -3253,13 +3284,13 @@ def build_multinode_or_disagg_steps(
         staged_files["steps/step_0_agg_server.sh"] = srv_script.encode("utf-8")
 
         base_url_expr = f"http://${{HEAD_NODE}}:{port}"
-        main_env_lines = _render_env_exports_with_pythonpath(merged_env, prepend_pythonpath=workdir)
         main_lines: list[str] = [
             "set -euo pipefail",
             f"cd {shlex.quote(workdir)} || exit 1",
-            *main_env_lines,
-            *python_path_lines,
+            *agg_base_env_lines,
             *setup_lines,
+            *agg_role_env_lines,
+            *python_path_lines,
             *(
                 ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
                 if unset_forced_al
@@ -3449,11 +3480,17 @@ def build_multinode_or_disagg_steps(
         ctx_step_name = f"ctx_{p_idx}"
         service_step_names.append(ctx_step_name)
 
-        ctx_env = dict(base_env)
-        ctx_env.update(ctx_env_extra)
-        ctx_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
-        ctx_env["CUDA_DEVICE_MAX_CONNECTIONS"] = "32"
-        ctx_env_lines = _render_env_exports_with_pythonpath(ctx_env, prepend_pythonpath=workdir)
+        ctx_base_env = dict(base_env)
+        ctx_base_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+        ctx_role_env = dict(ctx_env_extra)
+        ctx_role_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+        ctx_role_env["CUDA_DEVICE_MAX_CONNECTIONS"] = "32"
+        ctx_base_env_lines = _render_env_exports_with_pythonpath(
+            ctx_base_env, prepend_pythonpath=""
+        )
+        ctx_role_env_lines = _render_env_exports_with_pythonpath(
+            ctx_role_env, prepend_pythonpath=workdir
+        )
 
         ctx_tp, ctx_ep, ctx_pp = _derive_parallel_sizes(ctx_cfg, p_gpus)
         ctx_parallel_flags = _format_serve_parallel_flags(ctx_tp, ctx_ep, ctx_pp)
@@ -3470,10 +3507,10 @@ def build_multinode_or_disagg_steps(
                 step_name=ctx_step_name,
             ),
             f"cd {shlex.quote(workdir)} || exit 1",
-            *ctx_env_lines,
-            *python_path_lines,
+            *ctx_base_env_lines,
             *setup_lines,
-            "export CUDA_DEVICE_MAX_CONNECTIONS=32",
+            *ctx_role_env_lines,
+            *python_path_lines,
             "unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true",
             '_RANK="${SLURM_PROCID:-0}"',
             '_LOCAL_RANK="${SLURM_LOCALID:-0}"',
@@ -3539,21 +3576,34 @@ def build_multinode_or_disagg_steps(
         gen_step_name = f"gen_{d_idx}"
         service_step_names.append(gen_step_name)
 
-        gen_env = dict(base_env)
-        gen_env.update(gen_env_extra)
-        gen_env.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "8")
-        if not gen_env.get("CUDA_DEVICE_MAX_CONNECTIONS"):
-            gen_env["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+        gen_base_env = dict(base_env)
+        gen_role_env = dict(gen_env_extra)
+        gen_max_conn = (
+            str(
+                gen_role_env.get("CUDA_DEVICE_MAX_CONNECTIONS")
+                or gen_base_env.get("CUDA_DEVICE_MAX_CONNECTIONS")
+                or "8"
+            ).strip()
+            or "8"
+        )
+        gen_role_env["CUDA_DEVICE_MAX_CONNECTIONS"] = gen_max_conn
         if (
             forced_al is not None
             and str(forced_al).strip()
-            and "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" not in gen_env
+            and "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" not in gen_role_env
+            and "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" not in gen_base_env
             and not unset_forced_al
         ):
-            gen_env["TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"] = str(forced_al).strip()
+            gen_role_env["TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"] = str(forced_al).strip()
         if unset_forced_al:
-            gen_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
-        gen_env_lines = _render_env_exports_with_pythonpath(gen_env, prepend_pythonpath=workdir)
+            gen_base_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+            gen_role_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+        gen_base_env_lines = _render_env_exports_with_pythonpath(
+            gen_base_env, prepend_pythonpath=""
+        )
+        gen_role_env_lines = _render_env_exports_with_pythonpath(
+            gen_role_env, prepend_pythonpath=workdir
+        )
 
         gen_tp, gen_ep, gen_pp = _derive_parallel_sizes(gen_cfg, d_gpus)
         gen_parallel_flags = _format_serve_parallel_flags(gen_tp, gen_ep, gen_pp)
@@ -3579,10 +3629,10 @@ def build_multinode_or_disagg_steps(
                 step_name=gen_step_name,
             ),
             f"cd {shlex.quote(workdir)} || exit 1",
-            *gen_env_lines,
-            *python_path_lines,
+            *gen_base_env_lines,
             *setup_lines,
-            f"export CUDA_DEVICE_MAX_CONNECTIONS={shlex.quote(gen_env['CUDA_DEVICE_MAX_CONNECTIONS'])}",
+            *gen_role_env_lines,
+            *python_path_lines,
             *(
                 ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
                 if unset_forced_al
@@ -3628,12 +3678,21 @@ def build_multinode_or_disagg_steps(
         )
         node_offset += d_nodes
 
-    proxy_env = dict(base_env)
+    proxy_base_env = dict(base_env)
+    proxy_role_env: dict[str, str] = {}
     raw_proxy_env = disagg_spec.get("proxy_env")
     if isinstance(raw_proxy_env, Mapping):
         for rk, rv in raw_proxy_env.items():
-            proxy_env[str(rk)] = str(rv)
-    proxy_env_lines = _render_env_exports_with_pythonpath(proxy_env, prepend_pythonpath=workdir)
+            proxy_role_env[str(rk)] = str(rv)
+    if unset_forced_al:
+        proxy_base_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+        proxy_role_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+    proxy_base_env_lines = _render_env_exports_with_pythonpath(
+        proxy_base_env, prepend_pythonpath=""
+    )
+    proxy_role_env_lines = _render_env_exports_with_pythonpath(
+        proxy_role_env, prepend_pythonpath=workdir
+    )
 
     disagg_render_spec = {
         "ctx_files": ctx_endpoint_files,
@@ -3653,9 +3712,11 @@ def build_multinode_or_disagg_steps(
     main_lines = [
         "set -euo pipefail",
         f"cd {shlex.quote(workdir)} || exit 1",
-        *proxy_env_lines,
-        *python_path_lines,
+        *proxy_base_env_lines,
         *setup_lines,
+        *proxy_role_env_lines,
+        *python_path_lines,
+        *(["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"] if unset_forced_al else []),
         'PROXY_PID=""',
         *_render_done_receipt_trap_lines(
             python_bin=python_bin,
@@ -4065,7 +4126,15 @@ class _BaseRemoteSpoolExecutor:
                 and "timeslice" not in name.lower()
             ):
                 prioritized_results.append((2, str(path)))
-            elif name == "l2_accuracy_results.json":
+            elif (
+                name == "l2_accuracy_results.json"
+                or (name.startswith("l2_accuracy_results") and name.endswith(".json"))
+                or (
+                    name.startswith("results_")
+                    and name.endswith(".json")
+                    and any(part in ("l2", "l2_accuracy_results.json") for part in path.parts)
+                )
+            ):
                 prioritized_results.append((3, str(path)))
             elif name.endswith((".nsys-rep", ".sqlite", ".ncu-rep")):
                 prioritized_results.append((4, str(path)))
@@ -4293,6 +4362,8 @@ class _BaseRemoteSpoolExecutor:
             container_workdir=workdir,
             job_name=job_name,
             use_gres=self.config.use_gres,
+            segment=self.config.segment,
+            use_segment=self.config.use_segment,
             helper_extra_args=self.config.helper_extra_args,
             storage_mode=self.config.storage_mode,
             step_args=self.config.step_args,
@@ -5602,6 +5673,7 @@ class _BaseRemoteSpoolExecutor:
         commit_sha: str,
         runner_dir: Path,
         out_dir: Path,
+        overlay_path: Path | None = None,
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
@@ -5639,6 +5711,7 @@ class _BaseRemoteSpoolExecutor:
                 deployment=eff_deployment or "agg",
                 disagg_spec=eff_disagg,
                 total_gpus=req_gpus,
+                overlay_path=overlay_path,
                 base_config_bytes=base_cfg_bytes,
                 commit_sha=commit_sha,
                 src_remote_dir=staged_src_remote_dir,
@@ -5648,6 +5721,11 @@ class _BaseRemoteSpoolExecutor:
                 unset_forced_al=True,
             )
 
+        overlay_flag = (
+            ' --overlay "__REMOTE_RUN_DIR__/overlay/candidate_overlay.yaml"'
+            if overlay_path is not None
+            else ""
+        )
         wait_cmd = (
             'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
             '--mode l2 --out-dir "__REMOTE_OUT_DIR__/l2"'
@@ -5657,7 +5735,8 @@ class _BaseRemoteSpoolExecutor:
             'bash "__REMOTE_RUN_DIR__/runner/launch_server.sh" '
             "--unset-forced-al "
             '--base-config "__REMOTE_RUN_DIR__/config/base_serving_config.yaml" '
-            f"--ready-timeout {int(ready_timeout_s)} "
+            f"--ready-timeout {int(ready_timeout_s)}"
+            f"{overlay_flag} "
             '--out-dir "__REMOTE_OUT_DIR__/server" '
             f"--wait-cmd {shlex.quote(wait_cmd)}"
         )
@@ -5668,6 +5747,7 @@ class _BaseRemoteSpoolExecutor:
             command=reconcile_cmd,
             runner_dir=runner_dir,
             out_dir=out_dir,
+            overlay_path=overlay_path,
             base_config_bytes=base_cfg_bytes,
             commit_sha=commit_sha,
             src_remote_dir=staged_src_remote_dir,
@@ -5692,6 +5772,7 @@ class _BaseRemoteSpoolExecutor:
         commit_sha: str,
         runner_dir: Path,
         out_dir: Path,
+        overlay_path: Path | None = None,
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
@@ -5706,6 +5787,7 @@ class _BaseRemoteSpoolExecutor:
             commit_sha=commit_sha,
             runner_dir=runner_dir,
             out_dir=out_dir,
+            overlay_path=overlay_path,
             base_config_path=base_config_path,
             ready_timeout_s=ready_timeout_s,
             wall_s=wall_s,

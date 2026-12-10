@@ -106,6 +106,8 @@ LEASE_KEYS: tuple[str, ...] = (
     "handover_lead",
     "extra_args",
     "use_gres",
+    "segment",
+    "use_segment",
     "job_name",
     "job_name_prefix",
     "helper_extra_args",
@@ -303,6 +305,8 @@ class LeaseSpec:
     handover_lead: str | None = None
     extra_args: tuple[str, ...] = ()
     use_gres: bool = True
+    segment: int | None = None
+    use_segment: bool = False
     job_name: str = ""
     job_name_prefix: str = ""
     helper_extra_args: tuple[str, ...] = ()
@@ -326,6 +330,10 @@ class LeaseSpec:
             out["handover_lead"] = self.handover_lead
         if self.extra_args:
             out["extra_args"] = list(self.extra_args)
+        if self.segment is not None:
+            out["segment"] = self.segment
+        if self.use_segment:
+            out["use_segment"] = self.use_segment
         if self.job_name:
             out["job_name"] = self.job_name
         if self.job_name_prefix:
@@ -769,6 +777,21 @@ def _validate_lease(block: Any, errors: list[str], *, where: str) -> LeaseSpec |
     else:
         use_gres = raw_use_gres
 
+    raw_segment = block.get("segment")
+    segment_val: int | None = None
+    if raw_segment is not None:
+        if not _is_int(raw_segment) or raw_segment < 1:
+            errors.append(f"'{where}.segment' must be an integer >= 1")
+        else:
+            segment_val = int(raw_segment)
+
+    raw_use_segment = block.get("use_segment", False)
+    if not isinstance(raw_use_segment, bool):
+        errors.append(f"'{where}.use_segment' must be true or false")
+        use_segment = False
+    else:
+        use_segment = raw_use_segment
+
     job_name = block.get("job_name", "")
     if job_name is None:
         job_name = ""
@@ -810,6 +833,8 @@ def _validate_lease(block: Any, errors: list[str], *, where: str) -> LeaseSpec |
         handover_lead=None if handover_lead is None else str(handover_lead),
         extra_args=extra_args,
         use_gres=use_gres,
+        segment=segment_val,
+        use_segment=use_segment,
         job_name=job_name.strip(),
         job_name_prefix=job_name_prefix.strip(),
         helper_extra_args=helper_extra_args,

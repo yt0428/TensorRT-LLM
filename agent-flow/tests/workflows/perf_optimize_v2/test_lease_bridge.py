@@ -2264,3 +2264,166 @@ def test_render_multistep_sbatch_service_status_and_fallback_done(tmp_path: Path
             service_status_dir=str(svc_status_dir),
             service_step_names=("only_one",),
         )
+
+
+def test_lease_segment_and_use_segment_in_sbatch_and_broker(tmp_path: Path) -> None:
+    """Verify segment / use_segment emit #SBATCH --segment=<N> and broker --segment <N> without duplicates."""
+    steps = [
+        BrokerStepSpec(
+            command=("bash", "-c", "echo ctx"),
+            image="/shared/images/runtime.sqsh",
+            container_name="seg-ctx",
+            nodes=1,
+            ntasks=4,
+            ntasks_per_node=4,
+            gpus_per_node=4,
+            relative=0,
+        ),
+        BrokerStepSpec(
+            command=("bash", "-c", "echo main"),
+            image="/shared/images/runtime.sqsh",
+            container_name="seg-main",
+            overlap=True,
+            nodes=1,
+            ntasks=1,
+            ntasks_per_node=1,
+            relative=0,
+        ),
+    ]
+
+    # 1. use_segment=True + nodes=3 automatically resolves segment=3.
+    spec_auto = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=str(tmp_path / "spool"),
+        nodes=3,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="02:00:00",
+        container_image="/shared/images/runtime.sqsh",
+        helper_extra_args=("--agent", "runner", "--cluster", "site-seg"),
+        use_segment=True,
+        use_gres=False,
+        storage_mode="shared_fs",
+    )
+    assert spec_auto.resolved_segment() == 3
+    assert LeaseSpec.from_dict(spec_auto.to_dict()) == spec_auto
+
+    sbatch_auto = render_multistep_sbatch(spec_auto, steps, job_name="seg-auto-3n")
+    assert "#SBATCH --segment=3" in sbatch_auto
+    sbatch_file = tmp_path / "seg_auto.sbatch"
+    sbatch_file.write_text(sbatch_auto, encoding="utf-8")
+    syntax = subprocess.run(["bash", "-n", str(sbatch_file)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+    lease_sbatch_auto = render_slurm_lease_sbatch(
+        spec_auto, str(tmp_path / "spool" / "session_entry.sh")
+    )
+    assert "#SBATCH --segment=3" in lease_sbatch_auto
+
+    recorded_cmds: list[tuple[str, ...]] = []
+
+    def _ok_runner(argv: Sequence[str]) -> CommandOutput:
+        recorded_cmds.append(tuple(str(a) for a in argv))
+        return CommandOutput(returncode=0, stdout='{"job_id": "3100101"}\n')
+
+    backend = BrokerLeaseBackend(
+        spec=spec_auto,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_ok_runner,
+    )
+    backend.submit_steps(
+        spec_auto,
+        steps,
+        steps_file=tmp_path / "steps_auto.json",
+        job_name="seg-auto-steps",
+    )
+    steps_cmd = recorded_cmds[-1]
+    assert steps_cmd.count("--segment") == 1
+    assert steps_cmd[steps_cmd.index("--segment") + 1] == "3"
+
+    backend.submit(
+        spec_auto,
+        str(tmp_path / "spool" / "session_entry.sh"),
+        attempt_id="att-seg1",
+    )
+    submit_cmd = recorded_cmds[-1]
+    assert submit_cmd.count("--segment") == 1
+    assert submit_cmd[submit_cmd.index("--segment") + 1] == "3"
+
+    # 2. use_segment=True + nodes=1 does NOT emit --segment.
+    spec_1n = LeaseSpec.from_task_spec(
+        {
+            "environment": {
+                "storage_mode": "shared_fs",
+                "gpus_per_node": 4,
+                "container_image": "/shared/images/runtime.sqsh",
+                "sessions": [
+                    {
+                        "name": "bench-1n",
+                        "pool": "bench",
+                        "spool": str(tmp_path / "spool"),
+                        "nodes": 1,
+                    }
+                ],
+                "lease": {
+                    "provider": "slurm_broker",
+                    "partition": "gpu-part",
+                    "account": "perf-acct",
+                    "max_nodes": 1,
+                    "time_limit": "01:00:00",
+                    "use_gres": False,
+                    "use_segment": True,
+                    "storage_mode": "shared_fs",
+                    "helper_extra_args": ["--cluster", "site-seg"],
+                },
+            }
+        }
+    )
+    assert spec_1n.use_segment is True
+    assert spec_1n.resolved_segment() is None
+    assert "--segment" not in render_multistep_sbatch(spec_1n, steps, job_name="seg-1n")
+    assert "--segment" not in backend.build_submit_steps_argv(
+        spec_1n, tmp_path / "steps_1n.json", job_name="seg-1n"
+    )
+    assert "--segment" not in backend.build_submit_argv(
+        spec_1n,
+        str(tmp_path / "spool" / "session_entry.sh"),
+        job_name="seg-1n",
+        container_name="seg-1n",
+    )
+
+    # 3. Explicit segment=3 overrides and deduplicates any stale --segment in extra_sbatch_args.
+    spec_explicit = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=str(tmp_path / "spool"),
+        nodes=2,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="02:00:00",
+        container_image="/shared/images/runtime.sqsh",
+        helper_extra_args=("--cluster", "site-seg"),
+        segment=3,
+        extra_sbatch_args=("--segment=8", "--segment", "6", "--nice=10"),
+        use_gres=False,
+        storage_mode="shared_fs",
+    )
+    sbatch_exp = render_multistep_sbatch(spec_explicit, steps, job_name="seg-exp")
+    assert sbatch_exp.count("#SBATCH --segment=") == 1
+    assert "#SBATCH --segment=3" in sbatch_exp
+    assert "#SBATCH 6" not in sbatch_exp
+    assert "#SBATCH --nice=10" in sbatch_exp
+
+    cmd_exp = backend.build_submit_steps_argv(
+        spec_explicit, tmp_path / "steps_exp.json", job_name="seg-exp"
+    )
+    assert cmd_exp.count("--segment") == 1
+    assert cmd_exp[cmd_exp.index("--segment") + 1] == "3"
+
+    with pytest.raises(ValueError, match="segment must be an integer >= 1"):
+        LeaseSpec(spool=str(tmp_path / "spool"), segment=0)
+    with pytest.raises(ValueError, match="use_segment must be a bool"):
+        LeaseSpec(spool=str(tmp_path / "spool"), use_segment="yes")  # type: ignore[arg-type]

@@ -20,6 +20,7 @@ from __future__ import annotations
 import copy
 import inspect
 import json
+import math
 import os
 import platform
 import re
@@ -156,6 +157,31 @@ _NON_BENCH_SUMMARY_JSON_NAMES: frozenset[str] = frozenset(
         "l1_logits_check.json",
         "l2_accuracy_results.json",
         "provenance.json",
+    }
+)
+_L2_PRIMARY_METRIC_KEYS: tuple[str, ...] = (
+    "exact_match,strict-match",
+    "exact_match,flexible-extract",
+    "exact_match,none",
+    "exact_match",
+    "acc_norm,none",
+    "acc_norm",
+    "acc,none",
+    "acc",
+    "pass@1,none",
+    "pass@1",
+)
+_L2_NON_SCORE_KEYS: frozenset[str] = frozenset(
+    {
+        "rc",
+        "ok",
+        "elapsed_s",
+        "duration_s",
+        "total_gpus",
+        "gpus",
+        "nodes",
+        "failed_requests",
+        "fatal_errors",
     }
 )
 _DEP_HINT_RE = re.compile(
@@ -556,6 +582,165 @@ def _extract_artifact_paths(raw_artifacts: Any) -> list[str]:
                 if s not in paths:
                     paths.append(s)
     return paths
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
+
+def _extract_l2_metric_value(entry: Any) -> float | None:
+    direct = _finite_float(entry)
+    if direct is not None:
+        return direct
+    if not isinstance(entry, Mapping):
+        return None
+    for key in _L2_PRIMARY_METRIC_KEYS:
+        if key in entry:
+            val = _finite_float(entry[key])
+            if val is not None:
+                return val
+    for key in sorted(entry.keys(), key=str):
+        low = str(key).lower()
+        if "stderr" in low or low in ("alias", "sample_len", "samples"):
+            continue
+        val = _finite_float(entry[key])
+        if val is not None:
+            return val
+    return None
+
+
+def _is_l2_results_json_file(path: Path) -> bool:
+    name = path.name
+    if name == "l2_accuracy_results.json":
+        return True
+    if name.startswith("l2_accuracy_results") and name.endswith(".json"):
+        return True
+    if (
+        name.startswith("results_")
+        and name.endswith(".json")
+        and any(part in ("l2", "l2_accuracy_results.json") for part in path.parts)
+    ):
+        return True
+    return False
+
+
+def _parse_l2_accuracy_json(path: Path) -> dict[str, float]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, Mapping):
+        return {}
+    scores: dict[str, float] = {}
+    for container_key in ("accuracy_scores", "results", "scores"):
+        block = payload.get(container_key)
+        if not isinstance(block, Mapping):
+            continue
+        for bench_name, raw_entry in block.items():
+            key = str(bench_name).strip()
+            if not key:
+                continue
+            val = _extract_l2_metric_value(raw_entry)
+            if val is not None:
+                scores[key] = val
+        if scores:
+            return scores
+    if path.name == "l2_accuracy_results.json":
+        for raw_key, raw_val in payload.items():
+            key = str(raw_key).strip()
+            if not key or key in _L2_NON_SCORE_KEYS:
+                continue
+            val = _finite_float(raw_val)
+            if val is not None:
+                scores[key] = val
+    return scores
+
+
+def _extract_l2_accuracy_scores(
+    raw_map: Mapping[str, Any],
+    *,
+    search_dirs: Sequence[Path] = (),
+) -> dict[str, float]:
+    candidate_files: list[Path] = []
+    seen_files: set[str] = set()
+
+    def _add_candidate(path: Path) -> None:
+        if path.is_file() and _is_l2_results_json_file(path):
+            key = str(path)
+            if key not in seen_files:
+                seen_files.add(key)
+                candidate_files.append(path)
+        elif path.is_dir():
+            for child in sorted(path.rglob("*.json")):
+                if child.is_file() and _is_l2_results_json_file(child):
+                    key = str(child)
+                    if key not in seen_files:
+                        seen_files.add(key)
+                        candidate_files.append(child)
+
+    raw_paths = raw_map.get("raw_result_paths")
+    if isinstance(raw_paths, (list, tuple)):
+        for item in raw_paths:
+            if isinstance(item, (str, Path)) and str(item).strip():
+                _add_candidate(Path(str(item).strip()))
+    for art_path in _extract_artifact_paths(
+        raw_map.get("artifact_paths") or raw_map.get("artifacts")
+    ):
+        _add_candidate(Path(art_path))
+    for scan_dir in search_dirs:
+        _add_candidate(Path(scan_dir))
+
+    scores: dict[str, float] = {}
+    for file_path in candidate_files:
+        scores.update(_parse_l2_accuracy_json(file_path))
+
+    explicit_scores = raw_map.get("accuracy_scores")
+    if isinstance(explicit_scores, Mapping):
+        for raw_k, raw_v in explicit_scores.items():
+            key = str(raw_k).strip()
+            val = _finite_float(raw_v)
+            if key and val is not None:
+                scores[key] = val
+    return scores
+
+
+def _evaluate_l2_accuracy_threshold(
+    scores: Mapping[str, float],
+    l2_spec: Any,
+) -> bool | None:
+    if not scores or l2_spec is None:
+        return None
+    ref_val = _finite_float(getattr(l2_spec, "reference", None))
+    if ref_val is None:
+        return None
+    bench = str(getattr(l2_spec, "benchmark", "") or "").strip()
+    measured: float | None = None
+    if bench:
+        if bench in scores:
+            measured = scores[bench]
+        else:
+            bench_low = bench.lower()
+            for key, val in scores.items():
+                if key.lower() == bench_low:
+                    measured = val
+                    break
+            if measured is None:
+                for key, val in scores.items():
+                    if key.lower().startswith(bench_low):
+                        measured = val
+                        break
+    if measured is None and len(scores) == 1:
+        measured = next(iter(scores.values()))
+    if measured is None:
+        return None
+    ref_pct = ref_val * 100.0 if ref_val <= 1.0 else ref_val
+    meas_pct = measured * 100.0 if measured <= 1.0 else measured
+    raw_drop = _finite_float(getattr(l2_spec, "max_drop_pct", None))
+    max_drop = raw_drop if raw_drop is not None else 0.0
+    return (ref_pct - meas_pct) <= max_drop + 1e-9
 
 
 def _normalize_sweep_points(sweep_plan: Any, workspace: Path) -> list[dict[str, Any]]:
@@ -5541,6 +5726,43 @@ class PerfOptimizeV2Workflow:
             out_ms = self.workspace / MILESTONES_DIRNAME / f"{task.id}.json"
             write_receipt_json(out_ms, signed_ms)
         elif "bench_passed" in raw_map or "accuracy_passed" in raw_map or "ok" in raw_map:
+            ms_arts = _extract_artifact_paths(
+                raw_map.get("artifact_paths") or raw_map.get("artifacts")
+            )
+            accuracy_scores = _extract_l2_accuracy_scores(
+                raw_map,
+                search_dirs=(self.workspace / MILESTONES_DIRNAME / task.id,),
+            )
+            raw_rc = raw_map.get("rc")
+            rc_val: int | None = None
+            if raw_rc is not None and not isinstance(raw_rc, bool):
+                try:
+                    rc_val = int(raw_rc)
+                except (TypeError, ValueError):
+                    rc_val = None
+            job_failed = (raw_map.get("ok") is False) or (rc_val is not None and rc_val != 0)
+            if job_failed and not accuracy_scores:
+                detail = str(raw_map.get("detail") or raw_map.get("summary") or "").strip()
+                summary = (
+                    f"milestone_reconcile {task.id} failed without valid L2 accuracy results "
+                    f"(ok={raw_map.get('ok')!r}, rc={rc_val!r}); treating as environment failure "
+                    "without triggering accuracy bisect"
+                )
+                if detail:
+                    summary = f"{summary}: {detail}"
+                return WorkerOutcome(
+                    decision="BLOCKED",
+                    blocked_reason="environment",
+                    summary=summary,
+                    payload={
+                        "artifacts": ms_arts,
+                        "ok": False,
+                        "rc": rc_val,
+                        "l2_results_missing": True,
+                        **({"detail": detail} if detail else {}),
+                    },
+                )
+
             head_sha = str(raw_map.get("commit_sha") or self._current_head())
             with self._ledger_lock, self.blackboard.locked():
                 cur_ledger = AttributionLedger.load_or_empty(self.blackboard.ledger_path)
@@ -5549,9 +5771,16 @@ class PerfOptimizeV2Workflow:
                 str(c) for c in (raw_map.get("reconciled_commits") or default_commits)
             )
             ok_default = bool(raw_map.get("ok", False))
-            ms_arts = _extract_artifact_paths(
-                raw_map.get("artifact_paths") or raw_map.get("artifacts")
-            )
+            if "accuracy_passed" in raw_map:
+                accuracy_passed = bool(raw_map["accuracy_passed"])
+            else:
+                threshold_ok = _evaluate_l2_accuracy_threshold(
+                    accuracy_scores,
+                    self.task_spec.gates.accuracy.l2_milestone,
+                )
+                accuracy_passed = (
+                    ok_default if threshold_ok is None else (ok_default and threshold_ok)
+                )
             signed_ms = _sign_receipt_compat(
                 MilestoneReceipt(
                     milestone_id=str(raw_map.get("milestone_id") or task.id),
@@ -5561,14 +5790,12 @@ class PerfOptimizeV2Workflow:
                     hygiene_ok=bool(raw_map.get("hygiene_ok", True)),
                     provenance_ok=bool(raw_map.get("provenance_ok", True)),
                     bench_passed=bool(raw_map.get("bench_passed", ok_default)),
-                    accuracy_passed=bool(raw_map.get("accuracy_passed", ok_default)),
+                    accuracy_passed=accuracy_passed,
                     challenger_passed=bool(raw_map.get("challenger_passed", True)),
                     failed_requests=int(raw_map.get("failed_requests", 0) or 0),
                     fatal_errors=int(raw_map.get("fatal_errors", 0) or 0),
                     reconciled_commits=reconciled_commits,
-                    accuracy_scores={
-                        str(k): float(v) for k, v in (raw_map.get("accuracy_scores") or {}).items()
-                    },
+                    accuracy_scores=accuracy_scores,
                     frontier_metrics=dict(raw_map.get("frontier_metrics") or {}),
                     artifact_paths=tuple(ms_arts),
                 ),
@@ -5622,6 +5849,11 @@ class PerfOptimizeV2Workflow:
 
         ms_path = self._locate_milestone_receipt(task.id)
         if ms_path is None:
+            repo_path = Path(self.task_spec.identity.trtllm_repo_path)
+            head_overlay = repo_path / "candidate_overlay.yaml"
+            milestone_overlay = (
+                head_overlay if head_overlay.is_file() and not head_overlay.is_symlink() else None
+            )
             async_pair = self._async_spool_pair(
                 "submit_milestone_reconcile", "collect_milestone_reconcile"
             )
@@ -5635,8 +5867,9 @@ class PerfOptimizeV2Workflow:
                     workflow=self,
                     workspace=self.workspace,
                     commit_sha=self._current_head(),
-                    repo_path=Path(self.task_spec.identity.trtllm_repo_path),
+                    repo_path=repo_path,
                     runner_dir=self.workspace / RUNNER_DIRNAME,
+                    overlay_path=milestone_overlay,
                     out_dir=ms_out_dir,
                 )
                 meta = _as_result_mapping(meta_raw)
@@ -5659,8 +5892,9 @@ class PerfOptimizeV2Workflow:
                     workflow=self,
                     workspace=self.workspace,
                     commit_sha=self._current_head(),
-                    repo_path=Path(self.task_spec.identity.trtllm_repo_path),
+                    repo_path=repo_path,
                     runner_dir=self.workspace / RUNNER_DIRNAME,
+                    overlay_path=milestone_overlay,
                     out_dir=ms_out_dir,
                 )
                 early = self._materialize_milestone_receipt_from_raw(task, raw)

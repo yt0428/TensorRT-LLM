@@ -1389,6 +1389,7 @@ case "$HARNESS" in
 
   aiperf_agentx)
     AIPERF_BIN="${{AIPERF_BIN:-aiperf}}"
+    export AIPERF_HTTP_KEEPALIVE_TIMEOUT="${{AIPERF_HTTP_KEEPALIVE_TIMEOUT:-4}}"
     HAS_UI=0
     HAS_SKIP_SPECIAL=0
     HAS_MAX_CTX=0
@@ -1675,10 +1676,12 @@ PERFOPT_L1_PY
     if [[ -n "${{L2_ACCURACY_CMD:-}}" ]]; then
       bash -c "$L2_ACCURACY_CMD"
     else
+      L2_MODEL_ARGS="model=${{MODEL_PATH}},base_url=${{BASE_URL}}/v1/completions,tokenized_requests=False"
+      L2_MODEL_ARGS+=",num_concurrent=${{LM_EVAL_NUM_CONCURRENT:-32}}"
       CMD=(
         "$PYTHON_BIN" -m lm_eval
         --model local-completions
-        --model_args "model=${{MODEL_PATH}},base_url=${{BASE_URL}}/v1/completions,tokenized_requests=False"
+        --model_args "$L2_MODEL_ARGS"
         --tasks "$L2_BENCHMARK"
         --output_path "$OUT_DIR/l2_accuracy_results.json"
       )

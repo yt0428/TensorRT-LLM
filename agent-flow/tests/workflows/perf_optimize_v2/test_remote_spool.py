@@ -4686,3 +4686,298 @@ def test_disagg_proxy_timeouts_and_multistep_triton_cache_isolation(tmp_path: Pa
     assert recorded["0"] != recorded["3"]
     assert not Path(recorded["0"]).exists()
     assert not Path(recorded["3"]).exists()
+
+
+def test_default_remote_env_includes_aiperf_keepalive_timeout() -> None:
+    """Verify default_remote_env exports AIPERF_HTTP_KEEPALIVE_TIMEOUT=4 for frozen runners."""
+    env = default_remote_env("/raid/tmp/perf-opt-v2")
+    assert env["AIPERF_HTTP_KEEPALIVE_TIMEOUT"] == "4"
+
+
+def test_multistep_setup_runs_before_role_and_overlay_env(tmp_path: Path) -> None:
+    """Verify setup_lines run after base env and strictly before role/overlay env, venv PATH, and rank caches."""
+    venv_bin = tmp_path / "fake-venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    python_bin = str(venv_bin / "python3")
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    setup_cmd = "unset UCX_TLS"
+
+    # 1. Disagg 1P1D: setup's `unset UCX_TLS` must NOT wipe ctx_env/gen_env/proxy_env UCX_TLS.
+    disagg_run = tmp_path / "run-disagg-order"
+    disagg_plan = build_multinode_or_disagg_steps(
+        job_id="disagg-setup-order",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=("/shared:/shared",),
+        container_workdir=str(workdir),
+        container_run_dir=str(disagg_run),
+        container_out_dir=str(disagg_run / "out"),
+        container_spool_dir=str(tmp_path / "spool"),
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={
+            "ctx_instances": 1,
+            "gen_instances": 1,
+            "ctx_env": {"UCX_TLS": "rc,cuda_copy", "CTX_ROLE_VAR": "ctx_ok"},
+            "gen_env": {"UCX_TLS": "rc,cuda_copy,sm", "GEN_ROLE_VAR": "gen_ok"},
+            "proxy_env": {"UCX_TLS": "tcp,sm", "PROXY_ROLE_VAR": "proxy_ok"},
+        },
+        env={"UCX_TLS": "cuda_ipc,cuda_copy,sm,self,tcp", "TLLM_AUTOTUNER_CACHE_DIR": "/tmp/at"},
+        setup=(setup_cmd,),
+        python_bin=python_bin,
+    )
+    ctx_script = disagg_plan.steps[0].command[-1]
+    gen_script = disagg_plan.steps[1].command[-1]
+    main_script = disagg_plan.steps[2].command[-1]
+    for name, script in (("ctx", ctx_script), ("gen", gen_script), ("main", main_script)):
+        _check_shell_syntax(script, tmp_path, f"order_{name}.sh")
+
+    for script, role_export in (
+        (ctx_script, "export CTX_ROLE_VAR=ctx_ok"),
+        (gen_script, "export GEN_ROLE_VAR=gen_ok"),
+        (main_script, "export PROXY_ROLE_VAR=proxy_ok"),
+    ):
+        base_idx = script.index("export UCX_TLS=cuda_ipc,cuda_copy,sm,self,tcp")
+        setup_idx = script.index(setup_cmd)
+        role_idx = script.index(role_export)
+        path_idx = script.index(f'export PATH="{venv_bin}:${{PATH:-}}"')
+        assert base_idx < setup_idx < role_idx < path_idx
+    assert ctx_script.index(setup_cmd) < ctx_script.index("export UCX_TLS=rc,cuda_copy")
+    assert gen_script.index(setup_cmd) < gen_script.index("export UCX_TLS=rc,cuda_copy,sm")
+    assert main_script.index(setup_cmd) < main_script.index("export UCX_TLS=tcp,sm")
+    assert ctx_script.index("export CTX_ROLE_VAR=ctx_ok") < ctx_script.index(
+        'export TRITON_CACHE_DIR="$_PERFOPT_LOCAL_TRITON_DIR"'
+    )
+    assert gen_script.index("export GEN_ROLE_VAR=gen_ok") < gen_script.index(
+        'export TLLM_AUTOTUNER_CACHE_PATH="$_PERFOPT_AT_RANK"'
+    )
+
+    # 2. Agg multi-node with overlay env: setup runs after base env and before overlay env + venv PATH.
+    agg_run = tmp_path / "run-agg-order"
+    agg_plan = build_multinode_or_disagg_steps(
+        job_id="agg-setup-order",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=(),
+        container_workdir=str(workdir),
+        container_run_dir=str(agg_run),
+        container_out_dir=str(agg_run / "out"),
+        container_spool_dir=str(tmp_path / "spool"),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        overlay_mapping={"env": {"UCX_TLS": "rc,ud", "AGG_OVERLAY_VAR": "ov_ok"}},
+        env={"UCX_TLS": "cuda_ipc,cuda_copy,sm,self,tcp"},
+        setup=(setup_cmd, "export PATH=/usr/bin:/bin"),
+        python_bin=python_bin,
+    )
+    agg_srv = agg_plan.steps[0].command[-1]
+    agg_main = agg_plan.steps[1].command[-1]
+    for name, script in (("agg_srv", agg_srv), ("agg_main", agg_main)):
+        _check_shell_syntax(script, tmp_path, f"order_{name}.sh")
+        assert (
+            script.index("export UCX_TLS=cuda_ipc,cuda_copy,sm,self,tcp")
+            < script.index(setup_cmd)
+            < script.index("export UCX_TLS=rc,ud")
+            < script.index(f'export PATH="{venv_bin}:${{PATH:-}}"')
+        )
+
+    # 3. Real bash run: CTX worker keeps role UCX_TLS and venv PATH after setup `unset UCX_TLS`.
+    dump_file = tmp_path / "worker_env_dump.json"
+    fake_launcher = venv_bin / "trtllm-llmapi-launch"
+    fake_launcher.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os\n"
+        "from pathlib import Path\n"
+        f"Path({str(dump_file)!r}).write_text(json.dumps({{"
+        "'UCX_TLS': os.environ.get('UCX_TLS'), "
+        "'CTX_ROLE_VAR': os.environ.get('CTX_ROLE_VAR'), "
+        "'PATH': os.environ.get('PATH', '')"
+        "}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    fake_launcher.chmod(0o755)
+    # Symlink real python3 into fake venv so provenance probe succeeds.
+    (venv_bin / "python3").symlink_to(sys.executable)
+
+    exec_plan = build_multinode_or_disagg_steps(
+        job_id="disagg-setup-exec",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=(),
+        container_workdir=str(workdir),
+        container_run_dir=str(tmp_path / "run-exec"),
+        container_out_dir=str(tmp_path / "run-exec" / "out"),
+        container_spool_dir=str(tmp_path / "spool"),
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={
+            "ctx_instances": 1,
+            "gen_instances": 1,
+            "ctx_env": {"UCX_TLS": "rc,cuda_copy", "CTX_ROLE_VAR": "ctx_survived"},
+        },
+        env={"UCX_TLS": "cuda_ipc,cuda_copy,sm,self,tcp"},
+        setup=("unset UCX_TLS", "export PATH=/usr/bin:/bin"),
+        python_bin=python_bin,
+    )
+    res = subprocess.run(
+        ["bash", "-c", exec_plan.steps[0].command[-1]],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "TMPDIR": str(tmp_path),
+            "SLURM_JOB_ID": "881234",
+            "SLURM_PROCID": "0",
+            "SLURM_LOCALID": "0",
+            "SLURM_NTASKS": "4",
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    dumped = json.loads(dump_file.read_text(encoding="utf-8"))
+    assert dumped["UCX_TLS"] == "rc,cuda_copy"
+    assert dumped["CTX_ROLE_VAR"] == "ctx_survived"
+    assert dumped["PATH"].startswith(f"{venv_bin}:")
+
+
+def test_submit_milestone_reconcile_overlay_and_multistep_segment(tmp_path: Path) -> None:
+    """Verify submit_milestone_reconcile forwards overlay_path (single-node, multistep, multi-site) and segment."""
+    from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import BrokerLeaseBackend
+    from agent_flow.workflows.perf_optimize_v2.execution.multi_site import (
+        AdaptiveSiteRouter,
+        MultiSiteSpoolExecutor,
+        SiteEndpoint,
+    )
+
+    local_root = tmp_path / "shared"
+    remote_root = "/remote/shared"
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    for name in ("launch_server.sh", "run_bench.sh", "run_profile.sh", "run_accuracy.sh"):
+        p = runner_dir / name
+        p.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        p.chmod(0o755)
+    (local_root / "src").mkdir(parents=True)
+
+    overlay_file = tmp_path / "candidate_overlay.yaml"
+    overlay_file.write_text(
+        yaml.safe_dump(
+            {
+                "serving_config_patch": {"kv_cache_config": {"free_gpu_memory_fraction": 0.9}},
+                "env": {"TLLM_ENABLE_PDL": "1"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Single-node submit_milestone_reconcile with overlay_path passes --overlay and stages file.
+    cfg_1n = RemoteSpoolConfig.from_task_spec(
+        {
+            "environment": {
+                "kind": "slurm_lease_spool",
+                "storage_mode": "shared_fs",
+                "gpus_per_node": 4,
+                "container_image": "/shared/images/runtime.sqsh",
+                "mounts": [f"{remote_root}/src:/workspace/TensorRT-LLM"],
+                "sessions": [
+                    {
+                        "name": "bench-1n",
+                        "pool": "bench",
+                        "spool": f"{remote_root}/spools/main",
+                        "nodes": 1,
+                    }
+                ],
+                "lease": {
+                    "provider": "native_slurm",
+                    "max_nodes": 3,
+                    "use_gres": False,
+                    "use_segment": True,
+                    "storage_mode": "shared_fs",
+                },
+                "access": {"mount_map": {remote_root: str(local_root)}},
+            }
+        },
+        lease_job_id="555001",
+    )
+    assert cfg_1n.use_segment is True
+
+    exec_1n = MountedSharedSpoolExecutor(cfg_1n)
+    meta_ov = exec_1n.submit_milestone_reconcile(
+        {"id": "ms-ov-1"},
+        commit_sha="abc1234",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "ms_ov_out",
+        overlay_path=overlay_file,
+        gpus=4,
+    )
+    staged_run = local_root / "runs" / meta_ov["job_id"]
+    assert (staged_run / "overlay" / "candidate_overlay.yaml").is_file()
+    pending_job = next((local_root / "spools" / "main" / "pending").glob("*.sh"))
+    pending_text = pending_job.read_text(encoding="utf-8")
+    assert '--overlay "' in pending_text
+    assert "candidate_overlay.yaml" in pending_text
+    assert "--unset-forced-al" in pending_text
+
+    # 2. Multistep 3-node disagg milestone reconcile merges overlay_path AND passes --segment 3 to broker!
+    broker_cmds: list[tuple[str, ...]] = []
+
+    def _broker_runner(argv: Sequence[str]) -> CommandOutput:
+        broker_cmds.append(tuple(str(a) for a in argv))
+        return CommandOutput(returncode=0, stdout='{"job_id": "777001"}\n')
+
+    broker = BrokerLeaseBackend(
+        broker_cli="/opt/bin/slurm-broker",
+        cluster="site-seg",
+        command_runner=_broker_runner,
+    )
+    exec_ms = MountedSharedSpoolExecutor(cfg_1n, broker_backend=broker)
+    meta_ms = exec_ms.submit_milestone_reconcile(
+        {"id": "ms-disagg-ov"},
+        commit_sha="abc1234",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "ms_disagg_out",
+        overlay_path=overlay_file,
+        deployment="disagg",
+        disagg_spec={"ctx_instances": 1, "gen_instances": 2},
+    )
+    assert meta_ms["execution_mode"] == "multistep"
+    assert meta_ms["nodes"] == 3
+    gen_cfg_staged = yaml.safe_load(
+        (local_root / "runs" / meta_ms["job_id"] / "config" / "gen_serving_config.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert gen_cfg_staged["kv_cache_config"]["free_gpu_memory_fraction"] == 0.9
+    submit_cmd = broker_cmds[-1]
+    assert submit_cmd.count("--segment") == 1
+    assert submit_cmd[submit_cmd.index("--segment") + 1] == "3"
+
+    # 3. MultiSiteSpoolExecutor forwards overlay_path through submit_milestone_reconcile.
+    seen_multi: list[dict[str, Any]] = []
+
+    class _RecordingSiteExec:
+        default_spool_dir = str(tmp_path / "ms_spool")
+
+        def submit_milestone_reconcile(self, task: Any, **kwargs: Any) -> dict[str, Any]:
+            seen_multi.append(dict(kwargs))
+            return {
+                "job_id": "ms-multi-1",
+                "spool": self.default_spool_dir,
+                "phase": "milestone_reconcile",
+            }
+
+    multi = MultiSiteSpoolExecutor(
+        AdaptiveSiteRouter(
+            [SiteEndpoint(site_id="site-a", spool_executor=_RecordingSiteExec(), gpus_per_node=4)]
+        )
+    )
+    multi.submit_milestone_reconcile(
+        {"id": "ms-multi"},
+        commit_sha="abc1234",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "ms_multi_out",
+        overlay_path=overlay_file,
+    )
+    assert seen_multi[-1]["overlay_path"] == overlay_file

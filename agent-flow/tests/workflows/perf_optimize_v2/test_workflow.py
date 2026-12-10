@@ -5326,3 +5326,177 @@ def test_frontier_scout_zero_valid_outputs_returns_blocked_environment(tmp_path:
     assert corrupt_out.decision == "BLOCKED"
     assert corrupt_out.blocked_reason == "environment"
     assert "0 valid benchmark outputs" in corrupt_out.summary
+
+
+def test_milestone_reconcile_env_failure_blocks_without_bisect_and_forwards_head_overlay(
+    tmp_path: Path,
+) -> None:
+    """Verify milestone_reconcile env failure blocks without .bisect.json and forwards HEAD overlay."""
+    repo = _make_signed_repo(tmp_path)
+    head_overlay = repo / "candidate_overlay.yaml"
+    head_overlay.write_text(
+        yaml.safe_dump({"env": {"TLLM_ENABLE_PDL": "1"}}),
+        encoding="utf-8",
+    )
+    _git(repo, "add", "candidate_overlay.yaml")
+    _git(repo, "commit", "-s", "-m", "land candidate_overlay.yaml on HEAD")
+    landed_sha = _git(repo, "rev-parse", "HEAD").strip()
+
+    site_yaml, task_yaml = _write_site_and_task(
+        tmp_path,
+        repo,
+        spool_dir=tmp_path / "spool",
+        env_kind="session_spool",
+    )
+    raw_task = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+    raw_task.setdefault("gates", {}).setdefault("accuracy", {})["l2_milestone"] = {
+        "benchmark": "gsm8k",
+        "reference": 94.0,
+        "max_drop_pct": 1.0,
+    }
+    task_yaml.write_text(yaml.safe_dump(raw_task), encoding="utf-8")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+    ws = tmp_path / "ws"
+
+    observed_overlays: list[Path | None] = []
+    collect_payload: dict[str, Any] = {}
+
+    class _AsyncMilestoneSpool:
+        def submit_milestone_reconcile(
+            self,
+            task: PerfTask,
+            *,
+            commit_sha: str,
+            runner_dir: Path,
+            out_dir: Path,
+            overlay_path: Path | None = None,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            observed_overlays.append(overlay_path)
+            return {
+                "job_id": f"ms-{task.id}",
+                "spool": str(tmp_path / "spool"),
+                "commit_sha": commit_sha,
+                "out_dir": str(out_dir),
+            }
+
+        def collect_milestone_reconcile(
+            self,
+            meta: dict[str, Any],
+            *,
+            rc: int | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "commit_sha": meta["commit_sha"],
+                "artifacts": {"out_dir": meta["out_dir"]},
+                **collect_payload,
+                "rc": rc if rc is not None else collect_payload.get("rc", 1),
+            }
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        spool_executor=_AsyncMilestoneSpool(),
+        enable_challenger=False,
+        skip_access_check=True,
+    )
+    wf.preflight()
+
+    # Seed an owed provisional item so any real reconcile failure WOULD spawn a BisectSession.
+    ledger = AttributionLedger.load_or_empty(wf.blackboard.ledger_path)
+    ledger.record_landed_item(
+        item_id="opt-wave1",
+        commit_sha=landed_sha,
+        title="opt wave1",
+        tier="tier1_fast",
+        claimed_gain_pct=5.0,
+    )
+    ledger.save_yaml(wf.blackboard.ledger_path)
+    assert wf.blackboard.provisional_owed_count() == 1
+
+    # 1. Submit forwards integration HEAD's candidate_overlay.yaml automatically.
+    ms_env_task = PerfTask(
+        id="milestone-reconcile-wave1-tp4",
+        kind="milestone_reconcile",
+        goal="L2 reconcile wave1",
+    )
+    sub_out = wf._run_milestone_reconcile(ms_env_task, resume_context=None)
+    assert sub_out.decision == "WAITING_JOB"
+    assert observed_overlays == [head_overlay]
+
+    # 2. Simulate OfflineModeIsEnabled crash (ok=False, rc=1, no l2_accuracy_results.json):
+    #    MUST return BLOCKED(environment) and MUST NOT create .bisect.json or failing receipt!
+    collect_payload.clear()
+    collect_payload.update(
+        {
+            "ok": False,
+            "rc": 1,
+            "raw_result_paths": [],
+            "detail": "OfflineModeIsEnabled: cannot reach huggingface.co for openai/gsm8k",
+        }
+    )
+    env_fail_out = wf._run_milestone_reconcile(
+        ms_env_task,
+        resume_context={"job_rc": 1, "resume_hint": "async_collect:milestone_reconcile"},
+    )
+    assert env_fail_out.decision == "BLOCKED"
+    assert env_fail_out.blocked_reason == "environment"
+    assert env_fail_out.payload["l2_results_missing"] is True
+    assert not (ws / "milestones" / f"{ms_env_task.id}.bisect.json").exists()
+    assert not (ws / "milestones" / f"{ms_env_task.id}.json").exists()
+    assert wf.blackboard.provisional_owed_count() == 1
+
+    # 3. Empty/unparsable l2_accuracy_results.json with rc=1 also returns BLOCKED(environment) without bisect.
+    ms_empty_task = PerfTask(
+        id="milestone-reconcile-empty-l2",
+        kind="milestone_reconcile",
+        goal="L2 empty results",
+    )
+    assert wf._run_milestone_reconcile(ms_empty_task, resume_context=None).decision == "WAITING_JOB"
+    empty_l2 = ws / "milestones" / ms_empty_task.id / "l2" / "l2_accuracy_results.json"
+    empty_l2.parent.mkdir(parents=True, exist_ok=True)
+    empty_l2.write_text(json.dumps({"results": {}}), encoding="utf-8")
+    collect_payload.clear()
+    collect_payload.update({"ok": False, "rc": 1, "raw_result_paths": [str(empty_l2)]})
+    empty_fail_out = wf._run_milestone_reconcile(
+        ms_empty_task,
+        resume_context={"job_rc": 1, "resume_hint": "async_collect:milestone_reconcile"},
+    )
+    assert empty_fail_out.decision == "BLOCKED"
+    assert empty_fail_out.blocked_reason == "environment"
+    assert not (ws / "milestones" / f"{ms_empty_task.id}.bisect.json").exists()
+
+    # 4. Real L2 accuracy score below threshold (gsm8k=0.50 vs reference=94.0) MUST trigger bisect!
+    ms_reg_task = PerfTask(
+        id="milestone-reconcile-real-regression",
+        kind="milestone_reconcile",
+        goal="L2 real accuracy regression",
+    )
+    assert wf._run_milestone_reconcile(ms_reg_task, resume_context=None).decision == "WAITING_JOB"
+    real_l2 = ws / "milestones" / ms_reg_task.id / "l2" / "l2_accuracy_results.json"
+    real_l2.parent.mkdir(parents=True, exist_ok=True)
+    real_l2.write_text(
+        json.dumps(
+            {
+                "results": {
+                    "gsm8k": {
+                        "exact_match,strict-match": 0.50,
+                        "exact_match_stderr,strict-match": 0.01,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    collect_payload.clear()
+    collect_payload.update({"ok": True, "rc": 0, "raw_result_paths": [str(real_l2)]})
+    reg_out = wf._run_milestone_reconcile(
+        ms_reg_task,
+        resume_context={"job_rc": 0, "resume_hint": "async_collect:milestone_reconcile"},
+    )
+    assert reg_out.decision == "BLOCKED"
+    assert reg_out.blocked_reason == "reconcile_failed"
+    bisect_file = ws / "milestones" / f"{ms_reg_task.id}.bisect.json"
+    assert bisect_file.is_file()
+    bisect_data = json.loads(bisect_file.read_text(encoding="utf-8"))
+    assert landed_sha in bisect_data["suspect_commits"]
