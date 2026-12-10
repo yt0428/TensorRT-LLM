@@ -368,7 +368,10 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         out: torch.Tensor,
         workspace: LamportWorkspace,
     ) -> torch.Tensor:
-        compiled = workspace.fused_twoshot if partial.shape[0] > TWOSHOT_ABOVE else workspace.fused
+        rows = int(partial.shape[0])
+        if rows > workspace.max_rows and not torch.cuda.is_current_stream_capturing():
+            raise ValueError(f"{rows} rows exceed the collective's budget of {workspace.max_rows}")
+        compiled = workspace.fused_twoshot if rows > TWOSHOT_ABOVE else workspace.fused
         compiled(partial, residual, weight, out, residual, *tail(workspace, fused=True))
         return out
 

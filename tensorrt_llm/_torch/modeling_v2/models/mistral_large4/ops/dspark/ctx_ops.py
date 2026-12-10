@@ -78,6 +78,9 @@ class ScatterContextLatents(OpWrapper):
             positions,
             table,
             table.stride(0),
+            table.shape[0],
+            min(table.shape[1], table.stride(0)),
+            pool0.shape[0],
             page_size,
             head_dim,
             BLOCK_D=triton.next_power_of_2(head_dim),
@@ -97,10 +100,17 @@ class ScatterContextLatents(OpWrapper):
         del pool_ptrs
         out_pools = [p.clone() for p in pools]
         num_tokens, num_layers, _ = latent.shape
+        table_rows, table_cols = table.shape[0], min(table.shape[1], table.stride(0))
+        num_pages = pools[0].shape[0]
         for t in range(num_tokens):
             r = int(rows[t])
             pos = int(positions[t])
-            page = int(table[r, pos // page_size])
+            page_idx = pos // page_size
+            if r < 0 or r >= table_rows or pos < 0 or page_idx >= table_cols:
+                continue
+            page = int(table[r, page_idx])
+            if page < 0 or page >= num_pages:
+                continue
             off = pos % page_size
             for layer in range(num_layers):
                 out_pools[layer][page, 0, 0, off] = latent[t, layer]
@@ -157,16 +167,24 @@ class ComputeGenCtxPositions(OpWrapper):
         ),
     )
 
-    def __call__(self, slots: torch.Tensor, ctx_len: torch.Tensor, width: int) -> torch.Tensor:
+    def __call__(
+        self,
+        slots: torch.Tensor,
+        ctx_len: torch.Tensor,
+        width: int,
+        max_ctx: int | None = None,
+    ) -> torch.Tensor:
         num_gens = slots.shape[0]
         out = torch.empty((num_gens * width,), dtype=torch.int64, device=ctx_len.device)
         if num_gens == 0:
             return out
+        max_pos = -1 if max_ctx is None else max(int(max_ctx) - 1, 0)
         _kernels.gen_ctx_positions_kernel[(1,)](
             slots,
             ctx_len,
             out,
             num_gens,
+            max_pos,
             WIDTH=width,
             BLOCK_G=triton.next_power_of_2(num_gens),
             BLOCK_W=triton.next_power_of_2(max(width, 1)),
@@ -174,15 +192,32 @@ class ComputeGenCtxPositions(OpWrapper):
         )
         return out
 
-    def reference(self, slots: torch.Tensor, ctx_len: torch.Tensor, width: int) -> torch.Tensor:
+    def reference(
+        self,
+        slots: torch.Tensor,
+        ctx_len: torch.Tensor,
+        width: int,
+        max_ctx: int | None = None,
+    ) -> torch.Tensor:
         offsets = torch.arange(width, dtype=torch.int64, device=ctx_len.device)
-        return (ctx_len[slots.long()].to(torch.int64)[:, None] + offsets[None, :]).reshape(-1)
+        out = (ctx_len[slots.long()].to(torch.int64)[:, None] + offsets[None, :]).reshape(-1)
+        if max_ctx is not None:
+            out = out.clamp(0, max(int(max_ctx) - 1, 0))
+        return out
 
-    def is_valid(self, slots: torch.Tensor, ctx_len: torch.Tensor, width: int) -> None:
+    def is_valid(
+        self,
+        slots: torch.Tensor,
+        ctx_len: torch.Tensor,
+        width: int,
+        max_ctx: int | None = None,
+    ) -> None:
         if slots.dim() != 1 or ctx_len.dim() != 1:
             raise ValueError("compute_gen_ctx_positions: slots and ctx_len must be 1-D")
         if width <= 0:
             raise ValueError(f"compute_gen_ctx_positions: width must be positive, got {width}")
+        if max_ctx is not None and max_ctx <= 0:
+            raise ValueError(f"compute_gen_ctx_positions: max_ctx must be positive, got {max_ctx}")
 
 
 class PrepareNextNewTokens(OpWrapper):

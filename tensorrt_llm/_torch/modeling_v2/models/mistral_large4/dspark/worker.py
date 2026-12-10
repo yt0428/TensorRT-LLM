@@ -297,23 +297,33 @@ class MistralLarge4DSparkWorker(DSparkWorker):
         # Compute pre-step context RoPE positions on main BEFORE forking so aux
         # never races with prepare_1st_drafter_inputs updating _ctx_len in place.
         slots = self._batch_to_slot_buffer.tensor[:num_gens]
-        positions = compute_gen_ctx_positions(slots, self._ctx_len, width)
+        positions = compute_gen_ctx_positions(slots, self._ctx_len, width, max_ctx=self._max_ctx)
         fork_ev.record(main)
         aux.wait_event(fork_ev)
         with torch.cuda.stream(aux):
             gen_start = attn_metadata.num_ctx_tokens
             gen_hs = captured_hs[gen_start : gen_start + num_gens * width]
             projected = draft_model.project_target_hidden(gen_hs.reshape(-1, gen_hs.shape[-1]))
-            k_new, v_new = draft_model.precompute_context_kv(projected.to(cache_dtype), positions)
+            projected_cast = projected.to(cache_dtype)
+            k_new, v_new = draft_model.precompute_context_kv(projected_cast, positions)
             join_ev.record(aux)
         if not torch.cuda.is_current_stream_capturing():
+            captured_hs.record_stream(aux)
+            gen_hs.record_stream(aux)
             positions.record_stream(aux)
+            projected_cast.record_stream(aux)
             for tensor in (k_new, v_new):
                 if tensor is not None:
                     tensor.record_stream(main)
-        # Keep `positions` and `projected` alive until after `main.wait_event(join_ev)` so
-        # CUDA-graph pool reuse on `main` cannot clobber `aux` operands while in flight.
-        return {"ev": join_ev, "k": k_new, "v": v_new, "keep": (positions, projected)}
+        # Keep `captured_hs`, `gen_hs`, `positions`, and `projected` alive until after
+        # `main.wait_event(join_ev)` so CUDA-graph pool reuse on `main` cannot clobber `aux`
+        # operands while in flight.
+        return {
+            "ev": join_ev,
+            "k": k_new,
+            "v": v_new,
+            "keep": (captured_hs, gen_hs, positions, projected, projected_cast),
+        }
 
     def _drain_pending_ctx_projection(self) -> None:
         pending = self._pending_ctx_projection

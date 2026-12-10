@@ -296,7 +296,7 @@ class TritonLatentTail(OpWrapper):
         _kernels.latent_tail_kernel[(rows, layers)](
             kv, kv.stride(0), LAT + PE, weight, out_rows, out_rows.stride(0), out_rows.stride(1),
             q if has_q else kv, q.stride(0) if has_q else 0, query if has_q else out_rows,
-            heads * (LAT + PE), positions, table, float(eps),
+            heads * (LAT + PE), positions, table, table.shape[0] - 1, float(eps),
             HEADS=heads, NOPE=nope, QK=nope + PE, LAT=LAT, PE=PE, HAS_Q=has_q, num_warps=4,
             enable_fp_fusion=False,
         )  # fmt: skip
@@ -383,7 +383,7 @@ class TritonQueryRopeTail(OpWrapper):
         rows = q.shape[0]
         heads = query.shape[-2]
         _kernels.query_rope_tail_kernel[(rows,)](
-            q, q.stride(0), query, heads * (LAT + PE), positions, table,
+            q, q.stride(0), query, heads * (LAT + PE), positions, table, table.shape[0] - 1,
             HEADS=heads, NOPE=nope, QK=nope + PE, LAT=LAT, PE=PE, num_warps=4,
             enable_fp_fusion=False,
         )  # fmt: skip

@@ -61,10 +61,14 @@ def _rope_append_kernel(
     num_q_heads,
     pos_ptr,  # int32/int64 [T]
     table_ptr,  # fp32 [positions, 64]: cos of the 32 pairs, then their sin
+    max_pos,
     req_ptr,  # int32 [T]: the token's request row in block_table
     block_table_ptr,
     bt_stride,
+    bt_rows,
+    bt_cols,
     pool_ptr,  # uint8 [blocks, owners, tokens_per_block, 656]
+    num_blocks,
     owners,
     row,
     TPB: tl.constexpr,
@@ -76,39 +80,46 @@ def _rope_append_kernel(
     part = tl.program_id(1)
     pos = tl.load(pos_ptr + t).to(tl.int64)
     req = tl.load(req_ptr + t).to(tl.int64)
-    block = tl.load(block_table_ptr + req * bt_stride + pos // TPB).to(tl.int64)
-    base = ((block * owners + row) * TPB + pos % TPB) * 656
+    page_idx = pos // TPB
+    in_bt = (req >= 0) & (req < bt_rows) & (pos >= 0) & (page_idx < bt_cols)
+    block = tl.load(block_table_ptr + req * bt_stride + page_idx, mask=in_bt, other=-1).to(tl.int64)
+    valid_block = in_bt & (block >= 0) & (block < num_blocks)
+    safe_pos = tl.minimum(tl.maximum(pos, 0), max_pos)
     lat = latent_ptr + t.to(tl.int64) * lat_stride
     half = tl.arange(0, 32)
     if part < 4:
-        cols = part * 128 + tl.arange(0, 128)
-        xt = tl.load(lat + cols).to(tl.float32)
-        # IEEE quotients: an approximate amax / 448 can cross a power of two and double the
-        # scale. A power-of-two scale divides exactly; |x / scale| <= 448 by construction.
-        ratio = tl.maximum(tl.fdiv(tl.max(tl.abs(xt)), 448.0, ieee_rounding=True), 1e-4)
-        scale = _pow2_ceil(ratio)
-        codes = tl.fdiv(xt, scale, ieee_rounding=True).to(tl.float8e4nv)
-        tl.store(pool_ptr + base + cols, codes.to(tl.uint8, bitcast=True))
-        sp = (pool_ptr + base + 512 + part * 4).to(tl.pointer_type(tl.float32))
-        tl.store(sp, scale)
+        if valid_block:
+            base = ((block * owners + row) * TPB + pos % TPB) * 656
+            cols = part * 128 + tl.arange(0, 128)
+            xt = tl.load(lat + cols).to(tl.float32)
+            # IEEE quotients: an approximate amax / 448 can cross a power of two and double the
+            # scale. A power-of-two scale divides exactly; |x / scale| <= 448 by construction.
+            ratio = tl.maximum(tl.fdiv(tl.max(tl.abs(xt)), 448.0, ieee_rounding=True), 1e-4)
+            scale = _pow2_ceil(ratio)
+            codes = tl.fdiv(xt, scale, ieee_rounding=True).to(tl.float8e4nv)
+            tl.store(pool_ptr + base + cols, codes.to(tl.uint8, bitcast=True))
+            sp = (pool_ptr + base + 512 + part * 4).to(tl.pointer_type(tl.float32))
+            tl.store(sp, scale)
     elif part == 4:
-        k0 = tl.load(lat + 512 + 2 * half).to(tl.float32)
-        k1 = tl.load(lat + 513 + 2 * half).to(tl.float32)
-        if ROPE:
-            kc = tl.load(table_ptr + pos * 64 + half)
-            ks = tl.load(table_ptr + pos * 64 + 32 + half)
-            y0 = k0 * kc - k1 * ks
-            y1 = k0 * ks + k1 * kc
-        else:
-            y0 = k0
-            y1 = k1
-        rp = (pool_ptr + base + 528).to(tl.pointer_type(tl.bfloat16))
-        tl.store(rp + 2 * half, y0.to(tl.bfloat16))
-        tl.store(rp + 2 * half + 1, y1.to(tl.bfloat16))
+        if valid_block:
+            base = ((block * owners + row) * TPB + pos % TPB) * 656
+            k0 = tl.load(lat + 512 + 2 * half).to(tl.float32)
+            k1 = tl.load(lat + 513 + 2 * half).to(tl.float32)
+            if ROPE:
+                kc = tl.load(table_ptr + safe_pos * 64 + half)
+                ks = tl.load(table_ptr + safe_pos * 64 + 32 + half)
+                y0 = k0 * kc - k1 * ks
+                y1 = k0 * ks + k1 * kc
+            else:
+                y0 = k0
+                y1 = k1
+            rp = (pool_ptr + base + 528).to(tl.pointer_type(tl.bfloat16))
+            tl.store(rp + 2 * half, y0.to(tl.bfloat16))
+            tl.store(rp + 2 * half + 1, y1.to(tl.bfloat16))
     else:
         if HAS_Q and ROPE:
-            qc = tl.load(table_ptr + pos * 64 + half)
-            qs = tl.load(table_ptr + pos * 64 + 32 + half)
+            qc = tl.load(table_ptr + safe_pos * 64 + half)
+            qs = tl.load(table_ptr + safe_pos * 64 + 32 + half)
             heads = tl.arange(0, H_BLOCK)
             hmask = heads[:, None] < num_q_heads
             qp = (
@@ -368,8 +379,8 @@ class DsMlaRopeAppend(OpWrapper):
             latent, latent.stride(0),
             latent if q is None else q, 0 if q is None else q.stride(0),
             0 if q is None else q.stride(1), heads,
-            pos, table, req_idx, block_table, block_table.stride(0),
-            pool, pool.shape[1], row,
+            pos, table, table.shape[0] - 1, req_idx, block_table, block_table.stride(0),
+            block_table.shape[0], block_table.shape[1], pool, pool.shape[0], pool.shape[1], row,
             TPB=pool.shape[2], ROPE=bool(rope), HAS_Q=q is not None,
             H_BLOCK=max(16, triton.next_power_of_2(max(heads, 1))),
         )  # fmt: skip

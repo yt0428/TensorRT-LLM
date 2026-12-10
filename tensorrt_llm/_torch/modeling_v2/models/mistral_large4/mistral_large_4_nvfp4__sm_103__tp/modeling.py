@@ -1738,6 +1738,8 @@ class DraftModel(_BaseDraftModel):
     def project_target_hidden(self, hidden):
         w = self.core.w
         w_proj = w["draft_target_projection"]
+        if hidden.is_cuda and not torch.cuda.is_current_stream_capturing():
+            hidden.record_stream(torch.cuda.current_stream())
         if w_proj.shape[1] == hidden.shape[1]:
             projected = cublas_mm(hidden, w_proj.t(), None, None)
             return flashinfer_rmsnorm(projected, w["draft_target_norm"], self.core.eps)
@@ -1745,9 +1747,10 @@ class DraftModel(_BaseDraftModel):
         k_start = self.core.tp_rank * k_shard
         hidden_shard = hidden[:, k_start : k_start + k_shard].contiguous()
         partial = cublas_mm(hidden_shard, w_proj.t(), None, None)
+        zeros = torch.zeros_like(partial)
         out = torch.empty_like(partial)
         return cute_dsl_allreduce_add_rmsnorm(
-            partial, torch.zeros_like(partial), w["draft_target_norm"], out, self.core._lamport
+            partial, zeros, w["draft_target_norm"], out, self.core._lamport
         )
 
     def precompute_context_kv(self, projected_hidden, positions):

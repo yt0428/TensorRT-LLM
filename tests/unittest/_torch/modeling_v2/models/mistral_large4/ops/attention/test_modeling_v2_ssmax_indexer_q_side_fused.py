@@ -225,3 +225,15 @@ def test_guard_refuses(case, match) -> None:
     with validating(op):
         with pytest.raises(ValueError, match=match):
             op(*args)
+
+
+def test_out_of_range_positions_clamped() -> None:
+    spec = dict(op.CELLS[0].spec, tokens=4, graph=False)
+    args = _build(spec, 99)
+    max_pos = args[4].shape[0] - 1
+    args[1] = torch.tensor([-5, 0, max_pos, max_pos + 128], dtype=torch.int32, device="cuda")
+    out = op(*args)
+    torch.cuda.synchronize()
+    clamped = list(args)
+    clamped[1] = args[1].clamp(0, max_pos)
+    _compare(out, op.reference(*clamped), "clamped out-of-range positions")

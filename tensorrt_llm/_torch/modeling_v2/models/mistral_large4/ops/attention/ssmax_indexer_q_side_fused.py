@@ -92,6 +92,7 @@ def _ssmax_indexer_q_side_kernel(
     b_ptr,  # [32]
     b_st,
     cs_ptr,  # fp32 [positions, 64]: cos(32) | sin(32), contiguous
+    max_pos,
     w_ptr,  # bf16 or fp32 [T, 32], unit stride over the heads
     w_st,
     weight_scale,  # fp32
@@ -108,7 +109,8 @@ def _ssmax_indexer_q_side_kernel(
     # SSMax's scale, `ssmax_scaling`'s chain: the position to fp32, + 1, logf rounded to
     # bf16; * s and + b, each rounded to bf16.
     pos = tl.load(pos_ptr + t)
-    lp = _round_bf16(libdevice.log(pos.to(tl.float32) + 1.0))
+    safe_pos = tl.minimum(tl.maximum(pos.to(tl.int64), 0), max_pos)
+    lp = _round_bf16(libdevice.log(safe_pos.to(tl.float32) + 1.0))
     s = _round_bf16(tl.load(s_ptr + h * s_st).to(tl.float32))
     b = _round_bf16(tl.load(b_ptr + h * b_st).to(tl.float32))
     scale = _round_bf16(_round_bf16(lp * s) + b)[:, None]
@@ -119,7 +121,7 @@ def _ssmax_indexer_q_side_kernel(
     xo = _round_bf16_ftz(tl.load(row + 2 * i[None, :] + 1).to(tl.float32) * scale)
     xn = _round_bf16(tl.load(row + 64 + j[None, :]).to(tl.float32) * scale)
     # The rope: fma(x, cos, (-/+ partner) * sin), rounded to bf16.
-    tab = cs_ptr + pos.to(tl.int64) * 64
+    tab = cs_ptr + safe_pos * 64
     c = tl.load(tab + i)[None, :]
     sn = tl.load(tab + 32 + i)[None, :]
     ye = _round_bf16(tl.fma(xe, c, -(xo * sn)))
@@ -368,7 +370,7 @@ class SSMaxIndexerQSideFused(OpWrapper):
         pdl = get_env_enable_pdl()
         _ssmax_indexer_q_side_kernel[(tokens,)](
             q, q.stride(0), q.stride(1), positions, s, s.stride(0), b, b.stride(0), cos_sin,
-            wq, wq.stride(0), float(weight_scale), q_fp8_out, weights_out,
+            cos_sin.shape[0] - 1, wq, wq.stride(0), float(weight_scale), q_fp8_out, weights_out,
             USE_PDL=pdl, num_warps=4, launch_pdl=pdl, enable_fp_fusion=False,
         )  # fmt: skip
         return q_fp8_out, weights_out

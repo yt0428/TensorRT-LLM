@@ -205,3 +205,12 @@ def test_tiled_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixt
     assert not torch.isnan(ref.float()).any(), "the reference read a page the requests lack"
     del ref
     assert _untouched(buf[n:]), "the call wrote rows of the buffer past N"
+
+
+def test_tiled_negative_block_returns_zero() -> None:
+    args, _ = _build(dict(cached=[0], new=[16], blocks=4, owners=2, tokens_per_block=32, row=1), 7)
+    pool, row, kv_req, kv_pos, table, out = args
+    table.fill_(-1)
+    tiled_op(pool, row, kv_req, kv_pos, table, out)
+    torch.cuda.synchronize()
+    assert bool((out == 0).all())

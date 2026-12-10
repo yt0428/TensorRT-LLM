@@ -153,6 +153,7 @@ def latent_tail_kernel(
     query_s_row,
     pos_ptr,
     rope_ptr,
+    max_pos,
     eps,
     HEADS: tl.constexpr,
     NOPE: tl.constexpr,
@@ -167,7 +168,7 @@ def latent_tail_kernel(
     r = tl.program_id(0).to(tl.int64)
     layer = tl.program_id(1)
     half = tl.arange(0, PE // 2)
-    pos = tl.load(pos_ptr + r).to(tl.int64)
+    pos = tl.minimum(tl.maximum(tl.load(pos_ptr + r).to(tl.int64), 0), max_pos)
     cos = tl.load(rope_ptr + pos * PE + half)
     sin = tl.load(rope_ptr + pos * PE + PE // 2 + half)
     d = tl.arange(0, LAT)
@@ -201,6 +202,7 @@ def query_rope_tail_kernel(
     query_s_row,
     pos_ptr,
     rope_ptr,
+    max_pos,
     HEADS: tl.constexpr,
     NOPE: tl.constexpr,
     QK: tl.constexpr,
@@ -215,7 +217,7 @@ def query_rope_tail_kernel(
     """
     r = tl.program_id(0).to(tl.int64)
     half = tl.arange(0, PE // 2)
-    pos = tl.load(pos_ptr + r).to(tl.int64)
+    pos = tl.minimum(tl.maximum(tl.load(pos_ptr + r).to(tl.int64), 0), max_pos)
     cos = tl.load(rope_ptr + pos * PE + half)
     sin = tl.load(rope_ptr + pos * PE + PE // 2 + half)
     h = tl.arange(0, HEADS)

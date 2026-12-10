@@ -18,8 +18,8 @@ __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires VR200/SM107",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="requires GB300/SM103 or VR200/SM107",
 )
 
 
@@ -161,3 +161,33 @@ def test_ctx_ops_guards() -> None:
         )
         is False
     )
+
+
+def test_ctx_ops_bounds_hardening() -> None:
+    page_size = 32
+    dim = 576
+    n_layers = 3
+    pools = [
+        torch.zeros((4, 1, 1, page_size, dim), dtype=torch.bfloat16, device="cuda")
+        for _ in range(n_layers)
+    ]
+    pool_ptrs = torch.tensor([p.data_ptr() for p in pools], dtype=torch.int64, device="cuda")
+    table = torch.tensor([[0, -1], [2, 99]], dtype=torch.int32, device="cuda")
+    latent = torch.ones((4, n_layers, dim), dtype=torch.bfloat16, device="cuda")
+    rows = torch.tensor([0, 0, 1, 1], dtype=torch.int64, device="cuda")
+    # tok 0: valid (page 0, off 5); tok 1: page=-1; tok 2: pos//page_size >= cols; tok 3: page>=num_pages
+    positions = torch.tensor([5, 33, 96, 35], dtype=torch.int64, device="cuda")
+    ref_pools = scatter_context_latents.reference(
+        latent, pools, pool_ptrs, rows, positions, table, page_size
+    )
+    scatter_context_latents(latent, pools, pool_ptrs, rows, positions, table, page_size)
+    torch.cuda.synchronize()
+    for got, want in zip(pools, ref_pools):
+        torch.testing.assert_close(got, want, rtol=0.0, atol=0.0)
+
+    slots = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
+    ctx_len = torch.tensor([1022, 1024], dtype=torch.int64, device="cuda")
+    got_pos = compute_gen_ctx_positions(slots, ctx_len, 4, max_ctx=1024)
+    want_pos = compute_gen_ctx_positions.reference(slots, ctx_len, 4, max_ctx=1024)
+    assert torch.equal(got_pos, want_pos)
+    assert int(got_pos.max()) == 1023
