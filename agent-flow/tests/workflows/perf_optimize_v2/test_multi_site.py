@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -24,6 +25,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.multi_site import (
     DEFAULT_MAINTENANCE_MAX_COOLDOWN_S,
     DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
     DEFAULT_MIN_PROBE_INTERVAL_S,
+    DEFAULT_MOUNT_UNREACHABLE_TTL_S,
     MAINTENANCE_BACKOFF_SCHEDULE_S,
     MAINTENANCE_NODE_STATES,
     MAINTENANCE_REASON_TOKENS,
@@ -3634,3 +3636,186 @@ def test_maintenance_circuit_breaker_persists_across_hot_restart_and_exponential
     assert res_snap["all_sites_unavailable"] is True
     assert set(res_snap["unavailable_sites"]) == {"site-a", "site-b", "site-c"}
     assert set(res_snap["unavailable_details"]) == {"site-a", "site-b", "site-c"}
+
+
+def test_single_site_sshfs_eio_isolated_in_router_and_multi_site_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-site EIO mount outage isolates only that site in memory without breaking healthy sites."""
+    assert DEFAULT_MOUNT_UNREACHABLE_TTL_S == pytest.approx(300.0)
+
+    exec_a, spool_a, remote_spool_a = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, remote_spool_b = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+
+    site_b_broken = {"enabled": True, "errno": errno.EIO}
+    spool_b_prefix = str(spool_b)
+    orig_stat = Path.stat
+
+    def _flaky_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if site_b_broken["enabled"] and (
+            str(self) == spool_b_prefix or str(self).startswith(spool_b_prefix + os.sep)
+        ):
+            code = site_b_broken["errno"]
+            raise OSError(code, os.strerror(code))
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _flaky_stat)
+
+    clock_now = [300_000.0]
+    t0 = clock_now[0]
+
+    def _make_broker(site_label: str, next_id: list[int]) -> BrokerLeaseBackend:
+        def _runner(argv: Sequence[str]) -> CommandOutput:
+            cmd = tuple(str(a) for a in argv)
+            if "list" in cmd:
+                return CommandOutput(0, stdout="[]\n")
+            if "submit" in cmd:
+                jid = str(next_id[0])
+                next_id[0] += 1
+                return CommandOutput(0, stdout=json.dumps({"job_id": jid}) + "\n")
+            if "cancel" in cmd:
+                return CommandOutput(0, stdout="ok\n")
+            return CommandOutput(1, stderr=f"unexpected {site_label}: {cmd}")
+
+        return BrokerLeaseBackend(
+            cluster=site_label,
+            broker_cli="/opt/bin/slurm-broker",
+            command_runner=_runner,
+            sleep_fn=lambda _s: None,
+        )
+
+    broker_a_id = [41001]
+    broker_b_id = [42001]
+    lease_spec_a = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=remote_spool_a,
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="02:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        helper_extra_args=("--cluster", "site-a"),
+    )
+    lease_spec_b = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=remote_spool_b,
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="02:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        helper_extra_args=("--cluster", "site-b"),
+    )
+
+    def _make_eps() -> list[SiteEndpoint]:
+        return [
+            # Put site-b FIRST with priority=0 to prove EIO is isolated rather than crashing early.
+            SiteEndpoint(
+                site_id="site-b",
+                spool_executor=exec_b,
+                priority=0,
+                gpus_per_node=4,
+                max_nodes=4,
+                lease_spec=lease_spec_b,
+                broker_backend=_make_broker("site-b", broker_b_id),
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-b", healthy=True, idle_nodes=16),
+            ),
+            SiteEndpoint(
+                site_id="site-a",
+                spool_executor=exec_a,
+                priority=1,
+                gpus_per_node=4,
+                max_nodes=4,
+                lease_spec=lease_spec_a,
+                broker_backend=_make_broker("site-a", broker_a_id),
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-a", healthy=True, idle_nodes=4),
+            ),
+        ]
+
+    # 1. Cold start with site-b ALREADY EIO -> router init isolates site-b in memory (persist=False).
+    router_init = AdaptiveSiteRouter(_make_eps(), clock=lambda: clock_now[0])
+    multi_init = MultiSiteSpoolExecutor(router_init)
+    assert router_init.is_site_unavailable("site-b", now=t0) is True
+    assert router_init.is_site_unavailable("site-a", now=t0) is False
+    assert router_init._cache["site-b"].maintenance_streak == 0
+    assert multi_init.preferred_healthy_site(now=t0).site_id == "site-a"
+    sel_init = router_init.select_site(4, 1800, preferred_site="site-b", now=t0)
+    assert sel_init.site_id == "site-a"
+
+    # 2. Mid-run mount drop AFTER router init -> verify select_site, preferred_healthy_site,
+    #    ensure_capacity_for_all_sites, ensure_capacity_for_pending, reconcile_orphaned_pending,
+    #    _scan_sites_for_job_id, and poll_job all isolate site-b while serving site-a normally!
+    site_b_broken["enabled"] = False
+    router = AdaptiveSiteRouter(_make_eps(), clock=lambda: clock_now[0])
+    multi = MultiSiteSpoolExecutor(router)
+    assert router.is_site_unavailable("site-b", now=t0) is False
+
+    # Stage a pending job and an orphaned pending job + done marker on healthy site-a.
+    (spool_a / "pending" / "bench-active-1.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho active\n",
+        encoding="utf-8",
+    )
+    (spool_a / "pending" / "bench-orphan-1.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho orphan\n",
+        encoding="utf-8",
+    )
+    (spool_a / "done" / "job-scan-a.rc").write_text("0\n", encoding="utf-8")
+
+    # Drop site-b mount with EIO right before on_lease_tick().
+    site_b_broken["enabled"] = True
+    site_b_broken["errno"] = errno.EIO
+
+    # ensure_capacity_for_pending() hits EIO on site-b (first endpoint), isolates site-b,
+    # and STILL provisions a lease for site-a!
+    summary = multi.ensure_capacity_for_pending(now=t0)
+    assert summary["action"] == "PROVISIONED"
+    assert summary["site_id"] == "site-a"
+    assert summary["job_id"] == "41001"
+    by_site = {dec["site_id"]: dec for dec in summary["site_decisions"]}
+    assert by_site["site-b"]["action"] == "SITE_UNREACHABLE"
+    assert "spool mount unreachable" in by_site["site-b"]["reason"]
+    assert by_site["site-a"]["action"] == "PROVISIONED"
+    assert router.is_site_unavailable("site-b", now=t0) is True
+    assert router._cache["site-b"].maintenance_streak == 0
+
+    # Subsequent tick inside the 300s cooldown also handles site-b EIO cleanly without crashing.
+    decisions_cooldown = multi.ensure_capacity_for_all_sites(now=t0 + 60.0)
+    cd_by_site = {dec["site_id"]: dec for dec in decisions_cooldown}
+    assert cd_by_site["site-b"]["action"] == "SITE_UNREACHABLE"
+    assert cd_by_site["site-a"]["action"] == "PROVISIONED"
+
+    # Routing + preferred_healthy_site + reconcile_orphaned_pending + _scan_sites_for_job_id
+    # all isolate site-b and succeed on site-a.
+    sel = router.select_site(4, 1800, now=t0 + 60.0)
+    assert sel.site_id == "site-a"
+    assert multi.preferred_healthy_site(now=t0 + 60.0).site_id == "site-a"
+    cleaned = multi.reconcile_orphaned_pending(["bench-active-1"])
+    assert cleaned == ["bench-orphan-1"]
+    assert multi._scan_sites_for_job_id("job-scan-a") == "site-a"
+    poll_b = multi.poll_job(None, "job-on-b", spool=remote_spool_b)
+    assert poll_b.done is False
+    assert "mount unreachable" in poll_b.detail
+
+    # Also verify mid-run EIO discovered directly by select_site() on a fresh router.
+    site_b_broken["enabled"] = False
+    router_route = AdaptiveSiteRouter(_make_eps(), clock=lambda: clock_now[0])
+    site_b_broken["enabled"] = True
+    site_b_broken["errno"] = errno.ESTALE
+    sel_mid = router_route.select_site(4, 1800, now=t0)
+    assert sel_mid.site_id == "site-a"
+    assert router_route.is_site_unavailable("site-b", now=t0) is True
+
+    # 3. After 300s TTL expires and mount recovers, site-b returns healthy with NO persisted
+    #    .site_maintenance.json file (proving persist=False).
+    site_b_broken["enabled"] = False
+    assert not (spool_b / SITE_MAINTENANCE_FILENAME).exists()
+    t_recover = t0 + DEFAULT_MOUNT_UNREACHABLE_TTL_S
+    clock_now[0] = t_recover
+    assert router.is_site_unavailable("site-b", now=t_recover) is False
+    recovered_snap = router.probe_site("site-b", now=t_recover)
+    assert recovered_snap.healthy is True
+    assert recovered_snap.maintenance_blocked is False

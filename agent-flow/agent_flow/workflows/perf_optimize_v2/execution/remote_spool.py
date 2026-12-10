@@ -86,6 +86,7 @@ from .lease_bridge import (
     LeaseSpec,
     _extract_spool_script_token,
     _format_slurm_wall_time,
+    _is_mount_unreachable_oserror,
     _parse_sbatch_job_id,
     _sanitize_broker_name,
     default_broker_head_node_env,
@@ -156,8 +157,9 @@ MAX_EXPLICIT_JOB_WALL_S: int = 21600
 DEFAULT_HANDOVER_LEAD_S: int = 900
 DEFAULT_JOB_TIMEOUT_S: float = 14400.0
 DEFAULT_JOB_TIMEOUT_BUFFER_S: float = 900.0
-DEFAULT_ORPHAN_RUNNING_GRACE_S: float = 300.0
-DEFAULT_ORPHAN_WATCHER_STALE_S: float = 300.0
+DEFAULT_ORPHAN_RUNNING_GRACE_S: float = 900.0
+DEFAULT_ORPHAN_WATCHER_STALE_S: float = 900.0
+DEFAULT_ORPHAN_REAP_MIN_STRIKES: int = 3
 RC_ORPHANED_RUNNING_LEASE_LOST: int = 137
 ORPHANED_RUNNING_LEASE_LOST_REASON: str = "orphaned_running_lease_lost"
 LONG_BENCH_DURATION_THRESHOLD_S: int = 600
@@ -2691,7 +2693,10 @@ def _write_bytes_atomic_local(path: Path, payload: bytes, *, mode: int = 0o644) 
         os.chmod(staging, mode)
         os.replace(staging, path)
     finally:
-        staging.unlink(missing_ok=True)
+        try:
+            staging.unlink(missing_ok=True)
+        except OSError:
+            pass
     return path
 
 
@@ -2709,36 +2714,48 @@ def reconcile_orphaned_pending_jobs(
     """
     root = Path(spool_local_dir)
     pending_dir = root / "pending"
-    if not pending_dir.is_dir():
+    try:
+        if not pending_dir.is_dir():
+            return []
+        script_paths = sorted(pending_dir.glob("*.sh"))
+    except OSError as exc:
+        logger.warning(
+            "unable to scan pending dir %s for orphaned pending cleanup: %s", pending_dir, exc
+        )
         return []
 
     active = {str(jid).strip() for jid in active_job_ids if str(jid).strip()}
     cancel_dir = root / "cancel"
     cleaned: list[str] = []
 
-    for script_path in sorted(pending_dir.glob("*.sh")):
-        if script_path.name.startswith(".") or not script_path.is_file():
-            continue
-        job_id = script_path.stem
-        if job_id in active:
-            continue
-        cancel_dir.mkdir(parents=True, exist_ok=True)
-        dst_script = cancel_dir / script_path.name
+    for script_path in script_paths:
         try:
+            if script_path.name.startswith(".") or not script_path.is_file():
+                continue
+            job_id = script_path.stem
+            if job_id in active:
+                continue
+            cancel_dir.mkdir(parents=True, exist_ok=True)
+            dst_script = cancel_dir / script_path.name
             os.replace(script_path, dst_script)
+            reason_payload = {
+                "job_id": job_id,
+                "reason": reason,
+                "moved_from": str(script_path),
+                "moved_to": str(dst_script),
+                "cleaned_at": _utc_now_iso(),
+            }
+            _write_bytes_atomic_local(
+                cancel_dir / f"{job_id}.reason.json",
+                (json.dumps(reason_payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            )
         except FileNotFoundError:
             continue
-        reason_payload = {
-            "job_id": job_id,
-            "reason": reason,
-            "moved_from": str(script_path),
-            "moved_to": str(dst_script),
-            "cleaned_at": _utc_now_iso(),
-        }
-        _write_bytes_atomic_local(
-            cancel_dir / f"{job_id}.reason.json",
-            (json.dumps(reason_payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-        )
+        except OSError as exc:
+            logger.warning("orphaned pending cleanup I/O error on %s: %s", script_path, exc)
+            if _is_mount_unreachable_oserror(exc):
+                break
+            continue
         logger.info(
             "cleaned orphaned pending spool script %s -> %s (%s)",
             script_path,
@@ -2758,16 +2775,24 @@ def reap_orphaned_running_job(
     orphan_running_grace_s: float = DEFAULT_ORPHAN_RUNNING_GRACE_S,
     watcher_stale_s: float = DEFAULT_ORPHAN_WATCHER_STALE_S,
     now: float | None = None,
+    dry_run: bool = False,
 ) -> SpoolJobPollResult | None:
     """Reap an orphaned ``running/<job_id>.{sh,json}`` left behind by a lost lease/node.
 
     Only triggers when ``done/<job_id>.rc`` has not appeared (or belongs to a stale earlier
     token while ``running/`` holds the active attempt), ``pending/<job_id>.sh`` is absent,
-    ``running/<job_id>.{sh,json}`` has aged beyond ``orphan_running_grace_s``, and no live
-    watcher (heartbeat within ``watcher_stale_s``) claims the job or owns ``running/<job_id>.json``.
-    Atomically writes ``done/<job_id>.json`` then ``done/<job_id>.rc`` (``137``), removes
-    the zombie ``running/<job_id>.{sh,json}`` files, and returns a completed
-    :class:`SpoolJobPollResult` with ``reason="orphaned_running_lease_lost"``.
+    ``running/<job_id>.{sh,json}`` has aged beyond ``orphan_running_grace_s``,
+    ``logs/<job_id>.log`` has not been modified within ``watcher_stale_s``, and no live
+    watcher (``max(alive_epoch, file.st_mtime)`` within ``watcher_stale_s`` via both
+    directory scan and direct ``watchers/<owner_watcher>.json`` lookup) claims the job or
+    owns ``running/<job_id>.json``. Any ``OSError`` or ``ValueError`` while reading running
+    metadata, log mtime, or watcher snapshots returns ``None`` conservatively.
+
+    When ``dry_run=False`` (default), atomically writes ``done/<job_id>.json`` then
+    ``done/<job_id>.rc`` (``137``), removes the zombie ``running/<job_id>.{sh,json}`` files,
+    and returns a completed :class:`SpoolJobPollResult` with
+    ``reason="orphaned_running_lease_lost"``. When ``dry_run=True``, evaluates all checks
+    without mutating the spool and returns the candidate result if orphaned.
     """
     safe_id = _validate_job_id(job_id)
     root = Path(spool_local_dir)
@@ -2778,6 +2803,7 @@ def reap_orphaned_running_job(
     pending_sh = root / "pending" / f"{safe_id}.sh"
     running_sh = root / "running" / f"{safe_id}.sh"
     running_json = root / "running" / f"{safe_id}.json"
+    log_path = root / "logs" / f"{safe_id}.log"
 
     try:
         if pending_sh.is_file() or (not running_sh.is_file() and not running_json.is_file()):
@@ -2785,23 +2811,34 @@ def reap_orphaned_running_job(
     except OSError:
         return None
 
+    eff_stale_s = max(0.0, float(watcher_stale_s))
+    try:
+        if log_path.is_file():
+            log_mtime = float(log_path.stat().st_mtime)
+            if math.isfinite(log_mtime) and (now_ts - log_mtime) <= eff_stale_s:
+                return None
+    except OSError:
+        return None
+
     running_meta: dict[str, Any] = {}
-    if running_json.is_file():
-        try:
+    try:
+        if running_json.is_file():
             loaded_meta = json.loads(running_json.read_text(encoding="utf-8"))
-            if isinstance(loaded_meta, dict):
-                running_meta = loaded_meta
-        except (OSError, ValueError):
-            running_meta = {}
+            if not isinstance(loaded_meta, dict):
+                return None
+            running_meta = loaded_meta
+    except (OSError, ValueError):
+        return None
 
     running_token = str(running_meta.get("token") or "").strip()
-    if not running_token and running_sh.is_file():
+    if not running_token:
         try:
-            running_token = _extract_spool_script_token(
-                running_sh.read_text(encoding="utf-8", errors="replace")
-            )
+            if running_sh.is_file():
+                running_token = _extract_spool_script_token(
+                    running_sh.read_text(encoding="utf-8", errors="replace")
+                )
         except OSError:
-            running_token = ""
+            return None
     expected_token = str(token or "").strip()
     resolved_token = running_token or expected_token
 
@@ -2811,16 +2848,20 @@ def reap_orphaned_running_job(
     except OSError:
         return None
     if rc_exists:
+        try:
+            done_json_exists = done_json_path.is_file()
+        except OSError:
+            return None
         if (
             expected_token
             and running_token
             and running_token == expected_token
-            and done_json_path.is_file()
+            and done_json_exists
         ):
             try:
                 done_rec = json.loads(done_json_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
-                done_rec = None
+                return None
             if (
                 isinstance(done_rec, Mapping)
                 and done_rec.get("token")
@@ -2836,7 +2877,7 @@ def reap_orphaned_running_job(
             if path.is_file():
                 timestamps.append(float(path.stat().st_mtime))
         except OSError:
-            continue
+            return None
     raw_started = running_meta.get("started_epoch")
     if (
         raw_started is not None
@@ -2853,45 +2894,83 @@ def reap_orphaned_running_job(
     if age_s < eff_grace_s:
         return None
 
+    owner_watcher = str(running_meta.get("watcher") or "").strip()
     watchers_dir = root / "watchers"
+    owner_watcher_path: Path | None = None
+    if (
+        owner_watcher
+        and "/" not in owner_watcher
+        and "\\" not in owner_watcher
+        and owner_watcher not in (".", "..")
+    ):
+        owner_watcher_path = watchers_dir / f"{owner_watcher}.json"
+
     candidate_files: list[Path] = []
+    seen_candidates: set[Path] = set()
     try:
         if watchers_dir.is_dir():
-            candidate_files.extend(sorted(watchers_dir.glob("*.json")))
+            for wpath in sorted(watchers_dir.glob("*.json")):
+                if wpath.name.startswith("."):
+                    continue
+                candidate_files.append(wpath)
+                seen_candidates.add(wpath)
         elif watchers_dir.exists():
             return None
+        if owner_watcher_path is not None and owner_watcher_path not in seen_candidates:
+            if owner_watcher_path.is_file():
+                candidate_files.append(owner_watcher_path)
+                seen_candidates.add(owner_watcher_path)
         status_path = root / "status.json"
-        if status_path.is_file():
+        if status_path.is_file() and status_path not in seen_candidates:
             candidate_files.append(status_path)
+            seen_candidates.add(status_path)
     except OSError:
         return None
 
-    records_by_key: dict[str, dict[str, Any]] = {}
+    records_by_key: dict[str, tuple[float, dict[str, Any]]] = {}
     for wpath in candidate_files:
         try:
+            wstat = wpath.stat()
             loaded = json.loads(wpath.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            continue
-        if not isinstance(loaded, dict) or "alive_epoch" not in loaded:
-            continue
+            return None
+        if not isinstance(loaded, dict):
+            return None
+        raw_mtime = float(wstat.st_mtime)
+        mtime_ts = raw_mtime if math.isfinite(raw_mtime) else None
         raw_alive = loaded.get("alive_epoch")
-        if isinstance(raw_alive, bool) or not isinstance(raw_alive, (int, float)):
-            continue
-        alive_ts = float(raw_alive)
-        if not math.isfinite(alive_ts):
-            continue
+        alive_ts: float | None = None
+        if (
+            raw_alive is not None
+            and not isinstance(raw_alive, bool)
+            and isinstance(raw_alive, (int, float))
+            and math.isfinite(float(raw_alive))
+        ):
+            alive_ts = float(raw_alive)
+        if alive_ts is None:
+            if (
+                owner_watcher_path is not None
+                and wpath == owner_watcher_path
+                and mtime_ts is not None
+            ):
+                effective_alive_ts = mtime_ts
+            else:
+                continue
+        elif mtime_ts is not None:
+            effective_alive_ts = max(alive_ts, mtime_ts)
+        else:
+            effective_alive_ts = alive_ts
         wkey = str(loaded.get("watcher") or wpath.stem).strip()
         if not wkey:
             continue
         prev = records_by_key.get(wkey)
-        if prev is None or alive_ts > float(prev["alive_epoch"]):
-            records_by_key[wkey] = loaded
+        if prev is None or effective_alive_ts > prev[0]:
+            records_by_key[wkey] = (effective_alive_ts, loaded)
 
-    eff_stale_s = max(0.0, float(watcher_stale_s))
     live_watcher_ids: set[str] = set()
     live_running_names: set[str] = set()
-    for wkey, rec in records_by_key.items():
-        if (now_ts - float(rec["alive_epoch"])) > eff_stale_s:
+    for wkey, (effective_alive_ts, rec) in records_by_key.items():
+        if (now_ts - effective_alive_ts) > eff_stale_s:
             continue
         live_watcher_ids.add(wkey)
         raw_running = rec.get("running")
@@ -2906,7 +2985,6 @@ def reap_orphaned_running_job(
                 if rname:
                     live_running_names.add(rname)
 
-    owner_watcher = str(running_meta.get("watcher") or "").strip()
     if owner_watcher and owner_watcher in live_watcher_ids:
         return None
     gang_prefix = f"{safe_id}.node"
@@ -2921,6 +2999,10 @@ def reap_orphaned_running_job(
             return None
         if rc_path.is_file() and not allow_stale_overwrite:
             return None
+        if log_path.is_file():
+            log_mtime = float(log_path.stat().st_mtime)
+            if math.isfinite(log_mtime) and (now_ts - log_mtime) <= eff_stale_s:
+                return None
     except OSError:
         return None
 
@@ -2953,14 +3035,41 @@ def reap_orphaned_running_job(
     if slurm_job:
         payload["slurm_job"] = slurm_job
 
-    _write_bytes_atomic_local(
-        done_json_path,
-        (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    result = SpoolJobPollResult(
+        done=True,
+        rc=RC_ORPHANED_RUNNING_LEASE_LOST,
+        detail=(
+            f"rc={RC_ORPHANED_RUNNING_LEASE_LOST} "
+            f"reason={ORPHANED_RUNNING_LEASE_LOST_REASON} ({detail_text})"
+        ),
+        job_id=safe_id,
+        spool=str(root),
+        reason=ORPHANED_RUNNING_LEASE_LOST_REASON,
+        timed_out=False,
+        session_lost=True,
+        log_path=str(log_path),
+        record=payload,
     )
-    _write_bytes_atomic_local(
-        rc_path,
-        f"{RC_ORPHANED_RUNNING_LEASE_LOST}\n".encode("utf-8"),
-    )
+    if dry_run:
+        return result
+
+    try:
+        _write_bytes_atomic_local(
+            done_json_path,
+            (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        _write_bytes_atomic_local(
+            rc_path,
+            f"{RC_ORPHANED_RUNNING_LEASE_LOST}\n".encode("utf-8"),
+        )
+    except OSError as exc:
+        logger.warning(
+            "mount unreachable writing orphaned-job receipt for %s under %s: %s",
+            safe_id,
+            root,
+            exc,
+        )
+        return None
     for stale_path in (running_sh, running_json):
         try:
             stale_path.unlink(missing_ok=True)
@@ -2973,21 +3082,7 @@ def reap_orphaned_running_job(
         root,
         detail_text,
     )
-    return SpoolJobPollResult(
-        done=True,
-        rc=RC_ORPHANED_RUNNING_LEASE_LOST,
-        detail=(
-            f"rc={RC_ORPHANED_RUNNING_LEASE_LOST} "
-            f"reason={ORPHANED_RUNNING_LEASE_LOST_REASON} ({detail_text})"
-        ),
-        job_id=safe_id,
-        spool=str(root),
-        reason=ORPHANED_RUNNING_LEASE_LOST_REASON,
-        timed_out=False,
-        session_lost=True,
-        log_path=str(root / "logs" / f"{safe_id}.log"),
-        record=payload,
-    )
+    return result
 
 
 @dataclass(frozen=True)
@@ -6679,6 +6774,7 @@ class _BaseRemoteSpoolExecutor:
 
     orphan_running_grace_s: float = DEFAULT_ORPHAN_RUNNING_GRACE_S
     orphan_watcher_stale_s: float = DEFAULT_ORPHAN_WATCHER_STALE_S
+    orphan_reap_min_strikes: int = DEFAULT_ORPHAN_REAP_MIN_STRIKES
 
     def _reap_orphaned_running_job_local(
         self,
@@ -6687,6 +6783,7 @@ class _BaseRemoteSpoolExecutor:
         *,
         token: str | None = None,
         now: float | None = None,
+        dry_run: bool = False,
     ) -> SpoolJobPollResult | None:
         return reap_orphaned_running_job(
             local_spool,
@@ -6695,6 +6792,7 @@ class _BaseRemoteSpoolExecutor:
             orphan_running_grace_s=self.orphan_running_grace_s,
             watcher_stale_s=self.orphan_watcher_stale_s,
             now=now,
+            dry_run=dry_run,
         )
 
     def poll_job(
@@ -10005,13 +10103,26 @@ class SlurmRemoteSpoolExecutor(_BaseRemoteSpoolExecutor):
                 "fi",
             ]
         )
-        if self.config.storage_mode == "shared_fs":
-            res = self._run_remote(["bash", "-c", probe_script], timeout_s=60, idempotent=True)
-        else:
-            res = self._run_remote(
-                self.build_srun_prefix(container=False) + ["bash", "-c", probe_script],
-                timeout_s=60,
-                idempotent=True,
+        try:
+            if self.config.storage_mode == "shared_fs":
+                res = self._run_remote(["bash", "-c", probe_script], timeout_s=60, idempotent=True)
+            else:
+                res = self._run_remote(
+                    self.build_srun_prefix(container=False) + ["bash", "-c", probe_script],
+                    timeout_s=60,
+                    idempotent=True,
+                )
+        except OSError as exc:
+            logger.warning(
+                "mount unreachable while polling remote job %s under %s: %s",
+                safe_id,
+                spool_dir,
+                exc,
+            )
+            return JobPollResult(
+                done=False,
+                rc=None,
+                detail=f"mount unreachable: {exc}",
             )
         if not res.ok:
             return JobPollResult(
@@ -10243,6 +10354,7 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         defer_unpack_to_compute: bool | None = None,
         orphan_running_grace_s: float = DEFAULT_ORPHAN_RUNNING_GRACE_S,
         orphan_watcher_stale_s: float = DEFAULT_ORPHAN_WATCHER_STALE_S,
+        orphan_reap_min_strikes: int = DEFAULT_ORPHAN_REAP_MIN_STRIKES,
     ) -> None:
         for attr_name, raw_val in (
             ("orphan_running_grace_s", orphan_running_grace_s),
@@ -10257,6 +10369,14 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
                 raise ValueError(
                     f"{attr_name} must be a non-negative finite number, got {raw_val!r}"
                 )
+        if (
+            isinstance(orphan_reap_min_strikes, bool)
+            or not isinstance(orphan_reap_min_strikes, int)
+            or orphan_reap_min_strikes < 1
+        ):
+            raise ValueError(
+                f"orphan_reap_min_strikes must be an integer >= 1, got {orphan_reap_min_strikes!r}"
+            )
         self.config = config
         if isinstance(mount_map, MountPathMapper):
             self.mount_map = (
@@ -10303,6 +10423,9 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         )
         self.orphan_running_grace_s = float(orphan_running_grace_s)
         self.orphan_watcher_stale_s = float(orphan_watcher_stale_s)
+        self.orphan_reap_min_strikes = int(orphan_reap_min_strikes)
+        self._orphan_strike_lock = threading.Lock()
+        self._orphan_reap_strikes: dict[tuple[str, str], int] = {}
         self._deferred_staged_commits: dict[str, dict[str, Any]] = {}
         self._submitted_jobs: dict[str, RemoteJobHandle] = {}
         self._job_tokens: dict[str, str] = {}
@@ -11320,6 +11443,20 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         self._job_tokens[safe_id] = token
         return handle
 
+    def _clear_orphan_strikes(self, job_id: str) -> None:
+        with self._orphan_strike_lock:
+            for key in [k for k in self._orphan_reap_strikes if k[0] == job_id]:
+                self._orphan_reap_strikes.pop(key, None)
+
+    def _record_orphan_strike(self, job_id: str, token: str) -> int:
+        strike_key = (job_id, token)
+        with self._orphan_strike_lock:
+            for key in [k for k in self._orphan_reap_strikes if k[0] == job_id and k != strike_key]:
+                self._orphan_reap_strikes.pop(key, None)
+            strikes = self._orphan_reap_strikes.get(strike_key, 0) + 1
+            self._orphan_reap_strikes[strike_key] = strikes
+            return strikes
+
     def poll_job(
         self,
         task: Any,
@@ -11338,18 +11475,67 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
         else:
             spool_dir = self.default_spool_dir
 
-        local_spool = self._to_local(spool_dir)
-        expected_token = self._job_tokens.get(safe_id)
-        polled = poll_spool_job(local_spool, safe_id, token=expected_token)
-        if polled.done:
-            return polled
-        reaped = self._reap_orphaned_running_job_local(
-            local_spool,
-            safe_id,
-            token=expected_token,
-            now=now,
-        )
-        return reaped if reaped is not None else polled
+        try:
+            local_spool = self._to_local(spool_dir)
+            expected_token = self._job_tokens.get(safe_id)
+            polled = poll_spool_job(local_spool, safe_id, token=expected_token)
+            if polled.done:
+                self._clear_orphan_strikes(safe_id)
+                return polled
+            min_strikes = max(1, int(self.orphan_reap_min_strikes))
+            if min_strikes == 1:
+                reaped = self._reap_orphaned_running_job_local(
+                    local_spool,
+                    safe_id,
+                    token=expected_token,
+                    now=now,
+                    dry_run=False,
+                )
+                self._clear_orphan_strikes(safe_id)
+                return reaped if reaped is not None else polled
+            candidate = self._reap_orphaned_running_job_local(
+                local_spool,
+                safe_id,
+                token=expected_token,
+                now=now,
+                dry_run=True,
+            )
+            if candidate is None:
+                self._clear_orphan_strikes(safe_id)
+                return polled
+            cand_token = str((candidate.record or {}).get("token") or expected_token or "").strip()
+            strikes = self._record_orphan_strike(safe_id, cand_token)
+            if strikes < min_strikes:
+                logger.info(
+                    "orphaned running job candidate %s under %s (strike %d/%d; deferring reap)",
+                    safe_id,
+                    local_spool,
+                    strikes,
+                    min_strikes,
+                )
+                return polled
+            reaped = self._reap_orphaned_running_job_local(
+                local_spool,
+                safe_id,
+                token=expected_token,
+                now=now,
+                dry_run=False,
+            )
+            self._clear_orphan_strikes(safe_id)
+            return reaped if reaped is not None else polled
+        except OSError as exc:
+            self._clear_orphan_strikes(safe_id)
+            logger.warning(
+                "mount unreachable while polling job %s under %s: %s",
+                safe_id,
+                spool_dir,
+                exc,
+            )
+            return JobPollResult(
+                done=False,
+                rc=None,
+                detail=f"mount unreachable: {exc}",
+            )
 
     def reconcile_orphaned_pending(
         self,
@@ -11458,6 +11644,7 @@ __all__ = [
     "DEFAULT_MULTISTEP_SERVER_PORT",
     "DEFAULT_NCCL_LD_PRELOAD",
     "DEFAULT_OFFICIAL_METADATA_NFS",
+    "DEFAULT_ORPHAN_REAP_MIN_STRIKES",
     "DEFAULT_ORPHAN_RUNNING_GRACE_S",
     "DEFAULT_ORPHAN_WATCHER_STALE_S",
     "DEFAULT_POLL_INTERVAL_S",

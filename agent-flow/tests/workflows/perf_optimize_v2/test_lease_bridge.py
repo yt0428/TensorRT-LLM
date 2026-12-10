@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -32,7 +33,9 @@ from agent_flow.workflows.perf_optimize_v2.execution import (
     render_multistep_sbatch as exported_render_multistep_sbatch,
 )
 from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
+    BROKER_BUSY_RC,
     BROKER_INDETERMINATE_RC,
+    DEFAULT_BROKER_BUSY_RETRY_DELAYS_S,
     DEFAULT_HEAD_NODE_ENV,
     DEFAULT_SLURM_TIMEOUT_S,
     ENV_BROKER_CLI,
@@ -51,6 +54,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     LeaseSpec,
     LeaseState,
     LeaseSupervisor,
+    clear_site_maintenance,
     default_broker_cli,
     default_broker_head_node_env,
     default_scratch_mount,
@@ -61,9 +65,12 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     make_slurm_runner,
     normalize_enroot_image,
     parse_pending_spool_demands,
+    read_site_maintenance,
+    reclaim_idle_leases,
     render_multistep_sbatch,
     render_slurm_lease_sbatch,
     run_access_preflight,
+    write_site_maintenance,
 )
 from agent_flow.workflows.perf_optimize_v2.spec.site_schema import (
     AccessSpec,
@@ -4031,3 +4038,272 @@ def test_lease_supervisor_persists_maintenance_across_restart_and_exponential_ba
     assert sup2._maintenance_blocked_until == 0.0
     assert sup2._maintenance_streak == 0
     assert not maint_file.exists()
+
+
+def test_spool_mount_eio_isolation_in_maintenance_reclaim_and_ensure_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disconnected SSHFS (EIO/ENOTCONN/ESTALE) returns SITE_UNREACHABLE instead of crashing."""
+    spec = _sample_lease_spec(tmp_path, nodes=1, role="bench")
+    spool = Path(spec.spool)
+    spool.mkdir(parents=True, exist_ok=True)
+    entry = spool / "session_entry.sh"
+    entry.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+
+    target_prefix = str(spool)
+    active_errno = [errno.EIO]
+    orig_stat = Path.stat
+
+    def _flaky_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if str(self) == target_prefix or str(self).startswith(target_prefix + os.sep):
+            raise OSError(active_errno[0], os.strerror(active_errno[0]))
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _flaky_stat)
+
+    # Maintenance state helpers must never crash on mount EIO.
+    assert read_site_maintenance(spool) is None
+    assert (
+        write_site_maintenance(
+            spool, site_id="cluster-a", reason="maint", until_epoch=200_000.0, streak=1
+        )
+        is None
+    )
+    assert clear_site_maintenance(spool) is False
+
+    runner_calls: list[tuple[str, ...]] = []
+
+    def _never_called_runner(argv: Sequence[str]) -> CommandOutput:
+        runner_calls.append(tuple(str(a) for a in argv))
+        return CommandOutput(0, stdout="")
+
+    # reclaim_idle_leases degrades cleanly to [] without touching Slurm.
+    assert reclaim_idle_leases(spec, spool, runner=_never_called_runner, now=100_000.0) == []
+
+    # ensure_capacity_for_pending returns SITE_UNREACHABLE across EIO, ENOTCONN, ESTALE.
+    for err_code in (errno.EIO, errno.ENOTCONN, errno.ESTALE):
+        active_errno[0] = err_code
+        decision = ensure_capacity_for_pending(
+            spec,
+            spool,
+            runner=_never_called_runner,
+            now=100_000.0,
+        )
+        assert decision.action == "SITE_UNREACHABLE"
+        assert "spool mount unreachable" in decision.reason
+        assert os.strerror(err_code) in decision.reason
+
+    # LeaseSupervisor preserves maintenance cooldown state and never crashes on EIO.
+    active_errno[0] = errno.EIO
+    sup = LeaseSupervisor(spec, entry, runner=_never_called_runner, clock=lambda: 100_000.0)
+    sup._maintenance_blocked_until = 100_600.0
+    sup._maintenance_streak = 2
+    sup_dec = sup.ensure_capacity_for_pending(now=100_010.0)
+    assert sup_dec.action == "SITE_UNREACHABLE"
+    assert "spool mount unreachable" in sup_dec.reason
+    assert sup._maintenance_blocked_until == pytest.approx(100_600.0)
+    assert sup._maintenance_streak == 2
+
+    # Even outside cooldown, LeaseSupervisor.ensure_capacity_for_pending and inspect_lease_and_spool
+    # degrade safely without raising OSError.
+    sup._maintenance_blocked_until = 0.0
+    sup_dec2 = sup.ensure_capacity_for_pending(now=100_020.0)
+    assert sup_dec2.action == "SITE_UNREACHABLE"
+    assert sup._maintenance_streak == 2
+
+    inspected = sup.inspect_lease_and_spool(now=100_020.0, execute=False)
+    assert inspected.action == "NOOP"
+    assert "spool mount unreachable" in inspected.reason
+    assert runner_calls == []
+
+
+def test_broker_lease_backend_rc5_busy_backoff_retry_and_rc7_preserved(tmp_path: Path) -> None:
+    """Broker rc=5 busy conflicts retry up to 3 times with injectable sleep_fn; rc=7 stays idempotent."""
+    assert BROKER_BUSY_RC == 5
+    assert DEFAULT_BROKER_BUSY_RETRY_DELAYS_S == (2.0, 4.0, 6.0)
+
+    spec = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=str(tmp_path / "spool"),
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="02:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        helper_extra_args=("--cluster", "cluster-a"),
+    )
+    busy_out = CommandOutput(
+        returncode=5,
+        stderr="cluster-a is busy (another operation is running) - retry",
+    )
+
+    # 1. submit(): 2x rc=5 busy -> 3rd call succeeds with [2.0, 4.0] backoff sleeps.
+    submit_sleeps: list[float] = []
+    submit_attempts = [0]
+
+    def _submit_runner(argv: Sequence[str]) -> CommandOutput:
+        submit_attempts[0] += 1
+        if submit_attempts[0] <= 2:
+            return busy_out
+        return CommandOutput(returncode=0, stdout='{"job_id": "1800101"}\n')
+
+    backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_submit_runner,
+        sleep_fn=submit_sleeps.append,
+    )
+    sub = backend.submit(spec, "/shared/spool/session_entry.sh", attempt_id="att-busy-1")
+    assert sub.job_id == "1800101"
+    assert sub.recovered is False
+    assert submit_attempts[0] == 3
+    assert submit_sleeps == [2.0, 4.0]
+
+    # 2. list_jobs(): 2x rc=5 busy -> 3rd call succeeds with [2.0, 4.0] backoff sleeps.
+    list_sleeps: list[float] = []
+    list_attempts = [0]
+
+    def _list_runner(argv: Sequence[str]) -> CommandOutput:
+        list_attempts[0] += 1
+        if list_attempts[0] <= 2:
+            return CommandOutput(returncode=5, stdout="cluster-a IS BUSY - RETRY")
+        return CommandOutput(
+            returncode=0,
+            stdout=json.dumps([{"job_id": "1800101", "job_name": "lease-1", "state": "RUNNING"}]),
+        )
+
+    list_backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_list_runner,
+        sleep_fn=list_sleeps.append,
+    )
+    jobs = list_backend.list_jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["job_id"] == "1800101"
+    assert list_attempts[0] == 3
+    assert list_sleeps == [2.0, 4.0]
+
+    # 3. status(), cancel(), and submit_steps() also retry on rc=5 busy.
+    misc_sleeps: list[float] = []
+    misc_counts: dict[str, int] = {"status": 0, "cancel": 0, "submit-steps": 0}
+
+    def _misc_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        for op in ("status", "cancel", "submit-steps"):
+            if op in cmd:
+                misc_counts[op] += 1
+                if misc_counts[op] == 1:
+                    return busy_out
+                if op == "status":
+                    return CommandOutput(returncode=0, stdout="JobState=RUNNING\n")
+                if op == "cancel":
+                    return CommandOutput(returncode=0, stdout="cancelled\n")
+                return CommandOutput(returncode=0, stdout='{"job_id": "1800202"}\n')
+        return CommandOutput(returncode=1, stderr="unexpected")
+
+    misc_backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_misc_runner,
+        sleep_fn=misc_sleeps.append,
+    )
+    assert misc_backend.status("1800101") == "RUNNING"
+    assert misc_backend.cancel("1800101").returncode == 0
+    steps_res = misc_backend.submit_steps(
+        spec,
+        [
+            BrokerStepSpec(
+                container_name="srv",
+                nodes=1,
+                gpus_per_node=4,
+                image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+                command=("bash", "-c", "echo srv"),
+            ),
+            BrokerStepSpec(
+                container_name="bench",
+                nodes=1,
+                gpus_per_node=4,
+                image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+                command=("bash", "-c", "echo bench"),
+            ),
+        ],
+        attempt_id="att-steps-busy",
+    )
+    assert steps_res.job_id == "1800202"
+    assert misc_counts == {"status": 2, "cancel": 2, "submit-steps": 2}
+    assert misc_sleeps == [2.0, 2.0, 2.0]
+
+    # 4. Exhaustion after 3 retries (4 total attempts) raises RuntimeError with [2.0, 4.0, 6.0].
+    exhaust_sleeps: list[float] = []
+    exhaust_calls = [0]
+
+    def _always_busy(_argv: Sequence[str]) -> CommandOutput:
+        exhaust_calls[0] += 1
+        return busy_out
+
+    exhaust_backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_always_busy,
+        sleep_fn=exhaust_sleeps.append,
+    )
+    with pytest.raises(RuntimeError, match="rc=5"):
+        exhaust_backend.submit(spec, "/shared/spool/session_entry.sh", attempt_id="att-exhaust")
+    assert exhaust_calls[0] == 4
+    assert exhaust_sleeps == [2.0, 4.0, 6.0]
+
+    # 5. Non-busy rc=5 (e.g. disconnected) does NOT retry.
+    non_busy_sleeps: list[float] = []
+    non_busy_calls = [0]
+
+    def _disconnected(_argv: Sequence[str]) -> CommandOutput:
+        non_busy_calls[0] += 1
+        return CommandOutput(returncode=5, stderr="disconnected")
+
+    non_busy_backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_disconnected,
+        sleep_fn=non_busy_sleeps.append,
+    )
+    assert non_busy_backend.status("1800101") == "UNKNOWN"
+    assert non_busy_calls[0] == 1
+    assert non_busy_sleeps == []
+
+    # 6. rc=7 INDETERMINATE recovery remains untouched (and recovers even if list_jobs hits rc=5 busy).
+    rc7_sleeps: list[float] = []
+    rc7_state = {"submit_calls": 0, "list_calls": 0, "job_name": ""}
+
+    def _rc7_with_busy_list(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "submit" in cmd:
+            rc7_state["submit_calls"] += 1
+            rc7_state["job_name"] = cmd[cmd.index("--job-name") + 1]
+            return CommandOutput(returncode=BROKER_INDETERMINATE_RC, stderr="slurm_timeout")
+        if "list" in cmd:
+            rc7_state["list_calls"] += 1
+            if rc7_state["list_calls"] == 1:
+                return busy_out
+            return CommandOutput(
+                returncode=0,
+                stdout=json.dumps(
+                    [{"job_id": "1800303", "job_name": rc7_state["job_name"], "state": "PENDING"}]
+                ),
+            )
+        return CommandOutput(returncode=1, stderr="unexpected")
+
+    rc7_backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_rc7_with_busy_list,
+        sleep_fn=rc7_sleeps.append,
+    )
+    recovered = rc7_backend.submit(spec, "/shared/spool/session_entry.sh", attempt_id="att-rc7-b5")
+    assert recovered.job_id == "1800303"
+    assert recovered.recovered is True
+    assert rc7_state["submit_calls"] == 1
+    assert rc7_state["list_calls"] == 2
+    assert rc7_sleeps == [2.0]
