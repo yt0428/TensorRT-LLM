@@ -76,7 +76,7 @@ if(NIXL_ROOT AND TARGET tllm_executor_bounce_control)
     tllm_executor_bounce_reactor
     PUBLIC tllm::executor_bounce_cuda tllm::executor_bounce_arena
            tllm::executor_bounce_control tllm::executor_transfer_agent
-    PRIVATE NIXL::nixl)
+    PRIVATE NIXL::nixl CUDA::cuda_driver)
   target_compile_features(tllm_executor_bounce_reactor PUBLIC cxx_std_20)
   target_compile_options(tllm_executor_bounce_reactor PRIVATE -Wno-error)
   set_target_properties(tllm_executor_bounce_reactor

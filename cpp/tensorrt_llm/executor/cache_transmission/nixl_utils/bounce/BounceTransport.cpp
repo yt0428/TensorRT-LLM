@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <cuda.h>
 #include <thread>
 #include <utility>
 
@@ -641,6 +642,16 @@ void BounceReceiver::scatterWorkerLoop()
     // Pin this worker to our device. Can't throw out of a thread fn -> warn-only (the loop's CUDA ops
     // would then target the wrong device, so this is a real fault, just non-recoverable here).
     TLLM_CUDA_CHECK_WARN(cudaSetDevice(mCtx.deviceId));
+    // Cache verified GPU-accessible [lo, hi) allocations (VRAM pools + DEVICEMAP HostSlotPools) so
+    // scatter prep avoids calling cudaPointerGetAttributes (~30 us/call) per descriptor run.
+    struct VerifiedRange
+    {
+        std::uint64_t lo;
+        std::uint64_t hi;
+        std::int64_t devDelta;
+    };
+    std::vector<VerifiedRange> verifiedRanges;
+    verifiedRanges.reserve(64);
     while (true)
     {
         ScatterJob job;
@@ -772,42 +783,74 @@ void BounceReceiver::scatterWorkerLoop()
                         // Resolve GPU-accessible destination base for both VRAM and DEVICEMAP-pinned DRAM
                         // (HostSlotPool); reject unregistered/non-device-mapped host pointers cleanly with NACK.
                         std::uint64_t dstDevBase = e.dstAddr;
-                        cudaPointerAttributes attr{};
-                        cudaError_t const attrErr = cudaPointerGetAttributes(&attr, reinterpret_cast<void*>(e.dstAddr));
-                        if (attrErr != cudaSuccess)
+                        std::uint64_t const runEnd
+                            = e.dstAddr + static_cast<std::uint64_t>(e.count - 1) * e.dstStride + e.pieceSize;
+                        bool cachedHit = false;
+                        for (auto const& r : verifiedRanges)
                         {
-                            (void) cudaGetLastError();
-                            TLLM_LOG_WARNING(
-                                "BounceTransport(%s): rejected scatter dst=0x%llx (cudaPointerGetAttributes=%d) "
-                                "rid=%llu chunk=%u",
-                                mCtx.selfName.c_str(), static_cast<unsigned long long>(e.dstAddr),
-                                static_cast<int>(attrErr), static_cast<unsigned long long>(job.rid), job.chunkIdx);
-                            srcInBounds = false;
-                            break;
-                        }
-                        if (attr.type == cudaMemoryTypeHost)
-                        {
-                            if (attr.devicePointer == nullptr)
+                            if (e.dstAddr >= r.lo && runEnd <= r.hi)
                             {
+                                dstDevBase = static_cast<std::uint64_t>(
+                                    static_cast<std::int64_t>(e.dstAddr) + r.devDelta);
+                                cachedHit = true;
+                                break;
+                            }
+                        }
+                        if (!cachedHit)
+                        {
+                            cudaPointerAttributes attr{};
+                            cudaError_t const attrErr
+                                = cudaPointerGetAttributes(&attr, reinterpret_cast<void*>(e.dstAddr));
+                            if (attrErr != cudaSuccess)
+                            {
+                                (void) cudaGetLastError();
                                 TLLM_LOG_WARNING(
-                                    "BounceTransport(%s): rejected scatter to non-DEVICEMAP host dst=0x%llx "
+                                    "BounceTransport(%s): rejected scatter dst=0x%llx (cudaPointerGetAttributes=%d) "
                                     "rid=%llu chunk=%u",
                                     mCtx.selfName.c_str(), static_cast<unsigned long long>(e.dstAddr),
-                                    static_cast<unsigned long long>(job.rid), job.chunkIdx);
+                                    static_cast<int>(attrErr), static_cast<unsigned long long>(job.rid), job.chunkIdx);
                                 srcInBounds = false;
                                 break;
                             }
-                            dstDevBase = reinterpret_cast<std::uint64_t>(attr.devicePointer);
-                        }
-                        else if (attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeManaged)
-                        {
-                            TLLM_LOG_WARNING(
-                                "BounceTransport(%s): rejected scatter to non-GPU-accessible dst=0x%llx (type=%d) "
-                                "rid=%llu chunk=%u",
-                                mCtx.selfName.c_str(), static_cast<unsigned long long>(e.dstAddr),
-                                static_cast<int>(attr.type), static_cast<unsigned long long>(job.rid), job.chunkIdx);
-                            srcInBounds = false;
-                            break;
+                            if (attr.type == cudaMemoryTypeHost)
+                            {
+                                if (attr.devicePointer == nullptr)
+                                {
+                                    TLLM_LOG_WARNING(
+                                        "BounceTransport(%s): rejected scatter to non-DEVICEMAP host dst=0x%llx "
+                                        "rid=%llu chunk=%u",
+                                        mCtx.selfName.c_str(), static_cast<unsigned long long>(e.dstAddr),
+                                        static_cast<unsigned long long>(job.rid), job.chunkIdx);
+                                    srcInBounds = false;
+                                    break;
+                                }
+                                dstDevBase = reinterpret_cast<std::uint64_t>(attr.devicePointer);
+                            }
+                            else if (attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeManaged)
+                            {
+                                TLLM_LOG_WARNING(
+                                    "BounceTransport(%s): rejected scatter to non-GPU-accessible dst=0x%llx (type=%d) "
+                                    "rid=%llu chunk=%u",
+                                    mCtx.selfName.c_str(), static_cast<unsigned long long>(e.dstAddr),
+                                    static_cast<int>(attr.type), static_cast<unsigned long long>(job.rid),
+                                    job.chunkIdx);
+                                srcInBounds = false;
+                                break;
+                            }
+                            CUdeviceptr rangeStart = 0;
+                            std::size_t rangeSize = 0;
+                            if (cuPointerGetAttribute(&rangeStart, CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,
+                                    static_cast<CUdeviceptr>(e.dstAddr))
+                                    == CUDA_SUCCESS
+                                && cuPointerGetAttribute(&rangeSize, CU_POINTER_ATTRIBUTE_RANGE_SIZE,
+                                       static_cast<CUdeviceptr>(e.dstAddr))
+                                    == CUDA_SUCCESS
+                                && rangeSize > 0 && verifiedRanges.size() < 256)
+                            {
+                                verifiedRanges.push_back(VerifiedRange{static_cast<std::uint64_t>(rangeStart),
+                                    static_cast<std::uint64_t>(rangeStart) + rangeSize,
+                                    static_cast<std::int64_t>(dstDevBase) - static_cast<std::int64_t>(e.dstAddr)});
+                            }
                         }
                         for (std::uint32_t p = 0; p < e.count; ++p)
                         {
