@@ -29,19 +29,28 @@ from agent_flow.workflows.perf_optimize_v2.execution import (
     ENV_NCCL_LD_PRELOAD,
     ENV_SLURM_HELPER,
     ENV_SLURM_PYTHON,
+    BrokerLeaseBackend,
+    BrokerStepSpec,
     CommandOutput,
+    LeaseSpec,
     MountedSharedSpoolExecutor,
     MountPathMapper,
+    MultiStepTopologyPlan,
     NodePreflightReport,
     RemoteCommandResult,
     RemoteJobHandle,
     RemoteSpoolConfig,
     SlurmRemoteSpoolExecutor,
+    build_multinode_or_disagg_steps,
     make_slurm_remote_runner,
     reconcile_orphaned_pending_jobs,
 )
 from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
+    _DISAGG_CONFIG_RENDER_PY,
+    _DONE_RECEIPT_PY,
+    _SLURM_FIRST_HOST_PY,
     DEFAULT_JOB_TIMEOUT_S,
+    _infer_required_gpus,
     _render_env_exports_with_pythonpath,
     _resolve_job_wall_bounds,
     _resolve_job_wall_s,
@@ -3372,3 +3381,637 @@ def test_mounted_stage_source_commit_links_compiled_artifacts_and_submit_bench_c
     assert prov_payload["ok"] is True
     assert prov_payload["staged_commit_sha"] == cand_sha_2
     assert prov_payload["origin"].startswith(os.path.realpath(staged_host))
+
+
+def test_infer_required_gpus_agg_and_disagg() -> None:
+    """Verify accurate GPU inference across Agg TP4/DEP4/TP8/DEP8/TP16 and Disagg xPyD."""
+    # Agg from base_config_yaml (TP * PP)
+    assert (
+        _infer_required_gpus(
+            {}, base_config_yaml="tensor_parallel_size: 8\npipeline_parallel_size: 1\n"
+        )
+        == 8
+    )
+    assert _infer_required_gpus({}, base_config_yaml="tensor_parallel_size: 16\n") == 16
+    assert (
+        _infer_required_gpus(
+            {},
+            base_config_yaml=(
+                "tensor_parallel_size: 8\nmoe_expert_parallel_size: 8\nenable_attention_dp: true\n"
+            ),
+        )
+        == 8
+    )
+    assert (
+        _infer_required_gpus(
+            {}, base_config_yaml="tensor_parallel_size: 4\npipeline_parallel_size: 2\n"
+        )
+        == 8
+    )
+    assert _infer_required_gpus({}, base_config_yaml="tensor_parallel_size: 4\n") == 4
+
+    # Agg from sweep_points[0] seed_config and task.resources.gpus
+    assert (
+        _infer_required_gpus(
+            {},
+            sweep_points=[{"point_id": "p0", "seed_config": {"tensor_parallel_size": 16}}],
+        )
+        == 16
+    )
+    assert _infer_required_gpus({"resources": {"gpus": 8}}) == 8
+    assert _infer_required_gpus({}, default_gpus=4) == 4
+
+    # Disagg from nodes*gpn, instances*gpus, list of nodes, and nested configs
+    assert (
+        _infer_required_gpus(
+            {},
+            disagg_spec={"ctx_instances": 2, "ctx_nodes": 1, "gen_instances": 1, "gen_nodes": 2},
+            default_gpus=4,
+        )
+        == 16
+    )
+    assert (
+        _infer_required_gpus(
+            {},
+            disagg_spec={"ctx_instances": 1, "ctx_gpus": 4, "gen_instances": 1, "gen_gpus": 8},
+            default_gpus=4,
+        )
+        == 12
+    )
+    assert (
+        _infer_required_gpus(
+            {},
+            disagg_spec={"ctx_nodes": [1, 1, 1, 1], "gen_nodes": [2, 2]},
+            default_gpus=4,
+        )
+        == 32
+    )
+    assert (
+        _infer_required_gpus(
+            {},
+            disagg_spec={
+                "ctx_instances": 2,
+                "ctx_config": {"tensor_parallel_size": 4, "enable_attention_dp": True},
+                "gen_instances": 1,
+                "gen_config": {"tensor_parallel_size": 8, "enable_attention_dp": True},
+            },
+            default_gpus=4,
+        )
+        == 16
+    )
+    assert (
+        _infer_required_gpus(
+            {},
+            disagg_spec={
+                "num_ctx_instances": 3,
+                "ctx_seed_config": {"tensor_parallel_size": 4},
+                "gen_replicas": 1,
+                "gen_world_size": 8,
+            },
+            default_gpus=4,
+        )
+        == 20
+    )
+
+
+def _make_mounted_multistep_setup(
+    tmp_path: Path,
+    *,
+    tag: str,
+    broker_backend: BrokerLeaseBackend | None = None,
+    slurm_runner: Any = None,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[MountedSharedSpoolExecutor, Path, Path, Path]:
+    local_root = tmp_path / f"mnt-{tag}"
+    remote_root = f"/shared/{tag}/perf-opt-v2"
+    remote_spool = f"{remote_root}/spools/main"
+    local_spool = local_root / "spools" / "main"
+    for sub in ("pending", "running", "done", "logs", "cancel", "watchers"):
+        (local_spool / sub).mkdir(parents=True, exist_ok=True)
+    (local_root / "runs").mkdir(parents=True, exist_ok=True)
+
+    runner_dir = tmp_path / f"runner-{tag}"
+    runner_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("launch_server.sh", "run_bench.sh", "run_accuracy.sh", "run_profile.sh"):
+        p = runner_dir / name
+        p.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    env = default_remote_env(remote_root)
+    if extra_env:
+        env.update(extra_env)
+    cfg = RemoteSpoolConfig(
+        lease_job_id="880001",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        container_image="/shared/images/trtllm-runtime.sqsh",
+        gpus_per_node=4,
+        max_nodes=8,
+        storage_mode="shared_fs",
+        use_gres=False,
+        mounts=(
+            f"{remote_root}:{remote_root}",
+            "/shared/models/ckpt:/mnt/checkpoint:ro",
+        ),
+        env=env,
+        mount_map={remote_root: str(local_root)},
+    )
+    lease_spec = LeaseSpec(
+        cluster="slurm_broker" if broker_backend is not None else "site-a",
+        role="bench",
+        spool=remote_spool,
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        qos="normal",
+        wall_time="04:00:00",
+        container_image=cfg.container_image,
+        mounts=cfg.mounts,
+        helper_extra_args=("--cluster", "site-a"),
+        use_gres=False,
+        storage_mode="shared_fs",
+    )
+    executor = MountedSharedSpoolExecutor(
+        cfg,
+        mount_map=MountPathMapper(((remote_root, str(local_root)),)),
+        spool_dir=remote_spool,
+        lease_spec=lease_spec,
+        broker_backend=broker_backend,
+        slurm_runner=slurm_runner,
+    )
+    return executor, local_spool, runner_dir, local_root
+
+
+def test_multinode_agg_tp8_and_tp16_multistep_routing_broker_and_sbatch(tmp_path: Path) -> None:
+    """Verify Agg TP8 (2N/8G) and TP16 (4N/16G) auto-route to multi-step with SLURM_PROCID & no 127.0.0.1."""
+    broker_calls: list[tuple[tuple[str, ...], list[dict[str, Any]]]] = []
+
+    def _broker_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "submit-steps" in cmd:
+            steps_json = Path(cmd[cmd.index("--steps") + 1])
+            payload = json.loads(steps_json.read_text(encoding="utf-8"))
+            broker_calls.append((cmd, payload))
+            return CommandOutput(0, stdout=json.dumps({"job_id": f"5100{len(broker_calls)}"}))
+        return CommandOutput(1, stderr=f"unexpected broker cmd: {cmd}")
+
+    broker = BrokerLeaseBackend(broker_cli="/opt/bin/slurm-broker", command_runner=_broker_runner)
+    executor, local_spool, runner_dir, _ = _make_mounted_multistep_setup(
+        tmp_path,
+        tag="agg-broker",
+        broker_backend=broker,
+    )
+
+    # 1. Agg TP8 (2N, 8 GPUs) via submit_bench_candidate.
+    tp8_cfg = tmp_path / "agg_tp8.yaml"
+    tp8_cfg.write_text(
+        yaml.safe_dump({"name": "agg_tp8", "tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        encoding="utf-8",
+    )
+    meta_tp8 = executor.submit_bench_candidate(
+        {"id": "cand-tp8"},
+        commit_sha="deadbeef1234",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-tp8",
+        base_config_path=tp8_cfg,
+        concurrency=16,
+        run_l1_logits=True,
+    )
+    assert meta_tp8["execution_mode"] == "multistep"
+    assert meta_tp8["deployment"] == "agg"
+    assert meta_tp8["nodes"] == 2
+    assert meta_tp8["gpus"] == 8
+    assert meta_tp8["total_gpus"] == 8
+    assert meta_tp8["slurm_job_id"] == "51001"
+    assert meta_tp8["num_steps"] == 2
+    # Must NOT enqueue into single-node pending/ spool!
+    assert list((local_spool / "pending").glob("*.sh")) == []
+
+    cmd_tp8, steps_tp8 = broker_calls[0]
+    assert cmd_tp8[cmd_tp8.index("--nodes") + 1] == "2"
+    assert cmd_tp8[cmd_tp8.index("--gpus-per-node") + 1] == "4"
+    assert len(steps_tp8) == 2
+
+    srv_step, main_step = steps_tp8
+    assert srv_step["nodes"] == 2
+    assert srv_step["ntasks"] == 8
+    assert srv_step["ntasks_per_node"] == 4
+    assert srv_step["gpus_per_node"] == 4
+    assert srv_step["relative"] == 0
+    srv_script = srv_step["command"][-1]
+    _check_shell_syntax(srv_script, tmp_path, "tp8_step0.sh")
+    assert "SLURM_PROCID" in srv_script
+    assert "SLURM_LOCALID" in srv_script
+    assert "trtllm-llmapi-launch trtllm-serve" in srv_script
+    assert "--tp_size 8" in srv_script
+    assert "TLLM_AUTOTUNER_CACHE_PATH" in srv_script
+    assert "rank-${SLURM_PROCID:-0}.json" in srv_script
+    assert "provenance.json" in srv_script
+    assert "mpirun" not in srv_script
+    assert "127.0.0.1" not in srv_script
+
+    assert main_step["nodes"] == 1
+    assert main_step["ntasks"] == 1
+    assert main_step["overlap"] is True
+    assert main_step["relative"] == 0
+    main_script = main_step["command"][-1]
+    _check_shell_syntax(main_script, tmp_path, "tp8_step1.sh")
+    assert "/health" in main_script
+    assert "READY_TIMEOUT=1800" in main_script
+    assert "run_bench.sh" in main_script
+    assert "--base-url" in main_script
+    assert "--concurrency 16" in main_script
+    assert "run_accuracy.sh" in main_script
+    assert "127.0.0.1" not in main_script
+    assert f"done/{meta_tp8['job_id']}.rc" in main_script
+    assert f"done/{meta_tp8['job_id']}.json" in main_script
+
+    # Poll + collect reuses standard done/<job_id>.{rc,json} + _collect_standard_remote_job with gpus=8!
+    assert executor.poll_job(None, meta_tp8["job_id"]).done is False
+    local_remote_out = executor._to_local(meta_tp8["remote_out_dir"])
+    (local_remote_out / "bench").mkdir(parents=True, exist_ok=True)
+    (local_remote_out / "provenance.json").write_text(
+        json.dumps({"ok": True, "staged_commit_sha": "deadbeef1234"}),
+        encoding="utf-8",
+    )
+    (local_remote_out / "bench" / "profile_export_aiperf.json").write_text(
+        '{"output_token_throughput": {"avg": 4200.0}}\n',
+        encoding="utf-8",
+    )
+    (local_spool / "done" / f"{meta_tp8['job_id']}.json").write_text(
+        json.dumps({"rc": 0, "token": meta_tp8["token"], "execution_mode": "multistep"}),
+        encoding="utf-8",
+    )
+    (local_spool / "done" / f"{meta_tp8['job_id']}.rc").write_text("0\n", encoding="utf-8")
+
+    polled = executor.poll_job(None, meta_tp8["job_id"])
+    assert polled.done is True
+    assert polled.rc == 0
+    collected = executor.collect_bench_candidate(meta_tp8)
+    assert collected["ok"] is True
+    assert collected["provenance_ok"] is True
+    assert collected["gpus"] == 8
+    assert collected["total_gpus"] == 8
+    assert collected["nodes"] == 2
+    assert collected["execution_mode"] == "multistep"
+    assert collected["raw_result_paths"][0].endswith("profile_export_aiperf.json")
+
+    # 2. Agg TP16 (4N, 16 GPUs) via submit_sweep_plan with native sbatch fallback (no broker).
+    sbatch_calls: list[tuple[str, ...]] = []
+
+    def _sbatch_runner(argv: Sequence[str]) -> CommandOutput:
+        c = tuple(str(a) for a in argv)
+        sbatch_calls.append(c)
+        if c[0] == "sbatch":
+            return CommandOutput(0, stdout="620099;site-a\n")
+        return CommandOutput(1, stderr=f"unexpected: {c}")
+
+    sbatch_exec, sbatch_spool, sbatch_runner_dir, _ = _make_mounted_multistep_setup(
+        tmp_path,
+        tag="agg-sbatch",
+        broker_backend=None,
+        slurm_runner=_sbatch_runner,
+    )
+    meta_tp16 = sbatch_exec.submit_sweep_plan(
+        {"id": "sweep-tp16"},
+        sweep_points=[
+            {
+                "point_id": "tp16_c32",
+                "concurrency": 32,
+                "seed_config": {"tensor_parallel_size": 16, "pipeline_parallel_size": 1},
+            }
+        ],
+        runner_dir=sbatch_runner_dir,
+        out_dir=tmp_path / "out-tp16",
+    )
+    assert meta_tp16["execution_mode"] == "multistep"
+    assert meta_tp16["nodes"] == 4
+    assert meta_tp16["total_gpus"] == 16
+    assert meta_tp16["gpus"] == 16
+    assert meta_tp16["slurm_job_id"] == "620099"
+    assert list((sbatch_spool / "pending").glob("*.sh")) == []
+    assert len(sbatch_calls) == 1
+    assert sbatch_calls[0][0] == "sbatch"
+    rendered_sbatch = (tmp_path / "out-tp16" / "multistep.sbatch").read_text(encoding="utf-8")
+    assert "#SBATCH --nodes=4" in rendered_sbatch
+    assert "--ntasks=16" in rendered_sbatch
+    _check_shell_syntax(rendered_sbatch, tmp_path, "tp16_multistep.sbatch")
+
+
+def test_disagg_2p1d_multistep_routing_and_step_bounds(tmp_path: Path) -> None:
+    """Verify Disagg 2P1D (4N, 4 steps), dynamic proxy YAML, 4P2D (7 steps), and 6P3D (>8) error."""
+    broker_calls: list[tuple[tuple[str, ...], list[dict[str, Any]]]] = []
+
+    def _broker_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "submit-steps" in cmd:
+            steps_json = Path(cmd[cmd.index("--steps") + 1])
+            broker_calls.append((cmd, json.loads(steps_json.read_text(encoding="utf-8"))))
+            return CommandOutput(0, stdout=json.dumps({"job_id": f"7100{len(broker_calls)}"}))
+        return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+    broker = BrokerLeaseBackend(broker_cli="/opt/bin/slurm-broker", command_runner=_broker_runner)
+    executor, local_spool, runner_dir, _ = _make_mounted_multistep_setup(
+        tmp_path,
+        tag="disagg-broker",
+        broker_backend=broker,
+        extra_env={"TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "1.772"},
+    )
+
+    disagg_2p1d = {
+        "ctx_instances": 2,
+        "gen_instances": 1,
+        "ctx_nodes": 1,
+        "gen_nodes": 2,
+        "ctx_config": {
+            "name": "disagg_ctx_dep4",
+            "role": "context",
+            "tensor_parallel_size": 4,
+            "moe_expert_parallel_size": 4,
+            "enable_attention_dp": True,
+        },
+        "gen_config": {
+            "name": "disagg_gen_dep8",
+            "role": "generation",
+            "tensor_parallel_size": 8,
+            "moe_expert_parallel_size": 8,
+            "enable_attention_dp": True,
+        },
+    }
+    meta = executor.submit_sweep_plan(
+        {"id": "disagg-2p1d"},
+        sweep_points=[{"point_id": "2p1d_c64", "concurrency": 64}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-2p1d",
+        deployment="disagg",
+        disagg_spec=disagg_2p1d,
+    )
+    assert meta["execution_mode"] == "multistep"
+    assert meta["deployment"] == "disagg"
+    assert meta["topology"] == "2P1D"
+    assert meta["nodes"] == 4
+    assert meta["gpus"] == 16
+    assert meta["total_gpus"] == 16
+    assert meta["num_steps"] == 4
+    assert meta["slurm_job_id"] == "71001"
+    assert list((local_spool / "pending").glob("*.sh")) == []
+
+    cmd, steps = broker_calls[0]
+    assert cmd[cmd.index("--nodes") + 1] == "4"
+    assert len(steps) == 4
+
+    # CTX steps (0, 1): relative=0,1; 1N/4G; CDMC=32; unset forced AL; ctx_<p>.endpoint.
+    for p_idx in range(2):
+        ctx_step = steps[p_idx]
+        assert ctx_step["relative"] == p_idx
+        assert ctx_step["nodes"] == 1
+        assert ctx_step["ntasks"] == 4
+        assert ctx_step["ntasks_per_node"] == 4
+        assert ctx_step["gpus_per_node"] == 4
+        script = ctx_step["command"][-1]
+        _check_shell_syntax(script, tmp_path, f"disagg_ctx_{p_idx}.sh")
+        assert "export CUDA_DEVICE_MAX_CONNECTIONS=32" in script
+        assert "unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" in script
+        assert "export TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=" not in script
+        assert f"endpoints/ctx_{p_idx}.endpoint" in script
+        assert "ctx_serving_config.yaml" in script
+        assert "trtllm-llmapi-launch trtllm-serve" in script
+
+    # GEN step (2): relative=2; 2N/8G; CDMC=8; preserves forced AL 1.772; gen_0.endpoint.
+    gen_step = steps[2]
+    assert gen_step["relative"] == 2
+    assert gen_step["nodes"] == 2
+    assert gen_step["ntasks"] == 8
+    assert gen_step["ntasks_per_node"] == 4
+    assert gen_step["gpus_per_node"] == 4
+    gen_script = gen_step["command"][-1]
+    _check_shell_syntax(gen_script, tmp_path, "disagg_gen_0.sh")
+    assert "export CUDA_DEVICE_MAX_CONNECTIONS=8" in gen_script
+    assert "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772" in gen_script
+    assert "unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" not in gen_script
+    assert "endpoints/gen_0.endpoint" in gen_script
+    assert "gen_serving_config.yaml" in gen_script
+
+    # Final main step (3): overlap=True, relative=0, dynamic disagg_server_config.yaml + proxy + bench.
+    main_step = steps[3]
+    assert main_step["nodes"] == 1
+    assert main_step["ntasks"] == 1
+    assert main_step["overlap"] is True
+    assert main_step["relative"] == 0
+    main_script = main_step["command"][-1]
+    _check_shell_syntax(main_script, tmp_path, "disagg_main.sh")
+    assert "disagg_server_config.yaml" in main_script
+    assert "trtllm-serve disaggregated -c" in main_script
+    assert "--server_start_timeout 1800" in main_script
+    assert "X-Dynamo-Parent-Session-ID" in main_script
+    assert "AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true" in main_script
+    assert "run_bench.sh" in main_script
+    assert "--concurrency 64" in main_script
+
+    # Verify staged ctx/gen configs stripped metadata keys and share internal_request_auth_key.
+    local_run = executor._to_local(meta["remote_run_dir"])
+    staged_ctx = yaml.safe_load((local_run / "config" / "ctx_serving_config.yaml").read_text())
+    staged_gen = yaml.safe_load((local_run / "config" / "gen_serving_config.yaml").read_text())
+    assert "name" not in staged_ctx and "role" not in staged_ctx
+    assert "name" not in staged_gen and "role" not in staged_gen
+    assert staged_ctx["internal_request_auth_key"] == staged_gen["internal_request_auth_key"]
+    assert len(staged_ctx["internal_request_auth_key"]) >= 16
+
+    # Execute the actual _DISAGG_CONFIG_RENDER_PY snippet to validate generated disagg_server_config.yaml!
+    ep_dir = tmp_path / "sim_ep"
+    ep_dir.mkdir()
+    (ep_dir / "ctx_0.endpoint").write_text("node-01:8100\n", encoding="utf-8")
+    (ep_dir / "ctx_1.endpoint").write_text("node-02:8101\n", encoding="utf-8")
+    (ep_dir / "gen_0.endpoint").write_text("node-03:8200\n", encoding="utf-8")
+    rendered_cfg_path = tmp_path / "sim_disagg_server_config.yaml"
+    rendered_copy_path = tmp_path / "sim_disagg_server_config_copy.yaml"
+    render_spec = {
+        "ctx_files": [str(ep_dir / "ctx_0.endpoint"), str(ep_dir / "ctx_1.endpoint")],
+        "gen_files": [str(ep_dir / "gen_0.endpoint")],
+        "ctx_router_config": {"type": "conversation"},
+        "gen_router_config": {"type": "load_balancing"},
+        "gen_strip_message_history": True,
+        "gen_tokids_ctxbytes": True,
+        "conversation_affinity_header_for_subagents": "X-Dynamo-Parent-Session-ID",
+        "server_keep_alive_timeout": 3600,
+        "internal_request_auth_key": staged_ctx["internal_request_auth_key"],
+    }
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _DISAGG_CONFIG_RENDER_PY,
+            str(rendered_cfg_path),
+            str(rendered_copy_path),
+            "node-01",
+            "8000",
+            json.dumps(render_spec),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    rendered_doc = yaml.safe_load(rendered_cfg_path.read_text(encoding="utf-8"))
+    assert rendered_doc["hostname"] == "node-01"
+    assert rendered_doc["port"] == 8000
+    assert rendered_doc["context_servers"] == {
+        "num_instances": 2,
+        "urls": ["node-01:8100", "node-02:8101"],
+        "router": {"type": "conversation"},
+    }
+    assert rendered_doc["generation_servers"] == {
+        "num_instances": 1,
+        "urls": ["node-03:8200"],
+        "router": {"type": "load_balancing"},
+    }
+    assert rendered_doc["gen_strip_message_history"] is True
+    assert rendered_doc["gen_tokids_ctxbytes"] is True
+    assert (
+        rendered_doc["conversation_affinity_header_for_subagents"] == "X-Dynamo-Parent-Session-ID"
+    )
+    assert rendered_doc["server_keep_alive_timeout"] == 3600
+    assert rendered_doc["internal_request_auth_key"] == staged_ctx["internal_request_auth_key"]
+
+    # Step bounds: 4P2D (4 + 2 + 1 = 7 <= 8 steps) passes; 6P3D (6 + 3 + 1 = 10 > 8) fails!
+    plan_4p2d = build_multinode_or_disagg_steps(
+        job_id="disagg-4p2d",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=("/shared:/shared",),
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/disagg-4p2d",
+        container_out_dir="/shared/runs/disagg-4p2d/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={"ctx_instances": 4, "ctx_nodes": 1, "gen_instances": 2, "gen_nodes": 2},
+    )
+    assert isinstance(plan_4p2d, MultiStepTopologyPlan)
+    assert all(isinstance(s, BrokerStepSpec) for s in plan_4p2d.steps)
+    assert len(plan_4p2d.steps) == 7
+    assert plan_4p2d.nodes == 8
+    assert plan_4p2d.total_gpus == 32
+    assert [s.relative for s in plan_4p2d.steps[:-1]] == [0, 1, 2, 3, 4, 6]
+
+    with pytest.raises(ValueError, match="10 steps"):
+        build_multinode_or_disagg_steps(
+            job_id="disagg-6p3d",
+            container_image="/shared/images/runtime.sqsh",
+            mounts=("/shared:/shared",),
+            container_workdir="/workspace/TensorRT-LLM",
+            container_run_dir="/shared/runs/disagg-6p3d",
+            container_out_dir="/shared/runs/disagg-6p3d/out",
+            container_spool_dir="/shared/spools/main",
+            deployment="disagg",
+            gpus_per_node=4,
+            disagg_spec={"ctx_instances": 6, "ctx_nodes": 1, "gen_instances": 3, "gen_nodes": 1},
+        )
+
+
+def test_single_node_agg_tp4_dep4_stays_on_shared_spool_path(tmp_path: Path) -> None:
+    """Verify 4-GPU Agg TP4/DEP4 stays 100% on the existing single-node shared spool path."""
+    broker_calls: list[tuple[str, ...]] = []
+    broker = BrokerLeaseBackend(
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=lambda argv: (
+            broker_calls.append(tuple(str(a) for a in argv)) or CommandOutput(0, stdout="999")
+        ),
+    )
+    executor, local_spool, runner_dir, _ = _make_mounted_multistep_setup(
+        tmp_path,
+        tag="single-node-agg",
+        broker_backend=broker,
+    )
+
+    tp4_cfg = tmp_path / "agg_tp4.yaml"
+    tp4_cfg.write_text(yaml.safe_dump({"tensor_parallel_size": 4, "pipeline_parallel_size": 1}))
+    dep4_cfg = tmp_path / "agg_dep4.yaml"
+    dep4_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "tensor_parallel_size": 4,
+                "moe_expert_parallel_size": 4,
+                "enable_attention_dp": True,
+            }
+        )
+    )
+
+    meta_tp4 = executor.submit_bench_candidate(
+        {"id": "cand-tp4"},
+        commit_sha="abcd1234",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-tp4",
+        base_config_path=tp4_cfg,
+    )
+    meta_dep4 = executor.submit_sweep_plan(
+        {"id": "sweep-dep4"},
+        sweep_points=[{"point_id": "dep4_c8", "concurrency": 8}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-dep4",
+        base_config_path=dep4_cfg,
+    )
+
+    # Zero broker submit-steps calls; both enqueued in local_spool/pending/*.sh with gpus=4!
+    assert broker_calls == []
+    assert meta_tp4["execution_mode"] == "spool"
+    assert meta_tp4["gpus"] == 4
+    assert meta_tp4["total_gpus"] == 4
+    assert meta_tp4["nodes"] == 1
+    assert (local_spool / "pending" / f"{meta_tp4['job_id']}.sh").is_file()
+    assert "#spool: gpus=4 " in (local_spool / "pending" / f"{meta_tp4['job_id']}.sh").read_text()
+
+    assert meta_dep4["execution_mode"] == "spool"
+    assert meta_dep4["gpus"] == 4
+    assert meta_dep4["total_gpus"] == 4
+    assert (local_spool / "pending" / f"{meta_dep4['job_id']}.sh").is_file()
+    assert "#spool: gpus=4 " in (local_spool / "pending" / f"{meta_dep4['job_id']}.sh").read_text()
+
+
+def test_multistep_inline_helpers_nodelist_and_atomic_done_receipt(tmp_path: Path) -> None:
+    """Execute inline Python snippets for Slurm nodelist expansion and atomic done receipt."""
+    for nodelist, expected_first in (
+        ("node-01", "node-01"),
+        ("node-[03-08]", "node-03"),
+        ("rack1-n[02,05-07],rack2-n[01-04]", "rack1-n02"),
+        ("n[01-02]-ib", "n01-ib"),
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-c", _SLURM_FIRST_HOST_PY, nodelist],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == expected_first
+
+    done_json = tmp_path / "done" / "job-ms-1.json"
+    done_rc = tmp_path / "done" / "job-ms-1.rc"
+    proc_done = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _DONE_RECEIPT_PY,
+            str(done_json),
+            str(done_rc),
+            "0",
+            "job-ms-1",
+            "tok-abc",
+            "disagg",
+            "4",
+            "16",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_done.returncode == 0, proc_done.stderr
+    assert done_rc.read_text(encoding="utf-8").strip() == "0"
+    payload = json.loads(done_json.read_text(encoding="utf-8"))
+    assert payload["job_id"] == "job-ms-1"
+    assert payload["rc"] == 0
+    assert payload["token"] == "tok-abc"
+    assert payload["execution_mode"] == "multistep"
+    assert payload["deployment"] == "disagg"
+    assert payload["nodes"] == 4
+    assert payload["total_gpus"] == 16

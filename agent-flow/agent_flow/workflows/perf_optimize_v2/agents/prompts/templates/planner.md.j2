@@ -34,11 +34,20 @@ tasks:
     ref: ""
     exclusive: false
     notify_planner: on_done
+    # Optional first-class evaluation target fields (any legal Agg or Disagg xPyD config):
+    # deployment: agg | disagg
+    # serving_config: {<serving YAML dict>}  # or path to a serving config YAML
+    # disagg_spec: {ctx_instances: 2, gen_instances: 1, ctx_config: {...}, gen_config: {...}, proxy_config: {...}}
+    # concurrency: 64
+    # point_id: ""
+    # topology: ""
+    # regime: ""
 ```
 
 - Allowed `kind` values: {{ task_kinds | join(", ") }}
 - Allowed `notify_planner` modes: {{ notify_modes | join(", ") }} (use `on_done` / `on_any` on pivotal tasks to bypass the batching window).
 - Allowed optimizer `tags`: {{ optimizer_tags | join(", ") }}
+- **Open config design (no `seed_configs` lock-in)**: `seed_configs` in the campaign contract are optional initial reference anchors only. When creating `optimize`, `verify_and_land`, `profile_capture`, or `frontier_scout` tasks, you may specify any valid Agg `serving_config` or arbitrary Disagg `xPyD` `disagg_spec` (`ctx_instances`, `gen_instances`, `ctx_config`, `gen_config`, optional `proxy_config`) along with `deployment`, `concurrency`, `point_id`, and `resources.gpus` directly on the task, provided locked `scenario.invariants` and `gpu_budget_per_instance` are respected.
 - Parallel `optimize` tasks MAY touch overlapping files (each runs in an isolated git worktree and serializes only at `verify_and_land`). Use `exclusive: true` only when exclusive hardware or tree ownership is genuinely required.
 - Retry cap per task id is `{{ max_attempts }}`: do not blindly retry failed tasks; schedule `postmortem` first to separate `IMPLEMENTATION_FIXABLE` from `HYPOTHESIS_FALSIFIED`.
 - You CANNOT close the campaign with `DONE` while `e2e_reconcile_owed > 0` or required tasks remain open; schedule `milestone_reconcile` to settle provisional debt first.

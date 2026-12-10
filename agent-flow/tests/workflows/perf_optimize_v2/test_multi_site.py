@@ -15,6 +15,8 @@ from typing import Any, Mapping, Sequence
 import pytest
 
 from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
+    BrokerLeaseBackend,
+    CommandOutput,
     LeaseDemandDecision,
     LeaseSpec,
 )
@@ -1926,3 +1928,201 @@ def test_shared_remote_spool_reconcile_orphaned_pending_covers_all_matching_site
     assert cancelled_c == ["orphan-c"]
     assert not (spool_c / "pending" / "orphan-c.sh").exists()
     assert (spool_c / "cancel" / "orphan-c.sh").is_file()
+
+
+def test_multi_site_forwards_disagg_spec_deployment_gpus_and_total_gpus(tmp_path: Path) -> None:
+    """Verify MultiSiteSpoolExecutor routes 16-GPU disagg jobs, forwards args, and propagates total_gpus."""
+    runner_dir = _make_runner_dir(tmp_path)
+    disagg_spec = {
+        "ctx_instances": 2,
+        "gen_instances": 1,
+        "ctx_nodes": 1,
+        "gen_nodes": 2,
+        "ctx_config": {"tensor_parallel_size": 4, "enable_attention_dp": True},
+        "gen_config": {"tensor_parallel_size": 8, "enable_attention_dp": True},
+    }
+
+    # 1. Stub executor delegation checks exact forwarding of deployment, disagg_spec, gpus=16.
+    fake_small = _FakeSpoolExecutor("site-a", "/shared/site-a/spool", gpus_per_node=4)
+    fake_large = _FakeSpoolExecutor("site-b", "/shared/site-b/spool", gpus_per_node=4)
+    router_stub = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                fake_small,
+                gpus_per_node=4,
+                max_nodes=2,
+                priority=0,
+                interconnect_class="nvlink",
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-a", idle_nodes=2),
+            ),
+            SiteEndpoint(
+                "site-b",
+                fake_large,
+                gpus_per_node=4,
+                max_nodes=8,
+                priority=1,
+                interconnect_class="nvlink",
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-b", idle_nodes=6),
+            ),
+        ]
+    )
+    multi_stub = MultiSiteSpoolExecutor(router_stub)
+    meta_stub = multi_stub.submit_bench_candidate(
+        {"id": "cand-disagg-16g"},
+        commit_sha="cafebabe",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "stub-out",
+        deployment="disagg",
+        disagg_spec=disagg_spec,
+        gpus=16,
+        concurrency=32,
+    )
+    # site-a has max_gpus=8 < 16, so router MUST select site-b (max_gpus=32)!
+    assert meta_stub["site_id"] == "site-b"
+    assert meta_stub["deployment"] == "disagg"
+    assert meta_stub["gpus"] == 16
+    assert meta_stub["total_gpus"] == 16
+    assert fake_small.calls == []
+    call_name, call_kwargs = fake_large.calls[-1]
+    assert call_name == "submit_bench_candidate"
+    assert call_kwargs["deployment"] == "disagg"
+    assert call_kwargs["disagg_spec"] == disagg_spec
+    assert call_kwargs["gpus"] == 16
+
+    collected_stub = multi_stub.collect_bench_candidate(meta_stub, rc=0)
+    assert collected_stub["site_id"] == "site-b"
+    assert collected_stub["deployment"] == "disagg"
+    assert collected_stub["gpus"] == 16
+    assert collected_stub["total_gpus"] == 16
+
+    # Also verify sweep_plan and profile_capture infer 16 GPUs from disagg_spec even when gpus=None.
+    meta_sweep = multi_stub.submit_sweep_plan(
+        {"id": "sweep-disagg"},
+        sweep_points=[{"point_id": "2p1d_c16", "concurrency": 16}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "stub-sweep",
+        deployment="disagg",
+        disagg_spec=disagg_spec,
+    )
+    assert meta_sweep["site_id"] == "site-b"
+    assert meta_sweep["total_gpus"] == 16
+    assert fake_large.calls[-1][0] == "submit_sweep_plan"
+    assert fake_large.calls[-1][1]["deployment"] == "disagg"
+    assert fake_large.calls[-1][1]["disagg_spec"] == disagg_spec
+
+    meta_prof = multi_stub.submit_profile_capture(
+        {"id": "prof-disagg"},
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "stub-prof",
+        deployment="disagg",
+        disagg_spec=disagg_spec,
+        gpus=16,
+    )
+    assert meta_prof["site_id"] == "site-b"
+    assert meta_prof["total_gpus"] == 16
+    assert fake_large.calls[-1][0] == "submit_profile_capture"
+    assert fake_large.calls[-1][1]["gpus"] == 16
+
+    # 2. Real MountedSharedSpoolExecutor + SiteEndpoint(broker_backend=...) end-to-end disagg submit/poll/collect!
+    exec_b, spool_b, remote_spool_b = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+    exec_b.config = RemoteSpoolConfig(
+        lease_job_id="10002",
+        remote_root=exec_b.config.remote_root,
+        spool_dir=remote_spool_b,
+        container_image="/shared/images/runtime.sqsh",
+        gpus_per_node=4,
+        max_nodes=8,
+        storage_mode="shared_fs",
+        use_gres=False,
+        mounts=(f"{exec_b.config.remote_root}:{exec_b.config.remote_root}",),
+        mount_map=exec_b.config.mount_map,
+    )
+    exec_b.active_container_image = exec_b.config.container_image
+
+    broker_cmds: list[tuple[str, ...]] = []
+    broker_b = BrokerLeaseBackend(
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=lambda argv: (
+            broker_cmds.append(tuple(str(a) for a in argv))
+            or CommandOutput(0, stdout='{"job_id": "880016"}\n')
+        ),
+    )
+    lease_spec_b = LeaseSpec(
+        cluster="slurm_broker",
+        spool=remote_spool_b,
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="04:00:00",
+        container_image="/shared/images/runtime.sqsh",
+        helper_extra_args=("--cluster", "site-b"),
+        use_gres=False,
+        storage_mode="shared_fs",
+    )
+
+    multi_real = MultiSiteSpoolExecutor(
+        AdaptiveSiteRouter(
+            [
+                SiteEndpoint(
+                    "site-b",
+                    exec_b,
+                    lease_spec=lease_spec_b,
+                    broker_backend=broker_b,
+                    gpus_per_node=4,
+                    max_nodes=8,
+                    interconnect_class="nvlink",
+                    queue_probe_fn=lambda: SiteQueueSnapshot("site-b", idle_nodes=8),
+                )
+            ]
+        )
+    )
+    real_meta = multi_real.submit_bench_candidate(
+        {"id": "real-2p1d"},
+        commit_sha="feedface1234",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "real-2p1d-out",
+        deployment="disagg",
+        disagg_spec=disagg_spec,
+        gpus=16,
+    )
+    assert real_meta["site_id"] == "site-b"
+    assert real_meta["execution_mode"] == "multistep"
+    assert real_meta["deployment"] == "disagg"
+    assert real_meta["nodes"] == 4
+    assert real_meta["gpus"] == 16
+    assert real_meta["total_gpus"] == 16
+    assert real_meta["slurm_job_id"] == "880016"
+    assert len(broker_cmds) == 1
+    assert "submit-steps" in broker_cmds[0]
+
+    # Simulate main step finishing + writing done receipt and artifacts.
+    local_out_remote = exec_b._to_local(real_meta["remote_out_dir"])
+    (local_out_remote / "bench").mkdir(parents=True, exist_ok=True)
+    (local_out_remote / "provenance.json").write_text(
+        json.dumps({"ok": True, "staged_commit_sha": "feedface1234"}),
+        encoding="utf-8",
+    )
+    (local_out_remote / "bench" / "profile_export_aiperf.json").write_text(
+        '{"output_token_throughput": {"avg": 6400.0}}\n',
+        encoding="utf-8",
+    )
+    (spool_b / "done" / f"{real_meta['job_id']}.json").write_text(
+        json.dumps({"rc": 0, "token": real_meta["token"]}),
+        encoding="utf-8",
+    )
+    (spool_b / "done" / f"{real_meta['job_id']}.rc").write_text("0\n", encoding="utf-8")
+
+    polled = multi_real.poll_job(None, real_meta["job_id"], spool=real_meta["spool"])
+    assert polled.done is True
+    assert polled.rc == 0
+    collected_real = multi_real.collect_bench_candidate(real_meta)
+    assert collected_real["ok"] is True
+    assert collected_real["provenance_ok"] is True
+    assert collected_real["site_id"] == "site-b"
+    assert collected_real["deployment"] == "disagg"
+    assert collected_real["gpus"] == 16
+    assert collected_real["total_gpus"] == 16
+    assert collected_real["nodes"] == 4
+    assert collected_real["execution_mode"] == "multistep"

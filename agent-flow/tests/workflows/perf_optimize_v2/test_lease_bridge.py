@@ -13,6 +13,7 @@ from typing import Any, Sequence
 
 import pytest
 
+from agent_flow.workflows.perf_optimize_v2.execution import BrokerStepSpec as ExportedBrokerStepSpec
 from agent_flow.workflows.perf_optimize_v2.execution import (
     LeaseDemandDecision as ExportedLeaseDemandDecision,
 )
@@ -25,28 +26,36 @@ from agent_flow.workflows.perf_optimize_v2.execution import (
 from agent_flow.workflows.perf_optimize_v2.execution import (
     reconcile_orphaned_pending_jobs as exported_reconcile_orphaned_pending_jobs,
 )
+from agent_flow.workflows.perf_optimize_v2.execution import (
+    render_multistep_sbatch as exported_render_multistep_sbatch,
+)
 from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     BROKER_INDETERMINATE_RC,
+    DEFAULT_HEAD_NODE_ENV,
     DEFAULT_SLURM_TIMEOUT_S,
     ENV_BROKER_CLI,
+    ENV_BROKER_HEAD_NODE_ENV,
     ENV_SCRATCH_MOUNT,
     ENV_SLURM_HELPER,
     ENV_SLURM_HELPER_ARGS,
     ENV_SLURM_PYTHON,
     AccessPreflightResult,
     BrokerLeaseBackend,
+    BrokerStepSpec,
     CommandOutput,
     LeaseDemandDecision,
     LeaseSpec,
     LeaseState,
     LeaseSupervisor,
     default_broker_cli,
+    default_broker_head_node_env,
     default_scratch_mount,
     ensure_capacity_for_pending,
     is_enroot_registry_uri,
     make_slurm_runner,
     normalize_enroot_image,
     parse_pending_spool_demands,
+    render_multistep_sbatch,
     render_slurm_lease_sbatch,
     run_access_preflight,
 )
@@ -1793,3 +1802,369 @@ def test_ensure_capacity_for_pending_running_aware_multi_lease_elastic_scaleout(
     assert d_idle_noop.action == "NOOP"
     assert d_idle_noop.pending_jobs == ("job-idle-fit",)
     assert idle_calls == []
+
+
+def test_broker_step_spec_serialization_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify BrokerStepSpec minimal JSON serialization, round-trip, and field validation."""
+    assert ExportedBrokerStepSpec is BrokerStepSpec
+    assert exported_render_multistep_sbatch is render_multistep_sbatch
+
+    minimal = BrokerStepSpec(
+        command=("bash", "-c", "echo ready"),
+        image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+    )
+    assert minimal.to_dict() == {
+        "command": ["bash", "-c", "echo ready"],
+        "image": "docker://nvcr.io/nvidia/pytorch:26.07-py3",
+    }
+
+    full = BrokerStepSpec(
+        command=("bash", "-c", "trtllm-serve"),
+        image="/shared/images/runtime.sqsh",
+        container_name="step-srv-0",
+        mounts=("/shared/data:/mnt/data:ro", "/shared/runs:/shared/runs"),
+        container_workdir="/workspace/TensorRT-LLM",
+        overlap=True,
+        relative=0,
+        nodes=2,
+        ntasks=8,
+        ntasks_per_node=4,
+        cpus_per_task=16,
+        gpus_per_node=4,
+    )
+    serialized = full.to_dict()
+    assert serialized == {
+        "command": ["bash", "-c", "trtllm-serve"],
+        "image": "/shared/images/runtime.sqsh",
+        "container_name": "step-srv-0",
+        "mounts": ["/shared/data:/mnt/data:ro", "/shared/runs:/shared/runs"],
+        "container_workdir": "/workspace/TensorRT-LLM",
+        "overlap": True,
+        "relative": 0,
+        "nodes": 2,
+        "ntasks": 8,
+        "ntasks_per_node": 4,
+        "cpus_per_task": 16,
+        "gpus_per_node": 4,
+    }
+    assert BrokerStepSpec.from_mapping(serialized) == full
+
+    with pytest.raises(ValueError, match="command"):
+        BrokerStepSpec(command=(), image="/img.sqsh")
+    with pytest.raises(ValueError, match="image"):
+        BrokerStepSpec(command=("bash",), image="   ")
+    with pytest.raises(ValueError, match="relative"):
+        BrokerStepSpec(command=("bash",), image="/img.sqsh", relative=-1)
+    with pytest.raises(ValueError, match="nodes"):
+        BrokerStepSpec(command=("bash",), image="/img.sqsh", nodes=0)
+    with pytest.raises(ValueError, match="ntasks"):
+        BrokerStepSpec(command=("bash",), image="/img.sqsh", ntasks=True)  # type: ignore[arg-type]
+
+    monkeypatch.delenv(ENV_BROKER_HEAD_NODE_ENV, raising=False)
+    assert default_broker_head_node_env() == DEFAULT_HEAD_NODE_ENV
+    monkeypatch.setenv(ENV_BROKER_HEAD_NODE_ENV, "CUSTOM_HEAD_NODE")
+    assert default_broker_head_node_env() == "CUSTOM_HEAD_NODE"
+    monkeypatch.setenv(ENV_BROKER_HEAD_NODE_ENV, "bad-env-name")
+    with pytest.raises(ValueError, match=ENV_BROKER_HEAD_NODE_ENV):
+        default_broker_head_node_env()
+
+
+def test_broker_lease_backend_submit_steps_bounds_argv_and_rc7_recovery(tmp_path: Path) -> None:
+    """Verify submit_steps() 2..8 step bounds, CLI argv, temp-file cleanup, and rc==7 recovery."""
+    spec = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=str(tmp_path / "spool"),
+        nodes=2,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        qos="normal",
+        wall_time="02:00:00",
+        container_image="/shared/images/runtime.sqsh",
+        helper_extra_args=("--agent", "runner", "--cluster", "site-a"),
+        extra_sbatch_args=(
+            "--segment=4",
+            "--idle-exempt-mins=60",
+            "--idle-exempt-reason=inference_server",
+            "--gres=gpu:4",
+            "--cpus-per-task=64",
+            "--mem=0",
+            "--nice=100",
+        ),
+        use_gres=False,
+        storage_mode="shared_fs",
+    )
+    step0 = BrokerStepSpec(
+        command=("bash", "-c", "echo serve"),
+        image="/shared/images/runtime.sqsh",
+        container_name="job-srv",
+        nodes=2,
+        ntasks=8,
+        ntasks_per_node=4,
+        gpus_per_node=4,
+        relative=0,
+    )
+    step1 = BrokerStepSpec(
+        command=("bash", "-c", "echo bench"),
+        image="/shared/images/runtime.sqsh",
+        container_name="job-main",
+        nodes=1,
+        ntasks=1,
+        overlap=True,
+        relative=0,
+    )
+
+    recorded_cmds: list[tuple[str, ...]] = []
+    seen_payloads: list[Any] = []
+
+    def _ok_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        recorded_cmds.append(cmd)
+        if "submit-steps" in cmd:
+            steps_path = Path(cmd[cmd.index("--steps") + 1])
+            assert steps_path.is_file()
+            seen_payloads.append(json.loads(steps_path.read_text(encoding="utf-8")))
+            return CommandOutput(returncode=0, stdout='{"job_id": "2900501"}\n')
+        return CommandOutput(returncode=1, stderr="unexpected")
+
+    backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_ok_runner,
+    )
+
+    # Bounds validation: <2 or >8 steps and duplicate container_name are rejected before calling runner.
+    with pytest.raises(ValueError, match="at least 2 steps"):
+        backend.submit_steps(spec, [step0])
+    with pytest.raises(ValueError, match="at most 8 steps"):
+        many = [
+            BrokerStepSpec(
+                command=("bash", "-c", f"echo {i}"),
+                image="/shared/images/runtime.sqsh",
+                container_name=f"c-{i}",
+            )
+            for i in range(9)
+        ]
+        backend.submit_steps(spec, many)
+    with pytest.raises(ValueError, match="duplicate container_name"):
+        dup = BrokerStepSpec(
+            command=("bash", "-c", "echo dup"),
+            image="/shared/images/runtime.sqsh",
+            container_name="job-srv",
+        )
+        backend.submit_steps(spec, [step0, dup])
+    assert recorded_cmds == []
+
+    # Explicit steps_file path + full argv verification.
+    steps_file = tmp_path / "custom_steps.json"
+    res = backend.submit_steps(
+        spec,
+        [step0, step1.to_dict()],
+        steps_file=steps_file,
+        attempt_id="att-ms1",
+        job_name="agg-tp8-run",
+    )
+    assert res.job_id == "2900501"
+    assert res.recovered is False
+    assert res.job_name == "agg-tp8-run"
+    assert res.container_name == "job-main"
+    assert steps_file.is_file()
+    assert len(seen_payloads[0]) == 2
+    assert seen_payloads[0][0]["nodes"] == 2
+    assert seen_payloads[0][1]["overlap"] is True
+
+    cmd = recorded_cmds[0]
+    assert cmd[:8] == (
+        "/opt/bin/slurm-broker",
+        "--agent",
+        "runner",
+        "job",
+        "submit-steps",
+        "site-a",
+        "--steps",
+        str(steps_file),
+    )
+    assert cmd[cmd.index("--partition") + 1] == "gpu-part"
+    assert cmd[cmd.index("--account") + 1] == "perf-acct"
+    assert cmd[cmd.index("--nodes") + 1] == "2"
+    assert cmd[cmd.index("--gpus-per-node") + 1] == "4"
+    assert cmd[cmd.index("--time-limit") + 1] == "02:00:00"
+    assert cmd[cmd.index("--job-name") + 1] == "agg-tp8-run"
+    assert cmd[cmd.index("--qos") + 1] == "normal"
+    assert cmd[cmd.index("--segment") + 1] == "4"
+    assert cmd[cmd.index("--idle-exempt-mins") + 1] == "60"
+    assert cmd[cmd.index("--idle-exempt-reason") + 1] == "inference_server"
+    for forbidden in ("--gres", "--cpus-per-task", "--mem", "--nice"):
+        assert all(not tok.startswith(forbidden) for tok in cmd)
+
+    # steps_file=None creates a temporary file and removes it in finally.
+    res_tmp = backend.submit_steps(spec, [step0, step1], attempt_id="att-tmp")
+    assert res_tmp.job_id == "2900501"
+    tmp_cmd = recorded_cmds[1]
+    tmp_steps_path = Path(tmp_cmd[tmp_cmd.index("--steps") + 1])
+    assert not tmp_steps_path.exists()
+
+    # Strict rc == 7 (INDETERMINATE) idempotent recovery via list_jobs() by job_name.
+    rc7_calls: list[tuple[str, ...]] = []
+    submitted_name_box: dict[str, str] = {}
+
+    def _rc7_runner(argv: Sequence[str]) -> CommandOutput:
+        c = tuple(str(a) for a in argv)
+        rc7_calls.append(c)
+        if "submit-steps" in c:
+            submitted_name_box["job_name"] = c[c.index("--job-name") + 1]
+            return CommandOutput(returncode=BROKER_INDETERMINATE_RC, stderr="slurm_timeout")
+        if "list" in c:
+            return CommandOutput(
+                returncode=0,
+                stdout=json.dumps(
+                    [
+                        {"job_id": "2900600", "job_name": "other-job", "state": "RUNNING"},
+                        {
+                            "job_id": "2900601",
+                            "job_name": submitted_name_box["job_name"],
+                            "state": "PENDING",
+                        },
+                    ]
+                ),
+            )
+        return CommandOutput(returncode=1, stderr="unexpected")
+
+    recover_backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_rc7_runner,
+    )
+    recovered = recover_backend.submit_steps(
+        spec,
+        [step0, step1],
+        attempt_id="att-rc7",
+        job_name="disagg-2p1d-rc7",
+    )
+    assert recovered.job_id == "2900601"
+    assert recovered.recovered is True
+    assert sum(1 for c in rc7_calls if "submit-steps" in c) == 1
+    assert sum(1 for c in rc7_calls if "list" in c) == 1
+
+    # When rc == 7 and job_name is absent from list_jobs(), refuse blind resubmission and raise.
+    miss_calls: list[tuple[str, ...]] = []
+
+    def _rc7_miss_runner(argv: Sequence[str]) -> CommandOutput:
+        c = tuple(str(a) for a in argv)
+        miss_calls.append(c)
+        if "submit-steps" in c:
+            return CommandOutput(returncode=BROKER_INDETERMINATE_RC, stderr="transport drop")
+        if "list" in c:
+            return CommandOutput(returncode=0, stdout="[]\n")
+        return CommandOutput(returncode=1, stderr="unexpected")
+
+    miss_backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_rc7_miss_runner,
+        indeterminate_poll_attempts=2,
+        indeterminate_poll_delay_s=0.0,
+    )
+    with pytest.raises(RuntimeError, match="INDETERMINATE"):
+        miss_backend.submit_steps(spec, [step0, step1], job_name="disagg-miss")
+    assert sum(1 for c in miss_calls if "submit-steps" in c) == 1
+    assert sum(1 for c in miss_calls if "list" in c) == 2
+
+
+def test_render_multistep_sbatch_pmix_cleanup_and_bash_syntax(tmp_path: Path) -> None:
+    """Verify render_multistep_sbatch() produces valid bash -n PMIx multi-step Slurm scripts."""
+    spec = _sample_lease_spec(tmp_path, nodes=4, role="bench")
+    steps = [
+        BrokerStepSpec(
+            command=("bash", "-c", "echo ctx-0"),
+            image="docker://nvcr.io/nvidia/tensorrt-llm/release:latest",
+            container_name="ctx-0",
+            mounts=("/shared/models:/mnt/checkpoint:ro", "/shared/runs:/shared/runs"),
+            container_workdir="/workspace/TensorRT-LLM",
+            nodes=1,
+            ntasks=4,
+            ntasks_per_node=4,
+            gpus_per_node=4,
+            relative=0,
+        ),
+        BrokerStepSpec(
+            command=("bash", "-c", "echo gen-0"),
+            image="/raid/images/trtllm.sqsh",
+            container_name="gen-0",
+            mounts=("/shared/models:/mnt/checkpoint:ro", "/shared/runs:/shared/runs"),
+            container_workdir="/workspace/TensorRT-LLM",
+            nodes=2,
+            ntasks=8,
+            ntasks_per_node=4,
+            gpus_per_node=4,
+            relative=1,
+        ),
+        BrokerStepSpec(
+            command=("bash", "-c", "echo bench-main"),
+            image="/raid/images/trtllm.sqsh",
+            container_name="bench-main",
+            mounts=("/shared/runs:/shared/runs",),
+            container_workdir="/workspace/TensorRT-LLM",
+            overlap=True,
+            nodes=1,
+            ntasks=1,
+            ntasks_per_node=1,
+            relative=0,
+        ),
+    ]
+
+    sbatch = render_multistep_sbatch(
+        spec,
+        steps,
+        job_name="disagg-1p1d-test",
+        head_node_env="CUSTOM_HEAD_NODE",
+    )
+    assert sbatch.startswith("#!/usr/bin/env bash\n")
+    assert "#SBATCH --job-name=disagg-1p1d-test" in sbatch
+    assert "#SBATCH --nodes=4" in sbatch
+    assert "#SBATCH --gres=gpu:4" in sbatch
+    assert "#SBATCH --time=04:00:00" in sbatch
+    assert 'scontrol show hostnames "${SLURM_JOB_NODELIST:-}"' in sbatch
+    assert "export HEAD_NODE" in sbatch
+    assert 'export CUSTOM_HEAD_NODE="$HEAD_NODE"' in sbatch
+    # Service steps launch in background with PMIx, --relative, and Enroot-normalized images.
+    assert "--mpi=pmix" in sbatch
+    assert "--relative=0" in sbatch
+    assert "--relative=1" in sbatch
+    assert "--nodes=2" in sbatch
+    assert "--ntasks=8" in sbatch
+    assert "--ntasks-per-node=4" in sbatch
+    assert "--container-image=docker://nvcr.io#nvidia/tensorrt-llm/release:latest" in sbatch
+    assert (
+        "--container-mounts=/shared/models:/mnt/checkpoint:ro,/shared/runs:/shared/runs" in sbatch
+    )
+    assert sbatch.count("SERVICE_PIDS+=($!)") == 2
+    # Main step runs in foreground with --overlap and preserves exact exit code through EXIT trap.
+    assert "--overlap" in sbatch
+    assert "MAIN_RC=0" in sbatch
+    assert "|| MAIN_RC=$?" in sbatch
+    assert 'exit "$MAIN_RC"' in sbatch
+    assert "trap cleanup EXIT INT TERM" in sbatch
+
+    sbatch_file = tmp_path / "multistep.sbatch"
+    sbatch_file.write_text(sbatch, encoding="utf-8")
+    syntax = subprocess.run(["bash", "-n", str(sbatch_file)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+    # use_gres=False omits --gres directives.
+    no_gres_spec = LeaseSpec(
+        spool=str(tmp_path / "spool-nogres"),
+        nodes=2,
+        gpus_per_node=4,
+        wall_time="01:00:00",
+        use_gres=False,
+    )
+    sbatch_no_gres = render_multistep_sbatch(no_gres_spec, steps[:2], job_name="no-gres-ms")
+    assert "--gres=" not in sbatch_no_gres
+    assert f'export {DEFAULT_HEAD_NODE_ENV}="$HEAD_NODE"' in sbatch_no_gres
+
+    with pytest.raises(ValueError, match="at least 2 steps"):
+        render_multistep_sbatch(spec, [steps[0]], job_name="too-few")
+    with pytest.raises(ValueError, match="head_node_env"):
+        render_multistep_sbatch(spec, steps, job_name="bad-env", head_node_env="123-bad")

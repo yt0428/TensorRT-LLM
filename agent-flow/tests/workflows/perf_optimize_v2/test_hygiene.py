@@ -708,3 +708,95 @@ def test_candidate_overlay_exempt_from_boundary_outside_allowed_and_validated_st
     )
     assert report_bad_ov.passed is False
     assert any(v.rule == "invalid_candidate_overlay" for v in report_bad_ov.violations)
+
+
+def test_exact_file_path_in_approval_required_paths(tmp_path: Path) -> None:
+    """Exact file path entries in approval_required_paths match only that file, not siblings."""
+    exact_file = "tests/unittest/_torch/modeling_v2/test_modeling_v2_routing.py"
+    sibling_bak = exact_file + ".bak"
+    sibling_other = "tests/unittest/_torch/modeling_v2/test_other_routing.py"
+    dir_file = "tensorrt_llm/_torch/pyexecutor/scheduler.py"
+
+    policy = CodePolicySpec(
+        auto_allowed_paths=("tensorrt_llm/_torch/modeling_v2/models/my_model/",),
+        approval_required_paths=("tensorrt_llm/_torch/pyexecutor/", exact_file),
+        denied_paths=("agent-flow/",),
+    )
+    assert policy.classify_path(exact_file) == "approval_required"
+    assert policy.classify_path("./" + exact_file) == "approval_required"
+    assert policy.classify_path(dir_file) == "approval_required"
+    assert policy.classify_path(sibling_bak) == "outside"
+    assert policy.classify_path(sibling_other) == "outside"
+
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "cand/exact-approval")
+
+    target = repo / exact_file
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("def test_routing_tp16() -> None:\n    assert 16 == 16\n", encoding="utf-8")
+    _git(repo, "add", exact_file)
+    _git(repo, "commit", "-s", "-m", "update routing test for tp16")
+
+    report = run_static_hygiene_gate(
+        repo,
+        base_ref="main",
+        auto_allowed_paths=policy.auto_allowed_paths,
+        approval_required_paths=policy.approval_required_paths,
+        denied_paths=policy.denied_paths,
+    )
+    assert report.passed is True, [v.render() for v in report.violations]
+    assert report.requires_human_approval is True
+    assert report.auto_land_allowed is False
+    assert report.approval_required_paths == (exact_file,)
+    assert any(
+        v.rule == "boundary_approval_required" and v.path == exact_file for v in report.violations
+    )
+    assert not any(v.rule == "boundary_outside_allowed" for v in report.violations)
+
+    # Leading './' normalization also classifies as approval_required.
+    report_dot = run_static_hygiene_gate(
+        repo,
+        base_ref="main",
+        touched_paths=("./" + exact_file,),
+        auto_allowed_paths=policy.auto_allowed_paths,
+        approval_required_paths=policy.approval_required_paths,
+        denied_paths=policy.denied_paths,
+    )
+    assert report_dot.passed is True, [v.render() for v in report_dot.violations]
+    assert report_dot.approval_required_paths == (exact_file,)
+
+    # Sibling .bak file MUST NOT match exact_file and MUST hard-block as outside.
+    (repo / sibling_bak).write_text("# backup\n", encoding="utf-8")
+    report_bak = run_static_hygiene_gate(
+        repo,
+        base_ref="main",
+        touched_paths=(sibling_bak,),
+        auto_allowed_paths=policy.auto_allowed_paths,
+        approval_required_paths=policy.approval_required_paths,
+        denied_paths=policy.denied_paths,
+    )
+    assert report_bak.passed is False
+    assert report_bak.approval_required_paths == ()
+    assert any(
+        v.rule == "boundary_outside_allowed" and v.path == sibling_bak
+        for v in report_bak.violations
+    )
+
+    # Sibling python file in the same directory MUST also hard-block as outside.
+    (repo / sibling_other).write_text(
+        "def test_other() -> None:\n    assert True\n", encoding="utf-8"
+    )
+    report_other = run_static_hygiene_gate(
+        repo,
+        base_ref="main",
+        touched_paths=(sibling_other,),
+        auto_allowed_paths=policy.auto_allowed_paths,
+        approval_required_paths=policy.approval_required_paths,
+        denied_paths=policy.denied_paths,
+    )
+    assert report_other.passed is False
+    assert report_other.approval_required_paths == ()
+    assert any(
+        v.rule == "boundary_outside_allowed" and v.path == sibling_other
+        for v in report_other.violations
+    )
