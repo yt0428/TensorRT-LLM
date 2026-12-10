@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Mapping
+from typing import Mapping, Optional
 
 import torch
 
@@ -68,17 +68,18 @@ class FlashMlaSparseCtx(OpWrapper):
         softmax_scale: float,
         *,
         group: SimpleNamespace,
-        ws_rows: torch.Tensor,
+        ws_rows: Optional[torch.Tensor],
         sched: Mapping[int, object],
         pool_row: int,
         tokens_per_block: int,
         stride_factor: int,
         idx_topk: int,
         recompute_idx: bool,
+        keep_ws: bool = False,
     ) -> torch.Tensor:
         # MV2-EXCEPTION(op): companion KV dequant / index-mapping helpers and shape-boundary
-        # overflow fallback (flash_mla_sparse_prefill when group fits workspace, chunked
-        # flash_mla_sparse_decode when a single request exceeds ctx_workspace_rows).
+        # overflow/small-delta fallback (flash_mla_sparse_prefill when group uses workspace,
+        # chunked flash_mla_sparse_decode otherwise).
         if group.n_kv is None:
             slots = convert_req_index_to_global(
                 req_idx,
@@ -105,14 +106,28 @@ class FlashMlaSparseCtx(OpWrapper):
                     lat[lo:hi],
                 )
             return lat
-        ws = ds_mla_dequant_gather_tiled(
-            latent_pool,
-            pool_row,
-            group.kv_req,
-            group.kv_pos,
-            block_table,
-            ws_rows[: group.n_kv],
-        )
+        kept = getattr(group, "kept_ws", None)
+        ws = kept.get(pool_row) if kept is not None else None
+        if ws is None:
+            dst = (
+                torch.empty(
+                    (group.n_kv, fused_q.shape[-1]),
+                    dtype=fused_q.dtype,
+                    device=fused_q.device,
+                )
+                if keep_ws
+                else ws_rows[: group.n_kv]
+            )
+            ws = ds_mla_dequant_gather_tiled(
+                latent_pool,
+                pool_row,
+                group.kv_req,
+                group.kv_pos,
+                block_table,
+                dst,
+            )
+            if keep_ws and kept is not None:
+                kept[pool_row] = ws
         if group.ws_off is None:
             group.idx = sel
         elif group.idx is None or recompute_idx:
@@ -135,15 +150,16 @@ class FlashMlaSparseCtx(OpWrapper):
         softmax_scale: float,
         *,
         group: SimpleNamespace,
-        ws_rows: torch.Tensor,
+        ws_rows: Optional[torch.Tensor],
         sched: Mapping[int, object],
         pool_row: int,
         tokens_per_block: int,
         stride_factor: int,
         idx_topk: int,
         recompute_idx: bool,
+        keep_ws: bool = False,
     ) -> torch.Tensor:
-        del latent_kv, group, ws_rows, sched, stride_factor, recompute_idx
+        del latent_kv, group, ws_rows, sched, stride_factor, recompute_idx, keep_ws
         rows = fused_q.shape[0]
         sel_l = sel.long()
         req_l = req_idx.long()
@@ -178,13 +194,14 @@ class FlashMlaSparseCtx(OpWrapper):
         softmax_scale: float,
         *,
         group: SimpleNamespace,
-        ws_rows: torch.Tensor,
+        ws_rows: Optional[torch.Tensor],
         sched: Mapping[int, object],
         pool_row: int,
         tokens_per_block: int,
         stride_factor: int,
         idx_topk: int,
         recompute_idx: bool,
+        keep_ws: bool = False,
     ) -> None:
         del latent_kv, softmax_scale, sched, stride_factor, recompute_idx
         if fused_q.dim() != 3 or fused_q.dtype != torch.bfloat16:
@@ -197,8 +214,11 @@ class FlashMlaSparseCtx(OpWrapper):
             raise ValueError(f"flash_mla_sparse_ctx: pool_row {pool_row} out of bounds")
         if tokens_per_block <= 0 or block_table.dim() != 2:
             raise ValueError("flash_mla_sparse_ctx: invalid block_table or tokens_per_block")
-        if group.n_kv is not None and group.n_kv > ws_rows.shape[0]:
-            raise ValueError("flash_mla_sparse_ctx: group.n_kv exceeds ws_rows capacity")
+        kept = getattr(group, "kept_ws", None)
+        cached = kept is not None and pool_row in kept
+        if group.n_kv is not None and not keep_ws and not cached:
+            if ws_rows is None or group.n_kv > ws_rows.shape[0]:
+                raise ValueError("flash_mla_sparse_ctx: group.n_kv exceeds ws_rows capacity")
 
 
 flash_mla_sparse_ctx = FlashMlaSparseCtx()

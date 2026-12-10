@@ -317,17 +317,27 @@ def check_unified_moe_comm_cells() -> None:
                 slot = valid.nonzero().squeeze(1)
                 rows = _row_of(blocks[0][r, slot])
                 rows_of_block[r, slot] = _int_partial(rows, r, RANK)
-            shared = _combine_inputs(counts, seed, RANK)[1]
-            out = unified_combine(payload, shared, None, None, 1e-5, counts, comm)
+            partial, shared, residual = _combine_inputs(counts, seed, RANK)
+            del partial
+            norm = c_cell.spec["norm"]
+            w = _norm_weight(seed) if norm else None
+            res_in = residual.clone() if norm else None
+            out = unified_combine(
+                payload, shared, residual if norm else None, w, 1e-5, counts, comm
+            )
             own = torch.arange(counts[RANK], device="cuda")
             partials = [_int_partial(own, RANK, p) for p in range(WORLD)]
             hits = [
                 ((mine[2] >= p * per) & (mine[2] < (p + 1) * per)).any(dim=1) for p in range(WORLD)
             ]
-            ref, _ = unified_combine.reference(
-                partials, shared, None, None, 1e-5, counts, comm, hits=hits
+            ref, ref_res = unified_combine.reference(
+                partials, shared, res_in, w, 1e-5, counts, comm, hits=hits
             )
-            _bitwise(out, ref, f"moe_combine a2a {counts}")
+            if norm:
+                _within_one_ulp(residual, ref_res, f"moe_combine a2a {counts} residual")
+                _within_one_ulp(out, ref, f"moe_combine a2a {counts} norm")
+            else:
+                _bitwise(out, ref, f"moe_combine a2a {counts}")
         else:
             mine = _dispatch_inputs(counts[RANK], seed, RANK)
             got = unified_dispatch(*mine, counts, comm)
@@ -369,9 +379,9 @@ def check_unified_moe_dispatch_c10d_ragged() -> None:
     ensure_process_group(RANK, WORLD)
     try:
         dp_pg = dist.group.WORLD.boxed()
-        counts = tuple(600 - 37 * r for r in range(WORLD))
+        counts = tuple(1050 - 37 * r for r in range(WORLD))
         warm_comm = COMM_HANDLE_CLS(
-            lamport=WS, a2a=None, dp_group=GROUP, dp_pg=dp_pg, hidden=HIDDEN, one_shot_max_rows=512
+            lamport=WS, a2a=None, dp_group=GROUP, dp_pg=dp_pg, hidden=HIDDEN, one_shot_max_rows=1024
         )
         warm = _dispatch_inputs(counts[RANK], 9001, RANK)
         unified_dispatch(*warm, counts, warm_comm)
@@ -487,7 +497,7 @@ def _run_one_mpi_rank() -> int:
         unified_combine,
     ):
         _validating(e)
-    WS = build_moe_comm_workspace(HIDDEN, 512, RANK, WORLD)
+    WS = build_moe_comm_workspace(HIDDEN, 1024, RANK, WORLD)
     if WORLD == 4:
         mapping = Mapping(
             world_size=WORLD, rank=RANK, tp_size=WORLD, moe_ep_size=WORLD, enable_attention_dp=True

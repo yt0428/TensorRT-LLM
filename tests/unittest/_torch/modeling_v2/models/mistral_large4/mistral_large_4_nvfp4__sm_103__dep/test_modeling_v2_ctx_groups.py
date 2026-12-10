@@ -15,6 +15,10 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep import (  # noqa: E501
     modeling as M,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm._moe_workspace import (  # noqa: E501
+    MoeCommHandle,
+    use_one_shot,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.convert_req_index_to_global import (  # noqa: E501
     convert_req_index_to_global,
 )
@@ -127,6 +131,95 @@ def test_groups_by_request_kv_and_workspace_rows(monkeypatch) -> None:
             max_seq_len=max_seq,
         )
         assert M._ctx_workspace_rows(md) == rows
+
+
+@pytest.mark.cpu_only
+def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) -> None:
+    """Host checks for 64H DEP small-delta bypass, shared keep budget, un-capped tiles, and MoE routing."""
+    monkeypatch.setattr(M, "get_mla_metadata", lambda: (None, None))
+    assert M._small_ctx_decode_threshold(32768) == 0
+    assert M._small_ctx_decode_threshold(65536) == 0
+    assert M._small_ctx_decode_threshold(131072) == 81
+    assert M._small_ctx_decode_threshold(330000) == 330
+    assert M._small_ctx_decode_threshold(524288) == 573
+    assert M._small_ctx_decode_threshold(1048576) == 1024
+
+    room = 1 << 20
+    # Single small-delta 330K context -> decode bypass with zero workspace allocation.
+    step_small = _host_step([(329740, 260)])
+    ctx_small = _target(room)._ctx_workspace(step_small, 260, torch.device("cpu"))
+    assert len(ctx_small.groups) == 1 and ctx_small.groups[0].n_kv is None
+    assert ctx_small.ws_rows_needed == 0 and not ctx_small.can_keep_shared
+
+    # Large-delta 330K context -> workspace group with layer-35 shared caching enabled.
+    step_large = _host_step([(328076, 1924)])
+    ctx_large = _target(room)._ctx_workspace(step_large, 1924, torch.device("cpu"))
+    assert len(ctx_large.groups) == 1 and ctx_large.groups[0].n_kv == 330000
+    assert ctx_large.ws_rows_needed == 330000 and ctx_large.can_keep_shared
+
+    # Mixed large-delta + small-delta -> workspace for first, decode bypass for second.
+    step_mix = _host_step([(100000, 500), (200000, 64)])
+    ctx_mix = _target(room)._ctx_workspace(step_mix, 564, torch.device("cpu"))
+    assert [(g.rows, g.n_kv is None) for g in ctx_mix.groups] == [
+        ((0, 500), False),
+        ((500, 564), True),
+    ]
+    assert ctx_mix.ws_rows_needed == 100500 and ctx_mix.can_keep_shared
+
+    # >room//2 workspace KV disables layer-35 shared caching to keep peak HBM bounded.
+    step_big = _host_step([(600000, 2000)])
+    ctx_big = _target(room)._ctx_workspace(step_big, 2000, torch.device("cpu"))
+    assert ctx_big.ws_rows_needed == 602000 and not ctx_big.can_keep_shared
+
+    # Prefill indexer tiling uses 1<<27 ceiling without 152-row cap and builds schedules once.
+    sched_calls = []
+    monkeypatch.setattr(
+        M,
+        "mqa_logits_schedule",
+        lambda ks, ke, n_k, heads: sched_calls.append((int(ks.numel()), n_k, heads)) or "sched",
+    )
+    t_ix = M.PrefillTarget.__new__(M.PrefillTarget)
+    t_ix.core = SimpleNamespace(
+        _max_ctx_len=1048576,
+        prefill_logits_budget=M._prefill_logits_budget(16384, 1048576),
+    )
+    assert t_ix.core.prefill_logits_budget == 1 << 27
+    tc = 1000
+    ix_step = dict(
+        indexer_prefill_chunks=None,
+        num_ctx_kv_tokens=330000,
+        cu_seqlen_ks=torch.zeros(tc, dtype=torch.int32),
+        cu_seqlen_ke=torch.full((tc,), 330000, dtype=torch.int32),
+        host_cu_ctx_new=[0, tc],
+        host_cu_ctx_kv=[0, 330000],
+    )
+    plan = t_ix._ix_plan(ix_step, tc, 32)
+    assert [(lo, hi) for lo, hi, *_ in plan[0].tiles] == [(0, 406), (406, 812), (812, 1000)]
+    assert sched_calls == [(406, 330000, 32), (406, 330000, 32), (188, 330000, 32)]
+
+    # One-shot Lamport vs A2A / NCCL crossover.
+    comm_dep4 = MoeCommHandle(
+        lamport=None,
+        a2a=object(),
+        dp_group=[0, 1, 2, 3],
+        dp_pg=None,
+        hidden=6144,
+        one_shot_max_rows=1024,
+    )
+    comm_dep8 = MoeCommHandle(
+        lamport=None,
+        a2a=None,
+        dp_group=list(range(8)),
+        dp_pg=None,
+        hidden=6144,
+        one_shot_max_rows=1024,
+    )
+    assert use_one_shot((1024, 36, 36, 36), comm_dep4)
+    assert use_one_shot((768, 768, 768, 768), comm_dep4)
+    assert not use_one_shot((1024, 1024, 1024, 1024), comm_dep4)
+    assert not use_one_shot((1536, 36, 36, 36), comm_dep4)
+    assert use_one_shot((1024,) * 8, comm_dep8)
+    assert not use_one_shot((1025, 1, 1, 1, 1, 1, 1, 1), comm_dep8)
 
 
 def _dev_rows(n: int, g: torch.Generator, nope: bool) -> torch.Tensor:
@@ -372,3 +465,45 @@ def test_v_projection_by_group_is_bitwise_equal(env) -> None:
             torch.transpose(whole.view(s.tc, _HEADS, 128), 0, 1),
         )
         assert torch.equal(attn.view(torch.int16), whole.view(torch.int16)), layer
+
+
+def test_shared_nope_layer35_reuse_gpu(env, monkeypatch) -> None:
+    """Layer-35 shared NoPE dequantized latent is gathered once and reused by sharers bitwise."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.attention import (  # noqa: E501
+        flash_mla_sparse_ctx as ctx_mod,
+    )
+
+    s = _step(env, [(1000, 500), (500, 500)], seed=11)
+    target = _target(_HELD)
+    target.core.shared_source = [i == _SHARED for i in range(_LAYERS)]
+    ctx = target._ctx_workspace(s.step, s.tc, env.dev)
+    assert ctx.can_keep_shared
+
+    gather_calls = []
+    real_gather = ctx_mod.ds_mla_dequant_gather_tiled
+
+    def spy_gather(*args, **kwargs):
+        gather_calls.append(args[1])
+        return real_gather(*args, **kwargs)
+
+    monkeypatch.setattr(ctx_mod, "ds_mla_dequant_gather_tiled", spy_gather)
+
+    out_l35 = torch.empty(s.tc, _HEADS, _NOPE, dtype=torch.bfloat16, device=env.dev)
+    out_l39 = torch.empty(s.tc, _HEADS, _NOPE, dtype=torch.bfloat16, device=env.dev)
+    rows_of_attn = torch.empty(s.tc, 1, device=env.dev)
+    active_out = [out_l35]
+
+    def capture(L, lat, attn_rows):
+        lo, hi = _rows_of(attn_rows, rows_of_attn)
+        active_out[0][lo:hi].copy_(lat)
+
+    target._v_up = capture
+    L35 = SimpleNamespace(kv_source=_SHARED, indexer=object())
+    L39 = SimpleNamespace(kv_source=_SHARED, indexer=None)
+    target._attn_ctx(s.step, L35, s.q, rows_of_attn, s.req_idx, s.topk, ctx, None)
+    assert gather_calls == [target.core._pool_row[_SHARED]]
+
+    active_out[0] = out_l39
+    target._attn_ctx(s.step, L39, s.q, rows_of_attn, s.req_idx, s.topk, ctx, None)
+    assert gather_calls == [target.core._pool_row[_SHARED]]
+    assert torch.equal(out_l35.view(torch.int16), out_l39.view(torch.int16))

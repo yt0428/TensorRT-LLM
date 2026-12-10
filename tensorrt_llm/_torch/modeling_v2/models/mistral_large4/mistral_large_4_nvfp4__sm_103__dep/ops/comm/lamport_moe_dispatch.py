@@ -20,8 +20,8 @@ _MAX_WORLD = 8
 #: A gathered row travels zero-padded to 16 B, eight 16-bit words.
 _ROW_ALIGN = 8
 
-_ML4_DEP4 = dict(world_size=4, hidden=6144, topk=4, max_rows=512)
-_ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, topk=4, max_rows=512)
+_ML4_DEP4 = dict(world_size=4, hidden=6144, topk=4, max_rows=1024)
+_ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, topk=4, max_rows=1024)
 _MOE_LAYERS = 71
 
 
@@ -49,8 +49,8 @@ class LamportMoeDispatch(OpWrapper):
             spec=dict(_ML4_DEP4, counts=(128,) * 4, graph=True, sites=_MOE_LAYERS),
         ),
         Cell(
-            why="dep4 eager ragged counts up to the 512-row workspace limit",
-            spec=dict(_ML4_DEP4, counts=(512, 1, 16, 257)),
+            why="dep4 eager ragged counts up to the 1024-row workspace limit",
+            spec=dict(_ML4_DEP4, counts=(1024, 1, 16, 257)),
         ),
         Cell(
             why="dep4 payload bit patterns including sentinel 0x8000 (-0.0) replacement",
@@ -61,8 +61,8 @@ class LamportMoeDispatch(OpWrapper):
             spec=dict(_ML4_DEP8, counts=(16,) * 8, graph=True, sites=_MOE_LAYERS),
         ),
         Cell(
-            why="dep8 two-node eager ragged counts up to the 512-row workspace limit",
-            spec=dict(_ML4_DEP8, counts=(512, 1, 16, 257, 1, 40, 300, 3)),
+            why="dep8 two-node eager ragged counts up to the 1024-row workspace limit",
+            spec=dict(_ML4_DEP8, counts=(1024, 1, 16, 257, 1, 40, 300, 3)),
         ),
     )
 

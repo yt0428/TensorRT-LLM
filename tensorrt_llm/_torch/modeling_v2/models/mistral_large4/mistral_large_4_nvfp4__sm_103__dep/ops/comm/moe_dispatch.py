@@ -11,16 +11,16 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 
-from ._moe_workspace import MoeCommHandle
+from ._moe_workspace import MoeCommHandle, use_one_shot
 from ._moe_workspace import build_moe_comm_handle as build_moe_comm_handle
 from ._moe_workspace import moe_combine_payload as moe_combine_payload
 from .a2a_moe_dispatch import a2a_moe_dispatch
 from .allgather_list import allgather_list
 from .lamport_moe_dispatch import lamport_moe_dispatch
 
-_ML4_DEP4 = dict(world_size=4, hidden=6144, num_experts=128, top_k=4, one_shot_max_rows=512)
+_ML4_DEP4 = dict(world_size=4, hidden=6144, num_experts=128, top_k=4, one_shot_max_rows=1024)
 _ML4_DEP8 = dict(
-    world_size=8, nodes=2, hidden=6144, num_experts=128, top_k=4, one_shot_max_rows=512
+    world_size=8, nodes=2, hidden=6144, num_experts=128, top_k=4, one_shot_max_rows=1024
 )
 
 
@@ -40,20 +40,20 @@ class MoeDispatch(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="dep4 one-shot Lamport dispatch (counts <= 512)",
-            spec=dict(_ML4_DEP4, counts=(64,) * 4, backend="lamport"),
+            why="dep4 one-shot Lamport dispatch for ragged counts up to 1024",
+            spec=dict(_ML4_DEP4, counts=(1024, 36, 36, 36), backend="lamport"),
         ),
         Cell(
-            why="dep4 large-step MNNVL AlltoAll dispatch (counts > 512)",
+            why="dep4 large-step MNNVL AlltoAll dispatch above total-row crossover",
             spec=dict(_ML4_DEP4, counts=(1024,) * 4, backend="a2a"),
         ),
         Cell(
-            why="dep4 large-step NCCL allgather_list dispatch (a2a=None, counts > 512)",
-            spec=dict(_ML4_DEP4, counts=(600, 513, 128, 16), backend="nccl"),
+            why="dep4 large-step NCCL allgather_list dispatch (a2a=None, counts > 1024)",
+            spec=dict(_ML4_DEP4, counts=(1025, 600, 128, 16), backend="nccl"),
         ),
         Cell(
-            why="dep8 two-node large-step NCCL dispatch (counts > 512)",
-            spec=dict(_ML4_DEP8, counts=(600, 16, 64, 513, 1, 32, 128, 8), backend="nccl"),
+            why="dep8 two-node large-step NCCL dispatch (counts > 1024)",
+            spec=dict(_ML4_DEP8, counts=(1025, 16, 64, 513, 1, 32, 128, 8), backend="nccl"),
         ),
     )
 
@@ -66,7 +66,7 @@ class MoeDispatch(OpWrapper):
         counts: Sequence[int],
         comm: MoeCommHandle,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        if max(counts) <= comm.one_shot_max_rows:
+        if use_one_shot(counts, comm):
             return lamport_moe_dispatch(codes, scales, ids, weights, counts, comm.lamport)
         scales_2d = scales.view(codes.shape[0], codes.shape[1] // 8)
         if comm.a2a is not None:
@@ -92,7 +92,7 @@ class MoeDispatch(OpWrapper):
         counts: Sequence[int],
         comm: MoeCommHandle,
     ):
-        if max(counts) <= comm.one_shot_max_rows:
+        if use_one_shot(counts, comm):
             return lamport_moe_dispatch.reference(per_rank_inputs, counts, comm.lamport)
         if comm.a2a is not None:
             per_rank_2d = [
@@ -116,7 +116,7 @@ class MoeDispatch(OpWrapper):
         counts: Sequence[int],
         comm: MoeCommHandle,
     ) -> None:
-        if max(counts) <= comm.one_shot_max_rows:
+        if use_one_shot(counts, comm):
             lamport_moe_dispatch.is_valid(codes, scales, ids, weights, counts, comm.lamport)
             return
         scales_2d = scales.view(codes.shape[0], codes.shape[1] // 8)

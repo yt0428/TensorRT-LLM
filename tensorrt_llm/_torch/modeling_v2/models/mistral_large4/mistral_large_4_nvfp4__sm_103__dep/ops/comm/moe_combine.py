@@ -11,44 +11,46 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
-from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
+from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (
+    flashinfer_fused_add_rmsnorm,
+)
 
-from ._moe_workspace import MoeCommHandle
+from ._moe_workspace import MoeCommHandle, use_one_shot
 from .a2a_moe_combine import a2a_moe_combine
 from .lamport_moe_combine import lamport_moe_combine
 
-_ML4_DEP4 = dict(world_size=4, hidden=6144, eps=1e-5, one_shot_max_rows=512)
-_ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, eps=1e-5, one_shot_max_rows=512)
+_ML4_DEP4 = dict(world_size=4, hidden=6144, eps=1e-5, one_shot_max_rows=1024)
+_ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, eps=1e-5, one_shot_max_rows=1024)
 
 
 class MoeCombine(OpWrapper):
     """Combine expert partials across attention-DP ranks, add ``shared``, and optionally update
     ``residual`` in place and apply RMSNorm.
 
-    Main path (``max(counts) <= comm.one_shot_max_rows``): single-launch fused
-    :data:`lamport_moe_combine`. Large-step fallback (``max(counts) > comm.one_shot_max_rows``):
-    :data:`a2a_moe_combine` (when ``comm.a2a is not None``) or :data:`reducescatter`, followed by
-    ``+ shared`` and optional in-place ``residual.add_`` + :data:`flashinfer_rmsnorm`.
+    Main path (``use_one_shot(counts, comm)``): single-launch fused
+    :data:`lamport_moe_combine`. Large-step fallback: :data:`a2a_moe_combine` (when
+    ``comm.a2a is not None``) or :data:`reducescatter`, followed by ``+ shared`` and optional
+    in-place :data:`flashinfer_fused_add_rmsnorm`.
     """
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="dep4 one-shot Lamport combine with fused residual + RMSNorm (counts <= 512)",
-            spec=dict(_ML4_DEP4, counts=(64,) * 4, norm=True, backend="lamport"),
+            why="dep4 one-shot Lamport combine with fused residual + RMSNorm (ragged <= 1024)",
+            spec=dict(_ML4_DEP4, counts=(1024, 36, 36, 36), norm=True, backend="lamport"),
         ),
         Cell(
-            why="dep4 large-step MNNVL AlltoAll combine without norm (prefill, counts > 512)",
-            spec=dict(_ML4_DEP4, counts=(1024,) * 4, norm=False, backend="a2a"),
+            why="dep4 large-step MNNVL AlltoAll combine with fused add + RMSNorm",
+            spec=dict(_ML4_DEP4, counts=(1024,) * 4, norm=True, backend="a2a"),
         ),
         Cell(
-            why="dep4 large-step NCCL reducescatter combine with residual + RMSNorm (counts > 512)",
-            spec=dict(_ML4_DEP4, counts=(600, 513, 128, 16), norm=True, backend="nccl"),
+            why="dep4 large-step NCCL reducescatter combine with fused add + RMSNorm (counts > 1024)",
+            spec=dict(_ML4_DEP4, counts=(1025, 600, 128, 16), norm=True, backend="nccl"),
         ),
         Cell(
-            why="dep8 two-node large-step NCCL combine with residual + RMSNorm (counts > 512)",
+            why="dep8 two-node large-step NCCL combine with fused add + RMSNorm (counts > 1024)",
             spec=dict(
-                _ML4_DEP8, counts=(600, 16, 64, 513, 1, 32, 128, 8), norm=True, backend="nccl"
+                _ML4_DEP8, counts=(1025, 16, 64, 513, 1, 32, 128, 8), norm=True, backend="nccl"
             ),
         ),
     )
@@ -63,12 +65,12 @@ class MoeCombine(OpWrapper):
         counts: Sequence[int],
         comm: MoeCommHandle,
     ) -> torch.Tensor:
-        if max(counts) <= comm.one_shot_max_rows:
+        if use_one_shot(counts, comm):
             return lamport_moe_combine(
                 partial, shared, residual, norm_weight, eps, counts, comm.lamport
             )
-        # MV2-EXCEPTION(op): shape-boundary fallback past one_shot_max_rows (512) uses
-        # a2a_moe_combine/reducescatter + add + optional flashinfer_rmsnorm in sequence.
+        # MV2-EXCEPTION(op): shape-boundary fallback past one-shot crossover uses
+        # a2a_moe_combine/reducescatter + add + optional flashinfer_fused_add_rmsnorm.
         if comm.a2a is not None:
             routed = a2a_moe_combine(partial, comm.a2a)
         else:
@@ -77,8 +79,8 @@ class MoeCombine(OpWrapper):
         mlp = torch.add(routed, shared)
         if residual is None:
             return mlp
-        residual.add_(mlp)
-        return flashinfer_rmsnorm(residual, norm_weight, eps)
+        out, _ = flashinfer_fused_add_rmsnorm(mlp, residual, norm_weight, eps)
+        return out
 
     def reference(
         self,
@@ -91,7 +93,7 @@ class MoeCombine(OpWrapper):
         comm: MoeCommHandle,
         hits: Optional[Sequence[torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        if max(counts) <= comm.one_shot_max_rows:
+        if use_one_shot(counts, comm):
             return lamport_moe_combine.reference(
                 partials, shared, residual, norm_weight, eps, counts, comm.lamport
             )
@@ -108,8 +110,9 @@ class MoeCombine(OpWrapper):
         mlp = (routed.float() + shared.float()).to(torch.bfloat16)
         if residual is None:
             return mlp, None
-        new_residual = (residual.float() + mlp.float()).to(torch.bfloat16)
-        x = new_residual.double()
+        h = residual.float() + mlp.float()
+        new_residual = h.to(torch.bfloat16)
+        x = h.double()
         inv = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
         return (x * inv * norm_weight.double()).to(torch.bfloat16), new_residual
 
@@ -123,7 +126,7 @@ class MoeCombine(OpWrapper):
         counts: Sequence[int],
         comm: MoeCommHandle,
     ) -> None:
-        if max(counts) <= comm.one_shot_max_rows:
+        if use_one_shot(counts, comm):
             lamport_moe_combine.is_valid(
                 partial, shared, residual, norm_weight, eps, counts, comm.lamport
             )

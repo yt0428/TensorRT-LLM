@@ -19,8 +19,8 @@ from ._moe_workspace import MoeCommWorkspace
 #: The most ranks the kernel's row counts address.
 _MAX_WORLD = 8
 
-_ML4_DEP4 = dict(world_size=4, hidden=6144, eps=1e-5, max_rows=512)
-_ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, eps=1e-5, max_rows=512)
+_ML4_DEP4 = dict(world_size=4, hidden=6144, eps=1e-5, max_rows=1024)
+_ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, eps=1e-5, max_rows=1024)
 _MOE_LAYERS = 71
 
 
@@ -48,8 +48,8 @@ class LamportMoeCombine(OpWrapper):
             spec=dict(_ML4_DEP4, counts=(128,) * 4, norm=True, graph=True, sites=_MOE_LAYERS),
         ),
         Cell(
-            why="dep4 eager ragged counts without norm (prefill form)",
-            spec=dict(_ML4_DEP4, counts=(512, 1, 16, 257), norm=False),
+            why="dep4 eager ragged counts up to 1024 with fused residual and RMSNorm",
+            spec=dict(_ML4_DEP4, counts=(1024, 1, 16, 257), norm=True),
         ),
         Cell(
             why="dep4 bf16 bit patterns including -0.0 and infinities",
@@ -60,8 +60,8 @@ class LamportMoeCombine(OpWrapper):
             spec=dict(_ML4_DEP8, counts=(16,) * 8, norm=True, graph=True, sites=_MOE_LAYERS),
         ),
         Cell(
-            why="dep8 two-node eager ragged counts with fused residual and RMSNorm",
-            spec=dict(_ML4_DEP8, counts=(512, 1, 16, 257, 1, 40, 300, 3), norm=True),
+            why="dep8 two-node eager ragged counts up to 1024 with fused residual and RMSNorm",
+            spec=dict(_ML4_DEP8, counts=(1024, 1, 16, 257, 1, 40, 300, 3), norm=True),
         ),
     )
 

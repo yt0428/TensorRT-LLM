@@ -34,6 +34,8 @@ _SLOTS = int(_k.SLOTS.value)
 _SENTINEL = int(_k.SENTINEL.value)
 #: Invalid expert slot id required by TRTLLM-Gen MoE kernels for unrouted rows.
 _INVALID_TOKEN_EXPERT_ID = -1
+#: Total-row ceiling where one-shot Lamport beats MNNVL AlltoAll (4-rank ragged up to 1024, uniform up to 768).
+_A2A_ONE_SHOT_TOTAL_ROWS = 3072
 
 
 @dataclass(frozen=True)
@@ -455,9 +457,16 @@ def build_moe_comm_handle(
     )
 
 
+def use_one_shot(counts: Sequence[int], comm: MoeCommHandle) -> bool:
+    """Return True when ``counts`` routes through one-shot Lamport rather than A2A or NCCL."""
+    if max(counts) > comm.one_shot_max_rows:
+        return False
+    return comm.a2a is None or sum(counts) <= _A2A_ONE_SHOT_TOTAL_ROWS
+
+
 def moe_combine_payload(counts: Sequence[int], comm: MoeCommHandle) -> Optional[torch.Tensor]:
     """Return the in-workspace combine payload when this step uses MNNVL AlltoAll, else None."""
-    if max(counts) <= comm.one_shot_max_rows or comm.a2a is None:
+    if use_one_shot(counts, comm) or comm.a2a is None:
         return None
     return comm.a2a.get_combine_payload_tensor_in_workspace(
         max(counts), comm.hidden, torch.bfloat16
