@@ -2271,6 +2271,7 @@ class MultiSiteSpoolExecutor:
         commit_sha: str,
         runner_dir: Path,
         out_dir: Path,
+        overlay_path: Path | None = None,
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
@@ -2290,6 +2291,8 @@ class MultiSiteSpoolExecutor:
             "ready_timeout_s": ready_timeout_s,
             "wall_s": wall_s,
         }
+        if overlay_path is not None:
+            delegate_kwargs["overlay_path"] = overlay_path
         if repo_path is not None:
             delegate_kwargs["repo_path"] = repo_path
         return self._submit_via_router(
@@ -2321,6 +2324,7 @@ class MultiSiteSpoolExecutor:
         commit_sha: str,
         runner_dir: Path,
         out_dir: Path,
+        overlay_path: Path | None = None,
         base_config_path: Path | str | None = None,
         ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
         wall_s: int | float | str | None = None,
@@ -2340,6 +2344,8 @@ class MultiSiteSpoolExecutor:
             "ready_timeout_s": ready_timeout_s,
             "wall_s": wall_s,
         }
+        if overlay_path is not None:
+            delegate_kwargs["overlay_path"] = overlay_path
         if repo_path is not None:
             delegate_kwargs["repo_path"] = repo_path
         return self._run_via_router(

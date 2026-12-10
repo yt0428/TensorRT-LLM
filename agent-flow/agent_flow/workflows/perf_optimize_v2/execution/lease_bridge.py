@@ -313,6 +313,8 @@ class LeaseSpec:
     env: dict[str, str] = field(default_factory=dict)
     job_name: str = ""
     use_gres: bool = True
+    segment: int | None = None
+    use_segment: bool = False
     helper_extra_args: tuple[str, ...] = ()
     storage_mode: str = "node_local"
     step_args: tuple[str, ...] = ()
@@ -336,6 +338,12 @@ class LeaseSpec:
             raise ValueError(
                 f"invalid storage_mode {self.storage_mode!r}; expected one of {STORAGE_MODES}"
             )
+        if self.segment is not None and (
+            isinstance(self.segment, bool) or not isinstance(self.segment, int) or self.segment < 1
+        ):
+            raise ValueError(f"segment must be an integer >= 1, got {self.segment!r}")
+        if not isinstance(self.use_segment, bool):
+            raise ValueError(f"use_segment must be a bool, got {self.use_segment!r}")
         if (
             isinstance(self.max_concurrent_leases, bool)
             or not isinstance(self.max_concurrent_leases, int)
@@ -344,6 +352,14 @@ class LeaseSpec:
             raise ValueError(
                 f"max_concurrent_leases must be an integer >= 1, got {self.max_concurrent_leases!r}"
             )
+
+    def resolved_segment(self) -> int | None:
+        """Return effective Slurm ``--segment`` node count (>= 2), or ``None`` if disabled."""
+        if self.segment is not None:
+            return int(self.segment) if self.segment >= 2 else None
+        if self.use_segment and self.nodes >= 2:
+            return int(self.nodes)
+        return None
 
     def resolved_job_name(self) -> str:
         """Return the Slurm ``--job-name`` used for this lease."""
@@ -415,6 +431,8 @@ class LeaseSpec:
             "env": dict(self.env),
             "job_name": self.job_name,
             "use_gres": self.use_gres,
+            "segment": self.segment,
+            "use_segment": self.use_segment,
             "helper_extra_args": list(self.helper_extra_args),
             "storage_mode": self.storage_mode,
             "step_args": list(self.step_args),
@@ -440,6 +458,16 @@ class LeaseSpec:
         cpus_per_task = None if raw_cpus is None else int(raw_cpus)
         raw_excl = data.get("exclusive")
         exclusive = None if raw_excl is None else bool(raw_excl)
+        raw_segment = data.get("segment")
+        if raw_segment is None:
+            segment: int | None = None
+        elif isinstance(raw_segment, bool) or not isinstance(raw_segment, int):
+            raise ValueError(f"segment must be an integer >= 1, got {raw_segment!r}")
+        else:
+            segment = raw_segment
+        raw_use_segment = data.get("use_segment", False)
+        if not isinstance(raw_use_segment, bool):
+            raise ValueError(f"use_segment must be a bool, got {raw_use_segment!r}")
         return cls(
             cluster=str(data.get("cluster") or "slurm"),
             role=str(data.get("role") or "bench"),  # type: ignore[arg-type]
@@ -467,6 +495,8 @@ class LeaseSpec:
             env={str(k): str(v) for k, v in (data.get("env") or {}).items()},
             job_name=str(data.get("job_name") or ""),
             use_gres=bool(data.get("use_gres", True)),
+            segment=segment,
+            use_segment=raw_use_segment,
             helper_extra_args=tuple(str(a) for a in (data.get("helper_extra_args") or ())),
             storage_mode=str(data.get("storage_mode") or "node_local"),
             step_args=tuple(str(a) for a in (data.get("step_args") or ())),
@@ -585,6 +615,17 @@ class LeaseSpec:
             sidx += 1
 
         use_gres = bool(lease_cfg.get("use_gres", True))
+        raw_segment = lease_cfg.get("segment")
+        if raw_segment is None:
+            segment: int | None = None
+        elif isinstance(raw_segment, bool) or not isinstance(raw_segment, int):
+            raise ValueError(f"segment must be an integer >= 1, got {raw_segment!r}")
+        else:
+            segment = raw_segment
+        raw_use_segment = lease_cfg.get("use_segment", False)
+        if not isinstance(raw_use_segment, bool):
+            raise ValueError(f"use_segment must be a bool, got {raw_use_segment!r}")
+        use_segment = raw_use_segment
         access_cfg = env_cfg.get("access") if isinstance(env_cfg.get("access"), Mapping) else {}
         helper_cmd = tuple(
             str(a).strip() for a in (access_cfg.get("helper_cmd") or ()) if str(a).strip()
@@ -651,6 +692,8 @@ class LeaseSpec:
             env=merged_env,
             job_name=resolved_job_name,
             use_gres=use_gres,
+            segment=segment,
+            use_segment=use_segment,
             helper_extra_args=helper_extra_args,
             storage_mode=storage_mode,
             step_args=tuple(forwarded_step_args),
@@ -853,14 +896,27 @@ def render_slurm_lease_sbatch(
         sbatch_lines.append(f"#SBATCH --cpus-per-task={spec.cpus_per_task}")
     if spec.mem:
         sbatch_lines.append(f"#SBATCH --mem={spec.mem}")
+    eff_segment = spec.resolved_segment()
+    if eff_segment is not None and eff_segment >= 2:
+        sbatch_lines.append(f"#SBATCH --segment={eff_segment}")
+    skip_next_extra = False
     for arg in spec.extra_sbatch_args:
         cleaned_arg = arg.strip()
+        if skip_next_extra:
+            skip_next_extra = False
+            continue
         if not cleaned_arg:
             continue
         if cleaned_arg == "--exclusive" and spec.exclusive is True:
             continue
         if cleaned_arg.startswith("--job-name=") or cleaned_arg.startswith("-J"):
             continue
+        if eff_segment is not None and eff_segment >= 2:
+            if cleaned_arg == "--segment":
+                skip_next_extra = True
+                continue
+            if cleaned_arg.startswith("--segment="):
+                continue
         sbatch_lines.append(f"#SBATCH {cleaned_arg}")
 
     env_exports: list[str] = [
@@ -1283,14 +1339,27 @@ def render_multistep_sbatch(
         sbatch_lines.append(f"#SBATCH --cpus-per-task={spec.cpus_per_task}")
     if spec.mem:
         sbatch_lines.append(f"#SBATCH --mem={spec.mem}")
+    eff_segment = spec.resolved_segment()
+    if eff_segment is not None and eff_segment >= 2:
+        sbatch_lines.append(f"#SBATCH --segment={eff_segment}")
+    skip_next_extra = False
     for arg in spec.extra_sbatch_args:
         cleaned_arg = arg.strip()
+        if skip_next_extra:
+            skip_next_extra = False
+            continue
         if not cleaned_arg:
             continue
         if cleaned_arg == "--exclusive" and spec.exclusive is True:
             continue
         if cleaned_arg.startswith("--job-name=") or cleaned_arg.startswith("-J"):
             continue
+        if eff_segment is not None and eff_segment >= 2:
+            if cleaned_arg == "--segment":
+                skip_next_extra = True
+                continue
+            if cleaned_arg.startswith("--segment="):
+                continue
         sbatch_lines.append(f"#SBATCH {cleaned_arg}")
 
     env_exports: list[str] = []
@@ -3230,10 +3299,16 @@ class BrokerLeaseBackend:
             cmd.extend(["--workdir", spec.container_workdir.strip()])
 
         cmd.extend(["--job-name", job_name, "--container-name", container_name])
+        eff_segment = spec.resolved_segment()
+        if eff_segment is not None and eff_segment >= 2:
+            cmd.extend(["--segment", str(eff_segment)])
+            allowed_extra = _BROKER_ALLOWED_EXTRA_FLAGS - {"--segment"}
+        else:
+            allowed_extra = _BROKER_ALLOWED_EXTRA_FLAGS
         _append_broker_extra_args(
             cmd,
             spec.extra_sbatch_args,
-            allowed_value_flags=_BROKER_ALLOWED_EXTRA_FLAGS,
+            allowed_value_flags=allowed_extra,
         )
         cmd.extend(["--", "bash", str(session_entry_script)])
         return cmd
@@ -3268,10 +3343,16 @@ class BrokerLeaseBackend:
             cmd.extend(["--qos", spec.qos.strip()])
         if spec.container_workdir.strip():
             cmd.extend(["--workdir", spec.container_workdir.strip()])
+        eff_segment = spec.resolved_segment()
+        if eff_segment is not None and eff_segment >= 2:
+            cmd.extend(["--segment", str(eff_segment)])
+            allowed_steps_flags = _BROKER_SUBMIT_STEPS_VALUE_FLAGS - {"--segment"}
+        else:
+            allowed_steps_flags = _BROKER_SUBMIT_STEPS_VALUE_FLAGS
         _append_broker_extra_args(
             cmd,
             spec.extra_sbatch_args,
-            allowed_value_flags=_BROKER_SUBMIT_STEPS_VALUE_FLAGS,
+            allowed_value_flags=allowed_steps_flags,
             allowed_bool_flags=_BROKER_SUBMIT_STEPS_BOOL_FLAGS,
         )
         return cmd

@@ -1563,3 +1563,108 @@ def test_launch_server_derives_tp_ep_pp_from_merged_serving_config(tmp_path: Pat
     assert res_exp.returncode == 0, res_exp.stderr
     args_exp = capture_file.read_text(encoding="utf-8").splitlines()
     assert args_exp[args_exp.index("--ep_size") + 1] == "2"
+
+
+def test_run_bench_keepalive_timeout_and_run_accuracy_num_concurrent(tmp_path: Path) -> None:
+    """Verify aiperf_agentx defaults AIPERF_HTTP_KEEPALIVE_TIMEOUT=4 and L2 lm_eval defaults num_concurrent=32."""
+    task, site = _sample_task_and_site(tmp_path)
+    task["scenario"]["harness"] = "aiperf_agentx"
+    task["scenario"]["harness_config"] = {"duration_s": 60}
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+
+    bench_script = runner_dir / "run_bench.sh"
+    acc_script = runner_dir / "run_accuracy.sh"
+    for script in (bench_script, acc_script):
+        chk = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        assert chk.returncode == 0, chk.stderr
+
+    # 1. aiperf_agentx exports AIPERF_HTTP_KEEPALIVE_TIMEOUT=4 by default and respects overrides.
+    env_dump = tmp_path / "aiperf_env.json"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_aiperf = fake_bin / "aiperf"
+    fake_aiperf.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        f"Path({str(env_dump)!r}).write_text("
+        "json.dumps({'keepalive': os.environ.get('AIPERF_HTTP_KEEPALIVE_TIMEOUT')}), encoding='utf-8')\n"
+        "out = Path(args[args.index('--output-artifact-dir') + 1])\n"
+        "(out / 'profile_export_aiperf.json').write_text("
+        "json.dumps({'x_value': 80.0, 'y_value': 4000.0}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    fake_aiperf.chmod(0o755)
+
+    base_env = {k: v for k, v in os.environ.items() if k != "AIPERF_HTTP_KEEPALIVE_TIMEOUT"}
+    base_env.update(
+        {
+            "PYTHON_BIN": sys.executable,
+            "IDLE_SETTLE_S": "0",
+            "AIPERF_BIN": str(fake_aiperf),
+        }
+    )
+
+    r_default = subprocess.run(
+        [str(bench_script), "--out-dir", str(tmp_path / "bench_default"), "--concurrency", "64"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_default.returncode == 0, r_default.stderr
+    assert json.loads(env_dump.read_text(encoding="utf-8"))["keepalive"] == "4"
+
+    r_override = subprocess.run(
+        [str(bench_script), "--out-dir", str(tmp_path / "bench_override"), "--concurrency", "64"],
+        env={**base_env, "AIPERF_HTTP_KEEPALIVE_TIMEOUT": "2"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_override.returncode == 0, r_override.stderr
+    assert json.loads(env_dump.read_text(encoding="utf-8"))["keepalive"] == "2"
+
+    # 2. run_accuracy.sh --mode l2 passes num_concurrent=32 by default and honors LM_EVAL_NUM_CONCURRENT.
+    stub_pkg_dir = tmp_path / "stub_lm_eval"
+    stub_pkg_dir.mkdir()
+    lm_args_dump = tmp_path / "lm_eval_argv.json"
+    (stub_pkg_dir / "lm_eval.py").write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(lm_args_dump)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    l2_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", "LM_EVAL_NUM_CONCURRENT")
+    }
+    l2_env["PYTHON_BIN"] = sys.executable
+    l2_env["PYTHONPATH"] = str(stub_pkg_dir)
+
+    r_l2_def = subprocess.run(
+        [str(acc_script), "--mode", "l2", "--out-dir", str(tmp_path / "l2_def")],
+        env=l2_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_l2_def.returncode == 0, r_l2_def.stderr
+    argv_def = json.loads(lm_args_dump.read_text(encoding="utf-8"))
+    model_args_def = argv_def[argv_def.index("--model_args") + 1]
+    assert "num_concurrent=32" in model_args_def
+
+    r_l2_ovr = subprocess.run(
+        [str(acc_script), "--mode", "l2", "--out-dir", str(tmp_path / "l2_ovr")],
+        env={**l2_env, "LM_EVAL_NUM_CONCURRENT": "16"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_l2_ovr.returncode == 0, r_l2_ovr.stderr
+    argv_ovr = json.loads(lm_args_dump.read_text(encoding="utf-8"))
+    model_args_ovr = argv_ovr[argv_ovr.index("--model_args") + 1]
+    assert "num_concurrent=16" in model_args_ovr

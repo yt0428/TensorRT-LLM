@@ -1251,3 +1251,36 @@ def test_cli_multi_site_live_wiring_and_access_preflight_degradation(
     assert rc_skip == 0
     capsys.readouterr()
     assert checked_skills == []
+
+
+def test_site_lease_segment_and_use_segment_validation(tmp_path: Path) -> None:
+    """Verify environment.lease accepts optional segment and use_segment and rejects invalid types."""
+    from agent_flow.workflows.perf_optimize_v2.spec.site_schema import LEASE_KEYS
+
+    assert "segment" in LEASE_KEYS
+    assert "use_segment" in LEASE_KEYS
+
+    site_raw = _site_dict()
+    site_raw["environment"]["lease"]["segment"] = 3
+    site_raw["environment"]["lease"]["use_segment"] = True
+    site_file = tmp_path / "site_seg.yaml"
+    site_file.write_text(yaml.safe_dump(site_raw), encoding="utf-8")
+
+    site = load_and_validate_site_yaml(site_file)
+    assert site.environment is not None and site.environment.lease is not None
+    assert site.environment.lease.segment == 3
+    assert site.environment.lease.use_segment is True
+    assert site.environment.lease.to_dict()["segment"] == 3
+    assert site.environment.lease.to_dict()["use_segment"] is True
+    assert SiteLeaseSpec.from_dict(site.environment.lease.to_dict()) == site.environment.lease
+
+    # Defaults omit segment/use_segment and round-trip cleanly.
+    default_lease = SiteLeaseSpec.from_dict({"provider": "native_slurm"})
+    assert default_lease.segment is None
+    assert default_lease.use_segment is False
+    assert SiteLeaseSpec.from_dict(default_lease.to_dict()) == default_lease
+
+    # Invalid values fail schema validation fast.
+    for bad_patch in ({"segment": 0}, {"segment": True}, {"use_segment": "yes"}):
+        with pytest.raises(SiteSchemaError):
+            SiteLeaseSpec.from_dict({"provider": "native_slurm", **bad_patch})
