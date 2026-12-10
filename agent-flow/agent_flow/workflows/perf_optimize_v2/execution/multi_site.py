@@ -1025,6 +1025,18 @@ class _SiteProbeState:
     maintenance_streak: int = 0
 
 
+def _same_unavailable_reason(existing: str, incoming: str) -> bool:
+    norm_existing = str(existing or "").strip().lower()
+    norm_incoming = str(incoming or "").strip().lower()
+    if not norm_existing or not norm_incoming:
+        return False
+    if norm_existing.startswith("spool mount unreachable") and norm_incoming.startswith(
+        "spool mount unreachable"
+    ):
+        return True
+    return norm_existing == norm_incoming
+
+
 class AdaptiveSiteRouter:
     """Thread-safe adaptive multi-cluster router with throttled queue probing."""
 
@@ -1067,7 +1079,6 @@ class AdaptiveSiteRouter:
         now: float | None = None,
     ) -> SiteQueueSnapshot:
         reason = f"spool mount unreachable ({exc})"
-        logger.warning("site %s %s; isolating site in memory", site_id, reason)
         return self.mark_site_unavailable(
             site_id,
             reason=reason,
@@ -1232,6 +1243,16 @@ class AdaptiveSiteRouter:
         )
         with self._lock:
             state = self._cache[endpoint.site_id]
+            already_unavailable = (
+                state.unavailable_until is not None
+                and now_ts < state.unavailable_until
+                and (ttl_s is None or float(ttl_s) > 0.0)
+                and _same_unavailable_reason(state.unavailable_reason, eff_reason)
+            )
+            if already_unavailable:
+                active_snap = self._active_unavailable_locked(endpoint.site_id, now_ts)
+                if active_snap is not None:
+                    return active_snap
             if persist or ttl_s is None:
                 state.maintenance_streak += 1
             streak = state.maintenance_streak
@@ -2082,6 +2103,15 @@ class MultiSiteSpoolExecutor:
             ):
                 ep.spool_executor.lease_spec = ep.lease_spec
 
+    def _is_mount_unreachable_in_cooldown(
+        self,
+        site_id: str,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        is_unavail, unavail_reason, _rem = self.router._unavailable_window_detail(site_id, now=now)
+        return is_unavail and unavail_reason.lower().startswith("spool mount unreachable")
+
     def preferred_healthy_site(self, *, now: float | None = None) -> SiteEndpoint:
         """Return the preferred healthy site endpoint, avoiding circuit-broken/maintenance sites."""
         now_ts = float(self.router._clock()) if now is None else float(now)
@@ -2426,6 +2456,8 @@ class MultiSiteSpoolExecutor:
         norm_spool = _norm_path(spool)
         site_spools: list[tuple[str, Path]] = []
         for ep in self.router.endpoints:
+            if self._is_mount_unreachable_in_cooldown(ep.site_id):
+                continue
             try:
                 candidates: list[Path] = []
                 local_spool = ep.resolve_local_spool_dir()
@@ -3130,6 +3162,13 @@ class MultiSiteSpoolExecutor:
     ) -> JobPollResult:
         """Route a non-blocking job poll to the owning site (survives process restart)."""
         endpoint = self.resolve_site_for_job(job_id=job_id, spool=spool)
+        if self._is_mount_unreachable_in_cooldown(endpoint.site_id):
+            _, unavail_reason, _rem = self.router._unavailable_window_detail(endpoint.site_id)
+            return JobPollResult(
+                done=False,
+                rc=None,
+                detail=f"mount unreachable: {unavail_reason}",
+            )
         eff_spool = spool.strip() if spool and spool.strip() else endpoint.resolve_spool_dir()
         try:
             return endpoint.spool_executor.poll_job(task, job_id, eff_spool)
@@ -3178,6 +3217,8 @@ class MultiSiteSpoolExecutor:
         cancelled: list[str] = []
         seen: set[str] = set()
         for ep in targets:
+            if self._is_mount_unreachable_in_cooldown(ep.site_id):
+                continue
             site_cancelled: list[str] = []
             reconcile_fn = getattr(ep.spool_executor, "reconcile_orphaned_pending", None)
             if callable(reconcile_fn):
@@ -3268,6 +3309,8 @@ class MultiSiteSpoolExecutor:
         """Reclaim idle leases across all configured sites and return normalized events."""
         reclaimed_events: list[dict[str, Any]] = []
         for ep in self.router.endpoints:
+            if self._is_mount_unreachable_in_cooldown(ep.site_id, now=now):
+                continue
             reclaimed_events.extend(self._reclaim_idle_for_endpoint(ep, now=now))
         return reclaimed_events
 
@@ -3285,8 +3328,24 @@ class MultiSiteSpoolExecutor:
                     _, unavail_reason, remaining_s = self.router._unavailable_window_detail(
                         ep.site_id, now=now_ts
                     )
-                    reclaimed_events = self._reclaim_idle_for_endpoint(ep, now=now)
                     is_mount_unavail = unavail_reason.lower().startswith("spool mount unreachable")
+                    if is_mount_unavail:
+                        decisions.append(
+                            {
+                                "action": "SITE_UNREACHABLE",
+                                "site_id": ep.site_id,
+                                "interconnect_class": ep.interconnect_class,
+                                "job_id": "",
+                                "nodes": 0,
+                                "wall_time": "",
+                                "reason": (
+                                    f"{unavail_reason}; cooldown active ({remaining_s:.0f}s remaining)"
+                                ),
+                                "pending_jobs": [],
+                            }
+                        )
+                        continue
+                    reclaimed_events = self._reclaim_idle_for_endpoint(ep, now=now)
                     failed_over_ids: list[str] = []
                     try:
                         local_spool = ep.resolve_local_spool_dir()
@@ -3297,18 +3356,14 @@ class MultiSiteSpoolExecutor:
                                 stale_s=self.router.watcher_stale_s,
                                 default_remaining_s=float(ep.max_wall_s),
                             )
-                            if local_summary.alive_watchers == 0 and not is_mount_unavail:
+                            if local_summary.alive_watchers == 0:
                                 failed_over_ids = failover_pending_jobs_for_maintenance(
                                     local_spool,
                                     detail=unavail_reason
                                     or "site blocked by maintenance reservation",
                                 )
                     except OSError as exc:
-                        logger.warning(
-                            "spool mount unreachable on site %s during cooldown: %s",
-                            ep.site_id,
-                            exc,
-                        )
+                        self.router._mark_mount_unreachable(ep.site_id, exc, now=now_ts)
                         unavail_dec: dict[str, Any] = {
                             "action": "SITE_UNREACHABLE",
                             "site_id": ep.site_id,
@@ -3319,24 +3374,6 @@ class MultiSiteSpoolExecutor:
                             "reason": (
                                 f"spool mount unreachable ({exc}); "
                                 f"cooldown active ({remaining_s:.0f}s remaining)"
-                            ),
-                            "pending_jobs": [],
-                        }
-                        if reclaimed_events:
-                            unavail_dec["reclaimed"] = reclaimed_events
-                        decisions.append(unavail_dec)
-                        continue
-
-                    if is_mount_unavail:
-                        unavail_dec = {
-                            "action": "SITE_UNREACHABLE",
-                            "site_id": ep.site_id,
-                            "interconnect_class": ep.interconnect_class,
-                            "job_id": "",
-                            "nodes": 0,
-                            "wall_time": "",
-                            "reason": (
-                                f"{unavail_reason}; cooldown active ({remaining_s:.0f}s remaining)"
                             ),
                             "pending_jobs": [],
                         }

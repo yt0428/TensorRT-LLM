@@ -3819,3 +3819,192 @@ def test_single_site_sshfs_eio_isolated_in_router_and_multi_site_executor(
     recovered_snap = router.probe_site("site-b", now=t_recover)
     assert recovered_snap.healthy is True
     assert recovered_snap.maintenance_blocked is False
+
+
+def test_mount_unreachable_and_maintenance_cooldown_deduplicates_repeated_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unavailable cooldown logs once on entry, stays silent during window, and logs once on re-probe expiry."""
+    exec_a, spool_a, remote_spool_a = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, remote_spool_b = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+
+    site_b_broken = {"enabled": False}
+    spool_b_prefix = str(spool_b)
+    orig_stat = Path.stat
+
+    def _flaky_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if site_b_broken["enabled"] and (
+            str(self) == spool_b_prefix or str(self).startswith(spool_b_prefix + os.sep)
+        ):
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(self))
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _flaky_stat)
+
+    clock_now = [400_000.0]
+    t0 = clock_now[0]
+
+    def _make_broker(site_label: str) -> BrokerLeaseBackend:
+        def _runner(argv: Sequence[str]) -> CommandOutput:
+            cmd = tuple(str(a) for a in argv)
+            if "list" in cmd:
+                return CommandOutput(0, stdout="[]\n")
+            if "submit" in cmd:
+                return CommandOutput(0, stdout='{"job_id": "51001"}\n')
+            if "cancel" in cmd:
+                return CommandOutput(0, stdout="ok\n")
+            return CommandOutput(1, stderr=f"unexpected {site_label}: {cmd}")
+
+        return BrokerLeaseBackend(
+            cluster=site_label,
+            broker_cli="/opt/bin/slurm-broker",
+            command_runner=_runner,
+            sleep_fn=lambda _s: None,
+        )
+
+    lease_spec_a = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=remote_spool_a,
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="02:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        helper_extra_args=("--cluster", "site-a"),
+    )
+    lease_spec_b = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=remote_spool_b,
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="02:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        helper_extra_args=("--cluster", "site-b"),
+    )
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                site_id="site-b",
+                spool_executor=exec_b,
+                priority=0,
+                gpus_per_node=4,
+                max_nodes=4,
+                lease_spec=lease_spec_b,
+                broker_backend=_make_broker("site-b"),
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-b", healthy=True, idle_nodes=8),
+            ),
+            SiteEndpoint(
+                site_id="site-a",
+                spool_executor=exec_a,
+                priority=1,
+                gpus_per_node=4,
+                max_nodes=4,
+                lease_spec=lease_spec_a,
+                broker_backend=_make_broker("site-a"),
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-a", healthy=True, idle_nodes=4),
+            ),
+        ],
+        clock=lambda: clock_now[0],
+    )
+    multi = MultiSiteSpoolExecutor(router)
+
+    # Break site-b mount with EIO right before tick 0.
+    site_b_broken["enabled"] = True
+
+    ms_logger = "agent_flow.workflows.perf_optimize_v2.execution.multi_site"
+    with caplog.at_level("WARNING"):
+        caplog.clear()
+        multi.ensure_capacity_for_pending(now=t0)
+        entry_warnings = [
+            r.message for r in caplog.records if r.name == ms_logger and "site-b" in r.message
+        ]
+        assert len(entry_warnings) == 1
+        assert "marked site site-b unavailable" in entry_warnings[0]
+        assert "spool mount unreachable" in entry_warnings[0]
+        initial_until = router._cache["site-b"].unavailable_until
+        assert initial_until == pytest.approx(t0 + DEFAULT_MOUNT_UNREACHABLE_TTL_S)
+
+        # Simulate 15s ticks across the entire 300s cooldown window:
+        # ensure_capacity, reconcile_orphaned_pending, reclaim_idle_leases, preferred_healthy_site,
+        # poll_job, and direct _mark_mount_unreachable with a different path MUST emit 0 logs
+        # across ALL loggers and MUST NOT push out unavailable_until!
+        caplog.clear()
+        for step in range(1, 20):
+            ts = t0 + step * 15.0
+            clock_now[0] = ts
+            decisions = multi.ensure_capacity_for_all_sites(now=ts)
+            dec_b = next(d for d in decisions if d["site_id"] == "site-b")
+            assert dec_b["action"] == "SITE_UNREACHABLE"
+            assert multi.preferred_healthy_site(now=ts).site_id == "site-a"
+            assert multi.reconcile_orphaned_pending([]) == []
+            assert multi.reclaim_idle_leases(now=ts) == []
+            poll_b = multi.poll_job(None, "job-on-b", spool=remote_spool_b)
+            assert poll_b.done is False
+            assert "mount unreachable" in poll_b.detail
+            router._mark_mount_unreachable(
+                "site-b",
+                OSError(errno.EIO, os.strerror(errno.EIO), f"{spool_b}/pending/different.sh"),
+                now=ts,
+            )
+        cooldown_warnings = [r.message for r in caplog.records if "site-b" in r.message]
+        assert cooldown_warnings == []
+        assert router._cache["site-b"].unavailable_until == pytest.approx(initial_until)
+
+        # After 300s cooldown expires, re-probe still hits EIO -> logs exactly 1 concise warning
+        # from multi_site and starts the next 300s cooldown window!
+        caplog.clear()
+        t_expire = t0 + DEFAULT_MOUNT_UNREACHABLE_TTL_S
+        clock_now[0] = t_expire
+        multi.ensure_capacity_for_pending(now=t_expire)
+        reprobe_warnings = [
+            r.message for r in caplog.records if r.name == ms_logger and "site-b" in r.message
+        ]
+        assert len(reprobe_warnings) == 1
+        assert "marked site site-b unavailable" in reprobe_warnings[0]
+        assert router._cache["site-b"].unavailable_until == pytest.approx(
+            t_expire + DEFAULT_MOUNT_UNREACHABLE_TTL_S
+        )
+
+        # Also verify maintenance cooldown deduplication (same reason inside window stays silent,
+        # does not bump streak; after expiry logs once and bumps streak).
+        caplog.clear()
+        router.mark_site_unavailable(
+            "site-a",
+            reason="ReqNodeNotAvail, Reserved for maintenance",
+            now=t_expire,
+        )
+        assert (
+            len([r for r in caplog.records if r.name == ms_logger and "site-a" in r.message]) == 1
+        )
+        assert router._cache["site-a"].maintenance_streak == 1
+        maint_until = router._cache["site-a"].unavailable_until
+        assert maint_until == pytest.approx(t_expire + DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S)
+
+        caplog.clear()
+        router.mark_site_unavailable(
+            "site-a",
+            reason="ReqNodeNotAvail, Reserved for maintenance",
+            now=t_expire + 30.0,
+        )
+        assert [r for r in caplog.records if r.name == ms_logger and "site-a" in r.message] == []
+        assert router._cache["site-a"].maintenance_streak == 1
+        assert router._cache["site-a"].unavailable_until == pytest.approx(maint_until)
+
+        caplog.clear()
+        router.mark_site_unavailable(
+            "site-a",
+            reason="ReqNodeNotAvail, Reserved for maintenance",
+            now=t_expire + DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
+        )
+        assert (
+            len([r for r in caplog.records if r.name == ms_logger and "site-a" in r.message]) == 1
+        )
+        assert router._cache["site-a"].maintenance_streak == 2
