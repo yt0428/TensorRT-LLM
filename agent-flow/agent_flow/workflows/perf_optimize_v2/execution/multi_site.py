@@ -41,6 +41,7 @@ from .lease_bridge import (
     MAINTENANCE_REASON_TOKENS,
     RC_MAINTENANCE_BLOCKED,
     SITE_MAINTENANCE_FILENAME,
+    _is_mount_unreachable_oserror,
     clear_site_maintenance,
     compute_maintenance_backoff_s,
     failover_pending_jobs_for_maintenance,
@@ -67,6 +68,7 @@ DEFAULT_MIN_PROBE_INTERVAL_S: float = 180.0
 DEFAULT_WATCHER_HANDOVER_MARGIN_S: float = float(DEFAULT_WALL_HANDOVER_MARGIN_S)
 DEFAULT_UNHEALTHY_FAILURE_THRESHOLD: int = 2
 DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S: float = 600.0
+DEFAULT_MOUNT_UNREACHABLE_TTL_S: float = 300.0
 
 #: Slurm node states indicating maintenance, reservation, or unavailability.
 MAINTENANCE_NODE_STATES: tuple[str, ...] = (
@@ -90,11 +92,12 @@ NON_SCHEDULABLE_PENDING_REASONS: frozenset[str] = frozenset(
 )
 
 _LEASE_ACTION_PRIORITY: dict[str, int] = {
-    "PROVISIONED": 5,
-    "EXCEEDS_MAX_WALL": 4,
-    "MAINTENANCE_BLOCKED": 3,
-    "RECLAIMED": 2,
-    "ALREADY_PENDING": 1,
+    "PROVISIONED": 6,
+    "EXCEEDS_MAX_WALL": 5,
+    "MAINTENANCE_BLOCKED": 4,
+    "RECLAIMED": 3,
+    "ALREADY_PENDING": 2,
+    "SITE_UNREACHABLE": 1,
     "NOOP": 0,
 }
 
@@ -755,7 +758,10 @@ class SiteEndpoint:
             except (OSError, ValueError):
                 return None
         candidate = Path(spool_dir)
-        return candidate if candidate.exists() else None
+        try:
+            return candidate if candidate.exists() else None
+        except OSError:
+            return candidate
 
 
 @dataclass(frozen=True)
@@ -836,8 +842,9 @@ def _inspect_local_watchers(
     if watchers_dir.is_dir():
         try:
             candidates.extend(sorted(watchers_dir.glob("*.json")))
-        except OSError:
-            pass
+        except OSError as exc:
+            if not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                raise
     status_path = spool_local_dir / "status.json"
     if status_path.is_file():
         candidates.append(status_path)
@@ -846,7 +853,11 @@ def _inspect_local_watchers(
     for path in candidates:
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except OSError as exc:
+            if _is_mount_unreachable_oserror(exc):
+                raise
+            continue
+        except ValueError:
             continue
         if not isinstance(loaded, dict) or "alive_epoch" not in loaded:
             continue
@@ -1048,11 +1059,59 @@ class AdaptiveSiteRouter:
         }
         self._load_persisted_maintenance_states()
 
+    def _mark_mount_unreachable(
+        self,
+        site_id: str,
+        exc: OSError,
+        *,
+        now: float | None = None,
+    ) -> SiteQueueSnapshot:
+        reason = f"spool mount unreachable ({exc})"
+        logger.warning("site %s %s; isolating site in memory", site_id, reason)
+        return self.mark_site_unavailable(
+            site_id,
+            reason=reason,
+            ttl_s=DEFAULT_MOUNT_UNREACHABLE_TTL_S,
+            now=now,
+            persist=False,
+        )
+
+    def _scan_local_watchers(
+        self,
+        endpoint: SiteEndpoint,
+        now_ts: float,
+    ) -> tuple[_LocalWatcherSummary, SiteQueueSnapshot | None]:
+        """Scan local watcher files for ``endpoint`` with per-site ``OSError`` isolation."""
+        try:
+            local_spool = endpoint.resolve_local_spool_dir()
+            summary = _inspect_local_watchers(
+                local_spool,
+                now=now_ts,
+                stale_s=self.watcher_stale_s,
+                default_remaining_s=float(endpoint.max_wall_s),
+            )
+            return summary, None
+        except OSError as exc:
+            unavail_snap = self._mark_mount_unreachable(endpoint.site_id, exc, now=now_ts)
+            return _LocalWatcherSummary(False, 0, 0, 0.0), unavail_snap
+
     def _load_persisted_maintenance_states(self) -> None:
         now_ts = float(self._clock())
         for site_id in self._endpoint_order:
             ep = self._endpoints[site_id]
-            rec = read_site_maintenance(ep.resolve_local_spool_dir())
+            try:
+                local_spool = ep.resolve_local_spool_dir()
+                if local_spool is None:
+                    continue
+                if not local_spool.is_dir():
+                    continue
+                maint_path = local_spool / SITE_MAINTENANCE_FILENAME
+                if not maint_path.is_file():
+                    continue
+            except OSError as exc:
+                self._mark_mount_unreachable(site_id, exc, now=now_ts)
+                continue
+            rec = read_site_maintenance(local_spool)
             if rec is None:
                 continue
             streak = max(0, int(rec["streak"]))
@@ -1150,13 +1209,16 @@ class AdaptiveSiteRouter:
         reason: str,
         ttl_s: float | None = None,
         now: float | None = None,
+        persist: bool = True,
     ) -> SiteQueueSnapshot:
-        """Trip a persisted TTL-bounded circuit breaker with exponential backoff.
+        """Trip a TTL-bounded circuit breaker with optional disk persistence and backoff.
 
         When ``ttl_s`` is omitted (``None``), applies exponential backoff across
-        consecutive maintenance hits (``600s -> 1800s -> 3600s`` cap). Persists the
-        circuit breaker atomically to ``<spool>/.site_maintenance.json`` so hot
-        restarts inherit active maintenance windows immediately.
+        consecutive maintenance hits (``600s -> 1800s -> 3600s`` cap). When
+        ``persist=True`` (default), persists the circuit breaker atomically to
+        ``<spool>/.site_maintenance.json`` so hot restarts inherit active maintenance
+        windows immediately; pass ``persist=False`` for in-memory-only isolation (such
+        as a locally unreachable mount).
         """
         endpoint = self.get_endpoint(site_id)
         now_ts = float(self._clock()) if now is None else float(now)
@@ -1170,7 +1232,8 @@ class AdaptiveSiteRouter:
         )
         with self._lock:
             state = self._cache[endpoint.site_id]
-            state.maintenance_streak += 1
+            if persist or ttl_s is None:
+                state.maintenance_streak += 1
             streak = state.maintenance_streak
             if ttl_s is None:
                 eff_ttl = compute_maintenance_backoff_s(
@@ -1190,21 +1253,23 @@ class AdaptiveSiteRouter:
             state.last_local_allocations = ()
             state.last_local_gang_allocations = ()
             state.last_local_allocation_views = ()
-        if eff_ttl > 0.0:
-            write_site_maintenance(
-                endpoint.resolve_local_spool_dir(),
-                site_id=endpoint.site_id,
-                reason=eff_reason,
-                until_epoch=until_epoch,
-                streak=streak,
-            )
-        else:
-            clear_site_maintenance(endpoint.resolve_local_spool_dir())
+        if persist:
+            if eff_ttl > 0.0:
+                write_site_maintenance(
+                    endpoint.resolve_local_spool_dir(),
+                    site_id=endpoint.site_id,
+                    reason=eff_reason,
+                    until_epoch=until_epoch,
+                    streak=streak,
+                )
+            else:
+                clear_site_maintenance(endpoint.resolve_local_spool_dir())
         logger.warning(
-            "marked site %s unavailable for %.0fs (streak=%d): %s",
+            "marked site %s unavailable for %.0fs (streak=%d, persist=%s): %s",
             endpoint.site_id,
             eff_ttl,
             streak,
+            persist,
             eff_reason,
         )
         return snap
@@ -1318,12 +1383,9 @@ class AdaptiveSiteRouter:
                 prev_queue = state.queue_snapshot
                 last_probe_at = state.last_probe_at
 
-            local_summary = _inspect_local_watchers(
-                endpoint.resolve_local_spool_dir(),
-                now=now_ts,
-                stale_s=self.watcher_stale_s,
-                default_remaining_s=float(endpoint.max_wall_s),
-            )
+            local_summary, mount_unavail = self._scan_local_watchers(endpoint, now_ts)
+            if mount_unavail is not None:
+                return mount_unavail
 
             if endpoint.queue_probe_fn is None:
                 base = SiteQueueSnapshot(
@@ -1565,12 +1627,9 @@ class AdaptiveSiteRouter:
         now_ts: float,
     ) -> tuple[SiteQueueSnapshot, _LocalWatcherSummary]:
         """Refresh local ``<spool>/watchers/*.json`` state without calling ``queue_probe_fn``."""
-        local_summary = _inspect_local_watchers(
-            endpoint.resolve_local_spool_dir(),
-            now=now_ts,
-            stale_s=self.watcher_stale_s,
-            default_remaining_s=float(endpoint.max_wall_s),
-        )
+        local_summary, mount_unavail = self._scan_local_watchers(endpoint, now_ts)
+        if mount_unavail is not None:
+            return mount_unavail, local_summary
         with self._lock:
             state = self._cache[endpoint.site_id]
             cached_queue = state.queue_snapshot
@@ -1748,7 +1807,6 @@ class AdaptiveSiteRouter:
                 rejection_reasons.append(msg)
                 _record_failover(sid, msg)
                 continue
-            constrained_eligible.append((idx, ep))
             local_snap = local_snapshots.get(sid)
             if local_snap is None:
                 local_snap, local_summary = self._probe_local_only(ep, now_ts)
@@ -1757,6 +1815,13 @@ class AdaptiveSiteRouter:
             else:
                 with self._lock:
                     has_local = bool(self._cache[sid].last_local_allocation_views)
+            if local_snap.maintenance_blocked and self.is_site_unavailable(sid, now=now_ts):
+                snapshots[sid] = local_snap
+                msg = f"{sid}: unavailable ({local_snap.detail or 'site unavailable'})"
+                rejection_reasons.append(msg)
+                _record_failover(sid, msg)
+                continue
+            constrained_eligible.append((idx, ep))
             if local_snap.healthy and not local_snap.maintenance_blocked and has_local:
                 rem_s = self._instant_watcher_remaining_s(
                     sid, local_snap, eff_gpus, min_remaining_s
@@ -2041,14 +2106,22 @@ class MultiSiteSpoolExecutor:
             if not ep.resolve_spool_dir():
                 continue
             if snap is not None:
+                try:
+                    local_spool = ep.resolve_local_spool_dir()
+                    if local_spool is not None:
+                        local_spool.is_dir()
+                except OSError as exc:
+                    mount_unavail = self.router._mark_mount_unreachable(ep.site_id, exc, now=now_ts)
+                    detail = mount_unavail.detail or "spool mount unreachable"
+                    unavailable_sites.append(f"{ep.site_id} ({detail})")
+                    continue
                 has_live = 1 if (snap.alive_watchers > 0 and not snap.in_handover) else 0
             else:
-                local_summary = _inspect_local_watchers(
-                    ep.resolve_local_spool_dir(),
-                    now=now_ts,
-                    stale_s=self.router.watcher_stale_s,
-                    default_remaining_s=float(ep.max_wall_s),
-                )
+                local_summary, mount_unavail = self.router._scan_local_watchers(ep, now_ts)
+                if mount_unavail is not None:
+                    detail = mount_unavail.detail or "spool mount unreachable"
+                    unavailable_sites.append(f"{ep.site_id} ({detail})")
+                    continue
                 has_live = (
                     1 if (local_summary.alive_watchers > 0 and not local_summary.in_handover) else 0
                 )
@@ -2276,7 +2349,10 @@ class MultiSiteSpoolExecutor:
             ep_spool = ep.resolve_spool_dir()
             if ep_spool:
                 _consider(ep_spool, ep.site_id, exact_bonus=1)
-            local_spool = ep.resolve_local_spool_dir()
+            try:
+                local_spool = ep.resolve_local_spool_dir()
+            except OSError:
+                local_spool = None
             if local_spool is not None:
                 _consider(str(local_spool), ep.site_id, exact_bonus=1)
             if ep.lease_spec is not None:
@@ -2350,30 +2426,31 @@ class MultiSiteSpoolExecutor:
         norm_spool = _norm_path(spool)
         site_spools: list[tuple[str, Path]] = []
         for ep in self.router.endpoints:
-            candidates: list[Path] = []
-            local_spool = ep.resolve_local_spool_dir()
-            if local_spool is not None:
-                candidates.append(local_spool)
-            if norm_spool:
-                mapper = getattr(ep.spool_executor, "mount_map", None)
-                if mapper is not None and callable(getattr(mapper, "to_local", None)):
-                    has_remote = getattr(mapper, "has_remote", None)
-                    has_local = getattr(mapper, "has_local", None)
-                    if (callable(has_remote) and has_remote(norm_spool)) or (
-                        callable(has_local) and has_local(norm_spool)
-                    ):
-                        try:
-                            mapped_local = Path(mapper.to_local(norm_spool, strict=True))
-                        except (OSError, ValueError):
-                            mapped_local = None
-                        if mapped_local is not None and mapped_local not in candidates:
-                            candidates.append(mapped_local)
-            for candidate in candidates:
-                try:
+            try:
+                candidates: list[Path] = []
+                local_spool = ep.resolve_local_spool_dir()
+                if local_spool is not None:
+                    candidates.append(local_spool)
+                if norm_spool:
+                    mapper = getattr(ep.spool_executor, "mount_map", None)
+                    if mapper is not None and callable(getattr(mapper, "to_local", None)):
+                        has_remote = getattr(mapper, "has_remote", None)
+                        has_local = getattr(mapper, "has_local", None)
+                        if (callable(has_remote) and has_remote(norm_spool)) or (
+                            callable(has_local) and has_local(norm_spool)
+                        ):
+                            try:
+                                mapped_local = Path(mapper.to_local(norm_spool, strict=True))
+                            except (OSError, ValueError):
+                                mapped_local = None
+                            if mapped_local is not None and mapped_local not in candidates:
+                                candidates.append(mapped_local)
+                for candidate in candidates:
                     if candidate.is_dir():
                         site_spools.append((ep.site_id, candidate))
-                except OSError:
-                    continue
+            except OSError as exc:
+                self.router._mark_mount_unreachable(ep.site_id, exc)
+                continue
 
         def _has_any(paths: Sequence[Path]) -> bool:
             for path in paths:
@@ -3054,7 +3131,15 @@ class MultiSiteSpoolExecutor:
         """Route a non-blocking job poll to the owning site (survives process restart)."""
         endpoint = self.resolve_site_for_job(job_id=job_id, spool=spool)
         eff_spool = spool.strip() if spool and spool.strip() else endpoint.resolve_spool_dir()
-        return endpoint.spool_executor.poll_job(task, job_id, eff_spool)
+        try:
+            return endpoint.spool_executor.poll_job(task, job_id, eff_spool)
+        except OSError as exc:
+            self.router._mark_mount_unreachable(endpoint.site_id, exc)
+            return JobPollResult(
+                done=False,
+                rc=None,
+                detail=f"mount unreachable: {exc}",
+            )
 
     def wait_for_job(
         self,
@@ -3105,6 +3190,8 @@ class MultiSiteSpoolExecutor:
                     )
                     if isinstance(res, Sequence) and not isinstance(res, (str, bytes)):
                         site_cancelled = [str(item) for item in res]
+                except OSError as exc:
+                    self.router._mark_mount_unreachable(ep.site_id, exc)
                 except Exception as exc:
                     logger.warning(
                         "reconcile_orphaned_pending failed on site %s (ignored): %s",
@@ -3112,20 +3199,22 @@ class MultiSiteSpoolExecutor:
                         exc,
                     )
             else:
-                local_spool = ep.resolve_local_spool_dir()
-                if local_spool is not None and (local_spool / "pending").is_dir():
-                    try:
+                try:
+                    local_spool = ep.resolve_local_spool_dir()
+                    if local_spool is not None and (local_spool / "pending").is_dir():
                         site_cancelled = reconcile_orphaned_pending_jobs(
                             local_spool,
                             active_job_ids,
                             reason=reason,
                         )
-                    except Exception as exc:
-                        logger.warning(
-                            "reconcile_orphaned_pending_jobs failed on site %s (ignored): %s",
-                            ep.site_id,
-                            exc,
-                        )
+                except OSError as exc:
+                    self.router._mark_mount_unreachable(ep.site_id, exc)
+                except Exception as exc:
+                    logger.warning(
+                        "reconcile_orphaned_pending_jobs failed on site %s (ignored): %s",
+                        ep.site_id,
+                        exc,
+                    )
             for jid in site_cancelled:
                 if jid not in seen:
                     seen.add(jid)
@@ -3191,55 +3280,186 @@ class MultiSiteSpoolExecutor:
         decisions: list[dict[str, Any]] = []
         now_ts = float(self.router._clock()) if now is None else float(now)
         for ep in self.router.endpoints:
-            if self.router.is_site_unavailable(ep.site_id, now=now_ts):
-                _, unavail_reason, remaining_s = self.router._unavailable_window_detail(
-                    ep.site_id, now=now_ts
-                )
-                reclaimed_events = self._reclaim_idle_for_endpoint(ep, now=now)
-                failed_over_ids: list[str] = []
-                local_spool = ep.resolve_local_spool_dir()
-                if local_spool is not None:
-                    local_summary = _inspect_local_watchers(
-                        local_spool,
-                        now=now_ts,
-                        stale_s=self.router.watcher_stale_s,
-                        default_remaining_s=float(ep.max_wall_s),
+            try:
+                if self.router.is_site_unavailable(ep.site_id, now=now_ts):
+                    _, unavail_reason, remaining_s = self.router._unavailable_window_detail(
+                        ep.site_id, now=now_ts
                     )
-                    if local_summary.alive_watchers == 0:
-                        failed_over_ids = failover_pending_jobs_for_maintenance(
-                            local_spool,
-                            detail=unavail_reason or "site blocked by maintenance reservation",
+                    reclaimed_events = self._reclaim_idle_for_endpoint(ep, now=now)
+                    is_mount_unavail = unavail_reason.lower().startswith("spool mount unreachable")
+                    failed_over_ids: list[str] = []
+                    try:
+                        local_spool = ep.resolve_local_spool_dir()
+                        if local_spool is not None:
+                            local_summary = _inspect_local_watchers(
+                                local_spool,
+                                now=now_ts,
+                                stale_s=self.router.watcher_stale_s,
+                                default_remaining_s=float(ep.max_wall_s),
+                            )
+                            if local_summary.alive_watchers == 0 and not is_mount_unavail:
+                                failed_over_ids = failover_pending_jobs_for_maintenance(
+                                    local_spool,
+                                    detail=unavail_reason
+                                    or "site blocked by maintenance reservation",
+                                )
+                    except OSError as exc:
+                        logger.warning(
+                            "spool mount unreachable on site %s during cooldown: %s",
+                            ep.site_id,
+                            exc,
                         )
-                reason_parts = [
-                    f"maintenance cooldown active ({remaining_s:.0f}s remaining)",
-                    "skipped lease provisioning",
-                ]
-                if unavail_reason:
-                    reason_parts.append(unavail_reason)
-                if failed_over_ids:
-                    reason_parts.append(
-                        f"failed over {len(failed_over_ids)} pending job(s) "
-                        f"(rc={RC_MAINTENANCE_BLOCKED}): {', '.join(failed_over_ids)}"
-                    )
-                cooldown_decision: dict[str, Any] = {
-                    "action": "MAINTENANCE_BLOCKED",
-                    "site_id": ep.site_id,
-                    "interconnect_class": ep.interconnect_class,
-                    "job_id": "",
-                    "nodes": 0,
-                    "wall_time": "",
-                    "reason": "; ".join(reason_parts),
-                    "pending_jobs": failed_over_ids,
-                }
-                if reclaimed_events:
-                    cooldown_decision["reclaimed"] = reclaimed_events
-                decisions.append(cooldown_decision)
-                continue
+                        unavail_dec: dict[str, Any] = {
+                            "action": "SITE_UNREACHABLE",
+                            "site_id": ep.site_id,
+                            "interconnect_class": ep.interconnect_class,
+                            "job_id": "",
+                            "nodes": 0,
+                            "wall_time": "",
+                            "reason": (
+                                f"spool mount unreachable ({exc}); "
+                                f"cooldown active ({remaining_s:.0f}s remaining)"
+                            ),
+                            "pending_jobs": [],
+                        }
+                        if reclaimed_events:
+                            unavail_dec["reclaimed"] = reclaimed_events
+                        decisions.append(unavail_dec)
+                        continue
 
-            exec_ensure = getattr(ep.spool_executor, "ensure_capacity_for_pending", None)
-            if callable(exec_ensure):
+                    if is_mount_unavail:
+                        unavail_dec = {
+                            "action": "SITE_UNREACHABLE",
+                            "site_id": ep.site_id,
+                            "interconnect_class": ep.interconnect_class,
+                            "job_id": "",
+                            "nodes": 0,
+                            "wall_time": "",
+                            "reason": (
+                                f"{unavail_reason}; cooldown active ({remaining_s:.0f}s remaining)"
+                            ),
+                            "pending_jobs": [],
+                        }
+                        if reclaimed_events:
+                            unavail_dec["reclaimed"] = reclaimed_events
+                        decisions.append(unavail_dec)
+                        continue
+
+                    reason_parts = [
+                        f"maintenance cooldown active ({remaining_s:.0f}s remaining)",
+                        "skipped lease provisioning",
+                    ]
+                    if unavail_reason:
+                        reason_parts.append(unavail_reason)
+                    if failed_over_ids:
+                        reason_parts.append(
+                            f"failed over {len(failed_over_ids)} pending job(s) "
+                            f"(rc={RC_MAINTENANCE_BLOCKED}): {', '.join(failed_over_ids)}"
+                        )
+                    cooldown_decision: dict[str, Any] = {
+                        "action": "MAINTENANCE_BLOCKED",
+                        "site_id": ep.site_id,
+                        "interconnect_class": ep.interconnect_class,
+                        "job_id": "",
+                        "nodes": 0,
+                        "wall_time": "",
+                        "reason": "; ".join(reason_parts),
+                        "pending_jobs": failed_over_ids,
+                    }
+                    if reclaimed_events:
+                        cooldown_decision["reclaimed"] = reclaimed_events
+                    decisions.append(cooldown_decision)
+                    continue
+
+                exec_ensure = getattr(ep.spool_executor, "ensure_capacity_for_pending", None)
+                if callable(exec_ensure):
+                    try:
+                        raw = _call_filtered(exec_ensure, now=now)
+                        normalized = _normalize_lease_decision(raw, ep)
+                        act_upper = str(normalized.get("action") or "").strip().upper()
+                        if act_upper == "MAINTENANCE_BLOCKED":
+                            self.router.mark_site_unavailable(
+                                ep.site_id,
+                                reason=str(
+                                    normalized.get("reason")
+                                    or "site blocked by maintenance reservation"
+                                ),
+                                now=now_ts,
+                            )
+                        elif act_upper == "SITE_UNREACHABLE":
+                            self.router.mark_site_unavailable(
+                                ep.site_id,
+                                reason=str(normalized.get("reason") or "spool mount unreachable"),
+                                ttl_s=DEFAULT_MOUNT_UNREACHABLE_TTL_S,
+                                now=now_ts,
+                                persist=False,
+                            )
+                        elif act_upper in ("PROVISIONED", "ALREADY_PENDING"):
+                            self.router.clear_site_unavailable(ep.site_id)
+                        decisions.append(normalized)
+                    except OSError as exc:
+                        self.router._mark_mount_unreachable(ep.site_id, exc, now=now_ts)
+                        decisions.append(
+                            {
+                                "action": "SITE_UNREACHABLE",
+                                "site_id": ep.site_id,
+                                "interconnect_class": ep.interconnect_class,
+                                "job_id": "",
+                                "nodes": 0,
+                                "wall_time": "",
+                                "error": str(exc),
+                                "reason": f"spool mount unreachable ({exc})",
+                            }
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "ensure_capacity_for_pending failed on site %s: %s", ep.site_id, exc
+                        )
+                        decisions.append(
+                            {
+                                "action": "NOOP",
+                                "site_id": ep.site_id,
+                                "interconnect_class": ep.interconnect_class,
+                                "error": str(exc),
+                                "reason": (
+                                    f"ensure_capacity_for_pending failed on {ep.site_id}: {exc}"
+                                ),
+                            }
+                        )
+                    continue
+
+                if ep.lease_spec is None:
+                    continue
+
+                local_spool = ep.resolve_local_spool_dir()
+                if local_spool is None:
+                    decisions.append(
+                        {
+                            "action": "NOOP",
+                            "site_id": ep.site_id,
+                            "interconnect_class": ep.interconnect_class,
+                            "reason": f"local spool mount unavailable for site {ep.site_id}",
+                        }
+                    )
+                    continue
+
+                remote_spool = ep.resolve_spool_dir()
+                entry_script = ep.session_entry_script or (
+                    f"{remote_spool}/session_entry.sh" if remote_spool else ""
+                )
                 try:
-                    raw = _call_filtered(exec_ensure, now=now)
+                    raw = _call_filtered(
+                        self._lease_ensure_fn,
+                        ep.lease_spec,
+                        local_spool,
+                        broker_backend=ep.broker_backend,
+                        session_entry_script=entry_script,
+                        max_wall_s=ep.max_wall_s,
+                        max_nodes=ep.max_nodes,
+                        max_concurrent_leases=ep.max_concurrent_leases,
+                        idle_since=self._site_idle_since.setdefault(ep.site_id, {}),
+                        now=now,
+                    )
                     normalized = _normalize_lease_decision(raw, ep)
                     act_upper = str(normalized.get("action") or "").strip().upper()
                     if act_upper == "MAINTENANCE_BLOCKED":
@@ -3251,9 +3471,31 @@ class MultiSiteSpoolExecutor:
                             ),
                             now=now_ts,
                         )
+                    elif act_upper == "SITE_UNREACHABLE":
+                        self.router.mark_site_unavailable(
+                            ep.site_id,
+                            reason=str(normalized.get("reason") or "spool mount unreachable"),
+                            ttl_s=DEFAULT_MOUNT_UNREACHABLE_TTL_S,
+                            now=now_ts,
+                            persist=False,
+                        )
                     elif act_upper in ("PROVISIONED", "ALREADY_PENDING"):
                         self.router.clear_site_unavailable(ep.site_id)
                     decisions.append(normalized)
+                except OSError as exc:
+                    self.router._mark_mount_unreachable(ep.site_id, exc, now=now_ts)
+                    decisions.append(
+                        {
+                            "action": "SITE_UNREACHABLE",
+                            "site_id": ep.site_id,
+                            "interconnect_class": ep.interconnect_class,
+                            "job_id": "",
+                            "nodes": 0,
+                            "wall_time": "",
+                            "error": str(exc),
+                            "reason": f"spool mount unreachable ({exc})",
+                        }
+                    )
                 except Exception as exc:
                     logger.warning(
                         "ensure_capacity_for_pending failed on site %s: %s", ep.site_id, exc
@@ -3267,62 +3509,18 @@ class MultiSiteSpoolExecutor:
                             "reason": f"ensure_capacity_for_pending failed on {ep.site_id}: {exc}",
                         }
                     )
-                continue
-
-            if ep.lease_spec is None:
-                continue
-
-            local_spool = ep.resolve_local_spool_dir()
-            if local_spool is None:
+            except OSError as exc:
+                self.router._mark_mount_unreachable(ep.site_id, exc, now=now_ts)
                 decisions.append(
                     {
-                        "action": "NOOP",
+                        "action": "SITE_UNREACHABLE",
                         "site_id": ep.site_id,
                         "interconnect_class": ep.interconnect_class,
-                        "reason": f"local spool mount unavailable for site {ep.site_id}",
-                    }
-                )
-                continue
-
-            remote_spool = ep.resolve_spool_dir()
-            entry_script = ep.session_entry_script or (
-                f"{remote_spool}/session_entry.sh" if remote_spool else ""
-            )
-            try:
-                raw = _call_filtered(
-                    self._lease_ensure_fn,
-                    ep.lease_spec,
-                    local_spool,
-                    broker_backend=ep.broker_backend,
-                    session_entry_script=entry_script,
-                    max_wall_s=ep.max_wall_s,
-                    max_nodes=ep.max_nodes,
-                    max_concurrent_leases=ep.max_concurrent_leases,
-                    idle_since=self._site_idle_since.setdefault(ep.site_id, {}),
-                    now=now,
-                )
-                normalized = _normalize_lease_decision(raw, ep)
-                act_upper = str(normalized.get("action") or "").strip().upper()
-                if act_upper == "MAINTENANCE_BLOCKED":
-                    self.router.mark_site_unavailable(
-                        ep.site_id,
-                        reason=str(
-                            normalized.get("reason") or "site blocked by maintenance reservation"
-                        ),
-                        now=now_ts,
-                    )
-                elif act_upper in ("PROVISIONED", "ALREADY_PENDING"):
-                    self.router.clear_site_unavailable(ep.site_id)
-                decisions.append(normalized)
-            except Exception as exc:
-                logger.warning("ensure_capacity_for_pending failed on site %s: %s", ep.site_id, exc)
-                decisions.append(
-                    {
-                        "action": "NOOP",
-                        "site_id": ep.site_id,
-                        "interconnect_class": ep.interconnect_class,
+                        "job_id": "",
+                        "nodes": 0,
+                        "wall_time": "",
                         "error": str(exc),
-                        "reason": f"ensure_capacity_for_pending failed on {ep.site_id}: {exc}",
+                        "reason": f"spool mount unreachable ({exc})",
                     }
                 )
         return decisions
@@ -3365,6 +3563,7 @@ __all__ = [
     "DEFAULT_MAINTENANCE_MAX_COOLDOWN_S",
     "DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S",
     "DEFAULT_MIN_PROBE_INTERVAL_S",
+    "DEFAULT_MOUNT_UNREACHABLE_TTL_S",
     "DEFAULT_UNHEALTHY_FAILURE_THRESHOLD",
     "DEFAULT_WATCHER_HANDOVER_MARGIN_S",
     "MAINTENANCE_BACKOFF_SCHEDULE_S",

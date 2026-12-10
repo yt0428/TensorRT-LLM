@@ -80,6 +80,9 @@ ENV_IDLE_EXIT_S: str = "PERFOPT_IDLE_EXIT_S"
 DEFAULT_IDLE_EXIT_MULTINODE_S: float = 420.0
 DEFAULT_IDLE_EXIT_SINGLENODE_S: float = 720.0
 
+#: Environment variable enabling elastic multi-lease pool handover semantics (default ``1``).
+ENV_ELASTIC_POOL: str = "PERFOPT_ELASTIC_POOL"
+
 #: Environment variable enabling cold-spool ``spoolctl launch`` queuing for auto-lease pools.
 ENV_ALLOW_COLD_SPOOL: str = "PERFOPT_ALLOW_COLD_SPOOL"
 
@@ -94,13 +97,18 @@ _PERFOPT_SCHEDULER_WRAPPER = r'''#!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Self-contained perf_optimize_v2 spool scheduler wrapper over ``_base_scheduler``.
 
-Adds two multi-node lease efficiency guards on top of the stdlib compute scheduler:
-1. Multi-node 1N admission guard: rejects sub-node GPU jobs (``req_gpus < gpus_per_node``)
+Adds three multi-lease pool guards on top of the stdlib compute scheduler:
+1. Elastic multi-lease handover guard (``PERFOPT_ELASTIC_POOL``, default ``1``): disables
+   peer-triggered ``handover.successor`` preemption/self-exit when parallel leases share one
+   spool, only setting ``handover={"since": ...}`` (without ``successor``) once this lease is
+   within ``handover_lead_s`` of ``ends_at`` so short jobs can still finish. Set
+   ``PERFOPT_ELASTIC_POOL=0`` to use single-lease successor handover.
+2. Multi-node 1N admission guard: rejects sub-node GPU jobs (``req_gpus < gpus_per_node``)
    on multi-node leases (``lease_nodes >= 2``), yields full-node 1N GPU jobs to idle 1N
    leases for one poll cycle, and enforces strict 100% full-node occupancy before breaking
    a multi-node lease for 1N jobs (``running_nodes + fitting_gang_nodes +
    eligible_pending_1n_jobs >= lease_nodes``).
-2. Container-side idle self-exit guard (``PERFOPT_IDLE_EXIT_S``, default 420s for
+3. Container-side idle self-exit guard (``PERFOPT_IDLE_EXIT_S``, default 420s for
    multi-node leases / 720s for single-node leases): when all watchers of a Slurm
    lease remain 100% idle with an empty pending queue, the coordinator writes
    ``lease.stop.<SLURM_JOB_ID>`` and all idle watchers exit cleanly.
@@ -136,9 +144,11 @@ from _base_scheduler import (  # noqa: E402
 )
 
 ENV_IDLE_EXIT_S = "PERFOPT_IDLE_EXIT_S"
+ENV_ELASTIC_POOL = "PERFOPT_ELASTIC_POOL"
 DEFAULT_IDLE_EXIT_MULTINODE_S = 420.0
 DEFAULT_IDLE_EXIT_SINGLENODE_S = 720.0
 _IDLE_EXIT_DISABLE_TOKENS = frozenset({"0", "0s", "off", "false", "no", "none", "disabled"})
+_ELASTIC_POOL_DISABLE_TOKENS = frozenset({"0", "off", "false", "no", "none", "disabled"})
 
 
 def _has_deferred_stage_artifact(tree_path: Path) -> bool:
@@ -159,7 +169,7 @@ def __getattr__(name: str) -> Any:
 
 
 class PerfOptScheduler(_base_scheduler.Scheduler):
-    """Spool scheduler with multi-node 1N admission guard, deferred stage tree support, and idle self-exit."""
+    """Spool scheduler with elastic pool handover, multi-node 1N guard, and idle self-exit."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -584,6 +594,26 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                 f"after {idle_s:.0f}s idle (threshold={threshold:.0f}s)"
             )
 
+    def _is_elastic_pool_enabled(self) -> bool:
+        raw = str(self.environ.get(ENV_ELASTIC_POOL, "")).strip().lower()
+        return raw not in _ELASTIC_POOL_DISABLE_TOKENS
+
+    def _plan_handover(self, now: float) -> None:
+        if not self._is_elastic_pool_enabled():
+            super()._plan_handover(now)
+            return
+        ends_at = self.config.ends_at
+        if ends_at is None or (ends_at - now) > self.config.handover_lead_s:
+            if self.handover:
+                self.handover = {}
+                self._append_status(f"watcher: out of hand-over at {utc_iso(now)}")
+            return
+        if not self.handover or "since" not in self.handover:
+            self.handover = {"since": utc_iso(now)}
+            self._append_status(f"watcher: allocation ends {utc_iso(ends_at)}; in hand-over")
+        elif "successor" in self.handover or len(self.handover) != 1:
+            self.handover = {"since": self.handover["since"]}
+
     def _cleanup_own_watcher_files(self) -> None:
         (self.paths.watchers / f"{self.watcher_id}.json").unlink(missing_ok=True)
         snap = read_json(self.paths.snapshot)
@@ -606,7 +636,11 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                     file=sys.stderr,
                     flush=True,
                 )
-            if self.handover.get("successor") and not self.jobs:
+            if (
+                not self._is_elastic_pool_enabled()
+                and self.handover.get("successor")
+                and not self.jobs
+            ):
                 self._append_status(
                     f"watcher: handed over to {self.handover['successor']}, exiting at {utc_iso()}"
                 )
@@ -2106,6 +2140,7 @@ __all__ = [
     "DEFAULT_IDLE_EXIT_SINGLENODE_S",
     "DEFAULT_WATCHER_STALE_S",
     "ENV_ALLOW_COLD_SPOOL",
+    "ENV_ELASTIC_POOL",
     "ENV_IDLE_EXIT_S",
     "POOL_TO_SPOOL_ROLE",
     "SESSION_LOSS_REASONS",

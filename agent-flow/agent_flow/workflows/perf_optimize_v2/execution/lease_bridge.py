@@ -21,7 +21,9 @@ Implements a two-layer Slurm compute orchestration model:
 from __future__ import annotations
 
 import base64
+import errno
 import json
+import logging
 import math
 import os
 import re
@@ -47,6 +49,8 @@ from ..spec.site_schema import (
 )
 from .spool_adapter import DEFAULT_WATCHER_STALE_S, SessionHealthStatus, check_session_ending
 
+logger = logging.getLogger(__name__)
+
 LeaseRole = Literal["bench", "dev", "any"]
 LeaseAction = Literal["NOOP", "SUBMIT_SUCCESSOR", "RECOVER_STALE", "RELEASE_EXPIRED", "RECLAIMED"]
 LeaseDemandAction = Literal[
@@ -56,7 +60,23 @@ LeaseDemandAction = Literal[
     "EXCEEDS_MAX_WALL",
     "RECLAIMED",
     "MAINTENANCE_BLOCKED",
+    "SITE_UNREACHABLE",
 ]
+
+MOUNT_UNREACHABLE_ERRNOS: frozenset[int] = frozenset(
+    err
+    for err in (
+        getattr(errno, "EIO", None),
+        getattr(errno, "ENOTCONN", None),
+        getattr(errno, "ESTALE", None),
+    )
+    if err is not None
+)
+
+
+def _is_mount_unreachable_oserror(exc: OSError) -> bool:
+    return exc.errno in MOUNT_UNREACHABLE_ERRNOS
+
 
 #: Case-insensitive substrings in Slurm pending reasons indicating maintenance/partition outage.
 MAINTENANCE_REASON_TOKENS: tuple[str, ...] = (
@@ -119,6 +139,8 @@ ENV_BROKER_CLUSTER = "PERFOPT_BROKER_CLUSTER"
 ENV_BROKER_HEAD_NODE_ENV = "PERFOPT_BROKER_HEAD_NODE_ENV"
 DEFAULT_BROKER_CLI = "slurm-broker"
 DEFAULT_HEAD_NODE_ENV = "PERFOPT_HEAD_NODE"
+BROKER_BUSY_RC = 5
+DEFAULT_BROKER_BUSY_RETRY_DELAYS_S: tuple[float, ...] = (2.0, 4.0, 6.0)
 BROKER_INDETERMINATE_RC = 7
 MIN_BROKER_STEPS = 2
 MAX_BROKER_STEPS = 8
@@ -318,7 +340,10 @@ def _write_text_atomic(path: Path, text: str, *, mode: int = 0o644) -> Path:
         os.chmod(staging, mode)
         os.replace(staging, path)
     finally:
-        staging.unlink(missing_ok=True)
+        try:
+            staging.unlink(missing_ok=True)
+        except OSError:
+            pass
     return path
 
 
@@ -2191,7 +2216,9 @@ def parse_pending_spool_demands(
             continue
         try:
             text = script_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except OSError as exc:
+            if _is_mount_unreachable_oserror(exc):
+                raise
             continue
 
         header_kv: dict[str, str] = {}
@@ -2274,7 +2301,14 @@ def failover_pending_jobs_for_maintenance(
     """
     root = Path(spool_local_dir)
     pending_dir = root / "pending"
-    if not pending_dir.is_dir():
+    try:
+        if not pending_dir.is_dir():
+            return []
+        script_paths = sorted(pending_dir.glob("*.sh"))
+    except OSError as exc:
+        logger.warning(
+            "unable to scan pending dir %s for maintenance failover: %s", pending_dir, exc
+        )
         return []
 
     cancel_dir = root / "cancel"
@@ -2285,32 +2319,30 @@ def failover_pending_jobs_for_maintenance(
     eff_rc = int(rc)
     failed_over: list[str] = []
 
-    for script_path in sorted(pending_dir.glob("*.sh")):
-        if script_path.name.startswith(".") or not script_path.is_file():
-            continue
-        job_id = script_path.stem
-        if (cancel_dir / job_id).exists() or (running_dir / f"{job_id}.sh").exists():
-            continue
+    for script_path in script_paths:
         try:
+            if script_path.name.startswith(".") or not script_path.is_file():
+                continue
+            job_id = script_path.stem
+            if (cancel_dir / job_id).exists() or (running_dir / f"{job_id}.sh").exists():
+                continue
             script_text = script_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        token = _extract_spool_script_token(script_text)
-        try:
+            token = _extract_spool_script_token(script_text)
             script_path.unlink()
-        except OSError:
+            payload: dict[str, Any] = {
+                "name": job_id,
+                "rc": eff_rc,
+                "reason": eff_reason,
+                "token": token,
+                "ended": _utc_now_iso(),
+            }
+            if eff_detail:
+                payload["detail"] = eff_detail
+            _write_json_atomic(done_dir / f"{job_id}.json", payload)
+            _write_text_atomic(done_dir / f"{job_id}.rc", f"{eff_rc}\n")
+        except OSError as exc:
+            logger.warning("maintenance failover I/O error on %s: %s", script_path, exc)
             continue
-        payload: dict[str, Any] = {
-            "name": job_id,
-            "rc": eff_rc,
-            "reason": eff_reason,
-            "token": token,
-            "ended": _utc_now_iso(),
-        }
-        if eff_detail:
-            payload["detail"] = eff_detail
-        _write_json_atomic(done_dir / f"{job_id}.json", payload)
-        _write_text_atomic(done_dir / f"{job_id}.rc", f"{eff_rc}\n")
         failed_over.append(job_id)
 
     return failed_over
@@ -2340,7 +2372,10 @@ def read_site_maintenance(spool_local_dir: str | Path | None) -> dict[str, Any] 
         if not path.is_file():
             return None
         loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except OSError as exc:
+        logger.warning("unable to read site maintenance state %s: %s", path, exc)
+        return None
+    except ValueError:
         return None
     if not isinstance(loaded, Mapping):
         return None
@@ -2380,7 +2415,8 @@ def write_site_maintenance(
     try:
         if not root.is_dir():
             return None
-    except OSError:
+    except OSError as exc:
+        logger.warning("unable to access spool dir %s to write maintenance state: %s", root, exc)
         return None
     payload = {
         "site_id": str(site_id or "").strip(),
@@ -2391,7 +2427,8 @@ def write_site_maintenance(
     }
     try:
         return _write_json_atomic(root / SITE_MAINTENANCE_FILENAME, payload)
-    except OSError:
+    except OSError as exc:
+        logger.warning("unable to write site maintenance state under %s: %s", root, exc)
         return None
 
 
@@ -2404,7 +2441,8 @@ def clear_site_maintenance(spool_local_dir: str | Path | None) -> bool:
         if path.is_file():
             path.unlink()
             return True
-    except OSError:
+    except OSError as exc:
+        logger.warning("unable to clear site maintenance state %s: %s", path, exc)
         return False
     return False
 
@@ -2440,7 +2478,11 @@ def _inspect_alive_watcher_allocations(
     for path in candidates:
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except OSError as exc:
+            if _is_mount_unreachable_oserror(exc):
+                raise
+            continue
+        except ValueError:
             continue
         if not isinstance(loaded, dict) or "alive_epoch" not in loaded:
             continue
@@ -2975,7 +3017,11 @@ def _scan_watcher_groups_for_reclaim(
     for path in sorted(watchers_dir.glob("*.json")):
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except OSError as exc:
+            if _is_mount_unreachable_oserror(exc):
+                raise
+            continue
+        except ValueError:
             continue
         if not isinstance(loaded, dict) or "alive_epoch" not in loaded:
             continue
@@ -3008,7 +3054,11 @@ def _scan_watcher_groups_for_reclaim(
                 continue
             try:
                 grec = json.loads(rec_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except OSError as exc:
+                if _is_mount_unreachable_oserror(exc):
+                    raise
+                continue
+            except ValueError:
                 continue
             if not isinstance(grec, dict):
                 continue
@@ -3023,7 +3073,11 @@ def _scan_watcher_groups_for_reclaim(
         for rpath in running_dir.glob("*.json"):
             try:
                 rmeta = json.loads(rpath.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except OSError as exc:
+                if _is_mount_unreachable_oserror(exc):
+                    raise
+                continue
+            except ValueError:
                 continue
             if not isinstance(rmeta, dict):
                 continue
@@ -3234,7 +3288,11 @@ def _remove_reclaimed_watcher_files(
         except OSError:
             pass
     status_path = spool_root / "status.json"
-    if status_path.is_file():
+    try:
+        status_exists = status_path.is_file()
+    except OSError:
+        status_exists = False
+    if status_exists:
         try:
             snap = json.loads(status_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -3246,7 +3304,7 @@ def _remove_reclaimed_watcher_files(
                 pass
 
 
-def reclaim_idle_leases(
+def _reclaim_idle_leases_impl(
     spec: LeaseSpec,
     spool_local_dir: str | Path,
     *,
@@ -3256,19 +3314,18 @@ def reclaim_idle_leases(
     now: float | None = None,
     stale_s: float = DEFAULT_WATCHER_STALE_S,
     handover_margin_s: int = DEFAULT_DEMAND_HANDOVER_MARGIN_S,
+    propagate_mount_error: bool = False,
 ) -> list[LeaseDemandDecision]:
-    """Detect and cancel Slurm leases that have remained 100% idle past their threshold.
-
-    Groups alive watchers in ``<spool_local_dir>/watchers/*.json`` by ``slurm_job``,
-    tracks continuous all-idle duration in ``idle_since``, re-verifies idle + pending
-    state immediately before cancelling (to prevent cancel-vs-claim races), cancels via
-    ``broker_backend.cancel(...)`` or ``runner(["scancel", job_id])``, and cleans up
-    removed lease watcher files.
-    """
     spool_root = Path(spool_local_dir)
-    spool_key = (
-        str(spool_root.resolve()) if spool_root.exists() else os.path.normpath(str(spool_root))
-    )
+    try:
+        spool_key = (
+            str(spool_root.resolve()) if spool_root.exists() else os.path.normpath(str(spool_root))
+        )
+    except OSError as exc:
+        if propagate_mount_error:
+            raise
+        logger.warning("spool mount unreachable in reclaim_idle_leases(%s): %s", spool_root, exc)
+        return []
     tracker = (
         idle_since
         if idle_since is not None
@@ -3278,7 +3335,13 @@ def reclaim_idle_leases(
     gpn = max(1, int(spec.gpus_per_node or 1))
     margin = max(0, int(handover_margin_s))
 
-    groups = _scan_watcher_groups_for_reclaim(spool_root, now=now_ts, stale_s=float(stale_s))
+    try:
+        groups = _scan_watcher_groups_for_reclaim(spool_root, now=now_ts, stale_s=float(stale_s))
+    except OSError as exc:
+        if propagate_mount_error:
+            raise
+        logger.warning("spool mount unreachable scanning watchers in %s: %s", spool_root, exc)
+        return []
     for tracked_id in list(tracker):
         if tracked_id not in groups:
             tracker.pop(tracked_id, None)
@@ -3288,7 +3351,13 @@ def reclaim_idle_leases(
             _DEFAULT_IDLE_SINCE_BY_SPOOL.pop(spool_key, None)
         return []
 
-    demands = parse_pending_spool_demands(spool_root, default_gpus_per_node=gpn)
+    try:
+        demands = parse_pending_spool_demands(spool_root, default_gpus_per_node=gpn)
+    except OSError as exc:
+        if propagate_mount_error:
+            raise
+        logger.warning("spool mount unreachable scanning pending jobs in %s: %s", spool_root, exc)
+        return []
     normalized = _normalize_pending_demands(demands, gpn=gpn, margin=margin)
 
     candidates: list[tuple[str, int, float, float, list[Path]]] = []
@@ -3322,14 +3391,22 @@ def reclaim_idle_leases(
 
     for job_id, _orig_nodes, idle_s, _orig_threshold, orig_files in candidates:
         # Pre-cancel double check against concurrent job arrival or startup.
-        groups_recheck = _scan_watcher_groups_for_reclaim(
-            spool_root, now=now_ts, stale_s=float(stale_s)
-        )
-        group2 = groups_recheck.get(job_id)
-        if group2 is None:
-            tracker.pop(job_id, None)
-            continue
-        demands_recheck = parse_pending_spool_demands(spool_root, default_gpus_per_node=gpn)
+        try:
+            groups_recheck = _scan_watcher_groups_for_reclaim(
+                spool_root, now=now_ts, stale_s=float(stale_s)
+            )
+            group2 = groups_recheck.get(job_id)
+            if group2 is None:
+                tracker.pop(job_id, None)
+                continue
+            demands_recheck = parse_pending_spool_demands(spool_root, default_gpus_per_node=gpn)
+        except OSError as exc:
+            if propagate_mount_error and not reclaimed:
+                raise
+            logger.warning(
+                "spool mount unreachable during idle-reclaim recheck in %s: %s", spool_root, exc
+            )
+            break
         normalized_recheck = _normalize_pending_demands(demands_recheck, gpn=gpn, margin=margin)
         lease_nodes = int(group2["nodes"])
         threshold = float(
@@ -3346,14 +3423,14 @@ def reclaim_idle_leases(
             tracker.pop(job_id, None)
             continue
 
-        if spool_root.is_dir():
-            try:
+        try:
+            if spool_root.is_dir():
                 _write_text_atomic(
                     spool_root / f"lease.stop.{job_id}",
                     f"idle reclaim at {_utc_now_iso()} after {idle_s:.0f}s idle\n",
                 )
-            except OSError:
-                pass
+        except OSError:
+            pass
 
         if eff_broker is None and spec.cluster == "slurm_broker":
             eff_broker = BrokerLeaseBackend(spec=spec, command_runner=eff_runner)
@@ -3398,6 +3475,38 @@ def reclaim_idle_leases(
     if idle_since is None and not tracker:
         _DEFAULT_IDLE_SINCE_BY_SPOOL.pop(spool_key, None)
     return reclaimed
+
+
+def reclaim_idle_leases(
+    spec: LeaseSpec,
+    spool_local_dir: str | Path,
+    *,
+    idle_since: dict[str, float] | None = None,
+    broker_backend: BrokerLeaseBackend | None = None,
+    runner: LeaseCommandRunner | None = None,
+    now: float | None = None,
+    stale_s: float = DEFAULT_WATCHER_STALE_S,
+    handover_margin_s: int = DEFAULT_DEMAND_HANDOVER_MARGIN_S,
+) -> list[LeaseDemandDecision]:
+    """Detect and cancel Slurm leases that have remained 100% idle past their threshold.
+
+    Groups alive watchers in ``<spool_local_dir>/watchers/*.json`` by ``slurm_job``,
+    tracks continuous all-idle duration in ``idle_since``, re-verifies idle + pending
+    state immediately before cancelling (to prevent cancel-vs-claim races), cancels via
+    ``broker_backend.cancel(...)`` or ``runner(["scancel", job_id])``, and cleans up
+    removed lease watcher files.
+    """
+    return _reclaim_idle_leases_impl(
+        spec,
+        spool_local_dir,
+        idle_since=idle_since,
+        broker_backend=broker_backend,
+        runner=runner,
+        now=now,
+        stale_s=stale_s,
+        handover_margin_s=handover_margin_s,
+        propagate_mount_error=False,
+    )
 
 
 def ensure_capacity_for_pending(
@@ -3467,30 +3576,41 @@ def ensure_capacity_for_pending(
     now_ts = time.time() if now is None else float(now)
     margin = max(0, int(handover_margin_s))
 
-    reclaimed_decisions = reclaim_idle_leases(
-        spec,
-        spool_root,
-        idle_since=idle_since,
-        broker_backend=broker_backend,
-        runner=runner,
-        now=now_ts,
-        stale_s=float(stale_s),
-        handover_margin_s=margin,
-    )
-    reclaimed_payload = tuple(r.to_dict() for r in reclaimed_decisions)
-    reclaimed_job_ids = {r.job_id for r in reclaimed_decisions if r.job_id}
+    try:
+        spool_root.is_dir()
+        reclaimed_decisions = _reclaim_idle_leases_impl(
+            spec,
+            spool_root,
+            idle_since=idle_since,
+            broker_backend=broker_backend,
+            runner=runner,
+            now=now_ts,
+            stale_s=float(stale_s),
+            handover_margin_s=margin,
+            propagate_mount_error=True,
+        )
+        reclaimed_payload = tuple(r.to_dict() for r in reclaimed_decisions)
+        reclaimed_job_ids = {r.job_id for r in reclaimed_decisions if r.job_id}
 
-    demands = parse_pending_spool_demands(spool_root, default_gpus_per_node=gpn)
-    if not demands:
-        if reclaimed_decisions:
-            return _summarize_reclaimed_decisions(reclaimed_decisions)
-        return LeaseDemandDecision(action="NOOP", reason="no pending spool jobs")
+        demands = parse_pending_spool_demands(spool_root, default_gpus_per_node=gpn)
+        if not demands:
+            if reclaimed_decisions:
+                return _summarize_reclaimed_decisions(reclaimed_decisions)
+            return LeaseDemandDecision(action="NOOP", reason="no pending spool jobs")
 
-    all_pending_ids = tuple(str(d["job_id"]) for d in demands)
+        all_pending_ids = tuple(str(d["job_id"]) for d in demands)
 
-    allocations, alive_job_ids, stale_job_ids, _max_rem, max_alive_total_gpus = (
-        _inspect_alive_watcher_allocations(spool_root, now=now_ts, stale_s=float(stale_s))
-    )
+        allocations, alive_job_ids, stale_job_ids, _max_rem, max_alive_total_gpus = (
+            _inspect_alive_watcher_allocations(spool_root, now=now_ts, stale_s=float(stale_s))
+        )
+    except OSError as exc:
+        logger.warning(
+            "spool mount unreachable in ensure_capacity_for_pending(%s): %s", spool_root, exc
+        )
+        return LeaseDemandDecision(
+            action="SITE_UNREACHABLE",
+            reason=f"spool mount unreachable ({exc})",
+        )
 
     normalized_demands = _normalize_pending_demands(demands, gpn=gpn, margin=margin)
 
@@ -4063,14 +4183,25 @@ def ensure_capacity_for_pending(
 
     assert eff_runner is not None
     eff_sbatch_dir = Path(sbatch_dir) if sbatch_dir is not None else spool_root / "lease-scripts"
-    new_job_id, _sbatch_path = _submit_slurm_sbatch_script(
-        provision_spec,
-        entry_str,
-        runner=eff_runner,
-        sbatch_dir=eff_sbatch_dir,
-        attempt_id=attempt_id,
-        lead_script=lead_script,
-    )
+    try:
+        new_job_id, _sbatch_path = _submit_slurm_sbatch_script(
+            provision_spec,
+            entry_str,
+            runner=eff_runner,
+            sbatch_dir=eff_sbatch_dir,
+            attempt_id=attempt_id,
+            lead_script=lead_script,
+        )
+    except OSError as exc:
+        logger.warning(
+            "spool mount unreachable writing sbatch script under %s: %s", eff_sbatch_dir, exc
+        )
+        return LeaseDemandDecision(
+            action="SITE_UNREACHABLE",
+            reason=f"spool mount unreachable ({exc})",
+            pending_jobs=blocked_ids,
+            reclaimed=reclaimed_payload,
+        )
     return LeaseDemandDecision(
         action="PROVISIONED",
         job_id=new_job_id,
@@ -4329,6 +4460,14 @@ def _append_broker_extra_args(
                 idx += 1
 
 
+def _is_broker_busy_error(output: CommandOutput) -> bool:
+    """Return True when broker returned ``rc == 5`` indicating a retryable busy conflict."""
+    if output.returncode != BROKER_BUSY_RC:
+        return False
+    combined = f"{output.stderr}\n{output.stdout}".lower()
+    return "busy" in combined or "retry" in combined
+
+
 @dataclass(frozen=True)
 class BrokerSubmitResult:
     """Structured result returned by :meth:`BrokerLeaseBackend.submit` and :meth:`BrokerLeaseBackend.submit_steps`."""
@@ -4360,6 +4499,8 @@ class BrokerLeaseBackend:
         timeout_seconds: int = DEFAULT_SLURM_TIMEOUT_S,
         indeterminate_poll_attempts: int = 2,
         indeterminate_poll_delay_s: float = 0.0,
+        busy_retry_delays_s: Sequence[float] = DEFAULT_BROKER_BUSY_RETRY_DELAYS_S,
+        sleep_fn: Callable[[float], Any] | None = None,
     ) -> None:
         self.default_spec = spec
         if broker_cli is None:
@@ -4398,6 +4539,32 @@ class BrokerLeaseBackend:
         )
         self.indeterminate_poll_attempts = max(1, int(indeterminate_poll_attempts))
         self.indeterminate_poll_delay_s = max(0.0, float(indeterminate_poll_delay_s))
+        self.busy_retry_delays_s: tuple[float, ...] = tuple(
+            max(0.0, float(delay)) for delay in busy_retry_delays_s
+        )
+        self._sleep_fn: Callable[[float], Any] = sleep_fn if sleep_fn is not None else time.sleep
+
+    def _run_broker(self, cmd: Sequence[str]) -> CommandOutput:
+        """Invoke the broker command with bounded backoff retries on ``rc == 5`` busy errors."""
+        res = self.command_runner(cmd)
+        if not _is_broker_busy_error(res):
+            return res
+        max_retries = len(self.busy_retry_delays_s)
+        for attempt_idx, delay_s in enumerate(self.busy_retry_delays_s, start=1):
+            logger.warning(
+                "broker command returned rc=%d busy (%s); retry %d/%d after %.1fs",
+                res.returncode,
+                _sanitize_access_error(res.stderr or res.stdout),
+                attempt_idx,
+                max_retries,
+                delay_s,
+            )
+            if delay_s > 0.0:
+                self._sleep_fn(delay_s)
+            res = self.command_runner(cmd)
+            if not _is_broker_busy_error(res):
+                return res
+        return res
 
     def _resolve_prefix_and_cluster(
         self,
@@ -4534,7 +4701,7 @@ class BrokerLeaseBackend:
         cluster: str = "",
         action_label: str = "submit",
     ) -> BrokerSubmitResult:
-        res = self.command_runner(cmd)
+        res = self._run_broker(cmd)
         if res.returncode == 0:
             job_id = _parse_broker_job_id(res.stdout)
             if not job_id:
@@ -4555,7 +4722,7 @@ class BrokerLeaseBackend:
             last_list_error = ""
             for attempt in range(self.indeterminate_poll_attempts):
                 if attempt > 0 and self.indeterminate_poll_delay_s > 0:
-                    time.sleep(self.indeterminate_poll_delay_s)
+                    self._sleep_fn(self.indeterminate_poll_delay_s)
                 try:
                     jobs = self.list_jobs(spec=spec, cluster=cluster)
                 except RuntimeError as exc:
@@ -4713,7 +4880,7 @@ class BrokerLeaseBackend:
     ) -> list[dict[str, Any]]:
         """List active broker jobs for the configured cluster."""
         prefix, resolved_cluster = self._resolve_prefix_and_cluster(spec, cluster=cluster)
-        res = self.command_runner([*prefix, "job", "list", resolved_cluster])
+        res = self._run_broker([*prefix, "job", "list", resolved_cluster])
         if res.returncode != 0:
             raise RuntimeError(
                 f"broker job list failed (rc={res.returncode}): "
@@ -4733,7 +4900,7 @@ class BrokerLeaseBackend:
         if not cleaned:
             return "NOT_FOUND"
         prefix, resolved_cluster = self._resolve_prefix_and_cluster(spec, cluster=cluster)
-        res = self.command_runner([*prefix, "job", "status", resolved_cluster, cleaned])
+        res = self._run_broker([*prefix, "job", "status", resolved_cluster, cleaned])
         return _parse_broker_status(res)
 
     def cancel(
@@ -4748,7 +4915,7 @@ class BrokerLeaseBackend:
         if not cleaned:
             return CommandOutput(returncode=0, stdout="", stderr="")
         prefix, resolved_cluster = self._resolve_prefix_and_cluster(spec, cluster=cluster)
-        return self.command_runner([*prefix, "job", "cancel", resolved_cluster, cleaned])
+        return self._run_broker([*prefix, "job", "cancel", resolved_cluster, cleaned])
 
 
 class LeaseSupervisor:
@@ -5015,13 +5182,32 @@ class LeaseSupervisor:
         - ``RELEASE_EXPIRED``: expired/drained lease (or superseded predecessor) still holding
           nodes and requiring stop-marker + ``scancel`` release.
         """
-        state = self.load_state()
-        health = check_session_ending(
-            self.local_spool,
-            now=now,
-            stale_s=self.stale_s,
-            ending_threshold_s=self.ending_threshold_s,
-        )
+        try:
+            state = self.load_state()
+            health = check_session_ending(
+                self.local_spool,
+                now=now,
+                stale_s=self.stale_s,
+                ending_threshold_s=self.ending_threshold_s,
+            )
+        except OSError as exc:
+            reason = f"spool mount unreachable ({exc})"
+            logger.warning("inspect_lease_and_spool(%s): %s", self.local_spool, reason)
+            return LeaseDecision(
+                action="NOOP",
+                reason=reason,
+                state=LeaseState.from_spec(self.spec),
+                session_health=SessionHealthStatus(
+                    spool=str(self.local_spool),
+                    state="UNREACHABLE",
+                    alert=None,
+                    in_handover=False,
+                    needs_successor=False,
+                    detail=reason,
+                ),
+                slurm_job_state="UNKNOWN",
+                executed=False,
+            )
         succ_id = state.successor_job_id or (health.acked_successor_job or "")
         to_query = [jid for jid in (state.job_id, succ_id) if jid]
         queried_states = self.query_slurm_job_states(to_query) if to_query else {}
@@ -5276,9 +5462,15 @@ class LeaseSupervisor:
         *,
         decision_label: str = "RECLAIMED",
     ) -> None:
-        if not reclaimed_items or not self.state_path.is_file():
+        if not reclaimed_items:
             return
-        state = self.load_state()
+        try:
+            if not self.state_path.is_file():
+                return
+            state = self.load_state()
+        except OSError as exc:
+            logger.warning("unable to load lease state %s: %s", self.state_path, exc)
+            return
         changed = False
         for item in reclaimed_items:
             jid = (
@@ -5324,7 +5516,10 @@ class LeaseSupervisor:
                 )
                 changed = True
         if changed:
-            self.save_state(state)
+            try:
+                self.save_state(state)
+            except OSError as exc:
+                logger.warning("unable to save lease state %s: %s", self.state_path, exc)
 
     def reclaim_idle_leases(
         self,
@@ -5365,11 +5560,23 @@ class LeaseSupervisor:
             reclaimed_payload = tuple(r.to_dict() for r in reclaimed)
             failed_over_ids: list[str] = []
             if not self._maintenance_had_running_leases:
-                allocations, _, _, _, _ = _inspect_alive_watcher_allocations(
-                    self.local_spool,
-                    now=now_ts,
-                    stale_s=self.stale_s,
-                )
+                try:
+                    allocations, _, _, _, _ = _inspect_alive_watcher_allocations(
+                        self.local_spool,
+                        now=now_ts,
+                        stale_s=self.stale_s,
+                    )
+                except OSError as exc:
+                    logger.warning(
+                        "spool mount unreachable during maintenance cooldown(%s): %s",
+                        self.local_spool,
+                        exc,
+                    )
+                    return LeaseDemandDecision(
+                        action="SITE_UNREACHABLE",
+                        reason=f"spool mount unreachable ({exc})",
+                        reclaimed=reclaimed_payload,
+                    )
                 if not allocations:
                     failed_over_ids = failover_pending_jobs_for_maintenance(
                         self.local_spool,
@@ -5414,6 +5621,8 @@ class LeaseSupervisor:
             self._sync_reclaimed_state(decision.reclaimed)
         elif decision.action == "RECLAIMED":
             self._sync_reclaimed_state([decision])
+        if decision.action == "SITE_UNREACHABLE":
+            return decision
         if decision.action == "MAINTENANCE_BLOCKED":
             self._maintenance_streak += 1
             backoff_s = compute_maintenance_backoff_s(
@@ -5433,11 +5642,14 @@ class LeaseSupervisor:
                 self._maintenance_blocked_until = 0.0
                 clear_site_maintenance(self.local_spool)
             self._maintenance_blocked_reason = decision.reason
-            allocations_after, _, _, _, _ = _inspect_alive_watcher_allocations(
-                self.local_spool,
-                now=now_ts,
-                stale_s=self.stale_s,
-            )
+            try:
+                allocations_after, _, _, _, _ = _inspect_alive_watcher_allocations(
+                    self.local_spool,
+                    now=now_ts,
+                    stale_s=self.stale_s,
+                )
+            except OSError:
+                allocations_after = []
             self._maintenance_had_running_leases = bool(allocations_after)
             if decision.job_id:
                 cancelled_items = [
@@ -5459,29 +5671,34 @@ class LeaseSupervisor:
                 self._maintenance_streak = 0
                 clear_site_maintenance(self.local_spool)
         if decision.action == "PROVISIONED" and decision.job_id:
-            state = self.load_state()
-            if not state.job_id:
-                self.save_state(
-                    replace(
-                        state,
-                        job_id=decision.job_id,
-                        nodes=decision.nodes or state.nodes,
-                        wall_time=decision.wall_time or state.wall_time,
-                        status="PENDING",
-                        last_decision="PROVISIONED",
-                        last_reason=decision.reason,
+            try:
+                state = self.load_state()
+                if not state.job_id:
+                    self.save_state(
+                        replace(
+                            state,
+                            job_id=decision.job_id,
+                            nodes=decision.nodes or state.nodes,
+                            wall_time=decision.wall_time or state.wall_time,
+                            status="PENDING",
+                            last_decision="PROVISIONED",
+                            last_reason=decision.reason,
+                        )
                     )
-                )
-            elif not state.successor_job_id and state.job_id != decision.job_id:
-                self.save_state(
-                    replace(
-                        state,
-                        successor_job_id=decision.job_id,
-                        last_decision="PROVISIONED",
-                        last_reason=decision.reason,
+                elif not state.successor_job_id and state.job_id != decision.job_id:
+                    self.save_state(
+                        replace(
+                            state,
+                            successor_job_id=decision.job_id,
+                            last_decision="PROVISIONED",
+                            last_reason=decision.reason,
+                        )
                     )
+                    self._write_handover_ack(state.job_id, decision.job_id, _new_attempt_id())
+            except OSError as exc:
+                logger.warning(
+                    "unable to persist provisioned lease state for %s: %s", decision.job_id, exc
                 )
-                self._write_handover_ack(state.job_id, decision.job_id, _new_attempt_id())
         return decision
 
     def release_lease(
@@ -5515,7 +5732,9 @@ class LeaseSupervisor:
 
 __all__ = [
     "ACTIVE_SLURM_STATES",
+    "BROKER_BUSY_RC",
     "BROKER_INDETERMINATE_RC",
+    "DEFAULT_BROKER_BUSY_RETRY_DELAYS_S",
     "DEFAULT_BROKER_CLI",
     "DEFAULT_DEMAND_HANDOVER_MARGIN_S",
     "DEFAULT_HEAD_NODE_ENV",
@@ -5540,6 +5759,7 @@ __all__ = [
     "MAINTENANCE_REASON_TOKENS",
     "MAX_BROKER_STEPS",
     "MIN_BROKER_STEPS",
+    "MOUNT_UNREACHABLE_ERRNOS",
     "QUEUED_SLURM_STATES",
     "RC_MAINTENANCE_BLOCKED",
     "SHORT_MULTINODE_LEASE_BUFFER_S",

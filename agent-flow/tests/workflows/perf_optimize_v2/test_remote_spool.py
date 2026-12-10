@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import io
 import json
 import os
@@ -54,12 +55,16 @@ from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
     _DONE_RECEIPT_PY,
     _SLURM_FIRST_HOST_PY,
     DEFAULT_JOB_TIMEOUT_S,
+    DEFAULT_ORPHAN_REAP_MIN_STRIKES,
+    DEFAULT_ORPHAN_RUNNING_GRACE_S,
+    DEFAULT_ORPHAN_WATCHER_STALE_S,
     _infer_required_gpus,
     _render_env_exports_with_pythonpath,
     _resolve_job_wall_bounds,
     _resolve_job_wall_s,
     assess_wall_time_budget,
     default_remote_env,
+    reap_orphaned_running_job,
 )
 from agent_flow.workflows.perf_optimize_v2.run.orchestrator import JobPollResult
 from agent_flow.workflows.perf_optimize_v2.run.workflow import (
@@ -6593,14 +6598,18 @@ def test_mounted_spool_poll_job_reaps_orphaned_running_and_preserves_live_watche
     mapper = MountPathMapper(((remote_root, str(local_root)),))
     with pytest.raises(ValueError, match="orphan_running_grace_s"):
         MountedSharedSpoolExecutor(cfg, mount_map=mapper, orphan_running_grace_s=-1.0)
+    with pytest.raises(ValueError, match="orphan_reap_min_strikes"):
+        MountedSharedSpoolExecutor(cfg, mount_map=mapper, orphan_reap_min_strikes=0)
 
     executor = MountedSharedSpoolExecutor(cfg, mount_map=mapper, spool_dir=remote_spool)
-    assert executor.orphan_running_grace_s == pytest.approx(300.0)
+    assert executor.orphan_running_grace_s == pytest.approx(900.0)
+    assert executor.orphan_watcher_stale_s == pytest.approx(900.0)
+    assert executor.orphan_reap_min_strikes == 3
 
     now = 500_000.0
 
-    # 1. Orphaned running job whose watcher heartbeat expired >300s ago AND running mtime >300s ago
-    #    -> auto-reaped with done=True, rc=137, reason="orphaned_running_lease_lost" & done receipt written!
+    # 1. Orphaned running job whose watcher heartbeat & mtime expired >900s ago AND running mtime >900s ago
+    #    -> auto-reaped after 3 consecutive strikes with done=True, rc=137, reason="orphaned_running_lease_lost"!
     orphan_sh = local_spool / "running" / "orphan-job.sh"
     orphan_json = local_spool / "running" / "orphan-job.json"
     orphan_sh.write_text(
@@ -6614,17 +6623,18 @@ def test_mounted_spool_poll_job_reaps_orphaned_running_and_preserves_live_watche
                 "watcher": "dead-node-9001",
                 "host": "node-09",
                 "slurm_job": "9001",
-                "started_epoch": now - 600.0,
+                "started_epoch": now - 1500.0,
                 "token": "tok-orphan-1",
             }
         ),
         encoding="utf-8",
     )
-    os.utime(orphan_sh, (now - 450.0, now - 450.0))
-    os.utime(orphan_json, (now - 450.0, now - 450.0))
+    os.utime(orphan_sh, (now - 1200.0, now - 1200.0))
+    os.utime(orphan_json, (now - 1200.0, now - 1200.0))
 
-    # Dead watcher (stale heartbeat > 300s ago) still mentioning orphan-job in its stale snapshot.
-    (local_spool / "watchers" / "dead-node-9001.json").write_text(
+    # Dead watcher (stale heartbeat AND mtime > 900s ago) still mentioning orphan-job in its stale snapshot.
+    dead_watcher = local_spool / "watchers" / "dead-node-9001.json"
+    dead_watcher.write_text(
         json.dumps(
             {
                 "watcher": "dead-node-9001",
@@ -6637,24 +6647,37 @@ def test_mounted_spool_poll_job_reaps_orphaned_running_and_preserves_live_watche
         ),
         encoding="utf-8",
     )
+    os.utime(dead_watcher, (now - 1200.0, now - 1200.0))
 
-    # Young running job (< 300s grace) must NOT be reaped even with dead watcher!
+    # Young running job (< 900s grace) must NOT be reaped even with dead watcher across 4 polls!
     young_sh = local_spool / "running" / "young-job.sh"
     young_json = local_spool / "running" / "young-job.json"
     young_sh.write_text("#!/bin/bash\necho young\n", encoding="utf-8")
     young_json.write_text(
-        json.dumps({"name": "young-job", "watcher": "dead-node-9001", "started_epoch": now - 60.0}),
+        json.dumps(
+            {"name": "young-job", "watcher": "dead-node-9001", "started_epoch": now - 450.0}
+        ),
         encoding="utf-8",
     )
-    os.utime(young_sh, (now - 60.0, now - 60.0))
-    os.utime(young_json, (now - 60.0, now - 60.0))
-    young_polled = executor.poll_job(None, "young-job", now=now)
-    assert young_polled.done is False
+    os.utime(young_sh, (now - 450.0, now - 450.0))
+    os.utime(young_json, (now - 450.0, now - 450.0))
+    for i in range(4):
+        young_polled = executor.poll_job(None, "young-job", now=now + i)
+        assert young_polled.done is False
     assert young_sh.is_file()
     assert not (local_spool / "done" / "young-job.rc").exists()
 
-    # Now poll orphan-job -> reaped cleanly!
-    orphan_polled = executor.poll_job(None, "orphan-job", now=now)
+    # Poll orphan-job: strikes 1 and 2 defer reaping; strike 3 reaps cleanly!
+    strike1 = executor.poll_job(None, "orphan-job", now=now)
+    assert strike1.done is False
+    assert orphan_sh.is_file()
+    assert not (local_spool / "done" / "orphan-job.rc").exists()
+    strike2 = executor.poll_job(None, "orphan-job", now=now + 1.0)
+    assert strike2.done is False
+    assert orphan_sh.is_file()
+    assert not (local_spool / "done" / "orphan-job.rc").exists()
+
+    orphan_polled = executor.poll_job(None, "orphan-job", now=now + 2.0)
     assert isinstance(orphan_polled, JobPollResult)
     assert orphan_polled.done is True
     assert orphan_polled.rc == 137
@@ -6697,7 +6720,8 @@ def test_mounted_spool_poll_job_reaps_orphaned_running_and_preserves_live_watche
     )
     os.utime(live_sh, (now - 1800.0, now - 1800.0))
     os.utime(live_json, (now - 1800.0, now - 1800.0))
-    (local_spool / "watchers" / "live-node-9002.json").write_text(
+    live_watcher = local_spool / "watchers" / "live-node-9002.json"
+    live_watcher.write_text(
         json.dumps(
             {
                 "watcher": "live-node-9002",
@@ -6710,9 +6734,11 @@ def test_mounted_spool_poll_job_reaps_orphaned_running_and_preserves_live_watche
         ),
         encoding="utf-8",
     )
+    os.utime(live_watcher, (now - 15.0, now - 15.0))
 
-    live_polled = executor.poll_job(None, "live-job", now=now)
-    assert live_polled.done is False
+    for i in range(4):
+        live_polled = executor.poll_job(None, "live-job", now=now + i)
+        assert live_polled.done is False
     assert live_sh.is_file()
     assert live_json.is_file()
     assert not (local_spool / "done" / "live-job.rc").exists()
@@ -6727,7 +6753,8 @@ def test_mounted_spool_poll_job_reaps_orphaned_running_and_preserves_live_watche
     )
     os.utime(gang_sh, (now - 1800.0, now - 1800.0))
     os.utime(gang_json, (now - 1800.0, now - 1800.0))
-    (local_spool / "watchers" / "live-node-9003.json").write_text(
+    gang_watcher = local_spool / "watchers" / "live-node-9003.json"
+    gang_watcher.write_text(
         json.dumps(
             {
                 "watcher": "live-node-9003",
@@ -6740,7 +6767,287 @@ def test_mounted_spool_poll_job_reaps_orphaned_running_and_preserves_live_watche
         ),
         encoding="utf-8",
     )
-    gang_polled = executor.poll_job(None, "live-gang", now=now)
-    assert gang_polled.done is False
+    os.utime(gang_watcher, (now - 20.0, now - 20.0))
+    for i in range(4):
+        gang_polled = executor.poll_job(None, "live-gang", now=now + i)
+        assert gang_polled.done is False
     assert gang_sh.is_file()
     assert not (local_spool / "done" / "live-gang.rc").exists()
+
+
+def test_poll_job_and_reap_orphaned_running_job_handle_mount_eio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """poll_job, reap_orphaned_running_job, and reconcile_orphaned_pending handle EIO safely."""
+    local_root = tmp_path / "mnt-eio"
+    remote_root = "/shared/eio/perf-opt"
+    remote_spool = f"{remote_root}/spools/bench"
+    local_spool = local_root / "spools" / "bench"
+    for sub in ("pending", "running", "done", "logs", "cancel", "watchers"):
+        (local_spool / sub).mkdir(parents=True, exist_ok=True)
+
+    mapper = MountPathMapper(((remote_root, str(local_root)),))
+    cfg = RemoteSpoolConfig(
+        lease_job_id="10099",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        gpus_per_node=4,
+        storage_mode="shared_fs",
+        mount_map={remote_root: str(local_root)},
+    )
+    executor = MountedSharedSpoolExecutor(cfg, mount_map=mapper, spool_dir=remote_spool)
+    now = 600_000.0
+
+    # Stage an aged running job + watcher so we also verify EIO on watcher read never false-reaps!
+    run_sh = local_spool / "running" / "job-eio.sh"
+    run_json = local_spool / "running" / "job-eio.json"
+    watcher_file = local_spool / "watchers" / "node-01.json"
+    run_sh.write_text("#!/bin/bash\nsleep 60\n", encoding="utf-8")
+    run_json.write_text(
+        json.dumps({"name": "job-eio", "watcher": "node-01", "started_epoch": now - 1200.0}),
+        encoding="utf-8",
+    )
+    watcher_file.write_text(
+        json.dumps(
+            {
+                "watcher": "node-01",
+                "slurm_job": "10099",
+                "alive_epoch": now - 5.0,
+                "running": [{"name": "job-eio", "gpus": 4}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(run_sh, (now - 1200.0, now - 1200.0))
+    os.utime(run_json, (now - 1200.0, now - 1200.0))
+    os.utime(watcher_file, (now - 5.0, now - 5.0))
+
+    # 1. EIO during watcher read_text inside reap_orphaned_running_job must return None (never reap!).
+    orig_read_text = Path.read_text
+
+    def _eio_watcher_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == watcher_file:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return orig_read_text(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", _eio_watcher_read)
+        assert reap_orphaned_running_job(local_spool, "job-eio", now=now) is None
+        res = executor.poll_job(None, "job-eio", now=now)
+        assert res.done is False
+        assert run_sh.is_file()
+        assert not (local_spool / "done" / "job-eio.rc").exists()
+
+    # 2. Full mount EIO on Path.stat -> poll_job returns done=False ("mount unreachable: ..."),
+    #    reconcile_orphaned_pending returns [], never raising OSError!
+    spool_prefix = str(local_spool)
+    orig_stat = Path.stat
+
+    def _eio_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if str(self) == spool_prefix or str(self).startswith(spool_prefix + os.sep):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return orig_stat(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "stat", _eio_stat)
+        polled = executor.poll_job(None, "job-eio", now=now)
+        assert isinstance(polled, JobPollResult)
+        assert polled.done is False
+        assert polled.rc is None
+        assert "mount unreachable" in polled.detail
+        assert "Input/output error" in polled.detail
+        assert reap_orphaned_running_job(local_spool, "job-eio", now=now) is None
+        assert executor.reconcile_orphaned_pending([]) == []
+        assert reconcile_orphaned_pending_jobs(local_spool, []) == []
+
+
+def test_reap_orphaned_running_job_five_layer_anti_false_kill_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify all 5 anti-false-kill guards: active log, read/parse errors, owner+mtime, 900s default, 3 strikes."""
+    assert DEFAULT_ORPHAN_RUNNING_GRACE_S == pytest.approx(900.0)
+    assert DEFAULT_ORPHAN_WATCHER_STALE_S == pytest.approx(900.0)
+    assert DEFAULT_ORPHAN_REAP_MIN_STRIKES == 3
+
+    local_root = tmp_path / "mnt-safe"
+    remote_root = "/shared/safe/perf-opt"
+    remote_spool = f"{remote_root}/spools/bench"
+    local_spool = local_root / "spools" / "bench"
+    for sub in ("pending", "running", "done", "logs", "watchers"):
+        (local_spool / sub).mkdir(parents=True, exist_ok=True)
+
+    mapper = MountPathMapper(((remote_root, str(local_root)),))
+    cfg = RemoteSpoolConfig(
+        lease_job_id="55001",
+        remote_root=remote_root,
+        spool_dir=remote_spool,
+        gpus_per_node=4,
+        storage_mode="shared_fs",
+        mount_map={remote_root: str(local_root)},
+    )
+    executor = MountedSharedSpoolExecutor(cfg, mount_map=mapper, spool_dir=remote_spool)
+    now = 700_000.0
+
+    # Stage a long-running job (3200s elapsed) whose watcher snapshot appears stale (>900s).
+    job_id = "bench-long-active"
+    run_sh = local_spool / "running" / f"{job_id}.sh"
+    run_json = local_spool / "running" / f"{job_id}.json"
+    log_file = local_spool / "logs" / f"{job_id}.log"
+    owner_watcher_file = local_spool / "watchers" / "worker-node-01.json"
+
+    run_sh.write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-safe-1 wall=7200\necho running\n",
+        encoding="utf-8",
+    )
+    run_json.write_text(
+        json.dumps(
+            {
+                "name": job_id,
+                "watcher": "worker-node-01",
+                "host": "node-01",
+                "slurm_job": "55001",
+                "started_epoch": now - 3200.0,
+                "token": "tok-safe-1",
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(run_sh, (now - 3200.0, now - 3200.0))
+    os.utime(run_json, (now - 3200.0, now - 3200.0))
+
+    def _write_dead_owner() -> None:
+        owner_watcher_file.write_text(
+            json.dumps(
+                {
+                    "watcher": "worker-node-01",
+                    "slurm_job": "55001",
+                    "alive_epoch": now - 1500.0,
+                    "running": [{"name": job_id, "gpus": 4}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.utime(owner_watcher_file, (now - 1500.0, now - 1500.0))
+
+    _write_dead_owner()
+
+    # Guard 1: Active logs/<job_id>.log mtime within watcher_stale_s HARD-BLOCKS reaping!
+    log_file.write_text("warmup progress 43/707\n", encoding="utf-8")
+    os.utime(log_file, (now - 30.0, now - 30.0))
+    assert reap_orphaned_running_job(local_spool, job_id, now=now) is None
+    for i in range(4):
+        assert executor.poll_job(None, job_id, now=now + i).done is False
+    assert run_sh.is_file()
+    assert not (local_spool / "done" / f"{job_id}.rc").exists()
+
+    # Age log past 900s so subsequent guards are exercised independently.
+    os.utime(log_file, (now - 1500.0, now - 1500.0))
+
+    # Guard 2: Corrupted/truncated watchers/<owner>.json (ValueError) or transient OSError
+    #          returns None conservatively and never kills the job!
+    owner_watcher_file.write_text("{truncated json during sshfs rename", encoding="utf-8")
+    os.utime(owner_watcher_file, (now - 1500.0, now - 1500.0))
+    assert reap_orphaned_running_job(local_spool, job_id, now=now) is None
+    for i in range(4):
+        assert executor.poll_job(None, job_id, now=now + i).done is False
+    assert run_sh.is_file()
+    assert not (local_spool / "done" / f"{job_id}.rc").exists()
+
+    _write_dead_owner()
+    orig_read_text = Path.read_text
+
+    def _stale_owner_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == owner_watcher_file:
+            raise OSError(errno.ESTALE, os.strerror(errno.ESTALE))
+        return orig_read_text(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", _stale_owner_read)
+        assert reap_orphaned_running_job(local_spool, job_id, now=now) is None
+        assert executor.poll_job(None, job_id, now=now).done is False
+
+    # Guard 3a: mtime fallback — stale alive_epoch (clock skew) + fresh file mtime -> stays ALIVE!
+    _write_dead_owner()
+    os.utime(owner_watcher_file, (now - 20.0, now - 20.0))
+    assert reap_orphaned_running_job(local_spool, job_id, now=now) is None
+    for i in range(4):
+        assert executor.poll_job(None, job_id, now=now + i).done is False
+
+    # Guard 3b: Direct watchers/<owner>.json lookup protects job even if SSHFS glob() misses it!
+    orig_glob = Path.glob
+
+    def _empty_watcher_glob(self: Path, pattern: str) -> Any:
+        if self == local_spool / "watchers":
+            return iter(())
+        return orig_glob(self, pattern)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "glob", _empty_watcher_glob)
+        assert reap_orphaned_running_job(local_spool, job_id, now=now) is None
+
+    # Guard 4: Explicit small threshold works when passed, while default 900s protects 600s jobs.
+    mid_sh = local_spool / "running" / "mid-age-job.sh"
+    mid_json = local_spool / "running" / "mid-age-job.json"
+    mid_sh.write_text("#!/bin/bash\necho mid\n", encoding="utf-8")
+    mid_json.write_text(
+        json.dumps(
+            {"name": "mid-age-job", "watcher": "worker-node-01", "started_epoch": now - 600.0}
+        ),
+        encoding="utf-8",
+    )
+    os.utime(mid_sh, (now - 600.0, now - 600.0))
+    os.utime(mid_json, (now - 600.0, now - 600.0))
+    _write_dead_owner()
+    assert reap_orphaned_running_job(local_spool, "mid-age-job", now=now) is None
+    assert (
+        reap_orphaned_running_job(
+            local_spool,
+            "mid-age-job",
+            orphan_running_grace_s=300.0,
+            watcher_stale_s=300.0,
+            now=now,
+            dry_run=True,
+        )
+        is not None
+    )
+
+    # Guard 5: Consecutive 3-strike confirmation with immediate reset on recovery or read error!
+    _write_dead_owner()
+    os.utime(log_file, (now - 1500.0, now - 1500.0))
+
+    # Strikes 1 and 2 must NOT reap.
+    assert executor.poll_job(None, job_id, now=now).done is False
+    assert executor.poll_job(None, job_id, now=now + 1.0).done is False
+    assert run_sh.is_file()
+    assert not (local_spool / "done" / f"{job_id}.rc").exists()
+
+    # Recovery via active log write resets strikes to 0!
+    os.utime(log_file, (now - 5.0, now - 5.0))
+    assert executor.poll_job(None, job_id, now=now + 2.0).done is False
+    assert executor._orphan_reap_strikes == {}
+
+    # Log goes stale again -> requires a fresh 3 strikes (strikes 1 & 2 still defer!).
+    os.utime(log_file, (now - 1500.0, now - 1500.0))
+    assert executor.poll_job(None, job_id, now=now + 3.0).done is False
+    assert executor.poll_job(None, job_id, now=now + 4.0).done is False
+    assert run_sh.is_file()
+
+    # Transient corrupted watcher JSON resets strikes back to 0!
+    owner_watcher_file.write_text("{corrupt", encoding="utf-8")
+    os.utime(owner_watcher_file, (now - 1500.0, now - 1500.0))
+    assert executor.poll_job(None, job_id, now=now + 5.0).done is False
+    assert executor._orphan_reap_strikes == {}
+
+    # Finally, 3 consecutive clean orphan polls -> reaped on the 3rd strike!
+    _write_dead_owner()
+    assert executor.poll_job(None, job_id, now=now + 6.0).done is False
+    assert executor.poll_job(None, job_id, now=now + 7.0).done is False
+    assert run_sh.is_file()
+    final_polled = executor.poll_job(None, job_id, now=now + 8.0)
+    assert final_polled.done is True
+    assert final_polled.rc == 137
+    assert getattr(final_polled, "reason", "") == "orphaned_running_lease_lost"
+    assert not run_sh.exists()
+    assert not run_json.exists()
+    assert (local_spool / "done" / f"{job_id}.rc").read_text(encoding="utf-8").strip() == "137"
+    assert executor._orphan_reap_strikes == {}

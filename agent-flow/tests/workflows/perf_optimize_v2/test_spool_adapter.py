@@ -16,6 +16,7 @@ import pytest
 
 from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import (
     COMPUTE_RUNTIME_DIRNAME,
+    ENV_ELASTIC_POOL,
     SPOOL_STANDARD_SUBDIRS,
     build_cache_env,
     build_nvme_cache_setup,
@@ -1321,3 +1322,226 @@ def test_stage_and_install_precreate_all_standard_spool_subdirs(tmp_path: Path) 
             assert (target / subdir).is_dir(), (
                 f"missing standard subdir after install (self_contained={sc_flag}): {subdir}"
             )
+
+
+def test_staged_scheduler_elastic_pool_handover_prevents_parallel_self_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify elastic pool handover semantics across parallel 1N/4N leases, expiry, and opt-out."""
+    import importlib.util
+
+    assert ENV_ELASTIC_POOL == "PERFOPT_ELASTIC_POOL"
+
+    spool = tmp_path / "spool-elastic"
+    compute_dir = stage_compute_runtime(spool)
+    spec = importlib.util.spec_from_file_location(
+        "perfopt_staged_scheduler_elastic_test", compute_dir / "scheduler.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    saved_path = list(sys.path)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path[:] = saved_path
+
+    now = [10_000.0]
+    ends_old = now[0] + 12_000.0
+    ends_new = now[0] + 14_400.0
+    handover_lead_s = 900.0
+
+    watcher_old = mod.PerfOptScheduler(
+        spool,
+        mod.SchedulerConfig(
+            devices=("0", "1", "2", "3"),
+            session="bench",
+            ends_at=ends_old,
+            handover_lead_s=handover_lead_s,
+        ),
+        clock=lambda: now[0],
+        environ={
+            "SLURM_JOB_ID": "8001",
+            "SLURM_JOB_NUM_NODES": "1",
+            "PERFOPT_IDLE_EXIT_S": "0",
+        },
+        watcher_id="node1n-8001",
+    )
+    watcher_old.device_memory_mib = lambda: None  # type: ignore[method-assign]
+
+    watcher_new = mod.PerfOptScheduler(
+        spool,
+        mod.SchedulerConfig(
+            devices=("0", "1", "2", "3"),
+            session="bench",
+            ends_at=ends_new,
+            handover_lead_s=handover_lead_s,
+        ),
+        clock=lambda: now[0],
+        environ={
+            "SLURM_JOB_ID": "8002",
+            "SLURM_JOB_NUM_NODES": "4",
+            "SLURM_NODEID": "0",
+            "PERFOPT_IDLE_EXIT_S": "0",
+        },
+        watcher_id="node4n-0-8002",
+    )
+    watcher_new.device_memory_mib = lambda: None  # type: ignore[method-assign]
+
+    def _refresh_4n_peers(ts: float) -> None:
+        watcher_new.heartbeat()
+        for idx in (1, 2, 3):
+            (spool / "watchers" / f"node4n-{idx}-8002.json").write_text(
+                json.dumps(
+                    {
+                        "watcher": f"node4n-{idx}-8002",
+                        "host": f"node4n-{idx}",
+                        "pid": 2000 + idx,
+                        "slurm_job": "8002",
+                        "lead": False,
+                        "alive_epoch": ts - 1.0,
+                        "ends_at_epoch": ends_new,
+                        "devices": ["0", "1", "2", "3"],
+                        "free": ["0", "1", "2", "3"],
+                        "quarantined": [],
+                        "running": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+    _refresh_4n_peers(now[0])
+
+    # 1. Parallel 1N watcher (remaining 12000s > 900s) alongside newer 4N watcher (14400s):
+    #    must clear any residual handover, never set successor, admit 1N work, and not self-exit.
+    watcher_old.handover = {"since": "2026-01-01T00:00:00Z", "successor": "stale-peer"}
+    (spool / "pending" / "job-1n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all wall=1800\nexit 0\n", encoding="utf-8"
+    )
+    watcher_new.tick()
+    assert "job-1n" not in watcher_new.jobs
+
+    watcher_old.tick()
+    assert watcher_old.handover == {}
+    old_snap = json.loads((spool / "watchers" / "node1n-8001.json").read_text(encoding="utf-8"))
+    assert old_snap["handover"] is None
+    assert "job-1n" in watcher_old.jobs
+
+    for job in list(watcher_old.jobs.values()):
+        job.proc.wait(timeout=5.0)
+    now[0] += 5.0
+    _refresh_4n_peers(now[0])
+    watcher_old.tick()
+    assert not watcher_old.jobs
+    assert (spool / "done" / "job-1n.rc").read_text(encoding="utf-8").strip() == "0"
+    assert watcher_old.handover == {}
+
+    class _StopServeLoop(Exception):
+        pass
+
+    def _run_serve_three_passes(sched: object) -> None:
+        serve_sleeps = 0
+
+        def _stop_after_three_passes(_seconds: float) -> None:
+            nonlocal serve_sleeps
+            serve_sleeps += 1
+            if serve_sleeps >= 3:
+                raise _StopServeLoop
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mod.time, "sleep", _stop_after_three_passes)
+            with pytest.raises(_StopServeLoop):
+                sched.serve()  # type: ignore[attr-defined]
+        assert serve_sleeps == 3
+
+    _run_serve_three_passes(watcher_old)
+    assert watcher_old.handover == {}
+    assert (spool / "watchers" / "node1n-8001.json").is_file()
+
+    # 2. Near expiry (remaining 600s < handover_lead=900s): sets handover={"since": ...} without
+    #    successor, rejects wall=3600s long job, admits wall=120s short job, and stays alive.
+    now[0] = ends_old - 600.0
+    _refresh_4n_peers(now[0])
+    (spool / "pending" / "long-job.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all wall=3600\nexit 0\n", encoding="utf-8"
+    )
+    (spool / "pending" / "short-job.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all wall=120\nexit 0\n", encoding="utf-8"
+    )
+    watcher_old.tick()
+    assert set(watcher_old.handover.keys()) == {"since"}
+    assert "successor" not in watcher_old.handover
+    since_first = watcher_old.handover["since"]
+    near_snap = json.loads((spool / "watchers" / "node1n-8001.json").read_text(encoding="utf-8"))
+    assert near_snap["handover"] == {"since": since_first}
+    assert "long-job" not in watcher_old.jobs
+    assert "too soon" in watcher_old.pending_reasons.get("long-job", "")
+    assert "handing over to" not in watcher_old.pending_reasons.get("long-job", "")
+    assert "short-job" in watcher_old.jobs
+
+    for job in list(watcher_old.jobs.values()):
+        job.proc.wait(timeout=5.0)
+    now[0] += 5.0
+    _refresh_4n_peers(now[0])
+    watcher_old.handover["successor"] = "injected-peer"
+    watcher_old.tick()
+    assert not watcher_old.jobs
+    assert (spool / "done" / "short-job.rc").read_text(encoding="utf-8").strip() == "0"
+    assert watcher_old.handover == {"since": since_first}
+
+    _run_serve_three_passes(watcher_old)
+    assert watcher_old.handover == {"since": since_first}
+
+    # 3. Explicit PERFOPT_ELASTIC_POOL=0 falls back to single-lease successor handover behavior.
+    spool_legacy = tmp_path / "spool-legacy"
+    spool_legacy.mkdir()
+    now_legacy = [20_000.0]
+    legacy_old = mod.PerfOptScheduler(
+        spool_legacy,
+        mod.SchedulerConfig(
+            devices=("0", "1", "2", "3"),
+            session="bench",
+            ends_at=now_legacy[0] + 12_000.0,
+            handover_lead_s=900.0,
+        ),
+        clock=lambda: now_legacy[0],
+        environ={
+            "SLURM_JOB_ID": "9001",
+            "SLURM_JOB_NUM_NODES": "1",
+            "PERFOPT_ELASTIC_POOL": "0",
+            "PERFOPT_IDLE_EXIT_S": "0",
+        },
+        watcher_id="legacy-old-9001",
+    )
+    legacy_old.device_memory_mib = lambda: None  # type: ignore[method-assign]
+
+    legacy_new = mod.PerfOptScheduler(
+        spool_legacy,
+        mod.SchedulerConfig(
+            devices=("0", "1", "2", "3"),
+            session="bench",
+            ends_at=now_legacy[0] + 14_400.0,
+            handover_lead_s=900.0,
+        ),
+        clock=lambda: now_legacy[0],
+        environ={
+            "SLURM_JOB_ID": "9002",
+            "SLURM_JOB_NUM_NODES": "1",
+            "PERFOPT_ELASTIC_POOL": "0",
+            "PERFOPT_IDLE_EXIT_S": "0",
+        },
+        watcher_id="legacy-new-9002",
+    )
+    legacy_new.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    legacy_new.heartbeat()
+
+    (spool_legacy / "pending" / "legacy-job.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all wall=120\nexit 0\n", encoding="utf-8"
+    )
+    legacy_old.tick()
+    assert legacy_old.handover.get("successor") == "legacy-new-9002"
+    assert "legacy-job" not in legacy_old.jobs
+    assert legacy_old.pending_reasons.get("legacy-job") == (
+        "this session is handing over to legacy-new-9002"
+    )
+    assert legacy_old.serve() == 0
+    assert not (spool_legacy / "watchers" / "legacy-old-9001.json").exists()
