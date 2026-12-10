@@ -178,7 +178,7 @@ _PREFILL_LOGITS_CEILING = 1 << 26
 _TOPK_WAVE_TILE_KEYS = 1 << 17
 # DSpark verification (next_n=4) rows and columns served by cluster_radix_topk_decode.
 _TOPK_VERIFY_COLUMNS = (20480, 1048584)
-_TOPK_VERIFY_ROWS = tuple(range(4, 65, 4))
+_TOPK_VERIFY_ROWS = tuple(range(4, 257, 4))
 # Max gathered tokens per MoE runner call (per world size, eager vs chunked prefill).
 _EXPERT_CALL_TOKENS = {4: 131072, 8: 32768}
 _EXPERT_CALL_TOKENS_CHUNKED = {4: 32768, 8: 32768}
@@ -1760,6 +1760,9 @@ class ModelingV2MistralLarge4Nvfp4Sm107Dep(
                 modeling_v2_target=None,
             )
             self.draft_model = DraftModel(self, self.draft_config)
+            # The drafter attends only the last `window` rows of its context, so
+            # its pool may drop older pages when block reuse is disabled.
+            draft_cfg.draft_kv_read_window = self.draft_model.window
             self.spec_worker = MistralLarge4DSparkWorker(
                 self.spec_config,
                 model_config.mapping,

@@ -41,7 +41,7 @@ import random
 from abc import ABC, abstractmethod
 from collections import OrderedDict, namedtuple
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from tensorrt_llm.bindings.executor import RequestType
 from tensorrt_llm.logger import logger
@@ -65,7 +65,9 @@ if TYPE_CHECKING:
     from ..executor_request_queue import RequestQueueItem
     from .waiting_queue import WaitingQueue
 
-HeapVal = namedtuple("HeapVal", ["num_tokens", "num_requests", "rank", "request_list"])
+HeapVal = namedtuple(
+    "HeapVal", ["graph_bucket", "num_tokens", "num_requests", "rank", "request_list"]
+)
 
 # KV-balanced admission chooses among this many requests at the head of the queue,
 # or among all that fit when there is room for more.
@@ -297,6 +299,7 @@ class ADPRouter(ABC):
         attention_dp_config=None,
         async_transfer_manager=None,
         kv_balanced_admission_planner=None,
+        cuda_graph_batch_sizes: Optional[Sequence[int]] = None,
     ) -> "ADPRouter":
         """Factory method to create the appropriate ADP router.
 
@@ -355,7 +358,11 @@ class ADPRouter(ABC):
                     "supported with helix context parallelism; falling back to "
                     "load-based attention-DP routing."
                 )
-                return DefaultADPRouter(dist=dist, has_seq_slot_headroom=has_seq_slot_headroom)
+                return DefaultADPRouter(
+                    dist=dist,
+                    has_seq_slot_headroom=has_seq_slot_headroom,
+                    cuda_graph_batch_sizes=cuda_graph_batch_sizes,
+                )
             return KVCacheAwareADPRouter(
                 dist=dist,
                 has_seq_slot_headroom=has_seq_slot_headroom,
@@ -375,6 +382,7 @@ class ADPRouter(ABC):
                 attention_dp_config is not None and attention_dp_config.enable_kv_balanced_admission
             ),
             kv_balanced_admission_planner=kv_balanced_admission_planner,
+            cuda_graph_batch_sizes=cuda_graph_batch_sizes,
         )
 
     @abstractmethod
@@ -702,12 +710,18 @@ class DefaultADPRouter(ADPRouter):
         has_seq_slot_headroom: bool = False,
         kv_balanced_admission: bool = False,
         kv_balanced_admission_planner=None,
+        cuda_graph_batch_sizes: Optional[Sequence[int]] = None,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self.kv_balanced_admission = kv_balanced_admission
         # A model's RuntimeHooks.kv_balanced_admission_planner; None: the window
         # and plan_kv_balanced_admission below.
         self._kv_balanced_admission_planner = kv_balanced_admission_planner
+        self._cuda_graph_batch_sizes: tuple[int, ...] = (
+            tuple(sorted({int(b) for b in cuda_graph_batch_sizes if int(b) > 0}))
+            if cuda_graph_batch_sizes
+            else ()
+        )
         if kv_balanced_admission and kv_balanced_admission_planner is not None:
             logger.info(
                 "Attention DP: KV-balanced admission uses the model's planner "
@@ -715,6 +729,15 @@ class DefaultADPRouter(ADPRouter):
             )
         # Request id -> admitting rounds it was passed over in the window.
         self._kv_balance_skipped_rounds: Dict[int, int] = {}
+
+    def _graph_bucket(self, num_requests: int) -> int:
+        """Smallest captured CUDA graph batch size >= ``num_requests`` (0 if disabled)."""
+        if not self._cuda_graph_batch_sizes:
+            return 0
+        for bucket in self._cuda_graph_batch_sizes:
+            if num_requests <= bucket:
+                return bucket
+        return num_requests
 
     def create_rank_state(
         self,
@@ -880,7 +903,13 @@ class DefaultADPRouter(ADPRouter):
             return all_ranks_new_requests
 
         all_ranks_new_requests_heap = [
-            HeapVal(all_ranks_num_active_tokens[tp_rank], val, tp_rank, [])
+            HeapVal(
+                self._graph_bucket(val + 1),
+                all_ranks_num_active_tokens[tp_rank],
+                val,
+                tp_rank,
+                [],
+            )
             for tp_rank, val in enumerate(all_ranks_num_active_requests)
         ]
 
@@ -901,9 +930,11 @@ class DefaultADPRouter(ADPRouter):
 
         for token_count, req_item in counted:
             val = heapq.heappop(all_ranks_new_requests_heap)
+            next_num_requests = val.num_requests + 1
             val = val._replace(
+                graph_bucket=self._graph_bucket(next_num_requests + 1),
                 num_tokens=val.num_tokens + token_count,
-                num_requests=val.num_requests + 1,
+                num_requests=next_num_requests,
             )
 
             val.request_list.append(req_item)

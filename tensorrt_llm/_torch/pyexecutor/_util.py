@@ -96,6 +96,7 @@ from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from .kv_cache.kv_cache_manager_v2 import (KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
+                                           _max_admissible_sequences,
                                            _resolve_v2_max_attention_window_vec)
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            CppMambaHybridCacheManager,
@@ -1564,6 +1565,7 @@ class KvCacheCreator:
                                 is_draft: bool = False,
                                 mapping=None,
                                 tokens_per_block: Optional[int] = None,
+                                max_batch_size: Optional[int] = None,
                                 include_request_cost: bool = False,
                                 **extra_kwargs) -> CacheCost:
         kv_cache_config = (kv_cache_config if kv_cache_config is not None else
@@ -1597,7 +1599,8 @@ class KvCacheCreator:
                 mapping if mapping is not None else self._mapping,
                 tokens_per_block=tokens_per_block,
                 max_seq_len=self._max_seq_len,
-                max_batch_size=self._max_batch_size,
+                max_batch_size=(self._max_batch_size if max_batch_size is None
+                                else max_batch_size),
                 gen_preemption_headroom=self._gen_preemption_headroom,
                 max_num_tokens=self._max_num_tokens,
                 kv_cache_config=kv_cache_config,
@@ -1775,6 +1778,19 @@ class KvCacheCreator:
             draft_kv_cache_manager_cls = self._validate_or_fallback_kv_cache_manager_v2(
                 draft_kv_cache_manager_cls, effective_draft_config,
                 draft_kv_cache_config)
+            # A pool funded only for its windows does not grow with the
+            # target's, so it holds a window for every sequence the managers
+            # admit, plus the CUDA-graph padding request's reserved slot.
+            window_sequences = None
+            draft_include_request_cost = include_request_cost
+            if self._get_draft_kv_retention_window(kv_cache_config) is not None:
+                window_sequences = _max_admissible_sequences(
+                    self._max_batch_size,
+                    draft_mapping,
+                    is_disagg=self._is_disagg,
+                    disable_overlap_scheduler=self._disable_overlap_scheduler,
+                ) + 1
+                draft_include_request_cost = False
             if self._speculative_config.spec_dec_mode.is_external_drafter():
                 # External drafter: layers start from 0, normal PP distribution
                 return scaled(
@@ -1784,8 +1800,9 @@ class KvCacheCreator:
                         draft_kv_cache_config,
                         mapping=draft_mapping,
                         tokens_per_block=draft_tokens_per_block,
+                        max_batch_size=window_sequences,
                         is_draft=True,
-                        include_request_cost=include_request_cost))
+                        include_request_cost=draft_include_request_cost))
             elif self._mapping.is_last_pp_rank():
                 # EAGLE3/MTP: draft layers only on last PP rank
                 return scaled(
@@ -1795,9 +1812,10 @@ class KvCacheCreator:
                         draft_kv_cache_config,
                         mapping=draft_mapping,
                         tokens_per_block=draft_tokens_per_block,
+                        max_batch_size=window_sequences,
                         num_layers=self._get_num_draft_layers(),
                         is_draft=True,
-                        include_request_cost=include_request_cost))
+                        include_request_cost=draft_include_request_cost))
         return None
 
     def _cal_max_memory(self, peak_memory, total_gpu_memory, fraction,
@@ -3703,12 +3721,38 @@ class KvCacheCreator:
             return self._draft_config.pretrained_config.num_hidden_layers
         return get_num_spec_layers(self._speculative_config)
 
+    def _get_draft_kv_retention_window(
+            self, kv_cache_config: KvCacheConfig) -> Optional[int]:
+        """Tokens the separate draft pool keeps per sequence before KVCacheManagerV2's
+        ``_draft_slot_trail_tokens`` page, or None for full-sequence retention.
+
+        A drafter that bounds its own context reads declares
+        ``draft_kv_read_window`` on its config: it reads at most that many
+        trailing positions, so the pool may free the pages before them when
+        block reuse is disabled. Adding one page of margin here yields
+        ``read_window + 2 * page_size`` total retention once KVCacheManagerV2
+        adds its one-page slot-alignment trail.
+
+        Returns None under block reuse: a pool funded only for live windows
+        would evict cached pages that a paired reuse match depends on.
+        """
+        read_window = getattr(
+            self._get_effective_draft_config().pretrained_config,
+            "draft_kv_read_window", None)
+        if read_window is None or kv_cache_config.enable_block_reuse:
+            return None
+        return int(read_window) + self._get_draft_tokens_per_block()
+
     def _get_draft_max_attention_window(
         self,
         max_seq_len: int,
         kv_cache_config: KvCacheConfig,
     ) -> Optional[List[int]]:
         """Derive the draft manager's per-layer attention windows."""
+        retention_window = self._get_draft_kv_retention_window(kv_cache_config)
+        if retention_window is not None:
+            return _normalize_attention_windows(
+                [retention_window] * self._get_num_draft_layers(), max_seq_len)
         effective_draft_config = self._get_effective_draft_config()
         return _derive_draft_max_attention_window(
             kv_cache_config,
