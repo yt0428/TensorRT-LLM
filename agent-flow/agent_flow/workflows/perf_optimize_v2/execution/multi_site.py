@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Literal, Mapping, Sequence
 
 from ..run.orchestrator import JobPollResult
+from .lease_bridge import MAINTENANCE_REASON_TOKENS, is_maintenance_reason
 from .lease_bridge import ensure_capacity_for_pending as lease_ensure_capacity_for_pending
 from .lease_bridge import reclaim_idle_leases as lease_reclaim_idle_leases
 from .remote_spool import (
@@ -53,6 +54,17 @@ SiteSelectionTier = Literal["pinned", "instant_free_watcher", "fastest_queue", "
 DEFAULT_MIN_PROBE_INTERVAL_S: float = 180.0
 DEFAULT_WATCHER_HANDOVER_MARGIN_S: float = float(DEFAULT_WALL_HANDOVER_MARGIN_S)
 DEFAULT_UNHEALTHY_FAILURE_THRESHOLD: int = 2
+DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S: float = 600.0
+
+#: Slurm node states indicating maintenance, reservation, or unavailability.
+MAINTENANCE_NODE_STATES: tuple[str, ...] = (
+    "maint",
+    "resv",
+    "down",
+    "drain",
+    "drng",
+    "reserved",
+)
 
 #: Slurm pending reasons excluded from schedulable queue depth counts.
 NON_SCHEDULABLE_PENDING_REASONS: frozenset[str] = frozenset(
@@ -66,8 +78,9 @@ NON_SCHEDULABLE_PENDING_REASONS: frozenset[str] = frozenset(
 )
 
 _LEASE_ACTION_PRIORITY: dict[str, int] = {
-    "PROVISIONED": 4,
-    "EXCEEDS_MAX_WALL": 3,
+    "PROVISIONED": 5,
+    "EXCEEDS_MAX_WALL": 4,
+    "MAINTENANCE_BLOCKED": 3,
     "RECLAIMED": 2,
     "ALREADY_PENDING": 1,
     "NOOP": 0,
@@ -79,6 +92,7 @@ _KNOWN_SINFO_STATE_PREFIXES: tuple[str, ...] = (
     "alloc",
     "mix",
     "drain",
+    "drng",
     "down",
     "resv",
     "reserved",
@@ -232,9 +246,21 @@ def _is_idle_sinfo_state(token: str) -> bool:
     return token.strip().lower() in _IDLE_SINFO_STATES
 
 
-def _parse_sinfo_idle_nodes(sinfo_stdout: str) -> int:
-    """Count schedulable idle nodes from tabular, pipe-delimited, or node-level ``sinfo``."""
+def _is_maintenance_node_state(token: str) -> bool:
+    low = token.strip().lower()
+    if not low:
+        return False
+    parts = [p.rstrip("*~#$@!+%-") for p in low.split("+") if p.strip()]
+    return any(
+        part == pref or part.startswith(pref) for part in parts for pref in MAINTENANCE_NODE_STATES
+    )
+
+
+def _parse_sinfo_idle_and_availability(sinfo_stdout: str) -> tuple[int, bool]:
+    """Return ``(idle_nodes, all_nodes_unavailable)`` from Slurm ``sinfo`` output."""
     idle_nodes = 0
+    parsed_node_rows = 0
+    unavailable_node_rows = 0
     for raw_line in sinfo_stdout.splitlines():
         line = raw_line.strip()
         if not line:
@@ -244,26 +270,61 @@ def _parse_sinfo_idle_nodes(sinfo_stdout: str) -> int:
             upper_parts = {p.upper() for p in parts}
             if upper_parts & {"PARTITION", "STATE", "NODES", "NODELIST", "AVAIL", "NODES(A/I/O/T)"}:
                 continue
-            if any(p.lower() in _UNAVAILABLE_AVAIL_TOKENS for p in parts):
-                # Distinguish partition AVAIL=down from node STATE=down by checking if another
-                # token is an idle state (only skip when an explicit AVAIL token is unavailable).
-                if any(_is_idle_sinfo_state(p) for p in parts):
-                    continue
             aiot_matched = False
             for part in parts:
                 aiot = _AIOT_RE.match(part)
                 if aiot:
-                    if not any(p.lower() in _UNAVAILABLE_AVAIL_TOKENS for p in parts):
-                        idle_nodes += int(aiot.group(2))
+                    alloc_n = int(aiot.group(1))
+                    idle_n = int(aiot.group(2))
+                    other_n = int(aiot.group(3))
+                    total_n = int(aiot.group(4))
+                    if total_n > 0:
+                        parsed_node_rows += 1
+                        if any(p.lower() in _UNAVAILABLE_AVAIL_TOKENS for p in parts):
+                            unavailable_node_rows += 1
+                        else:
+                            idle_nodes += idle_n
+                            if alloc_n == 0 and idle_n == 0 and other_n > 0:
+                                unavailable_node_rows += 1
                     aiot_matched = True
                     break
             if aiot_matched:
                 continue
+            if (
+                len(parts) >= 5
+                and parts[1].lower() in ("up", "down", "drain", "inact")
+                and parts[3].isdigit()
+                and _is_sinfo_state_token(parts[4])
+            ):
+                parsed_node_rows += 1
+                if parts[1].lower() in _UNAVAILABLE_AVAIL_TOKENS:
+                    unavailable_node_rows += 1
+                elif _is_idle_sinfo_state(parts[4]):
+                    idle_nodes += int(parts[3])
+                elif _is_maintenance_node_state(parts[4]):
+                    unavailable_node_rows += 1
+                continue
+            if any(p.lower() in _UNAVAILABLE_AVAIL_TOKENS for p in parts):
+                # Distinguish partition AVAIL=down from node STATE=down by checking if another
+                # token is an idle state (only skip when an explicit AVAIL token is unavailable).
+                if any(_is_idle_sinfo_state(p) for p in parts):
+                    parsed_node_rows += 1
+                    unavailable_node_rows += 1
+                    continue
             state_idx = next(
                 (i for i, p in enumerate(parts) if _is_sinfo_state_token(p)),
                 None,
             )
-            if state_idx is None or not _is_idle_sinfo_state(parts[state_idx]):
+            if state_idx is None:
+                continue
+            parsed_node_rows += 1
+            if any(
+                i != state_idx and p.lower() in _UNAVAILABLE_AVAIL_TOKENS
+                for i, p in enumerate(parts)
+            ) or _is_maintenance_node_state(parts[state_idx]):
+                unavailable_node_rows += 1
+                continue
+            if not _is_idle_sinfo_state(parts[state_idx]):
                 continue
             count = next(
                 (int(p) for i, p in enumerate(parts) if i != state_idx and p.isdigit()),
@@ -283,8 +344,18 @@ def _parse_sinfo_idle_nodes(sinfo_stdout: str) -> int:
         for col in cols:
             aiot = _AIOT_RE.match(col)
             if aiot:
-                if not any(c.lower() in _UNAVAILABLE_AVAIL_TOKENS for c in cols):
-                    idle_nodes += int(aiot.group(2))
+                alloc_n = int(aiot.group(1))
+                idle_n = int(aiot.group(2))
+                other_n = int(aiot.group(3))
+                total_n = int(aiot.group(4))
+                if total_n > 0:
+                    parsed_node_rows += 1
+                    if any(c.lower() in _UNAVAILABLE_AVAIL_TOKENS for c in cols):
+                        unavailable_node_rows += 1
+                    else:
+                        idle_nodes += idle_n
+                        if alloc_n == 0 and idle_n == 0 and other_n > 0:
+                            unavailable_node_rows += 1
                 aiot_matched = True
                 break
         if aiot_matched:
@@ -297,26 +368,44 @@ def _parse_sinfo_idle_nodes(sinfo_stdout: str) -> int:
             and cols[3].isdigit()
             and _is_sinfo_state_token(cols[4])
         ):
-            if cols[1].lower() == "up" and _is_idle_sinfo_state(cols[4]):
+            parsed_node_rows += 1
+            if cols[1].lower() in _UNAVAILABLE_AVAIL_TOKENS:
+                unavailable_node_rows += 1
+            elif _is_idle_sinfo_state(cols[4]):
                 idle_nodes += int(cols[3])
+            elif _is_maintenance_node_state(cols[4]):
+                unavailable_node_rows += 1
             continue
 
         state_idx = next(
             (i for i, c in enumerate(cols) if _is_sinfo_state_token(c)),
             None,
         )
-        if state_idx is None or not _is_idle_sinfo_state(cols[state_idx]):
+        if state_idx is None:
             continue
+        parsed_node_rows += 1
         if any(
             i != state_idx and c.lower() in _UNAVAILABLE_AVAIL_TOKENS for i, c in enumerate(cols)
-        ):
+        ) or _is_maintenance_node_state(cols[state_idx]):
+            unavailable_node_rows += 1
+            continue
+        if not _is_idle_sinfo_state(cols[state_idx]):
             continue
         count = next(
             (int(c) for i, c in enumerate(cols) if i != state_idx and c.isdigit()),
             1,
         )
         idle_nodes += count
-    return idle_nodes
+
+    all_nodes_unavailable = (
+        parsed_node_rows > 0 and unavailable_node_rows == parsed_node_rows and idle_nodes == 0
+    )
+    return idle_nodes, all_nodes_unavailable
+
+
+def _parse_sinfo_idle_nodes(sinfo_stdout: str) -> int:
+    """Count schedulable idle nodes from tabular, pipe-delimited, or node-level ``sinfo``."""
+    return _parse_sinfo_idle_and_availability(sinfo_stdout)[0]
 
 
 def _normalize_pending_reason(raw_reason: str) -> str:
@@ -339,15 +428,16 @@ def _is_excluded_pending_reason(
     return norm in excluded_reasons
 
 
-def _parse_squeue_schedulable_pending(
+def _parse_squeue_pending_counts(
     squeue_stdout: str,
     *,
     excluded_reasons: Collection[str] = NON_SCHEDULABLE_PENDING_REASONS,
-) -> tuple[int, int]:
-    """Count ``(schedulable_pending_jobs, schedulable_pending_nodes)`` from ``squeue`` output."""
+) -> tuple[int, int, int]:
+    """Count ``(schedulable_pending_jobs, schedulable_pending_nodes, maint_pending_jobs)``."""
     excluded_norm = {str(r).strip().lower() for r in excluded_reasons if str(r).strip()}
     pending_jobs = 0
     pending_nodes = 0
+    maint_pending_jobs = 0
 
     for raw_line in squeue_stdout.splitlines():
         line = raw_line.strip()
@@ -377,7 +467,7 @@ def _parse_squeue_schedulable_pending(
             if len(parts) >= 8 and state_idx == 4:
                 # Full 8-column `squeue`: JOBID|PARTITION|NAME|USER|ST|TIME|NODES|REASON
                 nodes = _parse_positive_int(parts[6]) or 1
-                reason = parts[7]
+                reason = "|".join(parts[7:])
             else:
                 node_idx: int | None = None
                 for rel_idx, tok in enumerate(tail):
@@ -387,9 +477,12 @@ def _parse_squeue_schedulable_pending(
                         node_idx = rel_idx
                         break
                 if node_idx is not None and node_idx + 1 < len(tail):
-                    reason = tail[node_idx + 1]
+                    reason = tail[-1]
                 elif tail and node_idx is None:
                     reason = tail[-1]
+            if is_maintenance_reason(reason):
+                maint_pending_jobs += 1
+                continue
             if _is_excluded_pending_reason(reason, excluded_norm):
                 continue
             pending_jobs += 1
@@ -443,11 +536,27 @@ def _parse_squeue_schedulable_pending(
             elif tail and node_idx is None:
                 reason = " ".join(tail)
 
+        if is_maintenance_reason(reason):
+            maint_pending_jobs += 1
+            continue
         if _is_excluded_pending_reason(reason, excluded_norm):
             continue
         pending_jobs += 1
         pending_nodes += nodes
 
+    return pending_jobs, pending_nodes, maint_pending_jobs
+
+
+def _parse_squeue_schedulable_pending(
+    squeue_stdout: str,
+    *,
+    excluded_reasons: Collection[str] = NON_SCHEDULABLE_PENDING_REASONS,
+) -> tuple[int, int]:
+    """Count ``(schedulable_pending_jobs, schedulable_pending_nodes)`` from ``squeue`` output."""
+    pending_jobs, pending_nodes, _maint = _parse_squeue_pending_counts(
+        squeue_stdout,
+        excluded_reasons=excluded_reasons,
+    )
     return pending_jobs, pending_nodes
 
 
@@ -466,6 +575,7 @@ class SiteQueueSnapshot:
     fairshare: float = 0.5
     probed_at: float = 0.0
     detail: str = ""
+    maintenance_blocked: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this snapshot to a JSON-compatible dictionary."""
@@ -481,6 +591,7 @@ class SiteQueueSnapshot:
             "fairshare": self.fairshare,
             "probed_at": self.probed_at,
             "detail": self.detail,
+            "maintenance_blocked": self.maintenance_blocked,
         }
 
 
@@ -498,30 +609,44 @@ def parse_sinfo_squeue_snapshot(
 
     Counts truly idle nodes from ``sinfo_stdout`` and pending jobs/nodes from
     ``squeue_stdout`` after excluding non-schedulable reasons such as
-    ``JobHeldUser`` and ``Dependency``.
+    ``JobHeldUser`` and ``Dependency``. Marks ``healthy=False`` and
+    ``maintenance_blocked=True`` when maintenance-blocked pending jobs dominate
+    the queue or all parsed nodes are in maintenance/unavailable states.
     """
     cleaned_site = str(site_id).strip()
     if not cleaned_site:
         raise ValueError("site_id must be non-empty")
-    idle_nodes = _parse_sinfo_idle_nodes(sinfo_stdout or "")
-    pending_jobs, pending_nodes = _parse_squeue_schedulable_pending(
+    idle_nodes, all_nodes_unavailable = _parse_sinfo_idle_and_availability(sinfo_stdout or "")
+    pending_jobs, pending_nodes, maint_pending_jobs = _parse_squeue_pending_counts(
         squeue_stdout or "",
         excluded_reasons=excluded_reasons,
     )
+    maint_blocked = (
+        maint_pending_jobs > 0 and (maint_pending_jobs >= pending_jobs or maint_pending_jobs >= 2)
+    ) or all_nodes_unavailable
     ts = time.time() if probed_at is None else float(probed_at)
-    summary = detail.strip() or (
-        f"idle_nodes={idle_nodes}, schedulable_pending_jobs={pending_jobs}, "
-        f"schedulable_pending_nodes={pending_nodes}, fairshare={float(fairshare):.3f}"
-    )
+    if maint_blocked:
+        maint_summary = (
+            f"maintenance blocked (maint_pending_jobs={maint_pending_jobs}, "
+            f"schedulable_pending_jobs={pending_jobs}, idle_nodes={idle_nodes}, "
+            f"all_nodes_unavailable={all_nodes_unavailable})"
+        )
+        summary = f"{maint_summary}; {detail.strip()}" if detail.strip() else maint_summary
+    else:
+        summary = detail.strip() or (
+            f"idle_nodes={idle_nodes}, schedulable_pending_jobs={pending_jobs}, "
+            f"schedulable_pending_nodes={pending_nodes}, fairshare={float(fairshare):.3f}"
+        )
     return SiteQueueSnapshot(
         site_id=cleaned_site,
-        healthy=True,
+        healthy=not maint_blocked,
         idle_nodes=idle_nodes,
         schedulable_pending_jobs=pending_jobs,
         schedulable_pending_nodes=pending_nodes,
         fairshare=float(fairshare),
         probed_at=ts,
         detail=summary,
+        maintenance_blocked=maint_blocked,
     )
 
 
@@ -804,6 +929,8 @@ class _SiteProbeState:
     last_merged_snapshot: SiteQueueSnapshot | None = None
     last_local_allocations: tuple[tuple[int, float], ...] = ()
     last_local_gang_allocations: tuple[tuple[int, int, float], ...] = ()
+    unavailable_until: float | None = None
+    unavailable_reason: str = ""
 
 
 class AdaptiveSiteRouter:
@@ -864,13 +991,97 @@ class AdaptiveSiteRouter:
             return None if state is None else state.last_merged_snapshot
 
     def invalidate_cache(self, site_id: str | None = None) -> None:
-        """Reset cached queue probe timestamps so the next probe queries fresh state."""
+        """Reset cached queue probe timestamps and circuit breakers for fresh probing."""
         with self._lock:
             targets = [str(site_id).strip()] if site_id is not None else list(self._endpoint_order)
             for sid in targets:
                 state = self._cache.get(sid)
                 if state is not None:
                     state.last_probe_at = None
+                    state.unavailable_until = None
+                    state.unavailable_reason = ""
+
+    def mark_site_unavailable(
+        self,
+        site_id: str,
+        *,
+        reason: str,
+        ttl_s: float = DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
+        now: float | None = None,
+    ) -> SiteQueueSnapshot:
+        """Trip a TTL-bounded circuit breaker marking ``site_id`` maintenance-blocked."""
+        endpoint = self.get_endpoint(site_id)
+        now_ts = float(self._clock()) if now is None else float(now)
+        eff_ttl = max(0.0, float(ttl_s))
+        eff_reason = str(reason or "").strip() or "site marked unavailable"
+        snap = SiteQueueSnapshot(
+            site_id=endpoint.site_id,
+            healthy=False,
+            probed_at=now_ts,
+            detail=eff_reason,
+            maintenance_blocked=True,
+        )
+        with self._lock:
+            state = self._cache[endpoint.site_id]
+            state.unavailable_until = now_ts + eff_ttl
+            state.unavailable_reason = eff_reason
+            state.queue_snapshot = snap
+            state.last_merged_snapshot = snap
+            state.last_probe_at = now_ts
+            state.last_error = eff_reason
+            state.last_local_allocations = ()
+            state.last_local_gang_allocations = ()
+        logger.warning(
+            "marked site %s unavailable for %.0fs: %s",
+            endpoint.site_id,
+            eff_ttl,
+            eff_reason,
+        )
+        return snap
+
+    def _active_unavailable_locked(self, site_id: str, now_ts: float) -> SiteQueueSnapshot | None:
+        state = self._cache[site_id]
+        if state.unavailable_until is None:
+            return None
+        if now_ts < state.unavailable_until:
+            snap = state.queue_snapshot
+            if snap is not None and not snap.healthy and snap.maintenance_blocked:
+                return snap
+            return SiteQueueSnapshot(
+                site_id=site_id,
+                healthy=False,
+                probed_at=state.last_probe_at or now_ts,
+                detail=state.unavailable_reason or "site marked unavailable",
+                maintenance_blocked=True,
+            )
+        state.unavailable_until = None
+        state.unavailable_reason = ""
+        state.queue_snapshot = None
+        state.last_probe_at = None
+        return None
+
+    def _blocked_window_snapshot(
+        self, endpoint: SiteEndpoint, now_ts: float
+    ) -> SiteQueueSnapshot | None:
+        with self._lock:
+            unavail = self._active_unavailable_locked(endpoint.site_id, now_ts)
+            if unavail is not None:
+                return unavail
+            state = self._cache[endpoint.site_id]
+            if (
+                state.queue_snapshot is not None
+                and state.queue_snapshot.maintenance_blocked
+                and state.last_probe_at is not None
+                and (now_ts - state.last_probe_at) < endpoint.min_probe_interval_s
+            ):
+                return state.queue_snapshot
+        return None
+
+    def is_site_unavailable(self, site_id: str, *, now: float | None = None) -> bool:
+        """Return True if ``site_id`` is currently inside a maintenance/unavailable window."""
+        endpoint = self.get_endpoint(site_id)
+        now_ts = float(self._clock()) if now is None else float(now)
+        return self._blocked_window_snapshot(endpoint, now_ts) is not None
 
     def probe_site(
         self,
@@ -892,17 +1103,25 @@ class AdaptiveSiteRouter:
         now_ts = float(self._clock()) if now is None else float(now)
 
         with self._site_locks[endpoint.site_id]:
+            with self._lock:
+                state = self._cache[endpoint.site_id]
+                if force:
+                    state.unavailable_until = None
+                    state.unavailable_reason = ""
+                else:
+                    unavail_snap = self._active_unavailable_locked(endpoint.site_id, now_ts)
+                    if unavail_snap is not None:
+                        state.last_merged_snapshot = unavail_snap
+                        return unavail_snap
+                prev_queue = state.queue_snapshot
+                last_probe_at = state.last_probe_at
+
             local_summary = _inspect_local_watchers(
                 endpoint.resolve_local_spool_dir(),
                 now=now_ts,
                 stale_s=self.watcher_stale_s,
                 default_remaining_s=float(endpoint.max_wall_s),
             )
-
-            with self._lock:
-                state = self._cache[endpoint.site_id]
-                prev_queue = state.queue_snapshot
-                last_probe_at = state.last_probe_at
 
             if endpoint.queue_probe_fn is None:
                 base = SiteQueueSnapshot(
@@ -1002,6 +1221,7 @@ class AdaptiveSiteRouter:
         normalized = replace(
             probed,
             site_id=endpoint.site_id,
+            healthy=False if probed.maintenance_blocked else probed.healthy,
             probed_at=now_ts if probed.probed_at <= 0.0 else probed.probed_at,
         )
         with self._lock:
@@ -1011,6 +1231,8 @@ class AdaptiveSiteRouter:
             if normalized.healthy:
                 state.consecutive_failures = 0
                 state.last_error = ""
+                state.unavailable_until = None
+                state.unavailable_reason = ""
                 state.last_healthy_snapshot = normalized
             else:
                 state.consecutive_failures += 1
@@ -1167,6 +1389,13 @@ class AdaptiveSiteRouter:
         snapshots: dict[str, SiteQueueSnapshot] = {}
         local_snapshots: dict[str, SiteQueueSnapshot] = {}
         skip_notes: list[str] = []
+        failover_notes: list[str] = []
+        failover_seen: set[str] = set()
+
+        def _record_failover(sid: str, note: str) -> None:
+            if sid not in failover_seen:
+                failover_seen.add(sid)
+                failover_notes.append(note)
 
         # Tier 0: explicit pinned site (e.g. same-cluster paired A/B comparison).
         if pref:
@@ -1182,42 +1411,68 @@ class AdaptiveSiteRouter:
                         f"preferred_site={pref_ep.site_id!r} skipped ({constraint_err})"
                     )
                 else:
-                    pref_local, pref_local_summary = self._probe_local_only(pref_ep, now_ts)
-                    local_snapshots[pref_ep.site_id] = pref_local
-                    if (
-                        pref_local.healthy
-                        and pref_local_summary.found_records
-                        and self._instant_watcher_remaining_s(
-                            pref_ep.site_id, pref_local, eff_gpus, min_remaining_s
+                    pref_blocked = self._blocked_window_snapshot(pref_ep, now_ts)
+                    if pref_blocked is not None:
+                        snapshots[pref_ep.site_id] = pref_blocked
+                        block_detail = pref_blocked.detail or "site unavailable"
+                        skip_notes.append(
+                            f"preferred_site={pref_ep.site_id!r} skipped "
+                            f"(maintenance blocked: {block_detail})"
                         )
-                        is not None
-                    ):
-                        return SiteSelection(
-                            site_id=pref_ep.site_id,
-                            tier="pinned",
-                            snapshot=pref_local,
-                            reason=(
-                                f"pinned to preferred_site={pref_ep.site_id!r} "
-                                f"(local free watcher ready, req_gpus={eff_gpus}, "
-                                f"req_wall_s={eff_wall_s}s)"
-                            ),
+                        _record_failover(
+                            pref_ep.site_id,
+                            f"{pref_ep.site_id}: maintenance blocked ({block_detail})",
                         )
-                    pref_snap = self.probe_site(pref_ep.site_id, now=now_ts)
-                    snapshots[pref_ep.site_id] = pref_snap
-                    if pref_snap.healthy:
-                        return SiteSelection(
-                            site_id=pref_ep.site_id,
-                            tier="pinned",
-                            snapshot=pref_snap,
-                            reason=(
-                                f"pinned to preferred_site={pref_ep.site_id!r} "
-                                f"(healthy, req_gpus={eff_gpus}, req_wall_s={eff_wall_s}s)"
-                            ),
+                    else:
+                        pref_local, pref_local_summary = self._probe_local_only(pref_ep, now_ts)
+                        local_snapshots[pref_ep.site_id] = pref_local
+                        if (
+                            pref_local.healthy
+                            and not pref_local.maintenance_blocked
+                            and pref_local_summary.found_records
+                            and self._instant_watcher_remaining_s(
+                                pref_ep.site_id, pref_local, eff_gpus, min_remaining_s
+                            )
+                            is not None
+                        ):
+                            return SiteSelection(
+                                site_id=pref_ep.site_id,
+                                tier="pinned",
+                                snapshot=pref_local,
+                                reason=(
+                                    f"pinned to preferred_site={pref_ep.site_id!r} "
+                                    f"(local free watcher ready, req_gpus={eff_gpus}, "
+                                    f"req_wall_s={eff_wall_s}s)"
+                                ),
+                            )
+                        pref_snap = self.probe_site(pref_ep.site_id, now=now_ts)
+                        snapshots[pref_ep.site_id] = pref_snap
+                        if pref_snap.healthy and not pref_snap.maintenance_blocked:
+                            return SiteSelection(
+                                site_id=pref_ep.site_id,
+                                tier="pinned",
+                                snapshot=pref_snap,
+                                reason=(
+                                    f"pinned to preferred_site={pref_ep.site_id!r} "
+                                    f"(healthy, req_gpus={eff_gpus}, req_wall_s={eff_wall_s}s)"
+                                ),
+                            )
+                        pref_label = (
+                            "maintenance blocked" if pref_snap.maintenance_blocked else "unhealthy"
                         )
-                    skip_notes.append(f"preferred_site={pref_ep.site_id!r} skipped (unhealthy)")
+                        pref_detail = pref_snap.detail or "probe failed"
+                        skip_notes.append(
+                            f"preferred_site={pref_ep.site_id!r} skipped "
+                            f"({pref_label}: {pref_detail})"
+                        )
+                        _record_failover(
+                            pref_ep.site_id,
+                            f"{pref_ep.site_id}: {pref_label} ({pref_detail})",
+                        )
 
         # Tier 1 (zero-network fast path): check local `<spool>/watchers/*.json` across all
-        # statically-eligible sites BEFORE invoking any networked `queue_probe_fn`.
+        # statically-eligible sites BEFORE invoking any networked `queue_probe_fn`, skipping
+        # sites currently in a maintenance/unavailable circuit-breaker window.
         constrained_eligible: list[tuple[int, SiteEndpoint]] = []
         rejection_reasons: list[str] = list(skip_notes)
         local_tier1: list[tuple[float, int, int, SiteEndpoint, SiteQueueSnapshot]] = []
@@ -1228,6 +1483,13 @@ class AdaptiveSiteRouter:
             if constraint_err is not None:
                 rejection_reasons.append(f"{sid}: {constraint_err}")
                 continue
+            blocked_snap = self._blocked_window_snapshot(ep, now_ts)
+            if blocked_snap is not None:
+                snapshots[sid] = blocked_snap
+                msg = f"{sid}: maintenance blocked ({blocked_snap.detail or 'site unavailable'})"
+                rejection_reasons.append(msg)
+                _record_failover(sid, msg)
+                continue
             constrained_eligible.append((idx, ep))
             local_snap = local_snapshots.get(sid)
             if local_snap is None:
@@ -1237,7 +1499,7 @@ class AdaptiveSiteRouter:
             else:
                 with self._lock:
                     has_local = bool(self._cache[sid].last_local_allocations)
-            if local_snap.healthy and has_local:
+            if local_snap.healthy and not local_snap.maintenance_blocked and has_local:
                 rem_s = self._instant_watcher_remaining_s(
                     sid, local_snap, eff_gpus, min_remaining_s
                 )
@@ -1249,6 +1511,9 @@ class AdaptiveSiteRouter:
                 local_tier1,
                 key=lambda item: (-item[0], item[1], item[2]),
             )
+            failover_suffix = (
+                f"; failover excluding: {'; '.join(failover_notes)}" if failover_notes else ""
+            )
             return SiteSelection(
                 site_id=best_ep.site_id,
                 tier="instant_free_watcher",
@@ -1258,7 +1523,7 @@ class AdaptiveSiteRouter:
                     f"(local watcher hit, queue probe skipped; "
                     f"alive_free_gpus={best_snap.alive_free_gpus} >= {eff_gpus}, "
                     f"remaining_s={best_rem:.0f}s >= {min_remaining_s:.0f}s, "
-                    f"priority={best_ep.priority})"
+                    f"priority={best_ep.priority}){failover_suffix}"
                 ),
             )
 
@@ -1269,12 +1534,17 @@ class AdaptiveSiteRouter:
             if snap is None:
                 snap = self.probe_site(ep.site_id, now=now_ts)
                 snapshots[ep.site_id] = snap
-            if not snap.healthy:
-                rejection_reasons.append(
-                    f"{ep.site_id}: unhealthy ({snap.detail or 'probe failed'})"
-                )
+            if not snap.healthy or snap.maintenance_blocked:
+                status_label = "maintenance blocked" if snap.maintenance_blocked else "unhealthy"
+                msg = f"{ep.site_id}: {status_label} ({snap.detail or 'probe failed'})"
+                rejection_reasons.append(msg)
+                _record_failover(ep.site_id, msg)
                 continue
             eligible.append((idx, ep, snap))
+
+        failover_suffix = (
+            f"; failover excluding: {'; '.join(failover_notes)}" if failover_notes else ""
+        )
 
         # Tier 1 (post-probe fallback for remote-only sites where watcher state comes from probe).
         tier1_candidates: list[tuple[float, int, int, SiteEndpoint, SiteQueueSnapshot]] = []
@@ -1296,7 +1566,7 @@ class AdaptiveSiteRouter:
                     f"instant_free_watcher on {best_ep.site_id!r} "
                     f"(alive_free_gpus={best_snap.alive_free_gpus} >= {eff_gpus}, "
                     f"remaining_s={best_rem:.0f}s >= {min_remaining_s:.0f}s, "
-                    f"priority={best_ep.priority})"
+                    f"priority={best_ep.priority}){failover_suffix}"
                 ),
             )
 
@@ -1338,6 +1608,7 @@ class AdaptiveSiteRouter:
                     f"pending_jobs={best_snap.schedulable_pending_jobs}, "
                     f"pending_nodes={best_snap.schedulable_pending_nodes}, "
                     f"fairshare={best_snap.fairshare:.3f}, priority={best_ep.priority})"
+                    f"{failover_suffix}"
                 ),
             )
 
@@ -1496,7 +1767,8 @@ class MultiSiteSpoolExecutor:
     def free_gpus(self) -> int:
         """Report aggregate schedulable GPU capacity summed across healthy sites."""
         healthy_total = 0
-        all_total = 0
+        non_maint_total = 0
+        any_non_maint = False
         for ep in self.router.endpoints:
             ep_cap = max(1, int(ep.gpus_per_node)) * max(1, int(ep.max_nodes))
             fn = getattr(ep.spool_executor, "free_gpus", None)
@@ -1505,11 +1777,16 @@ class MultiSiteSpoolExecutor:
                     ep_cap = max(1, int(fn()))
                 except Exception:
                     pass
-            all_total += ep_cap
             snap = self.router.cached_snapshot(ep.site_id)
+            if snap is not None and snap.maintenance_blocked:
+                continue
+            any_non_maint = True
+            non_maint_total += ep_cap
             if snap is None or snap.healthy:
                 healthy_total += ep_cap
-        return max(1, healthy_total if healthy_total > 0 else all_total)
+        if not any_non_maint:
+            return 0
+        return max(1, healthy_total if healthy_total > 0 else non_maint_total)
 
     def resource_snapshot(self) -> dict[str, Any]:
         """Return a multi-site resource snapshot for ``PerfOptimizeV2Workflow``."""
@@ -2553,7 +2830,17 @@ class MultiSiteSpoolExecutor:
             if callable(exec_ensure):
                 try:
                     raw = _call_filtered(exec_ensure, now=now)
-                    decisions.append(_normalize_lease_decision(raw, ep))
+                    normalized = _normalize_lease_decision(raw, ep)
+                    if str(normalized.get("action") or "").strip().upper() == "MAINTENANCE_BLOCKED":
+                        self.router.mark_site_unavailable(
+                            ep.site_id,
+                            reason=str(
+                                normalized.get("reason")
+                                or "site blocked by maintenance reservation"
+                            ),
+                            ttl_s=DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
+                        )
+                    decisions.append(normalized)
                 except Exception as exc:
                     logger.warning(
                         "ensure_capacity_for_pending failed on site %s: %s", ep.site_id, exc
@@ -2601,7 +2888,16 @@ class MultiSiteSpoolExecutor:
                     idle_since=self._site_idle_since.setdefault(ep.site_id, {}),
                     now=now,
                 )
-                decisions.append(_normalize_lease_decision(raw, ep))
+                normalized = _normalize_lease_decision(raw, ep)
+                if str(normalized.get("action") or "").strip().upper() == "MAINTENANCE_BLOCKED":
+                    self.router.mark_site_unavailable(
+                        ep.site_id,
+                        reason=str(
+                            normalized.get("reason") or "site blocked by maintenance reservation"
+                        ),
+                        ttl_s=DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
+                    )
+                decisions.append(normalized)
             except Exception as exc:
                 logger.warning("ensure_capacity_for_pending failed on site %s: %s", ep.site_id, exc)
                 decisions.append(
@@ -2623,10 +2919,10 @@ class MultiSiteSpoolExecutor:
         """Run lease reclaim and capacity checks across all sites and return the top event.
 
         Returns a dict directly compatible with ``PerfGraphOrchestrator`` ``on_lease_tick``
-        (prioritizing ``PROVISIONED`` > ``EXCEEDS_MAX_WALL`` > ``RECLAIMED`` >
-        ``ALREADY_PENDING`` > ``NOOP`` with ``site_id`` and ``interconnect_class`` attached
-        for ``milestones.jsonl``), while preserving every site's decision under
-        ``site_decisions``.
+        (prioritizing ``PROVISIONED`` > ``EXCEEDS_MAX_WALL`` > ``MAINTENANCE_BLOCKED`` >
+        ``RECLAIMED`` > ``ALREADY_PENDING`` > ``NOOP`` with ``site_id`` and
+        ``interconnect_class`` attached for ``milestones.jsonl``), while preserving every
+        site's decision under ``site_decisions``.
         """
         decisions = self.ensure_capacity_for_all_sites(now=now)
         if not decisions:
@@ -2650,9 +2946,12 @@ class MultiSiteSpoolExecutor:
 
 
 __all__ = [
+    "DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S",
     "DEFAULT_MIN_PROBE_INTERVAL_S",
     "DEFAULT_UNHEALTHY_FAILURE_THRESHOLD",
     "DEFAULT_WATCHER_HANDOVER_MARGIN_S",
+    "MAINTENANCE_NODE_STATES",
+    "MAINTENANCE_REASON_TOKENS",
     "NON_SCHEDULABLE_PENDING_REASONS",
     "AdaptiveSiteRouter",
     "MultiSiteSpoolExecutor",
@@ -2660,5 +2959,6 @@ __all__ = [
     "SiteQueueSnapshot",
     "SiteSelection",
     "SiteSelectionTier",
+    "is_maintenance_reason",
     "parse_sinfo_squeue_snapshot",
 ]

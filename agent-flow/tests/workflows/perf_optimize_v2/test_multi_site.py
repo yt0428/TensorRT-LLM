@@ -21,11 +21,15 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     LeaseSpec,
 )
 from agent_flow.workflows.perf_optimize_v2.execution.multi_site import (
+    DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
     DEFAULT_MIN_PROBE_INTERVAL_S,
+    MAINTENANCE_NODE_STATES,
+    MAINTENANCE_REASON_TOKENS,
     AdaptiveSiteRouter,
     MultiSiteSpoolExecutor,
     SiteEndpoint,
     SiteQueueSnapshot,
+    is_maintenance_reason,
     parse_sinfo_squeue_snapshot,
 )
 from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
@@ -2467,3 +2471,578 @@ def test_multi_site_ensure_capacity_reclaims_idle_leases_and_records_milestones(
         and r.get("site_id") == "site-a"
         for r in ms_records
     )
+
+
+# ---------------------------------------------------------------------------
+# 10. Maintenance Window Detection, Circuit Breaker & Seamless Failover
+# ---------------------------------------------------------------------------
+
+
+def test_parse_sinfo_squeue_snapshot_detects_maintenance_window_and_unavailable_nodes() -> None:
+    """Draining idle nodes + maintenance pending reasons must mark site unhealthy/blocked."""
+    assert "reserved for maintenance" in MAINTENANCE_REASON_TOKENS
+    assert "maint" in MAINTENANCE_NODE_STATES
+    assert is_maintenance_reason("(ReqNodeNotAvail, Reserved for maintenance)") is True
+    assert is_maintenance_reason("PartitionDown") is True
+    assert is_maintenance_reason("(Resources)") is False
+
+    # 1. Pre-maintenance draining cluster: sinfo still shows 42 idle nodes, while squeue jobs
+    #    are locked in (ReqNodeNotAvail, Reserved for maintenance).
+    sinfo_draining = """
+PARTITION AVAIL  TIMELIMIT  NODES  STATE NODELIST
+gpu*         up 4-00:00:00     42   idle node[001-042]
+gpu*         up 4-00:00:00     18  alloc node[043-060]
+gpu*         up 4-00:00:00      2  drain node[061-062]
+"""
+    squeue_pipe_maint = "\n".join(
+        [
+            "50001|PENDING|4|(ReqNodeNotAvail, Reserved for maintenance)",
+            "50002|PENDING|4|(ReqNodeNotAvail, Reserved for maintenance)",
+            "50003|PENDING|2|ReqNodeNotAvail, Reserved for maintenance",
+            "50004|RUNNING|4|node[043-046]",
+        ]
+    )
+    snap = parse_sinfo_squeue_snapshot(
+        "site-b", sinfo_draining, squeue_pipe_maint, probed_at=2000.0
+    )
+    assert snap.healthy is False
+    assert snap.maintenance_blocked is True
+    assert snap.idle_nodes == 42
+    assert snap.schedulable_pending_jobs == 0
+    assert snap.schedulable_pending_nodes == 0
+    assert "maintenance blocked" in snap.detail
+    assert "maint_pending_jobs=3" in snap.detail
+    assert snap.to_dict()["maintenance_blocked"] is True
+    assert snap.to_dict()["healthy"] is False
+
+    # Compact %t|%D|%R and tabular squeue formats also detect maintenance reservations.
+    snap_compact = parse_sinfo_squeue_snapshot(
+        "site-b",
+        sinfo_draining,
+        "PD|4|(ReqNodeNotAvail, Reserved for maintenance)\nPD|2|(PartitionInactive)\n",
+    )
+    assert snap_compact.healthy is False
+    assert snap_compact.maintenance_blocked is True
+
+    squeue_tabular_maint = """
+             JOBID PARTITION     NAME     USER ST       TIME  NODES NODELIST(REASON)
+            600001       gpu   lease1    user1 PD       0:00      4 (ReqNodeNotAvail, Reserved for maintenance)
+            600002       gpu   lease2    user1 PD       0:00      4 (ReqNodeNotAvail, Reserved for maintenance)
+"""
+    snap_tabular = parse_sinfo_squeue_snapshot("site-b", sinfo_draining, squeue_tabular_maint)
+    assert snap_tabular.healthy is False
+    assert snap_tabular.maintenance_blocked is True
+
+    # 2. Active maintenance: all parsed nodes are maint/resv/drng/down with 0 idle and empty squeue.
+    sinfo_all_maint = """
+PARTITION AVAIL  TIMELIMIT  NODES  STATE NODELIST
+gpu*         up 4-00:00:00     40  maint node[001-040]
+gpu*         up 4-00:00:00     16   resv node[041-056]
+gpu*         up 4-00:00:00      4   drng node[057-060]
+"""
+    snap_all_unavail = parse_sinfo_squeue_snapshot("site-b", sinfo_all_maint, "")
+    assert snap_all_unavail.healthy is False
+    assert snap_all_unavail.maintenance_blocked is True
+    assert snap_all_unavail.idle_nodes == 0
+    assert "all_nodes_unavailable=True" in snap_all_unavail.detail
+
+    # Partition AVAIL=down with idle nodes is also treated as all nodes unavailable.
+    snap_part_down = parse_sinfo_squeue_snapshot(
+        "site-b",
+        "PARTITION AVAIL TIMELIMIT NODES STATE NODELIST\ngpu* down 4-00:00:00 32 idle node[01-32]\n",
+        "",
+    )
+    assert snap_part_down.healthy is False
+    assert snap_part_down.maintenance_blocked is True
+
+    # 3. Busy healthy cluster (100% alloc, 0 idle, normal Resources queue) stays healthy!
+    snap_busy = parse_sinfo_squeue_snapshot(
+        "site-a",
+        "PARTITION AVAIL TIMELIMIT NODES STATE NODELIST\ngpu* up 4-00:00:00 32 alloc node[01-32]\n",
+        "7001|PENDING|4|(Resources)\n7002|PENDING|2|(Priority)\n",
+    )
+    assert snap_busy.healthy is True
+    assert snap_busy.maintenance_blocked is False
+    assert snap_busy.schedulable_pending_jobs == 2
+
+    # 4. Single isolated maintenance job alongside 5 normal pending jobs stays healthy
+    #    (maint job is excluded from schedulable count), whereas >= 2 maint jobs trips block.
+    squeue_one_maint = "\n".join(
+        [
+            "7101|PENDING|4|(ReqNodeNotAvail, Reserved for maintenance)",
+            *[f"720{i}|PENDING|1|(Resources)" for i in range(5)],
+        ]
+    )
+    snap_one_maint = parse_sinfo_squeue_snapshot("site-a", sinfo_draining, squeue_one_maint)
+    assert snap_one_maint.healthy is True
+    assert snap_one_maint.maintenance_blocked is False
+    assert snap_one_maint.schedulable_pending_jobs == 5
+
+    squeue_two_maint = "\n".join(
+        [
+            "7101|PENDING|4|(ReqNodeNotAvail, Reserved for maintenance)",
+            "7102|PENDING|4|(ReqNodeNotAvail, Reserved for maintenance)",
+            *[f"720{i}|PENDING|1|(Resources)" for i in range(5)],
+        ]
+    )
+    snap_two_maint = parse_sinfo_squeue_snapshot("site-a", sinfo_draining, squeue_two_maint)
+    assert snap_two_maint.healthy is False
+    assert snap_two_maint.maintenance_blocked is True
+
+
+def test_build_site_queue_probe_requests_reason_format_and_falls_back_on_broker_flag_reject(
+    tmp_path: Path,
+) -> None:
+    """cli._build_site_queue_probe passes reason format to squeue and detects maintenance."""
+    import yaml
+
+    from agent_flow.workflows.perf_optimize_v2.cli import _build_site_queue_probe
+    from agent_flow.workflows.perf_optimize_v2.spec.task_schema import load_and_validate_task_yaml
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(
+        yaml.safe_dump(
+            {
+                "identity": {
+                    "trtllm_repo_path": str(repo_dir),
+                    "base_ref": "HEAD",
+                    "checkpoint_path": str(tmp_path / "ckpt"),
+                    "arch": "sm_100",
+                },
+                "scenario": {
+                    "harness": "aiperf_agentx",
+                    "harness_config": {"preset": "agentx_v2"},
+                    "metric_policy": {
+                        "x_axis": "interactivity_tok_s_user",
+                        "y_axis": "throughput_tok_s_gpu",
+                        "count_cached_tokens": True,
+                    },
+                    "invariants": {"max_seq_len": 131072},
+                },
+                "agents": {"defaults": {"backend": "devin", "model": "gemini-4-neon-xhigh"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    site_b_file = tmp_path / "site-b.yaml"
+    site_b_file.write_text(
+        yaml.safe_dump(
+            {
+                "trtllm_repo_path": str(repo_dir),
+                "device": {"arch": "sm_100", "gpus_per_node": 4},
+                "environment": {
+                    "kind": "slurm_lease_spool",
+                    "spool": "/shared/site-b/spools/bench",
+                    "lease": {
+                        "provider": "slurm_broker",
+                        "partition": "gpu-part",
+                        "max_nodes": 8,
+                        "helper_extra_args": ["--cluster", "cluster-b"],
+                    },
+                    "access": {"helper_cmd": ["/opt/bin/slurm-broker"]},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec_b = load_and_validate_task_yaml(task_file, site_path=site_b_file)
+
+    seen_cmds: list[list[str]] = []
+
+    def _runner_direct_reason(argv: Sequence[str]) -> CommandOutput:
+        cmd = [str(a) for a in argv]
+        seen_cmds.append(cmd)
+        if "sinfo" in cmd:
+            return CommandOutput(
+                0,
+                stdout=(
+                    "PARTITION AVAIL TIMELIMIT NODES STATE NODELIST\n"
+                    "gpu-part up 4-00:00:00 40 idle node[01-40]\n"
+                ),
+            )
+        if "squeue" in cmd:
+            assert "-o" in cmd and "%R" in cmd[cmd.index("-o") + 1]
+            return CommandOutput(
+                0,
+                stdout=(
+                    "8001|PENDING|4|(ReqNodeNotAvail, Reserved for maintenance)\n"
+                    "8002|PENDING|4|(ReqNodeNotAvail, Reserved for maintenance)\n"
+                ),
+            )
+        return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+    probe_fn = _build_site_queue_probe("site-b", spec_b, command_runner=_runner_direct_reason)
+    snap = probe_fn()
+    assert snap.healthy is False
+    assert snap.maintenance_blocked is True
+    assert snap.idle_nodes == 40
+    assert any("squeue" in cmd and "-o" in cmd for cmd in seen_cmds)
+
+    # Broker that rejects -o falls back cleanly to plain `query <cluster> squeue -p <part>`.
+    fallback_cmds: list[list[str]] = []
+
+    def _runner_flag_reject(argv: Sequence[str]) -> CommandOutput:
+        cmd = [str(a) for a in argv]
+        fallback_cmds.append(cmd)
+        if "sinfo" in cmd:
+            return CommandOutput(
+                0,
+                stdout="PARTITION AVAIL TIMELIMIT NODES STATE NODELIST\ngpu-part up 4-00:00:00 20 idle node[01-20]\n",
+            )
+        if "squeue" in cmd and "-o" in cmd:
+            return CommandOutput(2, stderr="unrecognized arguments: -o")
+        if "squeue" in cmd:
+            return CommandOutput(
+                0,
+                stdout=(
+                    "JOBID PARTITION NAME USER ST TIME NODES NODELIST(REASON)\n"
+                    "8001 gpu-part l1 u1 PD 0:00 4 (ReqNodeNotAvail, Reserved for maintenance)\n"
+                    "8002 gpu-part l2 u1 PD 0:00 4 (ReqNodeNotAvail, Reserved for maintenance)\n"
+                ),
+            )
+        return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+    probe_fb = _build_site_queue_probe("site-b", spec_b, command_runner=_runner_flag_reject)
+    snap_fb = probe_fb()
+    assert snap_fb.healthy is False
+    assert snap_fb.maintenance_blocked is True
+    assert len([c for c in fallback_cmds if "squeue" in c]) == 2
+
+
+def test_router_maintenance_failover_skips_lingering_watchers_and_recovers_after_ttl(
+    tmp_path: Path,
+) -> None:
+    """Maintenance-blocked site-b fails over to site-a, ignores lingering watchers, recovers post-TTL."""
+    exec_a, _spool_a, _ = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, _ = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+
+    site_b_in_maint = {"active": True}
+    probe_b_calls = 0
+
+    def _probe_a() -> SiteQueueSnapshot:
+        return parse_sinfo_squeue_snapshot(
+            "site-a",
+            "PARTITION AVAIL TIMELIMIT NODES STATE NODELIST\ngpu* up 4-00:00:00 4 idle node[01-04]\n",
+            "101|PENDING|1|(Resources)\n",
+            fairshare=0.6,
+        )
+
+    def _probe_b() -> SiteQueueSnapshot:
+        nonlocal probe_b_calls
+        probe_b_calls += 1
+        sinfo = (
+            "PARTITION AVAIL TIMELIMIT NODES STATE NODELIST\n"
+            "gpu* up 4-00:00:00 48 idle node[01-48]\n"
+        )
+        if site_b_in_maint["active"]:
+            squeue = (
+                "501|PENDING|4|(ReqNodeNotAvail, Reserved for maintenance)\n"
+                "502|PENDING|4|(ReqNodeNotAvail, Reserved for maintenance)\n"
+            )
+        else:
+            squeue = ""
+        return parse_sinfo_squeue_snapshot("site-b", sinfo, squeue, fairshare=0.95)
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a", exec_a, priority=0, min_probe_interval_s=180.0, queue_probe_fn=_probe_a
+            ),
+            SiteEndpoint(
+                "site-b", exec_b, priority=1, min_probe_interval_s=180.0, queue_probe_fn=_probe_b
+            ),
+        ]
+    )
+
+    # 1. On-demand probe detects Reserved for maintenance on site-b (despite 48 idle nodes)
+    #    and seamlessly fails over to healthy site-a with explicit failover reason.
+    t0 = 10_000.0
+    sel1 = router.select_site(req_gpus=4, req_wall_s=1800, now=t0)
+    assert sel1.site_id == "site-a"
+    assert sel1.tier == "fastest_queue"
+    assert "failover excluding:" in sel1.reason
+    assert "site-b" in sel1.reason
+    assert "maintenance blocked" in sel1.reason
+    assert probe_b_calls == 1
+
+    # 2. Even if a lingering watcher file appears on site-b during cooldown, Tier 1 skips it!
+    _write_watcher(
+        spool_b,
+        "w-lingering",
+        alive_epoch=t0 + 15.0,
+        free=("0", "1", "2", "3"),
+        remaining_s=7200.0,
+    )
+    sel_during_cooldown = router.select_site(req_gpus=4, req_wall_s=1800, now=t0 + 20.0)
+    assert sel_during_cooldown.site_id == "site-a"
+    assert probe_b_calls == 1  # No repeated probe during cooldown.
+
+    # 3. Explicit mark_site_unavailable(ttl_s=600.0) circuit-breaks site-b beyond min_probe_interval_s
+    #    (even when preferred_site="site-b" and a local watcher file is present).
+    router.mark_site_unavailable(
+        "site-b",
+        reason="site blocked by maintenance reservation",
+        ttl_s=600.0,
+        now=t0 + 30.0,
+    )
+    assert router.is_site_unavailable("site-b", now=t0 + 300.0) is True
+    sel_pinned_failover = router.select_site(
+        req_gpus=4,
+        req_wall_s=1800,
+        preferred_site="site-b",
+        now=t0 + 300.0,
+    )
+    assert sel_pinned_failover.site_id == "site-a"
+    assert "site-b" in sel_pinned_failover.reason
+    assert probe_b_calls == 1  # Still inside 600s TTL (t0+300 < t0+630).
+
+    # 4. Once maintenance ends and TTL expires (t0 + 630s), router auto-reprobes and shifts back!
+    site_b_in_maint["active"] = False
+    (spool_b / "watchers" / "w-lingering.json").unlink()
+    assert router.is_site_unavailable("site-b", now=t0 + 630.0) is False
+    sel_recovered = router.select_site(req_gpus=4, req_wall_s=1800, now=t0 + 630.0)
+    assert sel_recovered.site_id == "site-b"
+    assert sel_recovered.tier == "fastest_queue"
+    assert sel_recovered.snapshot.healthy is True
+    assert sel_recovered.snapshot.maintenance_blocked is False
+    assert probe_b_calls == 2
+
+
+def test_multi_site_ensure_capacity_maintenance_blocked_circuit_breaks_and_updates_free_gpus(
+    tmp_path: Path,
+) -> None:
+    """MAINTENANCE_BLOCKED from site-b auto-trips circuit breaker, updates free_gpus, and fails over."""
+    exec_a, spool_a, remote_spool_a = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, remote_spool_b = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+    runner_dir = _make_runner_dir(tmp_path)
+    base_cfg = tmp_path / "base_cfg.yaml"
+    base_cfg.write_text("tensor_parallel_size: 4\n", encoding="utf-8")
+
+    # Put one pending spool job on site-b whose active Slurm pending leases are blocked by maintenance.
+    (spool_b / "pending" / "job-maint-1.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho run\n",
+        encoding="utf-8",
+    )
+
+    spec_a = LeaseSpec(cluster="site-a", spool=remote_spool_a, nodes=1, gpus_per_node=4)
+    spec_b = LeaseSpec(cluster="site-b", spool=remote_spool_b, nodes=1, gpus_per_node=4)
+
+    probe_b_count = 0
+
+    def _probe_a() -> SiteQueueSnapshot:
+        return SiteQueueSnapshot("site-a", healthy=True, idle_nodes=2, schedulable_pending_jobs=1)
+
+    def _probe_b() -> SiteQueueSnapshot:
+        nonlocal probe_b_count
+        probe_b_count += 1
+        # Even if site-b's stale/optimistic probe claims 40 idle nodes, circuit breaker blocks it!
+        return SiteQueueSnapshot("site-b", healthy=True, idle_nodes=40, schedulable_pending_jobs=0)
+
+    def _fake_ensure(
+        spec: LeaseSpec,
+        local_spool: Path,
+        *,
+        broker_backend: Any = None,
+        session_entry_script: str = "",
+        max_wall_s: int | None = None,
+        max_nodes: int | None = None,
+        now: float | None = None,
+    ) -> LeaseDemandDecision:
+        del local_spool, broker_backend, session_entry_script, max_wall_s, max_nodes, now
+        if spec.cluster == "site-b":
+            return LeaseDemandDecision(
+                action="MAINTENANCE_BLOCKED",
+                job_id="9901,9902",
+                nodes=2,
+                reason=(
+                    "site blocked by maintenance reservation; cancelled 2 blocked pending lease(s): "
+                    "9901 ((ReqNodeNotAvail, Reserved for maintenance)), "
+                    "9902 ((ReqNodeNotAvail, Reserved for maintenance))"
+                ),
+            )
+        return LeaseDemandDecision(action="NOOP", reason="no pending spool jobs")
+
+    clock_now = [50_000.0]
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                exec_a,
+                lease_spec=spec_a,
+                gpus_per_node=4,
+                max_nodes=8,
+                priority=0,
+                interconnect_class="ib",
+                queue_probe_fn=_probe_a,
+            ),
+            SiteEndpoint(
+                "site-b",
+                exec_b,
+                lease_spec=spec_b,
+                gpus_per_node=4,
+                max_nodes=8,
+                priority=1,
+                interconnect_class="roce",
+                queue_probe_fn=_probe_b,
+            ),
+        ],
+        clock=lambda: clock_now[0],
+    )
+    multi = MultiSiteSpoolExecutor(router, lease_ensure_fn=_fake_ensure)
+
+    # Before maintenance detection: both sites counted (4 + 4 = 8 GPUs).
+    assert multi.free_gpus() == 8
+
+    # ensure_capacity_for_pending sees MAINTENANCE_BLOCKED on site-b and immediately trips breaker!
+    summary = multi.ensure_capacity_for_pending(now=clock_now[0])
+    assert summary["action"] == "MAINTENANCE_BLOCKED"
+    assert summary["site_id"] == "site-b"
+    assert summary["job_id"] == "9901,9902"
+    assert router.is_site_unavailable("site-b") is True
+
+    # free_gpus() immediately excludes maintenance-blocked site-b and reports only site-a (4 GPUs).
+    assert multi.free_gpus() == 4
+
+    # Subsequent submissions route 100% to healthy site-a with zero probes to site-b!
+    for i in range(3):
+        meta = multi.submit_bench_candidate(
+            {"id": f"cand-{i}", "gpus": 4},
+            commit_sha="abc1234",
+            runner_dir=runner_dir,
+            out_dir=tmp_path / f"out-{i}",
+            base_config_path=base_cfg,
+            wall_s=1800,
+        )
+        assert meta["site_id"] == "site-a"
+        assert "site-b" in meta["selection_reason"]
+        assert "maintenance blocked" in meta["selection_reason"]
+    assert probe_b_count == 0
+
+    # If all configured sites enter maintenance, free_gpus() reports 0 (never over-reports capacity).
+    router.mark_site_unavailable("site-a", reason="site-a maintenance", ttl_s=600.0)
+    assert multi.free_gpus() == 0
+    assert DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S == pytest.approx(600.0)
+
+    # End-to-end with real lease_bridge.ensure_capacity_for_pending + BrokerLeaseBackend:
+    # cancels maintenance-blocked pending lease on site-b and auto-circuit-breaks site-b.
+    exec_a2, _spool_a2, remote_spool_a2 = _make_mounted_executor(tmp_path / "e2e", "site-a")
+    exec_b2, spool_b2, remote_spool_b2 = _make_mounted_executor(tmp_path / "e2e", "site-b")
+    (spool_b2 / "pending" / "bench-e2e.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho e2e\n",
+        encoding="utf-8",
+    )
+    spec_a2 = LeaseSpec(
+        cluster="slurm_broker",
+        spool=remote_spool_a2,
+        nodes=1,
+        gpus_per_node=4,
+        helper_extra_args=("--cluster", "cluster-a"),
+    )
+    spec_b2 = LeaseSpec(
+        cluster="slurm_broker",
+        spool=remote_spool_b2,
+        nodes=1,
+        gpus_per_node=4,
+        helper_extra_args=("--cluster", "cluster-b"),
+    )
+    b2_cancels: list[tuple[str, ...]] = []
+    b2_submits: list[tuple[str, ...]] = []
+
+    def _b2_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "list" in cmd:
+            return CommandOutput(
+                0,
+                stdout=json.dumps(
+                    [
+                        {
+                            "job_id": "8801",
+                            "job_name": "perfopt-bench-lease-1n-m1",
+                            "state": "PENDING",
+                            "nodes": 1,
+                            "time_limit": "04:00:00",
+                            "reason": "(ReqNodeNotAvail, Reserved for maintenance)",
+                        }
+                    ]
+                ),
+            )
+        if "cancel" in cmd:
+            b2_cancels.append(cmd)
+            return CommandOutput(0, stdout="ok\n")
+        if "submit" in cmd:
+            b2_submits.append(cmd)
+            return CommandOutput(0, stdout=json.dumps({"job_id": "8899"}))
+        return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+    backend_b2 = BrokerLeaseBackend(
+        spec=spec_b2,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_b2_runner,
+    )
+    router_e2e = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                exec_a2,
+                lease_spec=spec_a2,
+                gpus_per_node=4,
+                max_nodes=8,
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-a", healthy=True, idle_nodes=1),
+            ),
+            SiteEndpoint(
+                "site-b",
+                exec_b2,
+                lease_spec=spec_b2,
+                broker_backend=backend_b2,
+                gpus_per_node=4,
+                max_nodes=8,
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-b", healthy=True, idle_nodes=50),
+            ),
+        ]
+    )
+    multi_e2e = MultiSiteSpoolExecutor(router_e2e)
+    e2e_summary = multi_e2e.ensure_capacity_for_pending()
+    assert e2e_summary["action"] == "MAINTENANCE_BLOCKED"
+    assert e2e_summary["site_id"] == "site-b"
+    assert e2e_summary["job_id"] == "8801"
+    assert b2_cancels == [("/opt/bin/slurm-broker", "job", "cancel", "cluster-b", "8801")]
+    assert b2_submits == []
+    assert router_e2e.is_site_unavailable("site-b") is True
+    assert multi_e2e.free_gpus() == 4
+    e2e_meta = multi_e2e.submit_sweep_plan(
+        {"id": "t-e2e", "gpus": 4},
+        sweep_points=[{"point_id": "c16", "concurrency": 16}],
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "e2e-out",
+        base_config_path=base_cfg,
+        wall_s=1800,
+    )
+    assert e2e_meta["site_id"] == "site-a"
+
+    # Also verify executor-delegated ensure_capacity_for_pending path auto-trips circuit breaker.
+    fake_a = _FakeSpoolExecutor("site-a", "/shared/site-a/spool", gpus_per_node=16)
+    fake_b = _FakeSpoolExecutor(
+        "site-b",
+        "/shared/site-b/spool",
+        gpus_per_node=16,
+        lease_decision=LeaseDemandDecision(
+            action="MAINTENANCE_BLOCKED",
+            job_id="7001",
+            nodes=1,
+            reason="site blocked by maintenance reservation; cancelled 1 blocked pending lease(s)",
+        ),
+    )
+    router_delegated = AdaptiveSiteRouter(
+        [
+            SiteEndpoint("site-a", fake_a, gpus_per_node=4, max_nodes=4),
+            SiteEndpoint("site-b", fake_b, gpus_per_node=4, max_nodes=4),
+        ]
+    )
+    multi_delegated = MultiSiteSpoolExecutor(router_delegated)
+    del_summary = multi_delegated.ensure_capacity_for_pending()
+    assert del_summary["action"] == "MAINTENANCE_BLOCKED"
+    assert del_summary["site_id"] == "site-b"
+    assert router_delegated.is_site_unavailable("site-b") is True
+    assert multi_delegated.free_gpus() == 16

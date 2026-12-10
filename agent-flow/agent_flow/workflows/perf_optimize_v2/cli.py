@@ -1511,9 +1511,11 @@ def _build_site_queue_probe(
         )
     )
     part_args = ["-p", partition] if partition else []
+    squeue_format_args = ["-h", "-o", "%i|%T|%D|%R"]
     eff_timeout = max(5, int(timeout_s))
 
     missing_cluster_reason = ""
+    squeue_fallback_argv: list[str] = []
     if provider == "slurm_broker":
         spec_cluster, broker_extra = _parse_broker_cluster_and_prefix(lease_helper_extra)
         resolved_cluster = spec_cluster or os.environ.get(ENV_BROKER_CLUSTER, "").strip()
@@ -1531,7 +1533,15 @@ def _build_site_queue_probe(
             squeue_argv: list[str] = []
         else:
             sinfo_argv = [*broker_prefix, "query", resolved_cluster, "sinfo", *part_args]
-            squeue_argv = [*broker_prefix, "query", resolved_cluster, "squeue", *part_args]
+            squeue_argv = [
+                *broker_prefix,
+                "query",
+                resolved_cluster,
+                "squeue",
+                *part_args,
+                *squeue_format_args,
+            ]
+            squeue_fallback_argv = [*broker_prefix, "query", resolved_cluster, "squeue", *part_args]
     elif helper_cmd_tokens:
         cmd_py, cmd_script, cmd_extra = split_helper_cmd(helper_cmd_tokens)
         eff_py = cmd_py or ("python3" if cmd_script.endswith(".py") else "")
@@ -1555,10 +1565,10 @@ def _build_site_queue_probe(
             "--",
         ]
         sinfo_argv = [*exec_prefix, "sinfo", *part_args]
-        squeue_argv = [*exec_prefix, "squeue", *part_args]
+        squeue_argv = [*exec_prefix, "squeue", *part_args, *squeue_format_args]
     else:
         sinfo_argv = ["sinfo", *part_args]
-        squeue_argv = ["squeue", *part_args]
+        squeue_argv = ["squeue", *part_args, *squeue_format_args]
 
     def _exec_cmd(argv: Sequence[str]) -> CommandOutput:
         if command_runner is not None:
@@ -1620,6 +1630,15 @@ def _build_site_queue_probe(
                     detail=f"sinfo probe failed (rc={sinfo_res.returncode}): {err[:200]}",
                 )
             squeue_res = _exec_cmd(squeue_argv)
+            if (
+                squeue_res.returncode not in (0, 124)
+                and squeue_fallback_argv
+                and not any(
+                    tok in f"{squeue_res.stderr}\n{squeue_res.stdout}".lower()
+                    for tok in ("timed out", "timeout", "disconnected", "rate_limit", "rate limit")
+                )
+            ):
+                squeue_res = _exec_cmd(squeue_fallback_argv)
             if squeue_res.returncode != 0:
                 err = (
                     squeue_res.stderr or squeue_res.stdout or f"exit {squeue_res.returncode}"
