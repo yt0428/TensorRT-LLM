@@ -2187,3 +2187,55 @@ def test_multi_site_forwards_commit_sha_and_repo_path_for_sweeps_and_profiles(
     assert fake_site.calls[-1][0] == "submit_milestone_reconcile"
     assert fake_site.calls[-1][1]["commit_sha"] == "a1b2c3d4e5f6"
     assert fake_site.calls[-1][1]["repo_path"] == repo_dir
+
+
+def test_router_instant_watcher_requires_same_lease_idle_nodes_for_gang(tmp_path: Path) -> None:
+    """Verify multi-node Gang routing requires whole idle nodes inside the same Slurm lease."""
+    now = time.time()
+    exec_a, spool_a, _ = _make_mounted_executor(tmp_path, "site-frag", gpus_per_node=4)
+    exec_b, spool_b, _ = _make_mounted_executor(tmp_path, "site-intact", gpus_per_node=4)
+
+    # site-frag: 4N lease where 2 nodes are partially busy (3 free each) and 2 nodes are idle -> 14 free GPUs
+    # total, but only 2 whole idle nodes (cannot immediately run a 3N / 12-GPU Gang job!).
+    for idx in (0, 1):
+        _write_watcher(
+            spool_a,
+            f"frag-n{idx}",
+            alive_epoch=now - 5.0,
+            ends_at_epoch=now + 6000.0,
+            devices=("0", "1", "2", "3"),
+            free=("1", "2", "3"),
+            slurm_job="4001",
+        )
+    for idx in (2, 3):
+        _write_watcher(
+            spool_a,
+            f"frag-n{idx}",
+            alive_epoch=now - 5.0,
+            ends_at_epoch=now + 6000.0,
+            devices=("0", "1", "2", "3"),
+            free=("0", "1", "2", "3"),
+            slurm_job="4001",
+        )
+
+    # site-intact: 3N lease with 3 whole idle nodes in the same Slurm job 4002 -> instant Gang match!
+    for idx in range(3):
+        _write_watcher(
+            spool_b,
+            f"intact-n{idx}",
+            alive_epoch=now - 5.0,
+            ends_at_epoch=now + 6000.0,
+            devices=("0", "1", "2", "3"),
+            free=("0", "1", "2", "3"),
+            slurm_job="4002",
+        )
+
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint("site-frag", exec_a, gpus_per_node=4, max_nodes=4),
+            SiteEndpoint("site-intact", exec_b, gpus_per_node=4, max_nodes=4),
+        ]
+    )
+    sel = router.select_site(req_gpus=12, req_wall_s=1800, now=now)
+    assert sel.site_id == "site-intact"
+    assert sel.tier == "instant_free_watcher"

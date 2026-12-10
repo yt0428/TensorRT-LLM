@@ -51,9 +51,22 @@ from ..spec.site_schema import (
     DEFAULT_ACCESS_POLL_INTERVAL_S,
     DEFAULT_ACCESS_TRANSIENT_RETRIES,
     DEFAULT_CONTAINER_REPO_PATH,
+    MULTI_NODE_MODES,
     STORAGE_MODES,
+    MultiNodeMode,
     StorageMode,
     normalize_autotuner_cache_path,
+)
+from .common_runtime import (
+    SEED_METADATA_KEYS,
+    derive_parallel_sizes_from_config,
+    format_serve_parallel_flags,
+    merge_serving_config_and_overlay,
+    render_py_rsh_gang_bootstrap_lines,
+    render_strip_outer_scheduler_env_lines,
+    render_triton_local_cache_lines,
+    render_unified_autotuner_cache_lines,
+    render_venv_path_lines,
 )
 from .lease_bridge import (
     DEFAULT_HEAD_NODE_ENV,
@@ -77,8 +90,14 @@ from .lease_bridge import (
     render_multistep_sbatch,
     split_helper_cmd,
 )
-from .overlay import load_and_validate_overlay
-from .spool_adapter import check_session_ending, poll_spool_job
+from .overlay import CandidateOverlay, load_and_validate_overlay
+from .py_rsh import DEFAULT_PY_RSH_PORT, generate_auth_token, write_token_file
+from .spool_adapter import (
+    COMPUTE_RUNTIME_DIRNAME,
+    check_session_ending,
+    poll_spool_job,
+    stage_compute_runtime,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +152,8 @@ LONG_BENCH_STARTUP_BUFFER_S: int = 1800
 MIN_SAFE_BENCH_POINT_BUFFER_S: int = 900
 MIN_SAFE_BENCH_STARTUP_BUFFER_S: int = 600
 DEFAULT_WALL_HANDOVER_MARGIN_S: int = 180
-_SEED_METADATA_KEYS: frozenset[str] = frozenset({"name", "role"})
+_SEED_METADATA_KEYS: frozenset[str] = SEED_METADATA_KEYS
+_PY_RSH_PORT_SPAN: int = 5000
 _DURATION_UNIT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([smhd])$", re.IGNORECASE)
 _DURATION_HMS_RE = re.compile(r"^(?:(\d+)-)?(\d+):(\d{1,2})(?::(\d{1,2}))?$")
 DEFAULT_REQUIRED_BUILD_ARTIFACTS: tuple[str, ...] = (
@@ -1317,6 +1337,7 @@ class RemoteSpoolConfig:
     use_segment: bool = False
     helper_extra_args: tuple[str, ...] = ()
     storage_mode: StorageMode = "node_local"
+    multi_node_mode: MultiNodeMode = "auto"
     extra_build_args: tuple[str, ...] = ()
     build_root: str = ""
     container_repo_path: str = DEFAULT_CONTAINER_REPO_PATH
@@ -1350,6 +1371,14 @@ class RemoteSpoolConfig:
         if self.storage_mode not in STORAGE_MODES:
             raise ValueError(
                 f"invalid storage_mode {self.storage_mode!r}; expected one of {STORAGE_MODES}"
+            )
+        if (
+            not isinstance(self.multi_node_mode, str)
+            or self.multi_node_mode not in MULTI_NODE_MODES
+        ):
+            raise ValueError(
+                f"invalid multi_node_mode {self.multi_node_mode!r}; "
+                f"expected one of {MULTI_NODE_MODES}"
             )
         if self.segment is not None and (
             isinstance(self.segment, bool) or not isinstance(self.segment, int) or self.segment < 1
@@ -1703,6 +1732,15 @@ class RemoteSpoolConfig:
             if storage_mode is not None
             else (lease_cfg.get("storage_mode") or env_cfg.get("storage_mode") or "node_local")
         )
+        raw_mn_mode = lease_cfg.get("multi_node_mode", "auto")
+        if raw_mn_mode is None:
+            resolved_multi_node_mode: MultiNodeMode = "auto"
+        elif not isinstance(raw_mn_mode, str) or raw_mn_mode.strip() not in MULTI_NODE_MODES:
+            raise ValueError(
+                f"invalid multi_node_mode {raw_mn_mode!r}; expected one of {MULTI_NODE_MODES}"
+            )
+        else:
+            resolved_multi_node_mode = raw_mn_mode.strip()  # type: ignore[assignment]
         sessions = [s for s in (env_cfg.get("sessions") or ()) if isinstance(s, Mapping)]
         bench_sess = next(
             (
@@ -1832,6 +1870,7 @@ class RemoteSpoolConfig:
             use_segment=resolved_use_segment,
             helper_extra_args=resolved_helper_extra,
             storage_mode=resolved_storage_mode,
+            multi_node_mode=resolved_multi_node_mode,
             extra_build_args=tuple(str(a) for a in extra_build_args if str(a).strip()),
             build_root=resolved_build,
             container_repo_path=container_repo_path,
@@ -2266,16 +2305,6 @@ def _load_yaml_mapping(raw: Any) -> dict[str, Any]:
     }
 
 
-def _deep_merge_dicts(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
-    out = copy.deepcopy(dict(base))
-    for k, v in patch.items():
-        if isinstance(v, Mapping) and isinstance(out.get(k), Mapping):
-            out[k] = _deep_merge_dicts(out[k], v)
-        else:
-            out[k] = copy.deepcopy(v)
-    return out
-
-
 def _gpus_from_serving_config(cfg: Mapping[str, Any]) -> int | None:
     for key in ("total_gpus", "num_gpus", "gpus", "world_size"):
         val = _positive_int(cfg.get(key))
@@ -2298,59 +2327,26 @@ def _gpus_from_serving_config(cfg: Mapping[str, Any]) -> int | None:
     return None
 
 
-_STANDARD_SYSTEM_BIN_DIRS: frozenset[str] = frozenset(
-    {"/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin"}
-)
-
-
-def _escape_bash_double_quoted(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
-
-
 def _render_python_bin_path_lines(python_bin: str) -> list[str]:
-    """Prepend the directory containing ``python_bin`` onto ``PATH`` inside container steps."""
-    cleaned = str(python_bin or "").strip()
-    if "/" not in cleaned:
-        return []
-    bin_dir = posixpath.dirname(cleaned)
-    if not bin_dir or bin_dir == ".":
-        return []
-    escaped = _escape_bash_double_quoted(bin_dir)
-    if bin_dir in _STANDARD_SYSTEM_BIN_DIRS:
-        return [
-            'case ":${PATH:-}:" in',
-            f'  *":{escaped}:"*) ;;',
-            f'  *) export PATH="{escaped}:${{PATH:-}}" ;;',
-            "esac",
-        ]
-    return [f'export PATH="{escaped}:${{PATH:-}}"']
+    """Delegate venv ``PATH`` precedence lines to :func:`common_runtime.render_venv_path_lines`."""
+    return render_venv_path_lines(python_bin)
 
 
 def _derive_parallel_sizes(
     cfg: Mapping[str, Any],
     fallback_gpus: int,
 ) -> tuple[int, int | None, int]:
-    """Derive ``(tp_size, ep_size, pp_size)`` without clobbering DEP/YAML EP with ``ep_size=1``."""
-    tp = _positive_int(cfg.get("tensor_parallel_size") or cfg.get("tp_size") or cfg.get("tp"))
-    pp = (
+    """Derive ``(tp_size, ep_size, pp_size)`` via :func:`common_runtime.derive_parallel_sizes_from_config`."""
+    pp_hint = (
         _positive_int(cfg.get("pipeline_parallel_size") or cfg.get("pp_size") or cfg.get("pp")) or 1
     )
-    ep = _positive_int(cfg.get("moe_expert_parallel_size") or cfg.get("ep_size") or cfg.get("ep"))
-    if tp is None:
-        tp = max(1, int(fallback_gpus) // max(1, pp))
-    if ep is None:
-        moe_tp = _positive_int(cfg.get("moe_tensor_parallel_size") or cfg.get("moe_tp_size"))
-        if moe_tp is not None and tp % moe_tp == 0:
-            ep = tp // moe_tp
-    return tp, ep, pp
+    default_tp = max(1, int(fallback_gpus) // max(1, pp_hint))
+    return derive_parallel_sizes_from_config(cfg, default_tp=default_tp, default_pp=1)
 
 
 def _format_serve_parallel_flags(tp_size: int, ep_size: int | None, pp_size: int) -> str:
-    parts = [f"--tp_size {int(tp_size)}"]
-    if ep_size is not None and int(ep_size) > 0:
-        parts.append(f"--ep_size {int(ep_size)}")
-    parts.append(f"--pp_size {int(pp_size)}")
-    return " ".join(parts)
+    """Delegate parallel CLI flag formatting to :func:`common_runtime.format_serve_parallel_flags`."""
+    return format_serve_parallel_flags(tp_size, ep_size, pp_size)
 
 
 def _parse_disagg_role_instances(
@@ -2661,10 +2657,11 @@ _HEALTH_CHECK_PY = "import sys, urllib.request; urllib.request.urlopen(sys.argv[
 _DONE_RECEIPT_PY = (
     "import json, os, sys, time; from pathlib import Path; "
     "jp, rp, rc_s, jid, tok, dep, ns, gs = sys.argv[1:9]; "
+    "mode = sys.argv[9] if len(sys.argv) > 9 and sys.argv[9] else 'multistep'; "
     "rc_i = int(rc_s); "
     "reason = 'exit' if rc_i == 0 else ('timeout' if rc_i == 124 else 'error'); "
     "payload = {'job_id': jid, 'rc': rc_i, 'reason': reason, 'token': tok, "
-    "'execution_mode': 'multistep', 'deployment': dep, 'nodes': int(ns), "
+    "'execution_mode': mode, 'deployment': dep, 'nodes': int(ns), "
     "'total_gpus': int(gs), 'finished_at': time.time()}; "
     "Path(jp).parent.mkdir(parents=True, exist_ok=True); "
     "tj = f'{jp}.tmp.{os.getpid()}'; tr = f'{rp}.tmp.{os.getpid()}'; "
@@ -2753,22 +2750,9 @@ def _render_head_node_lines(
 
 
 def _render_autotuner_rank_lines(subdir: str = "") -> list[str]:
-    sub_suffix = f"/{subdir.strip('/')}" if subdir.strip() else ""
-    return [
-        'if [[ -n "${TLLM_AUTOTUNER_CACHE_DIR:-}" ]]; then',
-        f'  _PERFOPT_AT_DIR="${{TLLM_AUTOTUNER_CACHE_DIR%/}}{sub_suffix}"',
-        '  mkdir -p "$_PERFOPT_AT_DIR"',
-        '  _PERFOPT_AT_RANK="${_PERFOPT_AT_DIR}/rank-${SLURM_PROCID:-0}.json"',
-        '  if [[ ! -f "$_PERFOPT_AT_RANK" && -f "${TLLM_AUTOTUNER_CACHE_DIR%/}/cache.json" ]]; then',
-        '    cp -n "${TLLM_AUTOTUNER_CACHE_DIR%/}/cache.json" "$_PERFOPT_AT_RANK" 2>/dev/null || true',
-        "  fi",
-        '  export TLLM_AUTOTUNER_CACHE_PATH="$_PERFOPT_AT_RANK"',
-        'elif [[ -n "${TLLM_AUTOTUNER_CACHE_PATH:-}" ]]; then',
-        f'  _PERFOPT_AT_DIR="$(dirname "$TLLM_AUTOTUNER_CACHE_PATH"){sub_suffix}"',
-        '  mkdir -p "$_PERFOPT_AT_DIR"',
-        '  export TLLM_AUTOTUNER_CACHE_PATH="${_PERFOPT_AT_DIR}/rank-${SLURM_PROCID:-0}.json"',
-        "fi",
-    ]
+    """Delegate per-rank AutoTuner warm-seeding to :func:`common_runtime.render_unified_autotuner_cache_lines`."""
+    del subdir
+    return render_unified_autotuner_cache_lines()
 
 
 def _render_provenance_probe_cmd(
@@ -2799,13 +2783,8 @@ def _render_provenance_probe_cmd(
 
 
 def _render_triton_rank_cache_lines(step_tag: str) -> list[str]:
-    """Isolate ``TRITON_CACHE_DIR`` per job/step/rank on node-local temporary storage."""
-    safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "-", step_tag.strip()).strip("-") or "svc"
-    return [
-        f'_PERFOPT_LOCAL_TRITON_DIR="${{TMPDIR:-/tmp}}/perfopt-triton-${{SLURM_JOB_ID:-$$}}-{safe_tag}-rank-${{SLURM_PROCID:-0}}"',
-        'mkdir -p "$_PERFOPT_LOCAL_TRITON_DIR"',
-        'export TRITON_CACHE_DIR="$_PERFOPT_LOCAL_TRITON_DIR"',
-    ]
+    """Delegate node-local Triton cache isolation to :func:`common_runtime.render_triton_local_cache_lines`."""
+    return render_triton_local_cache_lines(step_tag)
 
 
 def _render_service_status_trap_lines(
@@ -2819,7 +2798,7 @@ def _render_service_status_trap_lines(
         f"_PERFOPT_SVC_RC_FILE={shlex.quote(status_file)}",
         'mkdir -p "$_PERFOPT_SVC_STATUS_DIR"',
         '_PERFOPT_SVC_PID=""',
-        '_PERFOPT_LOCAL_TRITON_DIR=""',
+        '_PERFOPT_TRITON_LOCAL_DIR=""',
         "_PERFOPT_SVC_RECORDED=0",
         "_write_service_rc() {",
         '  local _rc="${1:-$?}"',
@@ -2845,8 +2824,8 @@ def _render_service_status_trap_lines(
         '    kill -KILL "${_PERFOPT_SVC_PID}" 2>/dev/null || true',
         '    wait "${_PERFOPT_SVC_PID}" 2>/dev/null || true',
         "  fi",
-        '  if [[ -n "${_PERFOPT_LOCAL_TRITON_DIR:-}" ]]; then',
-        '    rm -rf "$_PERFOPT_LOCAL_TRITON_DIR" 2>/dev/null || true',
+        '  if [[ -n "${_PERFOPT_TRITON_LOCAL_DIR:-}" ]]; then',
+        '    rm -rf "$_PERFOPT_TRITON_LOCAL_DIR" 2>/dev/null || true',
         "  fi",
         '  _write_service_rc "$_rc"',
         '  exit "$_rc"',
@@ -2964,6 +2943,7 @@ def _render_done_receipt_trap_lines(
     nodes: int,
     total_gpus: int,
     proxy_pid_var: str = "",
+    execution_mode: str = "multistep",
 ) -> list[str]:
     done_dir = f"{spool_dir.rstrip('/')}/done"
     done_json = f"{done_dir}/{job_id}.json"
@@ -3002,7 +2982,7 @@ def _render_done_receipt_trap_lines(
                 f"    {shlex.quote(python_bin)} -c {shlex.quote(_DONE_RECEIPT_PY)} "
                 '"$DONE_JSON" "$DONE_RC" "$rc" '
                 f"{shlex.quote(job_id)} {shlex.quote(token)} {shlex.quote(deployment)} "
-                f"{int(nodes)} {int(total_gpus)} || {{"
+                f"{int(nodes)} {int(total_gpus)} {shlex.quote(execution_mode)} || {{"
             ),
             '      printf \'%s\\n\' "$rc" > "${DONE_RC}.tmp.$$" && mv -f "${DONE_RC}.tmp.$$" "$DONE_RC" || true',
             "    }",
@@ -3078,7 +3058,8 @@ def build_multinode_or_disagg_steps(
     total_gpus: int | None = None,
     gpus_per_node: int = DEFAULT_GPUS_PER_NODE,
     base_config_yaml: str = "",
-    overlay_mapping: Mapping[str, Any] | None = None,
+    overlay_mapping: Mapping[str, Any] | Path | CandidateOverlay | None = None,
+    locked_invariants: Mapping[str, Any] | Sequence[tuple[str, Any]] = (),
     disagg_spec: Mapping[str, Any] | None = None,
     bench_commands: Sequence[str] | None = None,
     concurrency: int | None = None,
@@ -3178,16 +3159,11 @@ def build_multinode_or_disagg_steps(
     python_path_lines = _render_python_bin_path_lines(python_bin)
 
     if eff_deployment == "agg":
-        base_cfg = _load_yaml_mapping(base_config_yaml)
-        agg_overlay_env: dict[str, str] = {}
-        if overlay_mapping is not None:
-            patch = overlay_mapping.get("serving_config_patch")
-            if isinstance(patch, Mapping):
-                base_cfg = _deep_merge_dicts(base_cfg, patch)
-            ov_env = overlay_mapping.get("env")
-            if isinstance(ov_env, Mapping):
-                for rk, rv in ov_env.items():
-                    agg_overlay_env[str(rk)] = str(rv)
+        base_cfg, agg_overlay_env, agg_pre_launch_hooks = merge_serving_config_and_overlay(
+            base_config_yaml,
+            overlay_mapping,
+            locked_invariants=locked_invariants,
+        )
         merged_yaml = yaml.safe_dump(base_cfg, sort_keys=True)
         staged_files["config/merged_serving_config.yaml"] = merged_yaml.encode("utf-8")
 
@@ -3278,6 +3254,7 @@ def build_multinode_or_disagg_steps(
             f"  printf '%s:%s\\n' \"$STEP_HOST\" {port} > {shlex.quote(agg_ep_file)}.tmp.$$",
             f"  mv -f {shlex.quote(agg_ep_file)}.tmp.$$ {shlex.quote(agg_ep_file)}",
             "fi",
+            *agg_pre_launch_hooks,
             *_render_service_launch_lines(launch_cmd),
         ]
         srv_script = "\n".join(srv_lines) + "\n"
@@ -3393,20 +3370,30 @@ def build_multinode_or_disagg_steps(
     topology_label = f"{num_ctx}P{num_gen}D"
 
     overlay_role = str(disagg_spec.get("overlay_role") or "gen").strip().lower()
-    if overlay_mapping is not None:
-        patch = overlay_mapping.get("serving_config_patch")
-        if isinstance(patch, Mapping):
-            if overlay_role in ("gen", "both"):
-                gen_cfg = _deep_merge_dicts(gen_cfg, patch)
-            if overlay_role in ("ctx", "both"):
-                ctx_cfg = _deep_merge_dicts(ctx_cfg, patch)
-        ov_env = overlay_mapping.get("env")
-        if isinstance(ov_env, Mapping):
-            for rk, rv in ov_env.items():
-                if overlay_role in ("gen", "both"):
-                    gen_env_extra[str(rk)] = str(rv)
-                if overlay_role in ("ctx", "both"):
-                    ctx_env_extra[str(rk)] = str(rv)
+    ctx_pre_launch_hooks: list[str] = []
+    gen_pre_launch_hooks: list[str] = []
+    if overlay_mapping is not None and overlay_role in ("gen", "both"):
+        gen_cfg, gen_ov_env, gen_pre_launch_hooks = merge_serving_config_and_overlay(
+            gen_cfg,
+            overlay_mapping,
+            locked_invariants=locked_invariants,
+        )
+        gen_env_extra.update(gen_ov_env)
+    else:
+        gen_cfg, _, _ = merge_serving_config_and_overlay(
+            gen_cfg, None, locked_invariants=locked_invariants
+        )
+    if overlay_mapping is not None and overlay_role in ("ctx", "both"):
+        ctx_cfg, ctx_ov_env, ctx_pre_launch_hooks = merge_serving_config_and_overlay(
+            ctx_cfg,
+            overlay_mapping,
+            locked_invariants=locked_invariants,
+        )
+        ctx_env_extra.update(ctx_ov_env)
+    else:
+        ctx_cfg, _, _ = merge_serving_config_and_overlay(
+            ctx_cfg, None, locked_invariants=locked_invariants
+        )
 
     ctx_router_cfg = copy.deepcopy(
         dict(disagg_spec.get("ctx_router_config") or {"type": "conversation"})
@@ -3544,6 +3531,7 @@ def build_multinode_or_disagg_steps(
             f"  printf '%s:%s\\n' \"$STEP_HOST\" {p_port} > {shlex.quote(ep_file)}.tmp.$$",
             f"  mv -f {shlex.quote(ep_file)}.tmp.$$ {shlex.quote(ep_file)}",
             "fi",
+            *ctx_pre_launch_hooks,
             *_render_service_launch_lines(ctx_serve_cmd),
         ]
         ctx_script = "\n".join(ctx_lines) + "\n"
@@ -3657,6 +3645,7 @@ def build_multinode_or_disagg_steps(
             f"  printf '%s:%s\\n' \"$STEP_HOST\" {d_port} > {shlex.quote(ep_file)}.tmp.$$",
             f"  mv -f {shlex.quote(ep_file)}.tmp.$$ {shlex.quote(ep_file)}",
             "fi",
+            *gen_pre_launch_hooks,
             *_render_service_launch_lines(gen_launch_cmd),
         ]
         gen_script = "\n".join(gen_lines) + "\n"
@@ -3813,6 +3802,1133 @@ def build_multinode_or_disagg_steps(
         head_node_env=eff_head_env,
         service_status_dir=service_status_dir,
         service_step_names=tuple(service_step_names),
+        staged_files=staged_files,
+    )
+
+
+_PY_RSH_TOKEN_GEN_PY = (
+    "import os, secrets, sys; from pathlib import Path; "
+    "p = Path(sys.argv[1]); p.parent.mkdir(parents=True, exist_ok=True); "
+    "tmp = p.with_name(f'.{p.name}.{os.getpid()}.tmp'); "
+    "fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600); "
+    "os.write(fd, (secrets.token_hex(32) + '\\n').encode('ascii')); os.close(fd); "
+    "os.chmod(tmp, 0o600); os.replace(tmp, p)"
+)
+
+
+def _select_py_rsh_port(job_id: str) -> int:
+    """Deterministically hash ``job_id`` into ``py_rsh`` port range ``22225..27224``."""
+    digest = hashlib.sha256(job_id.encode("utf-8")).digest()
+    offset = int.from_bytes(digest[:4], "big") % _PY_RSH_PORT_SPAN
+    return DEFAULT_PY_RSH_PORT + offset
+
+
+def _render_gang_rank_cache_shim(*, triton_tag: str, gpus_per_node: int) -> str:
+    """Render per-MPI-rank bash wrapper setting RANK/LOCAL_RANK/WORLD_SIZE and isolated caches."""
+    default_gpn = max(1, int(gpus_per_node))
+    return "\n".join(
+        [
+            '_RANK="${OMPI_COMM_WORLD_RANK:-${PMIX_RANK:-${SLURM_PROCID:-0}}}"',
+            '_WS="${OMPI_COMM_WORLD_SIZE:-${PMIX_SIZE:-${PERFOPT_WORLD_SIZE:-1}}}"',
+            f'_GPN="${{PERFOPT_GPUS_PER_NODE:-${{GPUS_PER_NODE:-{default_gpn}}}}}"',
+            'if ! [[ "$_GPN" =~ ^[1-9][0-9]*$ ]]; then _GPN=1; fi',
+            '_LOCAL_RANK="${OMPI_COMM_WORLD_LOCAL_RANK:-${SLURM_LOCALID:-${PMI_LOCAL_RANK:-}}}"',
+            'if [[ -z "$_LOCAL_RANK" ]]; then _LOCAL_RANK=$(( _RANK % _GPN )); fi',
+            'export MASTER_ADDR="${PERFOPT_MASTER_ADDR:-127.0.0.1}"',
+            'export MASTER_PORT="${PERFOPT_MASTER_PORT:-29500}"',
+            'export RANK="$_RANK"',
+            'export LOCAL_RANK="$_LOCAL_RANK"',
+            'export WORLD_SIZE="$_WS"',
+            *render_unified_autotuner_cache_lines(rank_expr="$_RANK"),
+            *render_triton_local_cache_lines(triton_tag, rank_expr="$_RANK"),
+            'exec "$@"',
+        ]
+    )
+
+
+def _render_gang_instance_launch_subshell(
+    *,
+    inst_name: str,
+    inst_nodes: int,
+    inst_gpus: int,
+    gpus_per_node: int,
+    master_port: int,
+    serve_cmd: str,
+    triton_tag: str,
+    service_status_dir: str,
+    gang_done_file: str,
+    pre_launch_hooks: Sequence[str] = (),
+) -> str:
+    """Render the ``setsid bash -c`` command launching one Agg or Disagg instance via ``mpirun``."""
+    rank_shim = _render_gang_rank_cache_shim(triton_tag=triton_tag, gpus_per_node=gpus_per_node)
+    status_file = f"{service_status_dir.rstrip('/')}/{inst_name}.rc"
+    lines: list[str] = [
+        "set -uo pipefail",
+        *render_strip_outer_scheduler_env_lines(),
+        *pre_launch_hooks,
+        'export PERFOPT_MASTER_ADDR="${INST_MASTER_ADDR:-127.0.0.1}"',
+        f"export PERFOPT_MASTER_PORT={int(master_port)}",
+        f"export PERFOPT_WORLD_SIZE={int(inst_gpus)}",
+        f"export PERFOPT_GPUS_PER_NODE={max(1, int(gpus_per_node))}",
+        'export OMPI_MCA_pml="${OMPI_MCA_pml:-ob1}"',
+        "set +e",
+    ]
+    if inst_nodes <= 1:
+        lines.append(
+            f"mpirun --allow-run-as-root --oversubscribe -np {int(inst_gpus)} "
+            f"bash -c {shlex.quote(rank_shim)} _ {serve_cmd}"
+        )
+    else:
+        lines.append(
+            f'mpirun --allow-run-as-root --oversubscribe -H "$INST_HOSTS" -np {int(inst_gpus)} '
+            "-x PATH -x PYTHONPATH -x PERFOPT_MASTER_ADDR -x PERFOPT_MASTER_PORT "
+            "-x PERFOPT_WORLD_SIZE -x PERFOPT_GPUS_PER_NODE "
+            f"bash -c {shlex.quote(rank_shim)} _ {serve_cmd}"
+        )
+    lines.extend(
+        [
+            "_inst_rc=$?",
+            f"if [[ ! -f {shlex.quote(gang_done_file)} ]]; then",
+            f"  mkdir -p {shlex.quote(service_status_dir.rstrip('/'))} 2>/dev/null || true",
+            '  _rec_rc="$_inst_rc"',
+            '  if [[ "$_rec_rc" -eq 0 ]]; then _rec_rc=1; fi',
+            f'  _rc_tmp="{status_file}.tmp.$$"',
+            f'  printf \'%s\\n\' "$_rec_rc" > "$_rc_tmp" 2>/dev/null '
+            f'&& mv -f "$_rc_tmp" {shlex.quote(status_file)} 2>/dev/null || true',
+            "fi",
+            'exit "$_inst_rc"',
+        ]
+    )
+    return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class GangTopologyPlan:
+    """Resolved single-script NVL72 Gang plan for multi-node Agg or arbitrary Disagg ``xPyD``."""
+
+    deployment: Literal["agg", "disagg"]
+    topology_label: str
+    nodes: int
+    gpus_per_node: int
+    total_gpus: int
+    script: str
+    py_rsh_port: int
+    py_rsh_token: str
+    py_rsh_token_file: str
+    ctx_instances: int = 0
+    gen_instances: int = 0
+    ctx_nodes_per_instance: tuple[int, ...] = ()
+    gen_nodes_per_instance: tuple[int, ...] = ()
+    ctx_gpus_per_instance: tuple[int, ...] = ()
+    gen_gpus_per_instance: tuple[int, ...] = ()
+    proxy_port: int = DEFAULT_MULTISTEP_SERVER_PORT
+    server_port: int = DEFAULT_MULTISTEP_SERVER_PORT
+    service_status_dir: str = ""
+    service_instance_names: tuple[str, ...] = ()
+    staged_files: dict[str, bytes] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this gang topology plan to a JSON-compatible dictionary (redacting auth token)."""
+        return {
+            "execution_mode": "gang",
+            "deployment": self.deployment,
+            "topology_label": self.topology_label,
+            "nodes": self.nodes,
+            "gpus_per_node": self.gpus_per_node,
+            "total_gpus": self.total_gpus,
+            "py_rsh_port": self.py_rsh_port,
+            "py_rsh_token_file": self.py_rsh_token_file,
+            "ctx_instances": self.ctx_instances,
+            "gen_instances": self.gen_instances,
+            "ctx_nodes_per_instance": list(self.ctx_nodes_per_instance),
+            "gen_nodes_per_instance": list(self.gen_nodes_per_instance),
+            "ctx_gpus_per_instance": list(self.ctx_gpus_per_instance),
+            "gen_gpus_per_instance": list(self.gen_gpus_per_instance),
+            "proxy_port": self.proxy_port,
+            "server_port": self.server_port,
+            "service_status_dir": self.service_status_dir,
+            "service_instance_names": list(self.service_instance_names),
+        }
+
+
+def build_gang_job_script(
+    *,
+    job_id: str,
+    container_workdir: str,
+    container_run_dir: str,
+    container_out_dir: str,
+    container_spool_dir: str,
+    checkpoint_path: str = DEFAULT_CHECKPOINT_MOUNT,
+    deployment: str = "agg",
+    total_gpus: int | None = None,
+    gpus_per_node: int = DEFAULT_GPUS_PER_NODE,
+    base_config_yaml: str = "",
+    overlay_mapping: Mapping[str, Any] | Path | CandidateOverlay | None = None,
+    locked_invariants: Mapping[str, Any] | Sequence[tuple[str, Any]] = (),
+    disagg_spec: Mapping[str, Any] | None = None,
+    bench_commands: Sequence[str] | None = None,
+    concurrency: int | None = None,
+    run_l1_logits: bool = False,
+    ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
+    server_port: int = DEFAULT_MULTISTEP_SERVER_PORT,
+    env: Mapping[str, str] | None = None,
+    python_bin: str = "/usr/bin/python3",
+    commit_sha: str = "",
+    token: str = "",
+    wall_s: int | float | str | None = None,
+    priority: int = 0,
+    tree: str = "",
+    unset_forced_al: bool = False,
+    profile_mode: bool = False,
+    setup: Sequence[str] = (),
+    py_rsh_port: int | None = None,
+    py_rsh_token: str | None = None,
+) -> GangTopologyPlan:
+    """Build a unified NVL72 Gang spool script for multi-node Agg (2..8N) or arbitrary Disagg ``xPyD``.
+
+    Emits a single ``#spool: gpus=all nodes=<K> ...`` script executed concurrently across all ``K``
+    nodes allocated by ``_compute/scheduler.py::_gang_step`` inside one ``--segment=N`` container
+    lease (zero broker 8-step cap, zero outer Slurm PMIx contention):
+
+    - Every node runs base env -> ``setup`` -> role env -> venv ``PATH`` -> node-local ``/tmp``
+      Triton cache -> unified AutoTuner warm-seeding (``rank>=4`` copies ``rank-0..3`` seeds) ->
+      ``py_rsh`` bootstrap with per-job hashed port (``22225..27224``) and 256-bit ``0o600`` token ->
+      ``gang_ready`` all-node barrier.
+    - Agg ``K``-node: ``NODE_RANK == 0`` strips outer scheduler env, launches ``mpirun -H`` across
+      all ``K`` nodes via the ``PATH`` ``ssh`` shim, waits for ``/health``, runs all
+      ``bench_commands`` sequentially against one live server, writes ``gang_done``, and records
+      ``<spool>/done/<job_id>.{rc,json}`` under ``BENCH_OK=0/1`` guard; peers wait for ``gang_done``.
+    - Disagg ``xPyD`` (arbitrary ``P`` CTX + ``D`` GEN, mixing 1N local and 2N+ cross-node instances):
+      statically partitions node rank ranges; each instance lead launches an isolated local or
+      cross-node ``mpirun`` world, publishes ``endpoints/{ctx,gen}_*.endpoint``, and writes
+      ``service_status/<inst>.rc`` on premature exit; ``NODE_RANK == 0`` runs ``ctx_0`` alongside
+      the Disagg proxy (``--server_start_timeout 7200 --request_timeout 7200``) + benchmark client
+      with 5s fail-fast, ``gang_done`` coordination, and full process-group + ``/tmp`` cleanup.
+    """
+    safe_id = _validate_job_id(job_id)
+    gpn = _positive_int(gpus_per_node)
+    if gpn is None:
+        raise ValueError(f"gpus_per_node must be >= 1, got {gpus_per_node!r}")
+
+    run_dir = container_run_dir.rstrip("/")
+    out_dir = container_out_dir.rstrip("/")
+    spool_dir = container_spool_dir.rstrip("/")
+    workdir = container_workdir.strip() or DEFAULT_REMOTE_WORKDIR
+    staged_tree = tree.strip() or workdir
+    ckpt = checkpoint_path.strip() or DEFAULT_CHECKPOINT_MOUNT
+    setup_lines = [str(line) for line in setup if str(line).strip()]
+    base_env: dict[str, str] = {str(k): str(v) for k, v in (env or {}).items()}
+    if "CUDA_VISIBLE_DEVICES" in base_env:
+        raise ValueError("refusing to hardcode CUDA_VISIBLE_DEVICES in gang environment")
+
+    eff_deployment = str(deployment or "").strip().lower()
+    if disagg_spec is not None:
+        eff_deployment = "disagg"
+    elif not eff_deployment:
+        eff_deployment = "agg"
+    if eff_deployment not in ("agg", "disagg"):
+        raise ValueError(f"unsupported deployment {deployment!r}; expected 'agg' or 'disagg'")
+
+    eff_token = str(token or "").strip() or uuid.uuid4().hex
+    resolved_port = int(py_rsh_port) if py_rsh_port is not None else _select_py_rsh_port(safe_id)
+    if not (0 < resolved_port <= 65535):
+        raise ValueError(f"py_rsh_port must be in 1..65535, got {resolved_port!r}")
+    resolved_rsh_token = (
+        str(py_rsh_token).strip()
+        if py_rsh_token is not None and str(py_rsh_token).strip()
+        else generate_auth_token()
+    )
+
+    def _default_bench_cmds(base_url_expr: str) -> list[str]:
+        if bench_commands:
+            return [
+                cmd.replace("__BASE_URL__", base_url_expr)
+                .replace("__REMOTE_RUN_DIR__", run_dir)
+                .replace("__REMOTE_OUT_DIR__", out_dir)
+                for cmd in bench_commands
+            ]
+        conc_flag = (
+            f" --concurrency {int(concurrency)}"
+            if concurrency is not None
+            and not isinstance(concurrency, bool)
+            and int(concurrency) > 0
+            else ""
+        )
+        cmds = [
+            f'bash "{run_dir}/runner/run_bench.sh" '
+            f'--base-url "{base_url_expr}" '
+            f'--out-dir "{out_dir}/bench"{conc_flag}'
+        ]
+        if run_l1_logits:
+            cmds.append(
+                f'bash "{run_dir}/runner/run_accuracy.sh" '
+                f'--mode l1 --base-url "{base_url_expr}" '
+                f'--out-dir "{out_dir}/l1"'
+            )
+        return cmds
+
+    py_rsh_path = f"{spool_dir}/{COMPUTE_RUNTIME_DIRNAME}/py_rsh.py"
+    py_rsh_token_file = f"{run_dir}/py_rsh.token"
+    gang_ready_dir = f"{run_dir}/gang_ready"
+    gang_done_file = f"{run_dir}/gang_done"
+    service_status_dir = f"{run_dir}/service_status"
+    endpoints_dir = f"{run_dir}/endpoints"
+    done_dir = f"{spool_dir}/done"
+    done_json = f"{done_dir}/{safe_id}.json"
+    done_rc = f"{done_dir}/{safe_id}.rc"
+    triton_job_tag = f"gang-{safe_id}"
+    safe_triton_glob_tag = re.sub(r"[^A-Za-z0-9._-]+", "-", triton_job_tag).strip("-") or "gang"
+    shim_dir_expr = f"${{TMPDIR:-/tmp}}/perfopt-gang-shim-{safe_triton_glob_tag}-n${{NODE_RANK}}-$$"
+    python_path_lines = _render_python_bin_path_lines(python_bin)
+
+    staged_files: dict[str, bytes] = {
+        "py_rsh.token": f"{resolved_rsh_token}\n".encode("utf-8"),
+    }
+
+    def _build_spool_header(num_nodes: int) -> str:
+        header_tokens = [
+            "gpus=all",
+            f"nodes={int(num_nodes)}",
+            f"token={eff_token}",
+            f"tree={staged_tree}",
+        ]
+        if wall_s is not None:
+            header_tokens.append(f"wall={_normalize_wall_s(wall_s)}")
+        if priority:
+            header_tokens.append(f"priority={int(priority)}")
+        return "#spool: " + " ".join(header_tokens)
+
+    def _build_common_preamble(
+        *,
+        num_nodes: int,
+        dep: str,
+        resolved_gpus: int,
+    ) -> list[str]:
+        barrier_timeout = min(300, max(30, int(ready_timeout_s)))
+        return [
+            "#!/usr/bin/env bash",
+            "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
+            "# SPDX-License-Identifier: Apache-2.0",
+            _build_spool_header(num_nodes),
+            "set -euo pipefail",
+            f"cd {shlex.quote(workdir)} || exit 1",
+            "",
+            'NODE_RANK="${MV2FLOW_JOB_NODE_RANK:-0}"',
+            f"JOB_NODES={int(num_nodes)}",
+            'JOB_HOSTS_RAW="${MV2FLOW_JOB_HOSTS:-$(hostname -f 2>/dev/null || hostname)}"',
+            'IFS="," read -r -a GANG_HOSTS <<< "$JOB_HOSTS_RAW"',
+            'SELF_HOST="${GANG_HOSTS[$NODE_RANK]:-$(hostname -f 2>/dev/null || hostname)}"',
+            'MASTER_HOST="${MV2FLOW_JOB_MASTER:-${GANG_HOSTS[0]:-$SELF_HOST}}"',
+            "export NODE_RANK SELF_HOST MASTER_HOST",
+            "",
+            f"GANG_READY_DIR={shlex.quote(gang_ready_dir)}",
+            f"GANG_DONE_FILE={shlex.quote(gang_done_file)}",
+            f"PY_RSH_TOKEN_FILE={shlex.quote(py_rsh_token_file)}",
+            f"DONE_DIR={shlex.quote(done_dir)}",
+            f"DONE_JSON={shlex.quote(done_json)}",
+            f"DONE_RC={shlex.quote(done_rc)}",
+            f"GANG_BARRIER_TIMEOUT={barrier_timeout}",
+            '_PERFOPT_TRITON_LOCAL_DIR=""',
+            '_PERFOPT_PY_RSH_SHIM_DIR=""',
+            '_PERFOPT_PY_RSH_STATE_DIR=""',
+            '_PERFOPT_PY_RSH_LOG_FILE=""',
+            '_PERFOPT_PY_RSH_PID_FILE=""',
+            '_PERFOPT_PY_RSH_READY_FILE=""',
+            "_PERFOPT_DONE_WRITTEN=0",
+            "BENCH_OK=0",
+            'SERVER_PID=""',
+            'SERVER_PGID=""',
+            'CTX0_PID=""',
+            'CTX0_PGID=""',
+            'PROXY_PID=""',
+            'PROXY_PGID=""',
+            "",
+            "_kill_pgid() {",
+            '  local _pid="${1:-}"',
+            '  local _pgid="${2:-}"',
+            '  if [[ -n "$_pgid" ]]; then',
+            '    kill -TERM -- "-$_pgid" 2>/dev/null || true',
+            "  fi",
+            '  if [[ -n "$_pid" ]] && kill -0 "$_pid" 2>/dev/null; then',
+            '    kill -TERM "$_pid" 2>/dev/null || true',
+            "  fi",
+            '  if [[ -n "$_pid" ]]; then',
+            "    for _ in 1 2 3 4 5 6; do",
+            '      kill -0 "$_pid" 2>/dev/null || break',
+            "      sleep 0.5",
+            "    done",
+            "  fi",
+            '  if [[ -n "$_pgid" ]]; then',
+            '    kill -KILL -- "-$_pgid" 2>/dev/null || true',
+            "  fi",
+            '  if [[ -n "$_pid" ]] && kill -0 "$_pid" 2>/dev/null; then',
+            '    kill -KILL "$_pid" 2>/dev/null || true',
+            "  fi",
+            '  if [[ -n "$_pid" ]]; then',
+            '    wait "$_pid" 2>/dev/null || true',
+            "  fi",
+            "}",
+            "",
+            "_launch_bg_cmd() {",
+            '  local _cmd="$1"',
+            '  local _log="$2"',
+            '  mkdir -p "$(dirname "$_log")" 2>/dev/null || true',
+            "  if command -v setsid >/dev/null 2>&1; then",
+            '    setsid bash -c "$_cmd" _ >"$_log" 2>&1 &',
+            "    _BG_PID=$!",
+            "    _BG_PGID=$_BG_PID",
+            "  else",
+            "    set -m",
+            '    bash -c "$_cmd" _ >"$_log" 2>&1 &',
+            "    _BG_PID=$!",
+            "    _BG_PGID=$_BG_PID",
+            "    set +m",
+            "  fi",
+            "}",
+            "",
+            "cleanup_gang() {",
+            '  local _rc="${1:-$?}"',
+            "  trap - EXIT INT TERM",
+            '  if [[ "$NODE_RANK" == "0" ]]; then',
+            '    if [[ "$_rc" -eq 0 && "${BENCH_OK:-0}" -ne 1 ]]; then',
+            "      _rc=143",
+            "    fi",
+            '    mkdir -p "$(dirname "$GANG_DONE_FILE")" 2>/dev/null || true',
+            '    printf \'%s\\n\' "$_rc" > "${GANG_DONE_FILE}.tmp.$$" 2>/dev/null '
+            '&& mv -f "${GANG_DONE_FILE}.tmp.$$" "$GANG_DONE_FILE" 2>/dev/null || true',
+            "  fi",
+            '  _kill_pgid "${PROXY_PID:-}" "${PROXY_PGID:-}"',
+            '  _kill_pgid "${SERVER_PID:-}" "${SERVER_PGID:-}"',
+            '  _kill_pgid "${CTX0_PID:-}" "${CTX0_PGID:-}"',
+            "  if declare -F cleanup_py_rsh >/dev/null 2>&1; then",
+            "    cleanup_py_rsh",
+            "  fi",
+            '  if [[ -n "${_PERFOPT_TRITON_LOCAL_DIR:-}" ]]; then',
+            '    rm -rf "$_PERFOPT_TRITON_LOCAL_DIR" 2>/dev/null || true',
+            "  fi",
+            f'  rm -rf "${{TMPDIR:-/tmp}}"/perfopt-triton-*-{safe_triton_glob_tag}-* 2>/dev/null || true',
+            '  if [[ -n "${_PERFOPT_PY_RSH_SHIM_DIR:-}" ]]; then',
+            '    rm -rf "$_PERFOPT_PY_RSH_SHIM_DIR" 2>/dev/null || true',
+            "  fi",
+            '  rm -f "${_PERFOPT_PY_RSH_LOG_FILE:-}" "${_PERFOPT_PY_RSH_PID_FILE:-}" '
+            '"${_PERFOPT_PY_RSH_READY_FILE:-}" 2>/dev/null || true',
+            '  if [[ -n "${_PERFOPT_PY_RSH_STATE_DIR:-}" ]]; then',
+            '    rmdir "$_PERFOPT_PY_RSH_STATE_DIR" 2>/dev/null || true',
+            "  fi",
+            '  if [[ "$NODE_RANK" == "0" && "$_PERFOPT_DONE_WRITTEN" -eq 0 ]]; then',
+            "    _PERFOPT_DONE_WRITTEN=1",
+            '    mkdir -p "$DONE_DIR" 2>/dev/null || true',
+            (
+                f"    {shlex.quote(python_bin)} -c {shlex.quote(_DONE_RECEIPT_PY)} "
+                '"$DONE_JSON" "$DONE_RC" "$_rc" '
+                f"{shlex.quote(safe_id)} {shlex.quote(eff_token)} {shlex.quote(dep)} "
+                f"{int(num_nodes)} {int(resolved_gpus)} gang || {{"
+            ),
+            '      printf \'%s\\n\' "$_rc" > "${DONE_RC}.tmp.$$" && mv -f "${DONE_RC}.tmp.$$" "$DONE_RC" || true',
+            "    }",
+            "  fi",
+            '  exit "$_rc"',
+            "}",
+            "trap 'cleanup_gang \"$?\"' EXIT",
+            "trap 'exit 130' INT",
+            "trap 'exit 143' TERM",
+            "",
+        ]
+
+    def _build_py_rsh_and_barrier(num_nodes: int) -> list[str]:
+        return [
+            f"mkdir -p {shlex.quote(out_dir)} {shlex.quote(endpoints_dir)} "
+            f'{shlex.quote(service_status_dir)} "$GANG_READY_DIR" "$DONE_DIR"',
+            'if [[ "$NODE_RANK" == "0" && ! -s "$PY_RSH_TOKEN_FILE" ]]; then',
+            f'  {shlex.quote(python_bin)} -c {shlex.quote(_PY_RSH_TOKEN_GEN_PY)} "$PY_RSH_TOKEN_FILE"',
+            "fi",
+            *render_py_rsh_gang_bootstrap_lines(
+                py_rsh_path=py_rsh_path,
+                python_bin=python_bin,
+                port=resolved_port,
+                token_file=py_rsh_token_file,
+                shim_dir=shim_dir_expr,
+            ),
+            'printf \'%s\\n\' "$SELF_HOST" > "${GANG_READY_DIR}/node_${NODE_RANK}.ready.tmp.$$"',
+            'mv -f "${GANG_READY_DIR}/node_${NODE_RANK}.ready.tmp.$$" '
+            '"${GANG_READY_DIR}/node_${NODE_RANK}.ready"',
+            "_barrier_start=$(date +%s)",
+            "while true; do",
+            '  if [[ -f "$GANG_DONE_FILE" ]]; then',
+            '    if [[ "$NODE_RANK" == "0" ]]; then exit 1; else exit 0; fi',
+            "  fi",
+            "  _ready_count=0",
+            f"  for (( _ri=0; _ri<{int(num_nodes)}; _ri++ )); do",
+            '    if [[ -s "${GANG_READY_DIR}/node_${_ri}.ready" ]]; then',
+            "      _ready_count=$(( _ready_count + 1 ))",
+            "    fi",
+            "  done",
+            f"  if (( _ready_count >= {int(num_nodes)} )); then break; fi",
+            "  if (( $(date +%s) - _barrier_start >= GANG_BARRIER_TIMEOUT )); then",
+            '    echo "gang: timed out waiting for all nodes ready '
+            f'(${{_ready_count}}/{int(num_nodes)})" >&2',
+            "    exit 124",
+            "  fi",
+            "  sleep 0.5",
+            "done",
+            "",
+        ]
+
+    if eff_deployment == "agg":
+        base_cfg, agg_overlay_env, agg_pre_launch_hooks = merge_serving_config_and_overlay(
+            base_config_yaml,
+            overlay_mapping,
+            locked_invariants=locked_invariants,
+        )
+        merged_yaml = yaml.safe_dump(base_cfg, sort_keys=True)
+        staged_files["config/merged_serving_config.yaml"] = merged_yaml.encode("utf-8")
+
+        inferred_gpus = _positive_int(total_gpus) or _gpus_from_serving_config(base_cfg)
+        if inferred_gpus is None:
+            raise ValueError(
+                "gang Agg plan requires total_gpus or tensor_parallel_size in base config"
+            )
+        nodes = math.ceil(inferred_gpus / gpn)
+        if nodes < 2:
+            raise ValueError(
+                f"gang Agg plan requires nodes >= 2 (total_gpus={inferred_gpus}, "
+                f"gpus_per_node={gpn} yields nodes={nodes})"
+            )
+
+        tp_size, ep_size, pp_size = _derive_parallel_sizes(base_cfg, inferred_gpus)
+        parallel_flags = _format_serve_parallel_flags(tp_size, ep_size, pp_size)
+        if bool(base_cfg.get("enable_attention_dp")):
+            topology_label = f"dep{inferred_gpus}"
+        elif pp_size > 1:
+            topology_label = f"tp{tp_size}pp{pp_size}"
+        else:
+            topology_label = f"tp{tp_size}"
+
+        merged_cfg_path = f"{run_dir}/config/merged_serving_config.yaml"
+        agg_ep_file = f"{endpoints_dir}/agg_server.endpoint"
+        agg_log = f"{out_dir}/server/agg_server.log"
+        port = int(server_port)
+
+        agg_base_env = dict(base_env)
+        if unset_forced_al:
+            agg_base_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+            agg_overlay_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+        agg_base_env_lines = _render_env_exports_with_pythonpath(
+            agg_base_env, prepend_pythonpath=""
+        )
+        agg_role_env_lines = _render_env_exports_with_pythonpath(
+            agg_overlay_env, prepend_pythonpath=workdir
+        )
+
+        serve_args = (
+            f"trtllm-llmapi-launch trtllm-serve {shlex.quote(ckpt)} "
+            f'--host "$SELF_HOST" --port {port} '
+            f"{parallel_flags} "
+            f"--extra_llm_api_options {shlex.quote(merged_cfg_path)}"
+        )
+        if profile_mode:
+            launch_serve_cmd = (
+                f"bash {shlex.quote(run_dir + '/runner/run_profile.sh')} "
+                f'--out-dir "{out_dir}/profile/rank-${{_RANK}}" -- '
+                f"{serve_args}"
+            )
+        else:
+            launch_serve_cmd = serve_args
+
+        agg_subshell_cmd = _render_gang_instance_launch_subshell(
+            inst_name="agg_server",
+            inst_nodes=nodes,
+            inst_gpus=inferred_gpus,
+            gpus_per_node=gpn,
+            master_port=29500,
+            serve_cmd=launch_serve_cmd,
+            triton_tag=f"{triton_job_tag}-agg",
+            service_status_dir=service_status_dir,
+            gang_done_file=gang_done_file,
+            pre_launch_hooks=agg_pre_launch_hooks,
+        )
+        base_url_expr = f"http://${{SELF_HOST}}:{port}"
+
+        lines: list[str] = [
+            *_build_common_preamble(num_nodes=nodes, dep="agg", resolved_gpus=inferred_gpus),
+            *agg_base_env_lines,
+            *setup_lines,
+            *agg_role_env_lines,
+            *(
+                ["unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+                if unset_forced_al
+                else []
+            ),
+            *python_path_lines,
+            *render_triton_local_cache_lines(triton_job_tag, rank_expr="$NODE_RANK"),
+            *render_unified_autotuner_cache_lines(rank_expr="$NODE_RANK"),
+            *_build_py_rsh_and_barrier(nodes),
+            *_render_service_status_check_lines(service_status_dir),
+            'if [[ "$NODE_RANK" == "0" ]]; then',
+            f"  mkdir -p {shlex.quote(out_dir + '/server')}",
+            "  "
+            + _render_provenance_probe_cmd(
+                python_bin,
+                f"{out_dir}/provenance.json",
+                repo_dir=workdir,
+                commit_sha=commit_sha,
+            ),
+            f"  printf '%s:%s\\n' \"$SELF_HOST\" {port} > {shlex.quote(agg_ep_file)}.tmp.$$",
+            f"  mv -f {shlex.quote(agg_ep_file)}.tmp.$$ {shlex.quote(agg_ep_file)}",
+            f"  _rem_slots={int(inferred_gpus)}",
+            '  INST_HOSTS=""',
+            f"  for (( _ni=0; _ni<{int(nodes)}; _ni++ )); do",
+            '    _h="${GANG_HOSTS[$_ni]:-$SELF_HOST}"',
+            f"    _slots=$(( _rem_slots < {int(gpn)} ? _rem_slots : {int(gpn)} ))",
+            "    if (( _slots <= 0 )); then _slots=1; fi",
+            "    _rem_slots=$(( _rem_slots - _slots ))",
+            '    INST_HOSTS="${INST_HOSTS:+${INST_HOSTS},}${_h}:${_slots}"',
+            "  done",
+            '  export INST_HOSTS INST_MASTER_ADDR="$SELF_HOST" SELF_HOST',
+            f"  _launch_bg_cmd {shlex.quote(agg_subshell_cmd)} {shlex.quote(agg_log)}",
+            '  SERVER_PID="$_BG_PID"',
+            '  SERVER_PGID="$_BG_PGID"',
+            f'  HEALTH_URL="{base_url_expr}/health"',
+            *(
+                f"  {line}"
+                for line in _render_health_wait_lines(
+                    "HEALTH_URL",
+                    python_bin=python_bin,
+                    ready_timeout_s=ready_timeout_s,
+                    pid_var="SERVER_PID",
+                    log_hint=agg_log,
+                    check_service_failures=True,
+                )
+            ),
+            *(f"  {cmd}" for cmd in _default_bench_cmds(base_url_expr)),
+            "  BENCH_OK=1",
+            "else",
+            '  while [[ ! -f "$GANG_DONE_FILE" ]]; do',
+            '    if [[ -n "${_PERFOPT_PY_RSH_PID:-}" ]] && ! kill -0 "$_PERFOPT_PY_RSH_PID" 2>/dev/null; then',
+            '      echo "gang: py_rsh daemon exited prematurely on node rank $NODE_RANK" >&2',
+            "      exit 1",
+            "    fi",
+            "    sleep 1",
+            "  done",
+            "fi",
+        ]
+        script_text = "\n".join(lines) + "\n"
+        return GangTopologyPlan(
+            deployment="agg",
+            topology_label=topology_label,
+            nodes=nodes,
+            gpus_per_node=gpn,
+            total_gpus=inferred_gpus,
+            script=script_text,
+            py_rsh_port=resolved_port,
+            py_rsh_token=resolved_rsh_token,
+            py_rsh_token_file=py_rsh_token_file,
+            server_port=port,
+            proxy_port=port,
+            service_status_dir=service_status_dir,
+            service_instance_names=("agg_server",),
+            staged_files=staged_files,
+        )
+
+    # Disaggregated xPyD (arbitrary P CTX + D GEN, zero broker 8-step cap).
+    if not isinstance(disagg_spec, Mapping):
+        raise ValueError("disagg gang deployment requires a disagg_spec mapping")
+
+    ctx_nodes_tuple, ctx_gpus_tuple, ctx_cfg, ctx_env_extra = _parse_disagg_role_instances(
+        disagg_spec, role="ctx", gpus_per_node=gpn
+    )
+    gen_nodes_tuple, gen_gpus_tuple, gen_cfg, gen_env_extra = _parse_disagg_role_instances(
+        disagg_spec, role="gen", gpus_per_node=gpn
+    )
+    num_ctx = len(ctx_nodes_tuple)
+    num_gen = len(gen_nodes_tuple)
+    ctx_total_nodes = sum(ctx_nodes_tuple)
+    gen_total_nodes = sum(gen_nodes_tuple)
+    total_nodes = ctx_total_nodes + gen_total_nodes
+    resolved_total_gpus = sum(ctx_gpus_tuple) + sum(gen_gpus_tuple)
+    topology_label = f"{num_ctx}P{num_gen}D"
+
+    overlay_role = str(disagg_spec.get("overlay_role") or "gen").strip().lower()
+    ctx_pre_launch_hooks: list[str] = []
+    gen_pre_launch_hooks: list[str] = []
+    if overlay_mapping is not None and overlay_role in ("gen", "both"):
+        gen_cfg, gen_ov_env, gen_pre_launch_hooks = merge_serving_config_and_overlay(
+            gen_cfg,
+            overlay_mapping,
+            locked_invariants=locked_invariants,
+        )
+        gen_env_extra.update(gen_ov_env)
+    else:
+        gen_cfg, _, _ = merge_serving_config_and_overlay(
+            gen_cfg, None, locked_invariants=locked_invariants
+        )
+    if overlay_mapping is not None and overlay_role in ("ctx", "both"):
+        ctx_cfg, ctx_ov_env, ctx_pre_launch_hooks = merge_serving_config_and_overlay(
+            ctx_cfg,
+            overlay_mapping,
+            locked_invariants=locked_invariants,
+        )
+        ctx_env_extra.update(ctx_ov_env)
+    else:
+        ctx_cfg, _, _ = merge_serving_config_and_overlay(
+            ctx_cfg, None, locked_invariants=locked_invariants
+        )
+
+    ctx_router_cfg = copy.deepcopy(
+        dict(disagg_spec.get("ctx_router_config") or {"type": "conversation"})
+    )
+    gen_router_cfg = copy.deepcopy(
+        dict(disagg_spec.get("gen_router_config") or {"type": "load_balancing"})
+    )
+    gen_strip_msg = bool(disagg_spec.get("gen_strip_message_history", True))
+    gen_tokids_ctxbytes = bool(disagg_spec.get("gen_tokids_ctxbytes", True))
+    subagent_header = str(
+        disagg_spec.get(
+            "conversation_affinity_header_for_subagents",
+            DEFAULT_DISAGG_SUBAGENT_HEADER,
+        )
+        or ""
+    ).strip()
+    keep_alive_timeout = int(
+        disagg_spec.get("server_keep_alive_timeout", DEFAULT_DISAGG_KEEP_ALIVE_TIMEOUT_S)
+    )
+    raw_start_timeout = disagg_spec.get("server_start_timeout")
+    if raw_start_timeout is not None:
+        server_start_timeout = max(1, int(raw_start_timeout))
+    else:
+        server_start_timeout = max(DEFAULT_DISAGG_SERVER_START_TIMEOUT_S, int(ready_timeout_s))
+    raw_req_timeout = disagg_spec.get("request_timeout")
+    if raw_req_timeout is not None:
+        request_timeout = max(1, int(raw_req_timeout))
+    else:
+        request_timeout = DEFAULT_DISAGG_REQUEST_TIMEOUT_S
+    proxy_port = int(disagg_spec.get("proxy_port", server_port))
+    ctx_base_port = int(disagg_spec.get("ctx_base_port", DEFAULT_DISAGG_CTX_BASE_PORT))
+    gen_base_port = int(disagg_spec.get("gen_base_port", DEFAULT_DISAGG_GEN_BASE_PORT))
+
+    auth_key = str(
+        disagg_spec.get("internal_request_auth_key")
+        or ctx_cfg.get("internal_request_auth_key")
+        or gen_cfg.get("internal_request_auth_key")
+        or ""
+    ).strip()
+    if subagent_header and not auth_key:
+        auth_key = secrets.token_hex(24)
+    if auth_key:
+        ctx_cfg["internal_request_auth_key"] = auth_key
+        gen_cfg["internal_request_auth_key"] = auth_key
+
+    staged_files["config/ctx_serving_config.yaml"] = yaml.safe_dump(ctx_cfg, sort_keys=True).encode(
+        "utf-8"
+    )
+    staged_files["config/gen_serving_config.yaml"] = yaml.safe_dump(gen_cfg, sort_keys=True).encode(
+        "utf-8"
+    )
+
+    ctx_cfg_path = f"{run_dir}/config/ctx_serving_config.yaml"
+    gen_cfg_path = f"{run_dir}/config/gen_serving_config.yaml"
+    disagg_cfg_path = f"{run_dir}/config/disagg_server_config.yaml"
+
+    disagg_base_env = dict(base_env)
+    if unset_forced_al:
+        disagg_base_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+    disagg_base_env_lines = _render_env_exports_with_pythonpath(
+        disagg_base_env, prepend_pythonpath=""
+    )
+
+    ctx_role_env = dict(ctx_env_extra)
+    ctx_role_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+    ctx_role_env["CUDA_DEVICE_MAX_CONNECTIONS"] = "32"
+    ctx_role_env_lines = _render_env_exports_with_pythonpath(
+        ctx_role_env, prepend_pythonpath=workdir
+    )
+
+    gen_role_env = dict(gen_env_extra)
+    gen_max_conn = (
+        str(
+            gen_role_env.get("CUDA_DEVICE_MAX_CONNECTIONS")
+            or base_env.get("CUDA_DEVICE_MAX_CONNECTIONS")
+            or "8"
+        ).strip()
+        or "8"
+    )
+    gen_role_env["CUDA_DEVICE_MAX_CONNECTIONS"] = gen_max_conn
+    forced_al = disagg_spec.get("forced_acceptance_length")
+    if (
+        forced_al is not None
+        and str(forced_al).strip()
+        and "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" not in gen_role_env
+        and "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" not in base_env
+        and not unset_forced_al
+    ):
+        gen_role_env["TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"] = str(forced_al).strip()
+    if unset_forced_al:
+        gen_role_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+    gen_role_env_lines = _render_env_exports_with_pythonpath(
+        gen_role_env, prepend_pythonpath=workdir
+    )
+
+    proxy_role_env: dict[str, str] = {}
+    raw_proxy_env = disagg_spec.get("proxy_env")
+    if isinstance(raw_proxy_env, Mapping):
+        for rk, rv in raw_proxy_env.items():
+            proxy_role_env[str(rk)] = str(rv)
+    if unset_forced_al:
+        proxy_role_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
+    proxy_role_env_lines = _render_env_exports_with_pythonpath(
+        proxy_role_env, prepend_pythonpath=workdir
+    )
+
+    instance_specs: list[dict[str, Any]] = []
+    service_instance_names: list[str] = []
+    ctx_endpoint_files: list[str] = []
+    gen_endpoint_files: list[str] = []
+    node_offset = 0
+    master_port_cursor = 29500
+
+    for p_idx in range(num_ctx):
+        p_nodes = ctx_nodes_tuple[p_idx]
+        p_gpus = ctx_gpus_tuple[p_idx]
+        p_port = ctx_base_port + p_idx
+        inst_name = f"ctx_{p_idx}"
+        ep_file = f"{endpoints_dir}/{inst_name}.endpoint"
+        ctx_endpoint_files.append(ep_file)
+        service_instance_names.append(inst_name)
+        ctx_tp, ctx_ep, ctx_pp = _derive_parallel_sizes(ctx_cfg, p_gpus)
+        ctx_parallel_flags = _format_serve_parallel_flags(ctx_tp, ctx_ep, ctx_pp)
+        ctx_serve_cmd = (
+            f"trtllm-llmapi-launch trtllm-serve {shlex.quote(ckpt)} "
+            f'--host "$SELF_HOST" --port {p_port} '
+            f"{ctx_parallel_flags} "
+            f"--extra_llm_api_options {shlex.quote(ctx_cfg_path)}"
+        )
+        instance_specs.append(
+            {
+                "name": inst_name,
+                "role": "ctx",
+                "idx": p_idx,
+                "start_rank": node_offset,
+                "nodes": p_nodes,
+                "gpus": p_gpus,
+                "port": p_port,
+                "master_port": master_port_cursor,
+                "ep_file": ep_file,
+                "prov_file": f"{out_dir}/provenance_{inst_name}.json",
+                "write_main_prov": p_idx == 0,
+                "log_file": f"{out_dir}/server/{inst_name}.log",
+                "subshell_cmd": _render_gang_instance_launch_subshell(
+                    inst_name=inst_name,
+                    inst_nodes=p_nodes,
+                    inst_gpus=p_gpus,
+                    gpus_per_node=gpn,
+                    master_port=master_port_cursor,
+                    serve_cmd=ctx_serve_cmd,
+                    triton_tag=f"{triton_job_tag}-{inst_name}",
+                    service_status_dir=service_status_dir,
+                    gang_done_file=gang_done_file,
+                    pre_launch_hooks=ctx_pre_launch_hooks,
+                ),
+            }
+        )
+        node_offset += p_nodes
+        master_port_cursor += 1
+
+    for d_idx in range(num_gen):
+        d_nodes = gen_nodes_tuple[d_idx]
+        d_gpus = gen_gpus_tuple[d_idx]
+        d_port = gen_base_port + d_idx
+        inst_name = f"gen_{d_idx}"
+        ep_file = f"{endpoints_dir}/{inst_name}.endpoint"
+        gen_endpoint_files.append(ep_file)
+        service_instance_names.append(inst_name)
+        gen_tp, gen_ep, gen_pp = _derive_parallel_sizes(gen_cfg, d_gpus)
+        gen_parallel_flags = _format_serve_parallel_flags(gen_tp, gen_ep, gen_pp)
+        gen_serve_cmd = (
+            f"trtllm-llmapi-launch trtllm-serve {shlex.quote(ckpt)} "
+            f'--host "$SELF_HOST" --port {d_port} '
+            f"{gen_parallel_flags} "
+            f"--extra_llm_api_options {shlex.quote(gen_cfg_path)}"
+        )
+        if profile_mode:
+            gen_launch_cmd = (
+                f"bash {shlex.quote(run_dir + '/runner/run_profile.sh')} "
+                f'--out-dir "{out_dir}/profile/{inst_name}-rank-${{_RANK}}" -- '
+                f"{gen_serve_cmd}"
+            )
+        else:
+            gen_launch_cmd = gen_serve_cmd
+        instance_specs.append(
+            {
+                "name": inst_name,
+                "role": "gen",
+                "idx": d_idx,
+                "start_rank": node_offset,
+                "nodes": d_nodes,
+                "gpus": d_gpus,
+                "port": d_port,
+                "master_port": master_port_cursor,
+                "ep_file": ep_file,
+                "prov_file": f"{out_dir}/provenance_{inst_name}.json",
+                "write_main_prov": False,
+                "log_file": f"{out_dir}/server/{inst_name}.log",
+                "subshell_cmd": _render_gang_instance_launch_subshell(
+                    inst_name=inst_name,
+                    inst_nodes=d_nodes,
+                    inst_gpus=d_gpus,
+                    gpus_per_node=gpn,
+                    master_port=master_port_cursor,
+                    serve_cmd=gen_launch_cmd,
+                    triton_tag=f"{triton_job_tag}-{inst_name}",
+                    service_status_dir=service_status_dir,
+                    gang_done_file=gang_done_file,
+                    pre_launch_hooks=gen_pre_launch_hooks,
+                ),
+            }
+        )
+        node_offset += d_nodes
+        master_port_cursor += 1
+
+    def _render_start_instance_lines(
+        inst: Mapping[str, Any], *, pid_var: str, pgid_var: str, indent: str
+    ) -> list[str]:
+        i_start = int(inst["start_rank"])
+        i_nodes = int(inst["nodes"])
+        i_gpus = int(inst["gpus"])
+        i_port = int(inst["port"])
+        ep_f = str(inst["ep_file"])
+        prov_f = str(inst["prov_file"])
+        log_f = str(inst["log_file"])
+        out_lines = [
+            f"{indent}mkdir -p {shlex.quote(out_dir + '/server')} {shlex.quote(endpoints_dir)}",
+            f"{indent}"
+            + _render_provenance_probe_cmd(
+                python_bin, prov_f, repo_dir=workdir, commit_sha=commit_sha
+            ),
+        ]
+        if inst["write_main_prov"]:
+            out_lines.append(
+                f"{indent}"
+                + _render_provenance_probe_cmd(
+                    python_bin,
+                    f"{out_dir}/provenance.json",
+                    repo_dir=workdir,
+                    commit_sha=commit_sha,
+                )
+            )
+        out_lines.extend(
+            [
+                f"{indent}printf '%s:%s\\n' \"$SELF_HOST\" {i_port} > {shlex.quote(ep_f)}.tmp.$$",
+                f"{indent}mv -f {shlex.quote(ep_f)}.tmp.$$ {shlex.quote(ep_f)}",
+            ]
+        )
+        if i_nodes <= 1:
+            out_lines.append(f'{indent}export INST_MASTER_ADDR="127.0.0.1" INST_HOSTS="" SELF_HOST')
+        else:
+            out_lines.extend(
+                [
+                    f"{indent}_rem_slots={i_gpus}",
+                    f'{indent}INST_HOSTS=""',
+                    f"{indent}for (( _ni=0; _ni<{i_nodes}; _ni++ )); do",
+                    f"{indent}  _ridx=$(( {i_start} + _ni ))",
+                    f'{indent}  _h="${{GANG_HOSTS[$_ridx]:-$SELF_HOST}}"',
+                    f"{indent}  _slots=$(( _rem_slots < {int(gpn)} ? _rem_slots : {int(gpn)} ))",
+                    f"{indent}  if (( _slots <= 0 )); then _slots=1; fi",
+                    f"{indent}  _rem_slots=$(( _rem_slots - _slots ))",
+                    f'{indent}  INST_HOSTS="${{INST_HOSTS:+${{INST_HOSTS}},}}${{_h}}:${{_slots}}"',
+                    f"{indent}done",
+                    f'{indent}export INST_MASTER_ADDR="$SELF_HOST" INST_HOSTS SELF_HOST',
+                ]
+            )
+        out_lines.extend(
+            [
+                f"{indent}_launch_bg_cmd {shlex.quote(str(inst['subshell_cmd']))} {shlex.quote(log_f)}",
+                f'{indent}{pid_var}="$_BG_PID"',
+                f'{indent}{pgid_var}="$_BG_PGID"',
+            ]
+        )
+        return out_lines
+
+    disagg_render_spec = {
+        "ctx_files": ctx_endpoint_files,
+        "gen_files": gen_endpoint_files,
+        "ctx_router_config": ctx_router_cfg,
+        "gen_router_config": gen_router_cfg,
+        "gen_strip_message_history": gen_strip_msg,
+        "gen_tokids_ctxbytes": gen_tokids_ctxbytes,
+        "conversation_affinity_header_for_subagents": subagent_header,
+        "server_keep_alive_timeout": keep_alive_timeout,
+        "internal_request_auth_key": auth_key,
+    }
+    all_ep_quoted = " ".join(shlex.quote(p) for p in (*ctx_endpoint_files, *gen_endpoint_files))
+    proxy_base_url = "http://${PROXY_HOST}:${PROXY_PORT}"
+    proxy_log = f"{out_dir}/disagg_proxy.log"
+
+    rank0_inst = instance_specs[0]
+    peer_lead_specs = [inst for inst in instance_specs[1:]]
+
+    lines = [
+        *_build_common_preamble(
+            num_nodes=total_nodes, dep="disagg", resolved_gpus=resolved_total_gpus
+        ),
+        *disagg_base_env_lines,
+        *setup_lines,
+        f"if (( NODE_RANK < {int(ctx_total_nodes)} )); then",
+        *(f"  {line}" for line in ctx_role_env_lines),
+        "  unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true",
+        "else",
+        *(f"  {line}" for line in gen_role_env_lines),
+        *(
+            ["  unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+            if unset_forced_al
+            else []
+        ),
+        "fi",
+        *python_path_lines,
+        *render_triton_local_cache_lines(triton_job_tag, rank_expr="$NODE_RANK"),
+        *render_unified_autotuner_cache_lines(rank_expr="$NODE_RANK"),
+        *_build_py_rsh_and_barrier(total_nodes),
+        *_render_service_status_check_lines(service_status_dir),
+        'case "$NODE_RANK" in',
+        "  0)",
+        *_render_start_instance_lines(
+            rank0_inst, pid_var="CTX0_PID", pgid_var="CTX0_PGID", indent="    "
+        ),
+        *(f"    {line}" for line in proxy_role_env_lines),
+        *(
+            ["    unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true"]
+            if unset_forced_al
+            else []
+        ),
+        '    PROXY_HOST="$SELF_HOST"',
+        "    export PROXY_HOST",
+        f"    PROXY_PORT={proxy_port}",
+        f"    EP_WAIT_TIMEOUT={max(1, int(ready_timeout_s))}",
+        "    EP_START_TS=$(date +%s)",
+        f"    REQUIRED_ENDPOINTS=({all_ep_quoted})",
+        "    while true; do",
+        "      _check_service_failures",
+        "      _all_ready=1",
+        '      for _ep in "${REQUIRED_ENDPOINTS[@]}"; do',
+        '        if [[ ! -s "$_ep" ]]; then _all_ready=0; break; fi',
+        "      done",
+        '      if [[ "$_all_ready" -eq 1 ]]; then break; fi',
+        "      if (( $(date +%s) - EP_START_TS >= EP_WAIT_TIMEOUT )); then",
+        '        echo "gang: timed out waiting for disagg worker endpoints" >&2',
+        "        exit 124",
+        "      fi",
+        "      sleep 2",
+        "    done",
+        "    _check_service_failures",
+        (
+            f"    {shlex.quote(python_bin)} -c {shlex.quote(_DISAGG_CONFIG_RENDER_PY)} "
+            f"{shlex.quote(disagg_cfg_path)} {shlex.quote(out_dir + '/disagg_server_config.yaml')} "
+            '"$PROXY_HOST" "$PROXY_PORT" '
+            f"{shlex.quote(json.dumps(disagg_render_spec, sort_keys=True))}"
+        ),
+        "    if command -v setsid >/dev/null 2>&1; then",
+        (
+            f"      setsid trtllm-serve disaggregated -c {shlex.quote(disagg_cfg_path)} "
+            f"--server_start_timeout {server_start_timeout} "
+            f"--request_timeout {request_timeout} "
+            f">{shlex.quote(proxy_log)} 2>&1 &"
+        ),
+        "      PROXY_PID=$!",
+        "      PROXY_PGID=$PROXY_PID",
+        "    else",
+        "      set -m",
+        (
+            f"      trtllm-serve disaggregated -c {shlex.quote(disagg_cfg_path)} "
+            f"--server_start_timeout {server_start_timeout} "
+            f"--request_timeout {request_timeout} "
+            f">{shlex.quote(proxy_log)} 2>&1 &"
+        ),
+        "      PROXY_PID=$!",
+        "      PROXY_PGID=$PROXY_PID",
+        "      set +m",
+        "    fi",
+        f'    HEALTH_URL="{proxy_base_url}/health"',
+        *(
+            f"    {line}"
+            for line in _render_health_wait_lines(
+                "HEALTH_URL",
+                python_bin=python_bin,
+                ready_timeout_s=ready_timeout_s,
+                pid_var="PROXY_PID",
+                log_hint=proxy_log,
+                check_service_failures=True,
+            )
+        ),
+        "    export AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true",
+        *(f"    {cmd}" for cmd in _default_bench_cmds(proxy_base_url)),
+        "    BENCH_OK=1",
+        "    ;;",
+    ]
+
+    for inst in peer_lead_specs:
+        i_start = int(inst["start_rank"])
+        lines.extend(
+            [
+                f"  {i_start})",
+                *_render_start_instance_lines(
+                    inst, pid_var="SERVER_PID", pgid_var="SERVER_PGID", indent="    "
+                ),
+                '    while [[ ! -f "$GANG_DONE_FILE" ]]; do',
+                '      if ! kill -0 "$SERVER_PID" 2>/dev/null; then',
+                "        set +e",
+                '        wait "$SERVER_PID"',
+                "        _peer_rc=$?",
+                "        set -e",
+                '        SERVER_PID=""',
+                '        SERVER_PGID=""',
+                "        for _ in $(seq 1 15); do",
+                '          [[ -f "$GANG_DONE_FILE" ]] && break',
+                "          sleep 1",
+                "        done",
+                '        if [[ -f "$GANG_DONE_FILE" ]]; then exit 0; fi',
+                '        exit "${_peer_rc:-1}"',
+                "      fi",
+                "      sleep 1",
+                "    done",
+                "    ;;",
+            ]
+        )
+
+    lines.extend(
+        [
+            "  *)",
+            '    while [[ ! -f "$GANG_DONE_FILE" ]]; do',
+            '      if [[ -n "${_PERFOPT_PY_RSH_PID:-}" ]] && ! kill -0 "$_PERFOPT_PY_RSH_PID" 2>/dev/null; then',
+            '        echo "gang: py_rsh daemon exited prematurely on node rank $NODE_RANK" >&2',
+            "        exit 1",
+            "      fi",
+            "      sleep 1",
+            "    done",
+            "    ;;",
+            "esac",
+        ]
+    )
+
+    script_text = "\n".join(lines) + "\n"
+    return GangTopologyPlan(
+        deployment="disagg",
+        topology_label=topology_label,
+        nodes=total_nodes,
+        gpus_per_node=gpn,
+        total_gpus=resolved_total_gpus,
+        script=script_text,
+        py_rsh_port=resolved_port,
+        py_rsh_token=resolved_rsh_token,
+        py_rsh_token_file=py_rsh_token_file,
+        ctx_instances=num_ctx,
+        gen_instances=num_gen,
+        ctx_nodes_per_instance=ctx_nodes_tuple,
+        gen_nodes_per_instance=gen_nodes_tuple,
+        ctx_gpus_per_instance=ctx_gpus_tuple,
+        gen_gpus_per_instance=gen_gpus_tuple,
+        proxy_port=proxy_port,
+        server_port=proxy_port,
+        service_status_dir=service_status_dir,
+        service_instance_names=tuple(service_instance_names),
         staged_files=staged_files,
     )
 
@@ -4301,6 +5417,287 @@ class _BaseRemoteSpoolExecutor:
             or disagg_spec is not None
         )
 
+    def _resolve_multi_node_mode(self) -> MultiNodeMode:
+        if self.lease_spec is not None and self.lease_spec.multi_node_mode != "auto":
+            return self.lease_spec.multi_node_mode
+        return self.config.multi_node_mode
+
+    def _has_gang_pool_runtime(self, spool_dir: str | None = None) -> bool:
+        if not isinstance(self, MountedSharedSpoolExecutor):
+            return False
+        if self.config.storage_mode != "shared_fs":
+            return False
+        eff_spool = (
+            spool_dir.strip() if spool_dir and spool_dir.strip() else self.default_spool_dir
+        ).rstrip("/")
+        if not eff_spool:
+            return False
+        try:
+            local_spool = self._to_local(eff_spool)
+        except (OSError, ValueError):
+            return False
+        return (local_spool / COMPUTE_RUNTIME_DIRNAME / "py_rsh.py").is_file()
+
+    def _estimate_required_nodes(
+        self,
+        req_gpus: int,
+        *,
+        disagg_spec: Mapping[str, Any] | None = None,
+    ) -> int:
+        gpn = max(1, int(self.config.gpus_per_node))
+        if isinstance(disagg_spec, Mapping):
+            disagg_gpn = _positive_int(disagg_spec.get("gpus_per_node")) or gpn
+            ctx_nodes, _, _, _ = _parse_disagg_role_instances(
+                disagg_spec, role="ctx", gpus_per_node=disagg_gpn
+            )
+            gen_nodes, _, _, _ = _parse_disagg_role_instances(
+                disagg_spec, role="gen", gpus_per_node=disagg_gpn
+            )
+            return max(1, sum(ctx_nodes) + sum(gen_nodes))
+        return max(1, math.ceil(max(1, int(req_gpus)) / gpn))
+
+    def _resolve_multi_node_route(
+        self,
+        req_gpus: int,
+        *,
+        deployment: str = "",
+        disagg_spec: Mapping[str, Any] | None = None,
+    ) -> Literal["spool", "gang", "multistep"]:
+        if not self._should_use_multistep(req_gpus, deployment=deployment, disagg_spec=disagg_spec):
+            return "spool"
+        mode = self._resolve_multi_node_mode()
+        if mode == "multistep":
+            return "multistep"
+        if mode == "gang":
+            if not isinstance(self, MountedSharedSpoolExecutor) or (
+                self.config.storage_mode != "shared_fs"
+            ):
+                raise ValueError(
+                    "multi_node_mode='gang' requires MountedSharedSpoolExecutor with "
+                    "storage_mode='shared_fs'"
+                )
+            return "gang"
+        # mode == "auto": prefer Gang pool when shared_fs + staged gang runtime + within max_nodes.
+        req_nodes = self._estimate_required_nodes(req_gpus, disagg_spec=disagg_spec)
+        eff_max_nodes = max(
+            1,
+            int(self.config.max_nodes),
+            int(getattr(self.lease_spec, "nodes", 1) or 1),
+        )
+        if req_nodes <= eff_max_nodes and self._has_gang_pool_runtime():
+            return "gang"
+        return "multistep"
+
+    @staticmethod
+    def _extract_locked_invariants(task: Any) -> dict[str, Any]:
+        scenario = _extract_attr_or_key(task, "scenario")
+        if scenario is None:
+            return {}
+        invariants = _extract_attr_or_key(scenario, "invariants")
+        if isinstance(invariants, Mapping):
+            return {str(k): v for k, v in invariants.items()}
+        return {}
+
+    def _submit_gang_remote_job(
+        self,
+        task: Any,
+        *,
+        phase: str,
+        job_prefix: str,
+        bench_commands: Sequence[str],
+        runner_dir: Path,
+        out_dir: Path,
+        deployment: str = "agg",
+        disagg_spec: Mapping[str, Any] | None = None,
+        total_gpus: int | None = None,
+        overlay_path: Path | None = None,
+        base_config_path: Path | str | None = None,
+        base_config_bytes: bytes | None = None,
+        extra_files: Mapping[str, bytes] | None = None,
+        extra_env: Mapping[str, str] | None = None,
+        commit_sha: str = "",
+        src_remote_dir: str | None = None,
+        wall_s: int | float | str | None = None,
+        ready_timeout_s: int = DEFAULT_SERVER_READY_TIMEOUT_S,
+        concurrency: int | None = None,
+        run_l1_logits: bool = False,
+        num_points: int = 1,
+        apply_bench_duration_floor: bool = True,
+        est_minutes_scale: float = 1.0,
+        unset_forced_al: bool = False,
+        profile_mode: bool = False,
+    ) -> dict[str, Any]:
+        if not isinstance(self, MountedSharedSpoolExecutor):
+            raise ValueError(
+                "gang execution requires MountedSharedSpoolExecutor with mounted shared_fs spool"
+            )
+        safe_id = self._task_slug(task, job_prefix)
+        local_out = Path(out_dir)
+        local_out.mkdir(parents=True, exist_ok=True)
+        remote_run_dir = f"{self.remote_root}/runs/{safe_id}"
+        remote_out_dir = f"{remote_run_dir}/out"
+        spool_dir = self.default_spool_dir
+
+        resolved_base_bytes = (
+            base_config_bytes
+            if base_config_bytes is not None
+            else self._resolve_base_config_bytes(base_config_path=base_config_path)
+        )
+        _write_bytes_atomic_local(local_out / "base_serving_config.yaml", resolved_base_bytes)
+
+        effective_src_remote_dir = (
+            src_remote_dir.strip()
+            if src_remote_dir and src_remote_dir.strip()
+            else (
+                self.active_src_remote_dir
+                or _derive_src_remote_dir(self.config.mounts, self.config.container_repo_path)
+                or (f"{self.remote_root}/src/{commit_sha[:10]}" if commit_sha.strip() else None)
+            )
+        )
+        repo_workdir = self._resolve_container_repo_workdir(effective_src_remote_dir)
+        container_run_dir = self._resolve_container_path(remote_run_dir)
+        container_out_dir = self._resolve_container_path(remote_out_dir)
+        container_spool_dir = self._resolve_container_path(spool_dir)
+
+        locked_invariants = self._extract_locked_invariants(task)
+        overlay_obj: CandidateOverlay | None = None
+        if overlay_path is not None:
+            ov_path = Path(overlay_path)
+            if not ov_path.is_file():
+                raise ValueError(f"overlay_path does not exist: {ov_path}")
+            overlay_obj = load_and_validate_overlay(ov_path, locked_invariants=locked_invariants)
+
+        merged_env = self.config.effective_env(extra_env)
+        token = uuid.uuid4().hex
+        resolved_wall_s, preferred_wall_s, min_safe_wall_s, wall_advisory = (
+            self._resolve_effective_wall_s(
+                task,
+                wall_s,
+                num_points=num_points,
+                apply_bench_duration_floor=apply_bench_duration_floor,
+                est_minutes_scale=est_minutes_scale,
+            )
+        )
+
+        plan = build_gang_job_script(
+            job_id=safe_id,
+            container_workdir=repo_workdir,
+            container_run_dir=container_run_dir,
+            container_out_dir=container_out_dir,
+            container_spool_dir=container_spool_dir,
+            checkpoint_path=self.config.checkpoint_mount,
+            deployment=deployment,
+            total_gpus=total_gpus,
+            gpus_per_node=self.config.gpus_per_node,
+            base_config_yaml=resolved_base_bytes.decode("utf-8", errors="replace"),
+            overlay_mapping=overlay_obj,
+            locked_invariants=locked_invariants,
+            disagg_spec=disagg_spec,
+            bench_commands=bench_commands,
+            concurrency=concurrency,
+            run_l1_logits=run_l1_logits,
+            ready_timeout_s=ready_timeout_s,
+            env=merged_env,
+            python_bin=self.config.python,
+            commit_sha=commit_sha,
+            token=token,
+            wall_s=resolved_wall_s,
+            tree=repo_workdir,
+            unset_forced_al=unset_forced_al,
+            profile_mode=profile_mode,
+            setup=self.config.setup,
+        )
+
+        merged_extra_files: dict[str, bytes] = dict(extra_files or {})
+        merged_extra_files["config/base_serving_config.yaml"] = resolved_base_bytes
+        for rel_name, payload in plan.staged_files.items():
+            merged_extra_files[rel_name] = payload
+        merged_extra_files["gang_plan.json"] = (
+            json.dumps(plan.to_dict(), indent=2, sort_keys=True) + "\n"
+        ).encode("utf-8")
+
+        bundle = self._collect_runner_files(
+            runner_dir,
+            overlay_path=overlay_path,
+            extra_files=merged_extra_files,
+        )
+        self._stage_bundle_to_remote(bundle, remote_run_dir)
+        local_run = self._to_local(remote_run_dir)
+        write_token_file(local_run / "py_rsh.token", plan.py_rsh_token)
+
+        local_spool = self._to_local(spool_dir)
+        for subdir in ("pending", "running", "done", "logs", "cancel", "gangs"):
+            (local_spool / subdir).mkdir(parents=True, exist_ok=True)
+        if not (local_spool / COMPUTE_RUNTIME_DIRNAME / "py_rsh.py").is_file():
+            stage_compute_runtime(local_spool)
+        (local_spool / "done" / f"{safe_id}.rc").unlink(missing_ok=True)
+        (local_spool / "done" / f"{safe_id}.json").unlink(missing_ok=True)
+        (local_spool / "cancel" / safe_id).unlink(missing_ok=True)
+        local_svc_status = local_run / "service_status"
+        if local_svc_status.is_dir():
+            for stale_rc in local_svc_status.glob("*.rc"):
+                stale_rc.unlink(missing_ok=True)
+
+        local_pending = local_spool / "pending" / f"{safe_id}.sh"
+        _write_bytes_atomic_local(local_pending, plan.script.encode("utf-8"), mode=0o755)
+        remote_pending = f"{spool_dir}/pending/{safe_id}.sh"
+
+        handle = RemoteJobHandle(
+            job_id=safe_id,
+            lease_job_id=self.config.lease_job_id,
+            gpus=plan.total_gpus,
+            workdir=repo_workdir,
+            script_path=remote_pending,
+            log_path=f"{spool_dir}/logs/{safe_id}.log",
+            rc_path=f"{spool_dir}/done/{safe_id}.rc",
+            spool_dir=spool_dir,
+            launch_command=("mounted-spool-gang", f"nodes={plan.nodes}", remote_pending),
+        )
+        self._submitted_jobs[safe_id] = handle
+        self._job_tokens[safe_id] = token
+
+        meta: dict[str, Any] = {
+            "phase": phase,
+            "job_id": safe_id,
+            "spool": spool_dir,
+            "spool_dir": spool_dir,
+            "out_dir": str(local_out),
+            "remote_out_dir": remote_out_dir,
+            "remote_run_dir": remote_run_dir,
+            "log_path": handle.log_path,
+            "rc_path": handle.rc_path,
+            "script_path": remote_pending,
+            "wall_s": resolved_wall_s,
+            "preferred_wall_s": preferred_wall_s,
+            "min_safe_wall_s": min_safe_wall_s,
+            "wall_time_advisory": wall_advisory,
+            "commit_sha": commit_sha,
+            "lease_job_id": self.config.lease_job_id,
+            "execution_mode": "gang",
+            "deployment": plan.deployment,
+            "topology": plan.topology_label,
+            "nodes": plan.nodes,
+            "gpus": plan.total_gpus,
+            "total_gpus": plan.total_gpus,
+            "py_rsh_port": plan.py_rsh_port,
+            "workdir": repo_workdir,
+            "submitted_at": handle.submitted_at,
+            "token": token,
+        }
+        if effective_src_remote_dir:
+            meta["src_remote_dir"] = effective_src_remote_dir
+        return meta
+
+    def _submit_multinode_or_gang_remote_job(
+        self,
+        route: Literal["gang", "multistep"],
+        task: Any,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if route == "gang":
+            return self._submit_gang_remote_job(task, **kwargs)
+        return self._submit_multistep_remote_job(task, **kwargs)
+
     def _resolve_multistep_lease_spec(
         self,
         task: Any,
@@ -4438,13 +5835,15 @@ class _BaseRemoteSpoolExecutor:
         container_out_dir = self._resolve_container_path(remote_out_dir)
         container_spool_dir = self._resolve_container_path(spool_dir)
 
-        overlay_mapping: Mapping[str, Any] | None = None
+        locked_invariants = self._extract_locked_invariants(task)
+        overlay_mapping: CandidateOverlay | None = None
         if overlay_path is not None:
             ov_path = Path(overlay_path)
             if not ov_path.is_file():
                 raise ValueError(f"overlay_path does not exist: {ov_path}")
-            validated = load_and_validate_overlay(ov_path)
-            overlay_mapping = validated.to_dict()
+            overlay_mapping = load_and_validate_overlay(
+                ov_path, locked_invariants=locked_invariants
+            )
 
         container_image = (
             self.active_container_image.strip()
@@ -4497,6 +5896,7 @@ class _BaseRemoteSpoolExecutor:
             gpus_per_node=self.config.gpus_per_node,
             base_config_yaml=resolved_base_bytes.decode("utf-8", errors="replace"),
             overlay_mapping=overlay_mapping,
+            locked_invariants=locked_invariants,
             disagg_spec=disagg_spec,
             bench_commands=bench_commands,
             concurrency=concurrency,
@@ -5062,12 +6462,16 @@ class _BaseRemoteSpoolExecutor:
             gpus=gpus,
             base_config_yaml=base_cfg_bytes.decode("utf-8", errors="replace"),
         )
-        if self._should_use_multistep(req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg):
+        route = self._resolve_multi_node_route(
+            req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg
+        )
+        if route != "spool":
             bench_cmds = [
                 'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
                 '--base-url "__BASE_URL__" --out-dir "__REMOTE_OUT_DIR__/bench"'
             ]
-            return self._submit_multistep_remote_job(
+            return self._submit_multinode_or_gang_remote_job(
+                route,
                 task,
                 phase="profile_capture",
                 job_prefix="profile",
@@ -5195,7 +6599,10 @@ class _BaseRemoteSpoolExecutor:
             sweep_points=sweep_points,
             base_config_yaml=base_cfg_bytes.decode("utf-8", errors="replace"),
         )
-        if self._should_use_multistep(req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg):
+        route = self._resolve_multi_node_route(
+            req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg
+        )
+        if route != "spool":
             multistep_point_cmds: list[str] = []
             for idx, pt in enumerate(sweep_points):
                 raw_pid = str(pt.get("point_id") or pt.get("name") or f"pt_{idx}")
@@ -5207,7 +6614,8 @@ class _BaseRemoteSpoolExecutor:
                     f'--base-url "__BASE_URL__" '
                     f'--out-dir "__REMOTE_OUT_DIR__/points/{safe_pid}"{conc_flag}'
                 )
-            return self._submit_multistep_remote_job(
+            return self._submit_multinode_or_gang_remote_job(
+                route,
                 task,
                 phase="sweep_plan",
                 job_prefix=job_prefix,
@@ -5533,7 +6941,10 @@ class _BaseRemoteSpoolExecutor:
             f" --concurrency {resolved_concurrency}" if resolved_concurrency is not None else ""
         )
 
-        if self._should_use_multistep(req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg):
+        route = self._resolve_multi_node_route(
+            req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg
+        )
+        if route != "spool":
             multistep_cmds = [
                 f'bash "__REMOTE_RUN_DIR__/runner/run_bench.sh" '
                 f'--base-url "__BASE_URL__" '
@@ -5545,7 +6956,8 @@ class _BaseRemoteSpoolExecutor:
                     '--mode l1 --base-url "__BASE_URL__" '
                     '--out-dir "__REMOTE_OUT_DIR__/l1"'
                 )
-            meta = self._submit_multistep_remote_job(
+            meta = self._submit_multinode_or_gang_remote_job(
+                route,
                 task,
                 phase="bench_candidate",
                 job_prefix="bench",
@@ -5696,12 +7108,16 @@ class _BaseRemoteSpoolExecutor:
             gpus=gpus,
             base_config_yaml=base_cfg_bytes.decode("utf-8", errors="replace"),
         )
-        if self._should_use_multistep(req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg):
+        route = self._resolve_multi_node_route(
+            req_gpus, deployment=eff_deployment, disagg_spec=eff_disagg
+        )
+        if route != "spool":
             l2_cmds = [
                 'bash "__REMOTE_RUN_DIR__/runner/run_accuracy.sh" '
                 '--mode l2 --base-url "__BASE_URL__" --out-dir "__REMOTE_OUT_DIR__/l2"'
             ]
-            return self._submit_multistep_remote_job(
+            return self._submit_multinode_or_gang_remote_job(
+                route,
                 task,
                 phase="milestone_reconcile",
                 job_prefix="milestone",
@@ -8042,7 +9458,13 @@ class MountedSharedSpoolExecutor(_BaseRemoteSpoolExecutor):
             dst = (local_root / rel_path).resolve()
             if dst != local_root and local_root not in dst.parents:
                 raise ValueError(f"bundle member escapes target directory: {rel_name!r}")
-            mode = 0o755 if (rel_name in executable_names or rel_name.endswith(".sh")) else 0o644
+            mode = (
+                0o600
+                if (rel_name == "py_rsh.token" or rel_name.endswith("/py_rsh.token"))
+                else (
+                    0o755 if (rel_name in executable_names or rel_name.endswith(".sh")) else 0o644
+                )
+            )
             _write_bytes_atomic_local(dst, payload, mode=mode)
 
 
@@ -8099,6 +9521,7 @@ __all__ = [
     "MIN_SAFE_BENCH_POINT_BUFFER_S",
     "MIN_SAFE_BENCH_STARTUP_BUFFER_S",
     "PROTECTED_REMOTE_PATHS",
+    "GangTopologyPlan",
     "MountPathMapper",
     "MountedSharedSpoolExecutor",
     "MultiStepTopologyPlan",
@@ -8109,6 +9532,7 @@ __all__ = [
     "RemoteSpoolConfig",
     "SlurmRemoteSpoolExecutor",
     "assess_wall_time_budget",
+    "build_gang_job_script",
     "build_multinode_or_disagg_steps",
     "default_remote_env",
     "make_slurm_remote_runner",

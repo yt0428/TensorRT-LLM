@@ -2427,3 +2427,320 @@ def test_lease_segment_and_use_segment_in_sbatch_and_broker(tmp_path: Path) -> N
         LeaseSpec(spool=str(tmp_path / "spool"), segment=0)
     with pytest.raises(ValueError, match="use_segment must be a bool"):
         LeaseSpec(spool=str(tmp_path / "spool"), use_segment="yes")  # type: ignore[arg-type]
+
+
+def test_parse_pending_spool_demands_nodes_and_ceil_fallback(tmp_path: Path) -> None:
+    """Verify parse_pending_spool_demands parses explicit nodes=4 and derives ceil(gpus/gpn)."""
+    spool = tmp_path / "spool-nodes"
+    pdir = spool / "pending"
+    pdir.mkdir(parents=True)
+
+    (pdir / "a-gang-4n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=4 wall=02:00:00\necho 4n\n",
+        encoding="utf-8",
+    )
+    (pdir / "b-implicit-2n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=8 wall=3600\necho 8g\n",
+        encoding="utf-8",
+    )
+    (pdir / "c-single-1n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho 4g\n",
+        encoding="utf-8",
+    )
+
+    demands_with_gpn = parse_pending_spool_demands(spool, default_gpus_per_node=4)
+    assert demands_with_gpn == [
+        {"job_id": "a-gang-4n", "gpus": 16, "wall_s": 7200, "nodes": 4},
+        {"job_id": "b-implicit-2n", "gpus": 8, "wall_s": 3600, "nodes": 2},
+        {"job_id": "c-single-1n", "gpus": 4, "wall_s": 1800, "nodes": 1},
+    ]
+    # Also supports gpus_per_node keyword alias.
+    assert parse_pending_spool_demands(spool, gpus_per_node=4) == demands_with_gpn
+
+
+def test_ensure_capacity_for_pending_nvl72_gang_pool_same_lease_segment_and_reuse(
+    tmp_path: Path,
+) -> None:
+    """Verify NVL72 Gang same-lease check, auto --segment=K provisioning, and 4N<->4x1N reuse."""
+    # 0. LeaseSpec.multi_node_mode defaults, serialization, from_task_spec, and validation.
+    default_spec = LeaseSpec(spool=str(tmp_path / "spool-def"))
+    assert default_spec.multi_node_mode == "auto"
+    assert LeaseSpec.from_dict(default_spec.to_dict()) == default_spec
+    legacy_dict = default_spec.to_dict()
+    legacy_dict.pop("multi_node_mode")
+    assert LeaseSpec.from_dict(legacy_dict).multi_node_mode == "auto"
+    for valid_mode in ("auto", "gang", "multistep"):
+        s_mode = LeaseSpec.from_task_spec(
+            {
+                "environment": {
+                    "storage_mode": "shared_fs",
+                    "spool": str(tmp_path / "spool-m"),
+                    "lease": {
+                        "provider": "slurm_broker",
+                        "multi_node_mode": valid_mode,
+                        "max_nodes": 8,
+                    },
+                }
+            }
+        )
+        assert s_mode.multi_node_mode == valid_mode
+    with pytest.raises(ValueError, match="multi_node_mode"):
+        LeaseSpec(spool=str(tmp_path / "spool-bad"), multi_node_mode="invalid")  # type: ignore[arg-type]
+
+    # 1. Two independent 1N leases (slurm_job=1001 and slurm_job=1002) CANNOT satisfy a nodes=3
+    #    Gang job -> must provision 1 new 3-node Lease with --nodes 3 --ntasks-per-node 1
+    #    --gpus-per-node 4 --segment 3!
+    spool = tmp_path / "spool-gang-pool"
+    pdir = spool / "pending"
+    pdir.mkdir(parents=True)
+    (pdir / "gang-3n-disagg.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=3 wall=3600\necho disagg-1p2d\n",
+        encoding="utf-8",
+    )
+
+    now = time.time()
+    _write_watcher(
+        spool,
+        watcher="w-node-a",
+        slurm_job="1001",
+        alive_epoch=now - 5.0,
+        ends_at_epoch=now + 7000.0,
+        devices=["0", "1", "2", "3"],
+        free=["0", "1", "2", "3"],
+    )
+    _write_watcher(
+        spool,
+        watcher="w-node-b",
+        slurm_job="1002",
+        alive_epoch=now - 5.0,
+        ends_at_epoch=now + 7000.0,
+        devices=["0", "1", "2", "3"],
+        free=["0", "1", "2", "3"],
+    )
+
+    spec = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=str(spool),
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="02:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        use_gres=False,
+        storage_mode="shared_fs",
+        multi_node_mode="gang",
+        helper_extra_args=("--cluster", "site-nvl72"),
+        max_concurrent_leases=4,
+    )
+
+    submitted_cmds: list[tuple[str, ...]] = []
+    broker_jobs: list[dict[str, Any]] = [
+        {
+            "job_id": "1001",
+            "job_name": "perfopt-bench-lease-1",
+            "state": "RUNNING",
+            "nodes": 1,
+            "time_limit": "02:00:00",
+        },
+        {
+            "job_id": "1002",
+            "job_name": "perfopt-bench-lease-2",
+            "state": "RUNNING",
+            "nodes": 1,
+            "time_limit": "02:00:00",
+        },
+    ]
+
+    def _broker_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "list" in cmd:
+            return CommandOutput(0, stdout=json.dumps(broker_jobs))
+        if "submit" in cmd:
+            submitted_cmds.append(cmd)
+            jid = f"900{len(submitted_cmds)}"
+            broker_jobs.append(
+                {
+                    "job_id": jid,
+                    "job_name": cmd[cmd.index("--job-name") + 1],
+                    "state": "PENDING",
+                    "nodes": int(cmd[cmd.index("--nodes") + 1]),
+                    "time_limit": cmd[cmd.index("--time-limit") + 1],
+                }
+            )
+            return CommandOutput(0, stdout=json.dumps({"job_id": jid}))
+        return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+    backend = BrokerLeaseBackend(
+        spec=spec, broker_cli="/opt/bin/slurm-broker", command_runner=_broker_runner
+    )
+
+    d_gang = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        session_entry_script=f"{spool}/session_entry.sh",
+        max_wall_s=7200,
+        max_nodes=8,
+        max_concurrent_leases=4,
+        now=now,
+    )
+    assert d_gang.action == "PROVISIONED"
+    assert d_gang.nodes == 3
+    assert len(submitted_cmds) == 1
+    cmd_3n = submitted_cmds[0]
+    assert cmd_3n[cmd_3n.index("--nodes") + 1] == "3"
+    assert cmd_3n[cmd_3n.index("--ntasks-per-node") + 1] == "1"
+    assert cmd_3n[cmd_3n.index("--gpus-per-node") + 1] == "4"
+    assert cmd_3n[cmd_3n.index("--segment") + 1] == "3"
+    assert cmd_3n[-3:] == ("--", "bash", f"{spool}/session_entry.sh")
+
+    # Second tick sees queued 3N lease -> ALREADY_PENDING (zero duplicate submits!).
+    d_gang_dup = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        session_entry_script=f"{spool}/session_entry.sh",
+        max_wall_s=7200,
+        max_nodes=8,
+        max_concurrent_leases=4,
+        now=now,
+    )
+    assert d_gang_dup.action == "ALREADY_PENDING"
+    assert d_gang_dup.job_id == d_gang.job_id
+    assert len(submitted_cmds) == 1
+
+    # Also verify two separate 1N leases do NOT satisfy even a 2N Gang job (different Slurm jobs!).
+    (pdir / "gang-3n-disagg.sh").unlink()
+    (pdir / "gang-2n-agg.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=2 wall=3600\necho agg-tp8\n",
+        encoding="utf-8",
+    )
+    broker_jobs[:] = broker_jobs[:2]  # back to only 1001 + 1002
+    submitted_cmds.clear()
+    d_2n = ensure_capacity_for_pending(
+        spec,
+        spool,
+        broker_backend=backend,
+        session_entry_script=f"{spool}/session_entry.sh",
+        max_wall_s=7200,
+        max_nodes=8,
+        max_concurrent_leases=4,
+        now=now,
+    )
+    assert d_2n.action == "PROVISIONED"
+    assert d_2n.nodes == 2
+    assert submitted_cmds[0][submitted_cmds[0].index("--segment") + 1] == "2"
+
+    # 2. One active 4N Lease (slurm_job=5001 with 4 idle watchers) returns NOOP for:
+    #    (a) a 4N Gang job, (b) four concurrent 1N jobs, and (c) 1x2N Gang + 2x1N jobs!
+    spool_4n = tmp_path / "spool-4n-reuse"
+    pdir_4n = spool_4n / "pending"
+    pdir_4n.mkdir(parents=True)
+    for idx in range(4):
+        _write_watcher(
+            spool_4n,
+            watcher=f"w-5001-n{idx}",
+            slurm_job="5001",
+            alive_epoch=now - 5.0,
+            ends_at_epoch=now + 7000.0,
+            devices=["0", "1", "2", "3"],
+            free=["0", "1", "2", "3"],
+        )
+
+    strict_calls: list[tuple[str, ...]] = []
+    strict_backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=lambda argv: (
+            strict_calls.append(tuple(str(a) for a in argv)) or CommandOutput(0, stdout="[]")
+        ),
+    )
+
+    # 2a. 4N Gang job -> NOOP!
+    (pdir_4n / "gang-4n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=4 wall=3600\necho 4n\n", encoding="utf-8"
+    )
+    d_4n_gang = ensure_capacity_for_pending(
+        spec, spool_4n, broker_backend=strict_backend, max_wall_s=7200, max_nodes=8, now=now
+    )
+    assert d_4n_gang.action == "NOOP"
+    assert strict_calls == []
+
+    # 2b. Four concurrent 1N jobs served by the single 4N lease -> NOOP!
+    (pdir_4n / "gang-4n.sh").unlink()
+    for j in range(4):
+        (pdir_4n / f"job-1n-{j}.sh").write_text(
+            f"#!/bin/bash\n#spool: gpus=4 wall=3600\necho j{j}\n", encoding="utf-8"
+        )
+    d_4x1n = ensure_capacity_for_pending(
+        spec, spool_4n, broker_backend=strict_backend, max_wall_s=7200, max_nodes=8, now=now
+    )
+    assert d_4x1n.action == "NOOP"
+    assert strict_calls == []
+
+    # 2c. 1x2N Gang job + 2x1N jobs on the same 4N lease -> NOOP!
+    (pdir_4n / "job-1n-2.sh").unlink()
+    (pdir_4n / "job-1n-3.sh").unlink()
+    (pdir_4n / "gang-2n.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=2 wall=3600\necho 2n\n", encoding="utf-8"
+    )
+    d_mixed = ensure_capacity_for_pending(
+        spec, spool_4n, broker_backend=strict_backend, max_wall_s=7200, max_nodes=8, now=now
+    )
+    assert d_mixed.action == "NOOP"
+    assert strict_calls == []
+
+    # 2d. Fragmented 4N lease (2 nodes half-busy with 3 free GPUs each, 2 idle nodes -> 14 free GPUs
+    #     total) MUST NOT falsely satisfy a 3N Gang job!
+    for f in pdir_4n.glob("*.sh"):
+        f.unlink()
+    (pdir_4n / "gang-3n-need.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=all nodes=3 wall=3600\necho 3n\n", encoding="utf-8"
+    )
+    for idx in (0, 1):
+        _write_watcher(
+            spool_4n,
+            watcher=f"w-5001-n{idx}",
+            slurm_job="5001",
+            alive_epoch=now - 5.0,
+            ends_at_epoch=now + 7000.0,
+            devices=["0", "1", "2", "3"],
+            free=["1", "2", "3"],
+            running=[
+                {"name": "busy-1g", "devices": ["0"], "gpus": 1, "wall_s": 3600, "elapsed_s": 100}
+            ],
+        )
+    frag_cmds: list[tuple[str, ...]] = []
+    frag_backend = BrokerLeaseBackend(
+        spec=spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=lambda argv: (
+            CommandOutput(
+                0,
+                stdout=json.dumps(
+                    [
+                        {
+                            "job_id": "5001",
+                            "job_name": "perfopt-bench-lease-4n",
+                            "state": "RUNNING",
+                            "nodes": 4,
+                            "time_limit": "02:00:00",
+                        }
+                    ]
+                ),
+            )
+            if "list" in argv
+            else (
+                frag_cmds.append(tuple(str(a) for a in argv))
+                or CommandOutput(0, stdout='{"job_id": "9101"}\n')
+            )
+        ),
+    )
+    d_frag = ensure_capacity_for_pending(
+        spec, spool_4n, broker_backend=frag_backend, max_wall_s=7200, max_nodes=8, now=now
+    )
+    assert d_frag.action == "PROVISIONED"
+    assert d_frag.nodes == 3
+    assert frag_cmds[0][frag_cmds[0].index("--segment") + 1] == "3"

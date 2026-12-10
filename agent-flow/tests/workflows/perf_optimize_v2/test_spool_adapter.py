@@ -650,20 +650,21 @@ def test_stage_compute_runtime_and_self_contained_session_scripts(tmp_path: Path
         "rebuild.py",
         "steps.py",
         "files.py",
+        "py_rsh.py",
         "resolvehook/sitecustomize.py",
     ):
         assert (compute_dir / required).is_file(), f"missing staged file: {required}"
-    for exe_name in ("scheduler.py", "spoolctl.py", "rebuild.py"):
+    for exe_name in ("scheduler.py", "spoolctl.py", "rebuild.py", "py_rsh.py"):
         assert bool((compute_dir / exe_name).stat().st_mode & stat.S_IXUSR)
 
-    # 2. Staged scheduler.py and spoolctl.py execute standalone with empty PYTHONPATH (zero agent_flow).
+    # 2. Staged scheduler.py, spoolctl.py, and py_rsh.py execute standalone with empty PYTHONPATH (zero agent_flow).
     clean_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(tmp_path),
         "PYTHONNOUSERSITE": "1",
         "PYTHONPATH": "",
     }
-    for script_name in ("scheduler.py", "spoolctl.py"):
+    for script_name in ("scheduler.py", "spoolctl.py", "py_rsh.py"):
         proc = subprocess.run(
             [sys.executable, str(compute_dir / script_name), "--help"],
             cwd=str(tmp_path),
@@ -711,6 +712,7 @@ def test_stage_compute_runtime_and_self_contained_session_scripts(tmp_path: Path
     )
     assert set(installed) == {"entry", "env", "lead"}
     assert (install_dir / "_compute" / "scheduler.py").is_file()
+    assert (install_dir / "_compute" / "py_rsh.py").is_file()
     assert (install_dir / "_compute" / "files.py").is_file()
     assert (install_dir / "_compute" / "resolvehook" / "sitecustomize.py").is_file()
 

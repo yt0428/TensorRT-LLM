@@ -1668,3 +1668,159 @@ def test_run_bench_keepalive_timeout_and_run_accuracy_num_concurrent(tmp_path: P
     argv_ovr = json.loads(lm_args_dump.read_text(encoding="utf-8"))
     model_args_ovr = argv_ovr[argv_ovr.index("--model_args") + 1]
     assert "num_concurrent=16" in model_args_ovr
+
+
+def test_runner_scripts_reuse_common_runtime_local_triton_no_forced_ep1_and_bench_venv_path(
+    tmp_path: Path,
+) -> None:
+    """Verify launch_server.sh/run_bench.sh reuse common_runtime (local Triton, EP, seed, PATH)."""
+    task, site = _sample_task_and_site(tmp_path)
+    at_dir = tmp_path / "at_cache"
+    at_dir.mkdir()
+    (at_dir / "rank-0.json").write_text('{"warm": "rank0"}\n', encoding="utf-8")
+    site["environment"]["autotuner_cache_dir"] = str(at_dir)
+    site["environment"]["python"] = sys.executable
+
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+    launch_script = runner_dir / "launch_server.sh"
+    bench_script = runner_dir / "run_bench.sh"
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    args_dump = tmp_path / "serve_args.txt"
+    rank_info = tmp_path / "rank_info.json"
+    (fake_bin / "trtllm-llmapi-launch").write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(args_dump)!r}).write_text('\\n'.join(sys.argv[1:]), encoding='utf-8')\n"
+        f"Path({str(rank_info)!r}).write_text(json.dumps({{\n"
+        "  'triton': os.environ.get('TRITON_CACHE_DIR'),\n"
+        "  'triton_local': os.environ.get('_PERFOPT_TRITON_LOCAL_DIR'),\n"
+        "  'at_path': os.environ.get('TLLM_AUTOTUNER_CACHE_PATH'),\n"
+        "}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "trtllm-llmapi-launch").chmod(0o755)
+    (fake_bin / "mpirun").write_text(
+        "#!/usr/bin/env bash\n"
+        'while [[ $# -gt 0 && "$1" != "bash" ]]; do shift; done\n'
+        'OMPI_COMM_WORLD_RANK=4 OMPI_COMM_WORLD_SIZE=8 exec "$@"\n',
+        encoding="utf-8",
+    )
+    (fake_bin / "mpirun").chmod(0o755)
+
+    local_tmp = tmp_path / "node_tmp"
+    local_tmp.mkdir()
+    base_no_ep = tmp_path / "tp4_no_ep.yaml"
+    base_no_ep.write_text(
+        yaml.safe_dump({"tensor_parallel_size": 4, "max_seq_len": 1048576}),
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "TMPDIR": str(local_tmp),
+        "TRITON_CACHE_DIR": "/shared/nfs/triton_forbidden",
+    }
+    env.pop("TP_SIZE", None)
+    env.pop("EP_SIZE", None)
+    env.pop("PP_SIZE", None)
+
+    res = subprocess.run(
+        [
+            "bash",
+            str(launch_script),
+            "--base-config",
+            str(base_no_ep),
+            "--out-dir",
+            str(tmp_path / "out_no_ep"),
+            "--no-wait",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    serve_args = args_dump.read_text(encoding="utf-8").splitlines()
+    assert "--ep_size" not in serve_args
+    assert serve_args[serve_args.index("--tp_size") + 1] == "4"
+
+    info = json.loads(rank_info.read_text(encoding="utf-8"))
+    assert info["triton"].startswith(str(local_tmp / "perfopt-triton-"))
+    assert info["triton"].endswith("-server-rank-4")
+    assert info["triton"] == info["triton_local"]
+    assert info["at_path"] == str(at_dir / "rank-4.json")
+    assert json.loads((at_dir / "rank-4.json").read_text(encoding="utf-8")) == {"warm": "rank0"}
+
+    # Verify DEP config omitting moe_expert_parallel_size derives --ep_size from moe_tensor_parallel_size.
+    base_dep_implicit = tmp_path / "dep4_implicit.yaml"
+    base_dep_implicit.write_text(
+        yaml.safe_dump(
+            {
+                "tensor_parallel_size": 4,
+                "moe_tensor_parallel_size": 1,
+                "enable_attention_dp": True,
+                "max_seq_len": 1048576,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_dep = subprocess.run(
+        [
+            "bash",
+            str(launch_script),
+            "--base-config",
+            str(base_dep_implicit),
+            "--out-dir",
+            str(tmp_path / "out_dep_imp"),
+            "--no-wait",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_dep.returncode == 0, res_dep.stderr
+    dep_args = args_dump.read_text(encoding="utf-8").splitlines()
+    assert dep_args[dep_args.index("--ep_size") + 1] == "4"
+
+    # Verify run_bench.sh prepends isolated venv bin to PATH so venv aiperf wins over system PATH.
+    venv_bin = tmp_path / "bench_venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_py = venv_bin / "python"
+    fake_py.write_text(f'#!/usr/bin/env bash\nexec {sys.executable!r} "$@"\n', encoding="utf-8")
+    fake_py.chmod(0o755)
+    marker = tmp_path / "bench_aiperf_source.txt"
+    (venv_bin / "aiperf").write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "venv_aiperf" > {str(marker)!r}\n'
+        "while [[ $# -gt 0 ]]; do\n"
+        '  if [[ "$1" == "--output-artifact-dir" ]]; then ART="$2"; shift 2; else shift; fi\n'
+        "done\n"
+        'echo \'{"x_value": 10.0, "y_value": 100.0}\' > "$ART/profile_export_aiperf.json"\n',
+        encoding="utf-8",
+    )
+    (venv_bin / "aiperf").chmod(0o755)
+    res_b = subprocess.run(
+        [
+            "bash",
+            str(bench_script),
+            "--harness",
+            "aiperf_agentx",
+            "--out-dir",
+            str(tmp_path / "bench_venv_out"),
+        ],
+        env={
+            **os.environ,
+            "PYTHON_BIN": str(fake_py),
+            "IDLE_SETTLE_S": "0",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_b.returncode == 0, res_b.stderr
+    assert marker.read_text(encoding="utf-8").strip() == "venv_aiperf"

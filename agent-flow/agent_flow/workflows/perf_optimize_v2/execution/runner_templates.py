@@ -37,6 +37,12 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ..spec.site_schema import DEFAULT_CONTAINER_REPO_PATH, normalize_autotuner_cache_path
+from .common_runtime import (
+    SEED_METADATA_KEYS,
+    render_triton_local_cache_lines,
+    render_unified_autotuner_cache_lines,
+    render_venv_path_lines,
+)
 from .overlay import (
     ALLOWED_PRE_LAUNCH_HOOK_COMMANDS,
     FORBIDDEN_CLIENT_PATCH_KEYS,
@@ -90,6 +96,7 @@ def _inline_overlay_merger_script() -> str:
     inv_aliases = json.dumps({k: list(v) for k, v in INVARIANT_KEY_ALIASES.items()}, sort_keys=True)
     allowed_hooks = json.dumps(sorted(ALLOWED_PRE_LAUNCH_HOOK_COMMANDS))
     forb_meta = json.dumps(list(FORBIDDEN_HOOK_METACHARS))
+    seed_meta_keys = json.dumps(sorted(SEED_METADATA_KEYS))
 
     return f"""import copy, json, re, shlex, sys
 from pathlib import Path
@@ -103,7 +110,7 @@ FORBIDDEN_CLIENT_KEYS = set({forb_client_keys})
 INVARIANT_KEY_ALIASES = {inv_aliases}
 ALLOWED_HOOKS = set({allowed_hooks})
 FORBIDDEN_METACHARS = tuple({forb_meta})
-SEED_METADATA_KEYS = frozenset({{"name", "role"}})
+SEED_METADATA_KEYS = frozenset({seed_meta_keys})
 
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -930,6 +937,7 @@ def render_launch_server_sh(ctx: RunnerTemplateContext) -> str:
     """Render ``launch_server.sh`` with standalone overlay validation, PGID cleanup, and per-rank cache."""
     invariants_json = json.dumps(ctx.locked_invariants, sort_keys=True)
     inline_overlay_py = _inline_overlay_merger_script()
+    venv_path_block = "\n".join(render_venv_path_lines("$PYTHON_BIN"))
 
     cache_exports: list[str] = []
     if ctx.autotuner_cache_dir:
@@ -939,41 +947,20 @@ def render_launch_server_sh(ctx: RunnerTemplateContext) -> str:
         cache_exports.extend(
             [
                 f'export TLLM_AUTOTUNER_CACHE_DIR="${{TLLM_AUTOTUNER_CACHE_DIR:-{at_dir}}}"',
-                '_PERFOPT_RANK="${OMPI_COMM_WORLD_RANK:-${SLURM_PROCID:-}}"',
-                'if [[ -z "${TLLM_AUTOTUNER_CACHE_PATH:-}" ]]; then',
-                '  if [[ -n "$_PERFOPT_RANK" ]]; then',
-                '    export TLLM_AUTOTUNER_CACHE_PATH="${TLLM_AUTOTUNER_CACHE_DIR%/}/rank-${_PERFOPT_RANK}.json"',
-                "  else",
-                f'    export TLLM_AUTOTUNER_CACHE_PATH="{at_file}"',
-                "  fi",
-                'elif [[ -d "$TLLM_AUTOTUNER_CACHE_PATH" || "$TLLM_AUTOTUNER_CACHE_PATH" != *.json ]]; then',
-                '  if [[ -n "$_PERFOPT_RANK" ]]; then',
-                '    export TLLM_AUTOTUNER_CACHE_PATH="${TLLM_AUTOTUNER_CACHE_PATH%/}/rank-${_PERFOPT_RANK}.json"',
-                "  else",
-                '    export TLLM_AUTOTUNER_CACHE_PATH="${TLLM_AUTOTUNER_CACHE_PATH%/}/cache.json"',
-                "  fi",
-                "fi",
-                'mkdir -p "$(dirname "$TLLM_AUTOTUNER_CACHE_PATH")" 2>/dev/null || true',
+                f'export TLLM_AUTOTUNER_CACHE_PATH="${{TLLM_AUTOTUNER_CACHE_PATH:-{at_file}}}"',
             ]
         )
-    else:
-        cache_exports.extend(
-            [
-                'if [[ -n "${TLLM_AUTOTUNER_CACHE_PATH:-}" ]] \\',
-                '  && [[ -d "$TLLM_AUTOTUNER_CACHE_PATH" || "$TLLM_AUTOTUNER_CACHE_PATH" != *.json ]]; then',
-                '  _PERFOPT_RANK="${OMPI_COMM_WORLD_RANK:-${SLURM_PROCID:-}}"',
-                '  if [[ -n "$_PERFOPT_RANK" ]]; then',
-                '    export TLLM_AUTOTUNER_CACHE_PATH="${TLLM_AUTOTUNER_CACHE_PATH%/}/rank-${_PERFOPT_RANK}.json"',
-                "  else",
-                '    export TLLM_AUTOTUNER_CACHE_PATH="${TLLM_AUTOTUNER_CACHE_PATH%/}/cache.json"',
-                "  fi",
-                "fi",
-            ]
+    cache_exports.extend(
+        render_unified_autotuner_cache_lines(
+            rank_expr="${OMPI_COMM_WORLD_RANK:-${SLURM_PROCID:-0}}"
         )
-    if ctx.triton_cache_dir:
-        cache_exports.append(
-            f'export TRITON_CACHE_DIR="${{TRITON_CACHE_DIR:-{ctx.triton_cache_dir}}}"'
+    )
+    cache_exports.extend(
+        render_triton_local_cache_lines(
+            "server",
+            rank_expr="${OMPI_COMM_WORLD_RANK:-${SLURM_PROCID:-0}}",
         )
+    )
     if ctx.flashinfer_cache_dir:
         cache_exports.append(
             f'export FLASHINFER_WORKSPACE_DIR="${{FLASHINFER_WORKSPACE_DIR:-{ctx.flashinfer_cache_dir}}}"'
@@ -981,35 +968,26 @@ def render_launch_server_sh(ctx: RunnerTemplateContext) -> str:
         cache_exports.append(
             f'export FLASHINFER_WORKSPACE_BASE="${{FLASHINFER_WORKSPACE_BASE:-{ctx.flashinfer_cache_dir}}}"'
         )
-    cache_block = "\n".join(cache_exports) if cache_exports else "# No static cache defaults baked"
+    cache_block = "\n".join(cache_exports)
     health_py = "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=3)"
     default_gpn = max(1, int(ctx.gpus_per_node))
-    rank_cache_shim = (
-        '_RANK="${OMPI_COMM_WORLD_RANK:-${PMIX_RANK:-${SLURM_PROCID:-0}}}"; '
-        '_WS="${OMPI_COMM_WORLD_SIZE:-${PMIX_SIZE:-${PERFOPT_WORLD_SIZE:-1}}}"; '
-        f'_GPN="${{PERFOPT_GPUS_PER_NODE:-${{GPUS_PER_NODE:-{default_gpn}}}}}"; '
-        'if ! [[ "$_GPN" =~ ^[1-9][0-9]*$ ]]; then _GPN=1; fi; '
-        '_LOCAL_RANK="${OMPI_COMM_WORLD_LOCAL_RANK:-${SLURM_LOCALID:-${PMI_LOCAL_RANK:-}}}"; '
-        'if [[ -z "$_LOCAL_RANK" ]]; then _LOCAL_RANK=$(( _RANK % _GPN )); fi; '
-        'export MASTER_ADDR="${PERFOPT_MASTER_ADDR:-127.0.0.1}"; '
-        'export MASTER_PORT="${PERFOPT_MASTER_PORT:-29500}"; '
-        'export RANK="$_RANK"; '
-        'export LOCAL_RANK="$_LOCAL_RANK"; '
-        'export WORLD_SIZE="$_WS"; '
-        'if [[ -n "${TLLM_AUTOTUNER_CACHE_DIR:-}" ]]; then '
-        '  _at_dir="${TLLM_AUTOTUNER_CACHE_DIR%/}"; '
-        '  mkdir -p "$_at_dir"; '
-        '  _rank_file="${_at_dir}/rank-${_RANK}.json"; '
-        '  if [[ ! -f "$_rank_file" && -f "${_at_dir}/cache.json" ]]; then '
-        '    cp -n "${_at_dir}/cache.json" "$_rank_file" 2>/dev/null || true; '
-        "  fi; "
-        '  export TLLM_AUTOTUNER_CACHE_PATH="$_rank_file"; '
-        'elif [[ -n "${TLLM_AUTOTUNER_CACHE_PATH:-}" ]]; then '
-        '  _at_dir="$(dirname "$TLLM_AUTOTUNER_CACHE_PATH")"; '
-        '  mkdir -p "$_at_dir"; '
-        '  export TLLM_AUTOTUNER_CACHE_PATH="${_at_dir}/rank-${_RANK}.json"; '
-        "fi; "
-        'exec "$@"'
+    rank_cache_shim = "\n".join(
+        [
+            '_RANK="${OMPI_COMM_WORLD_RANK:-${PMIX_RANK:-${SLURM_PROCID:-0}}}"',
+            '_WS="${OMPI_COMM_WORLD_SIZE:-${PMIX_SIZE:-${PERFOPT_WORLD_SIZE:-1}}}"',
+            f'_GPN="${{PERFOPT_GPUS_PER_NODE:-${{GPUS_PER_NODE:-{default_gpn}}}}}"',
+            'if ! [[ "$_GPN" =~ ^[1-9][0-9]*$ ]]; then _GPN=1; fi',
+            '_LOCAL_RANK="${OMPI_COMM_WORLD_LOCAL_RANK:-${SLURM_LOCALID:-${PMI_LOCAL_RANK:-}}}"',
+            'if [[ -z "$_LOCAL_RANK" ]]; then _LOCAL_RANK=$(( _RANK % _GPN )); fi',
+            'export MASTER_ADDR="${PERFOPT_MASTER_ADDR:-127.0.0.1}"',
+            'export MASTER_PORT="${PERFOPT_MASTER_PORT:-29500}"',
+            'export RANK="$_RANK"',
+            'export LOCAL_RANK="$_LOCAL_RANK"',
+            'export WORLD_SIZE="$_WS"',
+            *render_unified_autotuner_cache_lines(rank_expr="$_RANK"),
+            *render_triton_local_cache_lines("server", rank_expr="$_RANK"),
+            'exec "$@"',
+        ]
     )
 
     return f"""#!/usr/bin/env bash
@@ -1019,28 +997,12 @@ def render_launch_server_sh(ctx: RunnerTemplateContext) -> str:
 set -euo pipefail
 
 PYTHON_BIN="${{PYTHON_BIN:-{ctx.python}}}"
-if [[ "$PYTHON_BIN" == */* ]]; then
-  _PERFOPT_PY_DIR="$(dirname "$PYTHON_BIN")"
-  case "$_PERFOPT_PY_DIR" in
-    ""|/bin|/usr/bin|/sbin|/usr/sbin|/usr/local/bin)
-      case ":${{PATH:-}}:" in
-        *":${{_PERFOPT_PY_DIR}}:"*) ;;
-        *) export PATH="${{_PERFOPT_PY_DIR}}${{PATH:+:${{PATH}}}}" ;;
-      esac
-      ;;
-    *)
-      case ":${{PATH:-}}:" in
-        ":${{_PERFOPT_PY_DIR}}:"*) ;;
-        *) export PATH="${{_PERFOPT_PY_DIR}}${{PATH:+:${{PATH}}}}" ;;
-      esac
-      ;;
-  esac
-fi
+{venv_path_block}
 MODEL_PATH={shlex.quote(ctx.checkpoint_path)}
 HOST={shlex.quote(ctx.default_host)}
 PORT={int(ctx.default_port)}
 TP_SIZE="${{TP_SIZE:-{int(ctx.gpus_per_node)}}}"
-EP_SIZE="${{EP_SIZE:-1}}"
+EP_SIZE="${{EP_SIZE:-}}"
 PP_SIZE="${{PP_SIZE:-1}}"
 TP_EXPLICIT=0
 EP_EXPLICIT=0
@@ -1095,27 +1057,31 @@ SERVER_PID_FILE="$OUT_DIR/server.pid"
 PERFOPT_OVERLAY_PY
 
 # Derive tp/ep/pp from merged_serving_config.yaml when not explicitly passed on CLI,
-# so trtllm-serve CLI flags never clobber YAML moe_expert_parallel_size / TP / PP.
+# matching common_runtime.derive_parallel_sizes_from_config so --ep_size 1 never clobbers DEP.
 if [[ -s "$MERGED_CFG" ]]; then
   read -r _CFG_TP _CFG_EP _CFG_PP < <(
-    "$PYTHON_BIN" - "$MERGED_CFG" <<'PERFOPT_PARALLEL_PY'
+    "$PYTHON_BIN" - "$MERGED_CFG" "$TP_SIZE" <<'PERFOPT_PARALLEL_PY'
 import sys, yaml
 cfg = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {{}}
 if not isinstance(cfg, dict):
     cfg = {{}}
 def _pos_int(val):
-    return str(int(val)) if isinstance(val, int) and not isinstance(val, bool) and val > 0 else "0"
-print(
-    _pos_int(cfg.get("tensor_parallel_size")),
-    _pos_int(cfg.get("moe_expert_parallel_size")),
-    _pos_int(cfg.get("pipeline_parallel_size")),
-)
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) and val > 0 else None
+tp = _pos_int(cfg.get("tensor_parallel_size") or cfg.get("tp_size") or cfg.get("tp"))
+pp = _pos_int(cfg.get("pipeline_parallel_size") or cfg.get("pp_size") or cfg.get("pp"))
+ep = _pos_int(cfg.get("moe_expert_parallel_size") or cfg.get("ep_size") or cfg.get("ep"))
+eff_tp = tp if tp is not None else (int(sys.argv[2]) if sys.argv[2].isdigit() and int(sys.argv[2]) > 0 else 1)
+if ep is None:
+    moe_tp = _pos_int(cfg.get("moe_tensor_parallel_size") or cfg.get("moe_tp_size"))
+    if moe_tp is not None and eff_tp % moe_tp == 0:
+        ep = eff_tp // moe_tp
+print(tp or 0, ep or 0, pp or 0)
 PERFOPT_PARALLEL_PY
   )
   if [[ "$TP_EXPLICIT" -eq 0 && "${{_CFG_TP:-0}}" -gt 0 ]]; then
     TP_SIZE="$_CFG_TP"
   fi
-  if [[ "$EP_EXPLICIT" -eq 0 && "${{_CFG_EP:-0}}" -gt 0 ]]; then
+  if [[ "$EP_EXPLICIT" -eq 0 && -z "$EP_SIZE" && "${{_CFG_EP:-0}}" -gt 0 ]]; then
     EP_SIZE="$_CFG_EP"
   fi
   if [[ "$PP_EXPLICIT" -eq 0 && "${{_CFG_PP:-0}}" -gt 0 ]]; then
@@ -1156,6 +1122,9 @@ cleanup() {{
     sleep 1
     kill -KILL "$SERVER_PID" 2>/dev/null || true
   fi
+  if [[ -n "${{_PERFOPT_TRITON_LOCAL_DIR:-}}" ]]; then
+    rm -rf "$_PERFOPT_TRITON_LOCAL_DIR" 2>/dev/null || true
+  fi
   rm -f "$SERVER_PID_FILE"
   exit "$rc"
 }}
@@ -1166,7 +1135,11 @@ SERVE_CMD=(
   --host "$HOST"
   --port "$PORT"
   --tp_size "$TP_SIZE"
-  --ep_size "$EP_SIZE"
+)
+if [[ -n "$EP_SIZE" ]]; then
+  SERVE_CMD+=(--ep_size "$EP_SIZE")
+fi
+SERVE_CMD+=(
   --pp_size "$PP_SIZE"
   --extra_llm_api_options "$MERGED_CFG"
 )
@@ -1278,6 +1251,7 @@ def render_run_bench_sh(ctx: RunnerTemplateContext) -> str:
         "'idle_settle_s': float(sys.argv[4]), 'timestamp': time.time()"
         "}, indent=2, sort_keys=True) + '\\n', encoding='utf-8')"
     )
+    venv_path_block = "\n".join(render_venv_path_lines("$PYTHON_BIN"))
 
     return f"""#!/usr/bin/env bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -1286,6 +1260,7 @@ def render_run_bench_sh(ctx: RunnerTemplateContext) -> str:
 set -euo pipefail
 
 PYTHON_BIN="${{PYTHON_BIN:-{ctx.python}}}"
+{venv_path_block}
 HARNESS={shlex.quote(ctx.harness)}
 BASE_URL="http://127.0.0.1:{int(ctx.default_port)}"
 MODEL_PATH={shlex.quote(ctx.checkpoint_path)}
