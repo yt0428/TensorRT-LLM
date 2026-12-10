@@ -3353,3 +3353,128 @@ def test_multi_site_preferred_healthy_spool_dir_skips_unavailable_maintenance_si
     assert multi.preferred_healthy_site(now=clock_now[0]).site_id == "site-b"
     assert multi.preferred_healthy_spool_dir(now=clock_now[0]) == remote_spool_b
     assert multi.default_spool_dir == remote_spool_b
+
+
+def test_tier1_avoids_watchers_in_handover_window_pickable_false(tmp_path: Path) -> None:
+    """Watchers in a handover window (without successor yet) are pickable=False for Tier 1."""
+    exec_a, spool_a, _ = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, _ = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+    now = 5000.0
+
+    # 1. site-a has a live free watcher inside handover window (no successor yet),
+    #    even with remaining_s=3600 >= 1800+180; site-b has a healthy non-handover watcher (2400s).
+    _write_watcher(
+        spool_a,
+        "w-a-handover",
+        alive_epoch=now - 5.0,
+        free=("0", "1", "2", "3"),
+        remaining_s=3600,
+        handover={"since": "2026-01-01T00:00:00Z"},
+    )
+    _write_watcher(
+        spool_b,
+        "w-b-healthy",
+        alive_epoch=now - 5.0,
+        free=("0", "1", "2", "3"),
+        remaining_s=2400,
+    )
+
+    probe_calls: list[str] = []
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                exec_a,
+                priority=0,
+                queue_probe_fn=lambda: (
+                    probe_calls.append("site-a") or SiteQueueSnapshot("site-a", idle_nodes=0)
+                ),
+            ),
+            SiteEndpoint(
+                "site-b",
+                exec_b,
+                priority=1,
+                queue_probe_fn=lambda: (
+                    probe_calls.append("site-b") or SiteQueueSnapshot("site-b", idle_nodes=4)
+                ),
+            ),
+        ]
+    )
+
+    sel = router.select_site(req_gpus=4, req_wall_s=1800, now=now)
+    assert sel.tier == "instant_free_watcher"
+    assert sel.site_id == "site-b"
+    assert probe_calls == []  # zero network probes needed because healthy site-b won Tier 1!
+
+    snap_a = router.probe_site("site-a", now=now)
+    assert snap_a.alive_watchers == 1
+    assert snap_a.in_handover is True
+    assert snap_a.pickable is False
+    assert snap_a.to_dict()["in_handover"] is True
+    assert snap_a.to_dict()["pickable"] is False
+
+    # 2. When NO healthy non-handover watcher exists, a handover watcher with short remaining_s
+    #    (< req_wall_s + handover_margin_s) is NOT a Tier 1 hit; router falls through to Tier 2.
+    (spool_b / "watchers" / "w-b-healthy.json").unlink()
+    _write_watcher(
+        spool_a,
+        "w-a-handover",
+        alive_epoch=now - 2.0,
+        free=("0", "1", "2", "3"),
+        remaining_s=1500,
+        handover={"since": "2026-01-01T00:00:00Z"},
+    )
+    sel_t2 = router.select_site(req_gpus=4, req_wall_s=1800, now=now + 10.0)
+    assert sel_t2.tier == "fastest_queue"
+    assert sel_t2.site_id == "site-b"
+
+    # 3. Same site holding BOTH a handover allocation (job 101) AND a fresh healthy allocation
+    #    (job 102) IS pickable via job 102!
+    _write_watcher(
+        spool_a,
+        "w-a-fresh",
+        alive_epoch=now + 15.0,
+        free=("0", "1", "2", "3"),
+        remaining_s=10800,
+        slurm_job="102",
+    )
+    sel_fresh = router.select_site(req_gpus=4, req_wall_s=1800, now=now + 20.0)
+    assert sel_fresh.tier == "instant_free_watcher"
+    assert sel_fresh.site_id == "site-a"
+    snap_a_fresh = router.probe_site("site-a", now=now + 20.0)
+    assert snap_a_fresh.in_handover is False
+    assert snap_a_fresh.pickable is True
+    assert snap_a_fresh.alive_free_gpus == 4
+
+    # 4. Remote-only SiteQueueSnapshot with in_handover=True also marks pickable=False.
+    snap_remote_ho = SiteQueueSnapshot(
+        "remote-a",
+        alive_watchers=1,
+        alive_free_gpus=4,
+        alive_max_remaining_s=7200.0,
+        in_handover=True,
+    )
+    assert snap_remote_ho.pickable is False
+    remote_router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "remote-a",
+                _FakeSpoolExecutor("remote-a", "/remote/a"),
+                priority=0,
+                queue_probe_fn=lambda: snap_remote_ho,
+            ),
+            SiteEndpoint(
+                "remote-b",
+                _FakeSpoolExecutor("remote-b", "/remote/b"),
+                priority=1,
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    "remote-b",
+                    idle_nodes=8,
+                    schedulable_pending_jobs=0,
+                ),
+            ),
+        ]
+    )
+    sel_remote = remote_router.select_site(req_gpus=4, req_wall_s=1800, now=now)
+    assert sel_remote.tier == "fastest_queue"
+    assert sel_remote.site_id == "remote-b"

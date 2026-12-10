@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -3731,3 +3733,114 @@ def test_multinode_lease_100pct_full_node_utilization_and_subnode_rejection(
     )
     assert d_2n_two.action == "NOOP"
     assert sub_2n == []
+
+
+def test_render_multistep_sbatch_kill_on_bad_exit_and_pgid_cleanup(tmp_path: Path) -> None:
+    """Service srun steps default to --kill-on-bad-exit=1 and reap entire process groups via set -m."""
+    spec = _sample_lease_spec(tmp_path, nodes=3, role="bench")
+    steps = [
+        BrokerStepSpec(
+            command=("bash", "-c", "echo ctx-0"),
+            image="/raid/images/trtllm.sqsh",
+            container_name="ctx-0",
+            nodes=1,
+            ntasks=4,
+            ntasks_per_node=4,
+            gpus_per_node=4,
+            relative=0,
+        ),
+        BrokerStepSpec(
+            command=("bash", "-c", "echo gen-0"),
+            image="/raid/images/trtllm.sqsh",
+            container_name="gen-0",
+            nodes=1,
+            ntasks=4,
+            ntasks_per_node=4,
+            gpus_per_node=4,
+            relative=1,
+        ),
+        BrokerStepSpec(
+            command=("bash", "-c", "echo main"),
+            image="/raid/images/trtllm.sqsh",
+            container_name="main",
+            overlap=True,
+            nodes=1,
+            ntasks=1,
+            ntasks_per_node=1,
+            relative=0,
+        ),
+    ]
+    sbatch = render_multistep_sbatch(
+        spec,
+        steps,
+        job_name="ms-kobe-pgid",
+        service_status_dir=str(tmp_path / "svc_status"),
+        service_step_names=("ctx_0", "gen_0"),
+    )
+    assert sbatch.count("--kill-on-bad-exit=1") == 2
+    assert "\nset -m\n" in sbatch
+    assert "\nset +m\n" in sbatch
+    assert 'kill -TERM -- "-$pid"' in sbatch
+    assert 'kill -KILL -- "-$pid"' in sbatch
+
+    # Deduplication when LeaseSpec.step_args already specifies --kill-on-bad-exit=1.
+    spec_with_kobe = LeaseSpec(
+        **{**spec.to_dict(), "step_args": ("--kill-on-bad-exit=1",)}  # type: ignore[arg-type]
+    )
+    sbatch_dedup = render_multistep_sbatch(spec_with_kobe, steps, job_name="ms-kobe-dedup")
+    for line in sbatch_dedup.splitlines():
+        if "srun" in line:
+            assert line.count("--kill-on-bad-exit=1") == 1
+
+    # Real bash execution: fake service srun spawns a grandchild sleeper; cleanup MUST reap it!
+    grandchild_pid_file = tmp_path / "svc_grandchild.pid"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_srun = fake_bin / "srun"
+    fake_srun.write_text(
+        "#!/usr/bin/env bash\n"
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == *"--overlap"* ]]; then\n'
+        "    sleep 0.3\n"
+        "    exit 0\n"
+        "  fi\n"
+        "done\n"
+        "sleep 60 &\n"
+        f'echo "$!" >> {shlex.quote(str(grandchild_pid_file))}\n'
+        "wait\n",
+        encoding="utf-8",
+    )
+    fake_srun.chmod(0o755)
+
+    sbatch_file = tmp_path / "kobe_pgid.sbatch"
+    sbatch_file.write_text(sbatch, encoding="utf-8")
+    run_res = subprocess.run(
+        ["bash", str(sbatch_file)],
+        env={"PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert run_res.returncode == 0, run_res.stderr
+    gc_pids = [
+        int(line.strip())
+        for line in grandchild_pid_file.read_text(encoding="utf-8").splitlines()
+        if line.strip().isdigit()
+    ]
+    assert len(gc_pids) >= 1
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        alive = []
+        for pid in gc_pids:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            alive.append(pid)
+        if not alive:
+            break
+        time.sleep(0.05)
+    for pid in gc_pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)

@@ -6427,3 +6427,145 @@ def test_stage_source_commit_deferred_delta_and_full_compute_node_unpack(
     full_prov = json.loads((full_probe_out / "provenance.json").read_text(encoding="utf-8"))
     assert full_prov["ok"] is True
     assert full_prov["staged_commit_sha"] == full_cand_sha
+
+
+def test_topology_worlds_subnode_packing_and_harness_driver_integration(tmp_path: Path) -> None:
+    """Verify plan_world_layout integration, sub-node GPU packing, and harness_driver.py dispatch."""
+    # 1. MultiStep sub-node packing: 2x TP2 Disagg on a single 4-GPU node -> nodes=1, overlap=True!
+    ms_packed = build_multinode_or_disagg_steps(
+        job_id="ms-subnode-pack",
+        container_image="/shared/images/runtime.sqsh",
+        mounts=("/shared:/shared",),
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/ms-subnode-pack",
+        container_out_dir="/shared/runs/ms-subnode-pack/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={"ctx_instances": 1, "ctx_gpus": 2, "gen_instances": 1, "gen_gpus": 2},
+        use_harness_driver=True,
+    )
+    assert ms_packed.nodes == 1
+    assert ms_packed.total_gpus == 4
+    assert len(ms_packed.worlds) == 2
+    assert ms_packed.worlds[0].node == 0 and ms_packed.worlds[0].devices == (0, 1)
+    assert ms_packed.worlds[1].node == 0 and ms_packed.worlds[1].devices == (2, 3)
+    assert ms_packed.steps[0].relative == 0 and ms_packed.steps[0].overlap is True
+    assert ms_packed.steps[1].relative == 0 and ms_packed.steps[1].overlap is True
+    assert "config/harness_driver_spec.json" in ms_packed.staged_files
+    ms_main = ms_packed.steps[-1].command[-1]
+    _check_shell_syntax(ms_main, tmp_path, "ms_packed_driver_main.sh")
+    assert "_compute/harness_driver.py" in ms_main
+    assert "--mode disagg" in ms_main
+    assert "exec " in ms_main
+
+    # 2. Gang sub-node packing: 2x TP2 on 1x 4-GPU node slices CUDA_VISIBLE_DEVICES disjointly.
+    gang_packed = build_gang_job_script(
+        job_id="gang-subnode-pack",
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/gang-subnode-pack",
+        container_out_dir="/shared/runs/gang-subnode-pack/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={"ctx_instances": 1, "ctx_gpus": 2, "gen_instances": 1, "gen_gpus": 2},
+        use_harness_driver=True,
+    )
+    assert gang_packed.nodes == 1
+    assert gang_packed.total_gpus == 4
+    assert len(gang_packed.worlds) == 2
+    assert gang_packed.worlds[0].devices == (0, 1)
+    assert gang_packed.worlds[1].devices == (2, 3)
+    assert "config/harness_driver_spec.json" in gang_packed.staged_files
+    _check_shell_syntax(gang_packed.script, tmp_path, "gang_packed_driver.sh")
+    assert "EXTRA_SVC_PIDS" in gang_packed.script
+    assert "_compute/harness_driver.py" in gang_packed.script
+
+    # 3. Illegal cross-node TP6 on 4-GPU node raises ValueError in both MultiStep and Gang.
+    with pytest.raises(ValueError, match="multiple of 4"):
+        build_multinode_or_disagg_steps(
+            job_id="ms-bad-tp6",
+            container_image="/shared/images/runtime.sqsh",
+            mounts=(),
+            container_workdir="/workspace/TensorRT-LLM",
+            container_run_dir="/shared/runs/ms-bad-tp6",
+            container_out_dir="/shared/runs/ms-bad-tp6/out",
+            container_spool_dir="/shared/spools/main",
+            deployment="agg",
+            total_gpus=6,
+            gpus_per_node=4,
+        )
+
+    # 4. Runtime auto-prefer dispatch: when _compute/harness_driver.py & harness_driver_spec.json
+    #    are both staged on disk, default (use_harness_driver=None) executes harness_driver.py!
+    import http.server
+    import threading
+
+    spool_dir = tmp_path / "spool"
+    stage_compute_runtime(spool_dir)
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    run_dir = tmp_path / "run-auto-drv"
+    out_dir = run_dir / "out"
+
+    class _HealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
+            del fmt, args
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+    port = int(srv.server_address[1])
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        auto_plan = build_multinode_or_disagg_steps(
+            job_id="agg-auto-drv",
+            container_image="/shared/images/runtime.sqsh",
+            mounts=(),
+            container_workdir=str(workdir),
+            container_run_dir=str(run_dir),
+            container_out_dir=str(out_dir),
+            container_spool_dir=str(spool_dir),
+            deployment="agg",
+            total_gpus=8,
+            gpus_per_node=4,
+            server_port=port,
+            base_config_yaml=yaml.safe_dump(
+                {"tensor_parallel_size": 8, "pipeline_parallel_size": 1}
+            ),
+            bench_commands=["true"],
+            ready_timeout_s=30,
+            python_bin=sys.executable,
+            token="tok-auto-drv",
+            env={},
+        )
+        # Stage harness_driver_spec.json and endpoint file (as _submit_multistep_remote_job does).
+        spec_dst = run_dir / "config" / "harness_driver_spec.json"
+        spec_dst.parent.mkdir(parents=True, exist_ok=True)
+        spec_dst.write_bytes(auto_plan.staged_files["config/harness_driver_spec.json"])
+        ep_dst = run_dir / "endpoints" / "agg_server.endpoint"
+        ep_dst.parent.mkdir(parents=True, exist_ok=True)
+        ep_dst.write_text(f"127.0.0.1:{port}\n", encoding="utf-8")
+
+        res = subprocess.run(
+            ["bash", "-c", auto_plan.steps[1].command[-1]],
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(tmp_path),
+                "PERFOPT_HEAD_NODE": "127.0.0.1",
+            },
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "PERFOPT_HARNESS_DRIVER" in res.stdout
+        assert (spool_dir / "done" / "agg-auto-drv.rc").read_text(encoding="utf-8").strip() == "0"
+    finally:
+        srv.shutdown()
+        srv.server_close()
