@@ -751,7 +751,7 @@ def test_session_scripts_prepend_isolated_venv_python_bin_to_path(tmp_path: Path
 
 
 def test_staged_scheduler_multinode_1n_guard_and_idle_self_exit(tmp_path: Path) -> None:
-    """Verify staged scheduler.py guards sporadic 1N jobs on 4N leases and self-exits when idle."""
+    """Verify staged scheduler.py enforces 100% full-node reuse, rejects sub-node jobs, and self-exits when idle."""
     import importlib.util
 
     spool = tmp_path / "spool-guard"
@@ -776,6 +776,7 @@ def test_staged_scheduler_multinode_1n_guard_and_idle_self_exit(tmp_path: Path) 
         watcher: str,
         slurm_job: str,
         alive_epoch: float,
+        ends_at_epoch: float | None = None,
         devices: list[str] | None = None,
         free: list[str] | None = None,
         running: list[dict[str, object]] | None = None,
@@ -793,7 +794,9 @@ def test_staged_scheduler_multinode_1n_guard_and_idle_self_exit(tmp_path: Path) 
                     "slurm_job": slurm_job,
                     "lead": False,
                     "alive_epoch": alive_epoch,
-                    "ends_at_epoch": alive_epoch + 10_000.0,
+                    "ends_at_epoch": (
+                        alive_epoch + 10_000.0 if ends_at_epoch is None else ends_at_epoch
+                    ),
                     "devices": devs,
                     "free": free_devs,
                     "quarantined": [],
@@ -822,41 +825,72 @@ def test_staged_scheduler_multinode_1n_guard_and_idle_self_exit(tmp_path: Path) 
             spool, watcher=f"node{peer_idx}-5001", slurm_job="5001", alive_epoch=now[0] - 2.0
         )
 
-    # 1. Idle 1N lease present -> 4N watcher yields 1N job for 1 poll cycle.
+    # 1. Idle 1N lease present -> 4N watcher yields full-node 1N job for 1 poll cycle.
     _write_peer_watcher(spool, watcher="solo-6001", slurm_job="6001", alive_epoch=now[0] - 2.0)
     (spool / "pending" / "one-1n.sh").write_text(
         "#!/bin/bash\n#spool: gpus=all wall=1800\nexit 0\n", encoding="utf-8"
     )
     (spool / "pending" / "two-1n.sh").write_text(
-        "#!/bin/bash\n#spool: gpus=all wall=1800\nexit 0\n", encoding="utf-8"
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\nexit 0\n", encoding="utf-8"
     )
     sched_4n.tick()
     assert not sched_4n.jobs
     assert "yielding 1N job" in sched_4n.pending_reasons.get("one-1n", "")
     assert "yielding 1N job" in sched_4n.pending_reasons.get("two-1n", "")
 
-    # 2. Remove idle 1N lease and leave only ONE sporadic 1N job (1 < ceil(4/2)=2) -> 4N defers it!
+    # 2. Remove idle 1N lease: sub-node jobs (gpus=1 < gpus_per_node=4) are ALWAYS rejected on 4N!
     (spool / "watchers" / "solo-6001.json").unlink()
-    (spool / "pending" / "two-1n.sh").unlink()
+    for p in (spool / "pending").glob("*.sh"):
+        p.unlink()
+    for sub_idx in range(4):
+        (spool / "pending" / f"sub-{sub_idx}.sh").write_text(
+            "#!/bin/bash\n#spool: gpus=1 wall=1800\nexit 0\n", encoding="utf-8"
+        )
     now[0] += 5.0
     sched_4n.tick()
     assert not sched_4n.jobs
-    assert "defers sporadic 1N job" in sched_4n.pending_reasons.get("one-1n", "")
-    assert (spool / "pending" / "one-1n.sh").is_file()
+    for sub_idx in range(4):
+        assert "rejects sub-node job" in sched_4n.pending_reasons.get(f"sub-{sub_idx}", "")
+        assert (spool / "pending" / f"sub-{sub_idx}.sh").is_file()
 
-    # 3. With 2 concurrent 1N jobs (>= ceil(4/2)=2), 4N lease claims immediately!
-    (spool / "pending" / "two-1n.sh").write_text(
-        "#!/bin/bash\n#spool: gpus=all wall=1800\nexit 0\n", encoding="utf-8"
+    # 3. 2x 1N (gpus=4) jobs on 4N lease (50% occupancy < 100%) -> HELD!
+    for p in (spool / "pending").glob("*.sh"):
+        p.unlink()
+    for idx in range(2):
+        (spool / "pending" / f"full-{idx}.sh").write_text(
+            "#!/bin/bash\n#spool: gpus=4 wall=1800\nexit 0\n", encoding="utf-8"
+        )
+    now[0] += 5.0
+    sched_4n.tick()
+    assert not sched_4n.jobs
+    assert "defers 1N job" in sched_4n.pending_reasons.get("full-0", "")
+    assert "required_nodes=4" in sched_4n.pending_reasons.get("full-0", "")
+
+    # 4. 3x 1N (gpus=4) + 2x sub-node (gpus=1) -> sub-node does NOT count; 3 < 4 -> ALL HELD!
+    (spool / "pending" / "full-2.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\nexit 0\n", encoding="utf-8"
+    )
+    (spool / "pending" / "sub-extra.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=1 wall=1800\nexit 0\n", encoding="utf-8"
+    )
+    now[0] += 5.0
+    sched_4n.tick()
+    assert not sched_4n.jobs
+    assert "rejects sub-node job" in sched_4n.pending_reasons.get("sub-extra", "")
+    assert "eligible_pending_1n=3" in sched_4n.pending_reasons.get("full-0", "")
+    (spool / "pending" / "sub-extra.sh").unlink()
+
+    # 5. 4x 1N (gpus=4) jobs on 4N lease (100% full!) -> 4N lease claims immediately!
+    (spool / "pending" / "full-3.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\nexit 0\n", encoding="utf-8"
     )
     now[0] += 5.0
     sched_4n.tick()
     assert len(sched_4n.jobs) == 1
-    # Wait for quick exit 0 script to finish and release.
     for job in list(sched_4n.jobs.values()):
         job.proc.wait(timeout=5.0)
     now[0] += 2.0
     sched_4n.tick()
-    # Clean remaining pending script so spool becomes completely idle.
     for p in (spool / "pending").glob("*.sh"):
         p.unlink(missing_ok=True)
     for job in list(sched_4n.jobs.values()):
@@ -865,11 +899,118 @@ def test_staged_scheduler_multinode_1n_guard_and_idle_self_exit(tmp_path: Path) 
     sched_4n.tick()
     assert not sched_4n.jobs
 
-    # 4. Container-side idle self-exit guard: 4N default is 420s.
+    # 6. Partial-running 4N lease (2 busy peer nodes): 1x 1N (2+1=3<4) held; 2x 1N (2+2=4) claimed!
+    for peer_idx in (1, 2):
+        _write_peer_watcher(
+            spool,
+            watcher=f"node{peer_idx}-5001",
+            slurm_job="5001",
+            alive_epoch=now[0] - 1.0,
+            ends_at_epoch=cfg_4n.ends_at,
+            free=[],
+            running=[{"name": f"busy-{peer_idx}", "gpus": 4}],
+        )
+    _write_peer_watcher(
+        spool,
+        watcher="node3-5001",
+        slurm_job="5001",
+        alive_epoch=now[0] - 1.0,
+        ends_at_epoch=cfg_4n.ends_at,
+    )
+    (spool / "pending" / "fill-a.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\nexit 0\n", encoding="utf-8"
+    )
+    now[0] += 5.0
+    sched_4n.tick()
+    assert not sched_4n.jobs
+    assert "running_nodes=2 + eligible_pending_1n=1 < required_nodes=4" in (
+        sched_4n.pending_reasons.get("fill-a", "")
+    )
+    (spool / "pending" / "fill-b.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\nexit 0\n", encoding="utf-8"
+    )
+    now[0] += 5.0
+    sched_4n.tick()
+    assert len(sched_4n.jobs) == 1
+    for job in list(sched_4n.jobs.values()):
+        job.proc.wait(timeout=5.0)
+    for p in (spool / "pending").glob("*.sh"):
+        p.unlink(missing_ok=True)
+    now[0] += 2.0
+    sched_4n.tick()
+    assert not sched_4n.jobs
+
+    # 7. 2N lease: rejects gpus=1, defers 1x 1N (50%), claims 2x 1N (100% full)!
+    spool_2n = tmp_path / "spool-2n-guard"
+    spool_2n.mkdir()
+    t2n = [3000.0]
+    cfg_2n = mod.SchedulerConfig(
+        devices=("0", "1", "2", "3"),
+        session="bench",
+        ends_at=t2n[0] + 10_000.0,
+    )
+    sched_2n = mod.PerfOptScheduler(
+        spool_2n,
+        cfg_2n,
+        clock=lambda: t2n[0],
+        environ={"SLURM_JOB_ID": "5002", "SLURM_JOB_NUM_NODES": "2", "SLURM_NODEID": "0"},
+        watcher_id="node0-5002",
+    )
+    sched_2n.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    _write_peer_watcher(spool_2n, watcher="node1-5002", slurm_job="5002", alive_epoch=t2n[0] - 2.0)
+
+    (spool_2n / "pending" / "small-1g.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=1 wall=1800\nexit 0\n", encoding="utf-8"
+    )
+    (spool_2n / "pending" / "one-full.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\nexit 0\n", encoding="utf-8"
+    )
+    sched_2n.tick()
+    assert not sched_2n.jobs
+    assert "rejects sub-node job" in sched_2n.pending_reasons.get("small-1g", "")
+    assert "defers 1N job" in sched_2n.pending_reasons.get("one-full", "")
+    assert "required_nodes=2" in sched_2n.pending_reasons.get("one-full", "")
+
+    (spool_2n / "pending" / "two-full.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\nexit 0\n", encoding="utf-8"
+    )
+    t2n[0] += 5.0
+    sched_2n.tick()
+    assert len(sched_2n.jobs) == 1
+    assert "small-1g" not in sched_2n.jobs
+    for job in list(sched_2n.jobs.values()):
+        job.proc.wait(timeout=5.0)
+
+    # 8. 1N lease accepts sub-node gpus=1 jobs normally!
+    spool_1n_sub = tmp_path / "spool-1n-subnode"
+    spool_1n_sub.mkdir()
+    t1n_sub = [4000.0]
+    cfg_1n_sub = mod.SchedulerConfig(devices=("0", "1", "2", "3"), session="bench")
+    sched_1n_sub = mod.PerfOptScheduler(
+        spool_1n_sub,
+        cfg_1n_sub,
+        clock=lambda: t1n_sub[0],
+        environ={"SLURM_JOB_ID": "5003", "SLURM_JOB_NUM_NODES": "1"},
+        watcher_id="solo-5003",
+    )
+    sched_1n_sub.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    (spool_1n_sub / "pending" / "sub-1g.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=1 wall=1800\nexit 0\n", encoding="utf-8"
+    )
+    sched_1n_sub.tick()
+    assert "sub-1g" in sched_1n_sub.jobs
+    for job in list(sched_1n_sub.jobs.values()):
+        job.proc.wait(timeout=5.0)
+
+    # 9. Container-side idle self-exit guard: 4N default is 420s.
     idle_t0 = now[0]
     for peer_idx in (1, 2, 3):
         _write_peer_watcher(
-            spool, watcher=f"node{peer_idx}-5001", slurm_job="5001", alive_epoch=idle_t0
+            spool,
+            watcher=f"node{peer_idx}-5001",
+            slurm_job="5001",
+            alive_epoch=idle_t0,
+            ends_at_epoch=cfg_4n.ends_at,
         )
     sched_4n.tick()
     assert sched_4n._should_idle_exit is False

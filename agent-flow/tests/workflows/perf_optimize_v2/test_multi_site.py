@@ -3046,3 +3046,257 @@ def test_multi_site_ensure_capacity_maintenance_blocked_circuit_breaks_and_updat
     assert del_summary["site_id"] == "site-b"
     assert router_delegated.is_site_unavailable("site-b") is True
     assert multi_delegated.free_gpus() == 16
+
+
+def test_multi_site_maintenance_cooldown_three_ticks_zero_resubmit_and_failover(
+    tmp_path: Path,
+) -> None:
+    """3x 60s ticks: Tick 1 cancels + fails over (rc=75) + 600s breaker; Tick 2/3 do 0 submits; post-TTL recovers."""
+    from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import poll_spool_job
+
+    exec_a, spool_a, remote_spool_a = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, remote_spool_b = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+
+    spec_a = LeaseSpec(
+        cluster="slurm_broker",
+        spool=remote_spool_a,
+        nodes=1,
+        gpus_per_node=4,
+        helper_extra_args=("--cluster", "cluster-a"),
+    )
+    spec_b = LeaseSpec(
+        cluster="slurm_broker",
+        spool=remote_spool_b,
+        nodes=1,
+        gpus_per_node=4,
+        helper_extra_args=("--cluster", "cluster-b"),
+    )
+
+    state_a: dict[str, Any] = {"jobs": [], "submits": [], "next_id": 5101}
+    state_b: dict[str, Any] = {
+        "in_maint": True,
+        "jobs": [
+            {
+                "job_id": "8801",
+                "job_name": "perfopt-bench-lease-1n-m1",
+                "state": "PENDING",
+                "nodes": 1,
+                "time_limit": "04:00:00",
+                "reason": "(ReqNodeNotAvail, Reserved for maintenance)",
+            }
+        ],
+        "lists": 0,
+        "submits": [],
+        "cancels": [],
+        "next_id": 8802,
+    }
+
+    def _runner_a(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "list" in cmd:
+            return CommandOutput(0, stdout=json.dumps(state_a["jobs"]))
+        if "submit" in cmd:
+            state_a["submits"].append(cmd)
+            jid = str(state_a["next_id"])
+            state_a["next_id"] += 1
+            state_a["jobs"].append(
+                {
+                    "job_id": jid,
+                    "job_name": cmd[cmd.index("--job-name") + 1],
+                    "state": "PENDING",
+                    "nodes": int(cmd[cmd.index("--nodes") + 1]),
+                    "time_limit": cmd[cmd.index("--time-limit") + 1],
+                }
+            )
+            return CommandOutput(0, stdout=json.dumps({"job_id": jid}))
+        return CommandOutput(1, stderr=f"unexpected a: {cmd}")
+
+    def _runner_b(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "list" in cmd:
+            state_b["lists"] += 1
+            return CommandOutput(0, stdout=json.dumps(state_b["jobs"]))
+        if "cancel" in cmd:
+            jid = cmd[-1]
+            state_b["cancels"].append(jid)
+            state_b["jobs"] = [j for j in state_b["jobs"] if j["job_id"] != jid]
+            return CommandOutput(0, stdout="ok\n")
+        if "submit" in cmd:
+            state_b["submits"].append(cmd)
+            jid = str(state_b["next_id"])
+            state_b["next_id"] += 1
+            state_b["jobs"].append(
+                {
+                    "job_id": jid,
+                    "job_name": cmd[cmd.index("--job-name") + 1],
+                    "state": "PENDING",
+                    "nodes": int(cmd[cmd.index("--nodes") + 1]),
+                    "time_limit": cmd[cmd.index("--time-limit") + 1],
+                    "reason": "(ReqNodeNotAvail, Reserved for maintenance)"
+                    if state_b["in_maint"]
+                    else "(Resources)",
+                }
+            )
+            return CommandOutput(0, stdout=json.dumps({"job_id": jid}))
+        return CommandOutput(1, stderr=f"unexpected b: {cmd}")
+
+    be_a = BrokerLeaseBackend(
+        spec=spec_a, broker_cli="/opt/bin/slurm-broker", command_runner=_runner_a
+    )
+    be_b = BrokerLeaseBackend(
+        spec=spec_b, broker_cli="/opt/bin/slurm-broker", command_runner=_runner_b
+    )
+
+    clock_now = [60_000.0]
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                exec_a,
+                lease_spec=spec_a,
+                broker_backend=be_a,
+                gpus_per_node=4,
+                max_nodes=8,
+                priority=0,
+                queue_probe_fn=lambda: SiteQueueSnapshot("site-a", healthy=True, idle_nodes=4),
+            ),
+            SiteEndpoint(
+                "site-b",
+                exec_b,
+                lease_spec=spec_b,
+                broker_backend=be_b,
+                gpus_per_node=4,
+                max_nodes=8,
+                priority=1,
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    "site-b",
+                    healthy=not state_b["in_maint"],
+                    idle_nodes=40,
+                    maintenance_blocked=state_b["in_maint"],
+                ),
+            ),
+        ],
+        clock=lambda: clock_now[0],
+    )
+    multi = MultiSiteSpoolExecutor(router)
+
+    # Stranded pending job on site-b with token.
+    (spool_b / "pending" / "bench-stranded.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-ms-01 wall=1800\necho stranded\n",
+        encoding="utf-8",
+    )
+
+    # Tick 1 (t0): cancels blocked lease 8801, fails over pending job (rc=75), trips 600s breaker.
+    t0 = clock_now[0]
+    s1 = multi.ensure_capacity_for_pending(now=t0)
+    assert s1["action"] == "MAINTENANCE_BLOCKED"
+    assert s1["site_id"] == "site-b"
+    assert s1["job_id"] == "8801"
+    assert state_b["cancels"] == ["8801"]
+    assert state_b["submits"] == []
+    assert state_b["lists"] == 1
+    assert router.is_site_unavailable("site-b", now=t0) is True
+    assert not (spool_b / "pending" / "bench-stranded.sh").exists()
+    assert (spool_b / "done" / "bench-stranded.rc").read_text(encoding="utf-8").strip() == "75"
+    rec = json.loads((spool_b / "done" / "bench-stranded.json").read_text(encoding="utf-8"))
+    assert rec["name"] == "bench-stranded"
+    assert rec["rc"] == 75
+    assert rec["reason"] == "maintenance_blocked"
+    assert rec["token"] == "tok-ms-01"
+    polled = poll_spool_job(spool_b, "bench-stranded", token="tok-ms-01")
+    assert polled.done is True
+    assert polled.rc == 75
+    assert polled.reason == "maintenance_blocked"
+
+    # Tick 2 (t0 + 60s): even if another job sits in site-b/pending, 0 broker calls to site-b!
+    (spool_b / "pending" / "bench-stray.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-ms-02 wall=1800\necho stray\n",
+        encoding="utf-8",
+    )
+    clock_now[0] = t0 + 60.0
+    s2 = multi.ensure_capacity_for_pending(now=clock_now[0])
+    assert s2["action"] == "MAINTENANCE_BLOCKED"
+    assert s2["site_id"] == "site-b"
+    assert "maintenance cooldown active" in s2["reason"]
+    assert state_b["submits"] == []
+    assert state_b["lists"] == 1  # Zero extra broker calls during cooldown!
+    assert not (spool_b / "pending" / "bench-stray.sh").exists()
+    polled2 = poll_spool_job(spool_b, "bench-stray", token="tok-ms-02")
+    assert polled2.done is True
+    assert polled2.rc == 75
+    assert polled2.reason == "maintenance_blocked"
+
+    # Tick 3 (t0 + 120s): healthy site-a provisions while site-b stays in cooldown with 0 submits!
+    (spool_a / "pending" / "bench-rerouted.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-a-01 wall=1800\necho healthy\n",
+        encoding="utf-8",
+    )
+    clock_now[0] = t0 + 120.0
+    s3 = multi.ensure_capacity_for_pending(now=clock_now[0])
+    assert s3["action"] == "PROVISIONED"
+    assert s3["site_id"] == "site-a"
+    assert s3["job_id"] == "5101"
+    assert len(state_a["submits"]) == 1
+    assert state_b["submits"] == []
+    assert state_b["lists"] == 1
+    site_b_dec = next(d for d in s3["site_decisions"] if d["site_id"] == "site-b")
+    assert site_b_dec["action"] == "MAINTENANCE_BLOCKED"
+    assert "maintenance cooldown active" in site_b_dec["reason"]
+
+    # Tick 4 (t0 + 600s, TTL expired): site-b recovers, free_gpus restores, provisioning resumes!
+    state_b["in_maint"] = False
+    (spool_a / "pending" / "bench-rerouted.sh").unlink()
+    (spool_b / "pending" / "bench-after-maint.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-b-ok wall=1800\necho recovered\n",
+        encoding="utf-8",
+    )
+    clock_now[0] = t0 + 600.0
+    assert router.is_site_unavailable("site-b", now=clock_now[0]) is False
+    assert multi.free_gpus() == 8
+    s4 = multi.ensure_capacity_for_pending(now=clock_now[0])
+    assert s4["action"] == "PROVISIONED"
+    assert s4["site_id"] == "site-b"
+    assert s4["job_id"] == "8802"
+    assert len(state_b["submits"]) == 1
+
+    # Also verify delegated spool_executor.ensure_capacity_for_pending is NOT invoked during cooldown.
+    fake_a = _FakeSpoolExecutor("site-a", "/shared/site-a/spool", gpus_per_node=4)
+    fake_b = _FakeSpoolExecutor(
+        "site-b",
+        "/shared/site-b/spool",
+        gpus_per_node=4,
+        lease_decision=LeaseDemandDecision(
+            action="MAINTENANCE_BLOCKED",
+            job_id="9001",
+            nodes=1,
+            reason="site blocked by maintenance reservation",
+        ),
+    )
+    del_clock = [70_000.0]
+    router_del = AdaptiveSiteRouter(
+        [
+            SiteEndpoint("site-a", fake_a, gpus_per_node=4, max_nodes=4),
+            SiteEndpoint("site-b", fake_b, gpus_per_node=4, max_nodes=4),
+        ],
+        clock=lambda: del_clock[0],
+    )
+    multi_del = MultiSiteSpoolExecutor(router_del)
+    d_t1 = multi_del.ensure_capacity_for_pending(now=del_clock[0])
+    assert d_t1["action"] == "MAINTENANCE_BLOCKED"
+    assert len([c for c in fake_b.calls if c[0] == "ensure_capacity_for_pending"]) == 1
+
+    del_clock[0] += 60.0
+    d_t2 = multi_del.ensure_capacity_for_pending(now=del_clock[0])
+    assert d_t2["action"] == "MAINTENANCE_BLOCKED"
+    assert "maintenance cooldown active" in d_t2["reason"]
+    assert len([c for c in fake_b.calls if c[0] == "ensure_capacity_for_pending"]) == 1
+
+    del_clock[0] += 60.0
+    d_t3 = multi_del.ensure_capacity_for_pending(now=del_clock[0])
+    assert d_t3["action"] == "MAINTENANCE_BLOCKED"
+    assert len([c for c in fake_b.calls if c[0] == "ensure_capacity_for_pending"]) == 1
+
+    # After 600s TTL expires, delegated ensure_capacity_for_pending is called again.
+    del_clock[0] = 70_000.0 + 600.0
+    multi_del.ensure_capacity_for_pending(now=del_clock[0])
+    assert len([c for c in fake_b.calls if c[0] == "ensure_capacity_for_pending"]) == 2
