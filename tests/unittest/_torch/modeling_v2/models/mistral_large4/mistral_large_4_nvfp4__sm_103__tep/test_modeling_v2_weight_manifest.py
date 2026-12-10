@@ -886,3 +886,137 @@ def test_native_dspark_manifest_shards_and_off_coverage(world):
     }
     for role, parts in shards.items():
         torch.testing.assert_close(torch.cat(parts), torch.arange(expected_lengths[role]))
+
+
+def test_tep_layer_views_prepares_contiguous_decode_v_b():
+    """`_layer_views` attaches contiguous `[heads, v_dim, kv_lora]` `v_b` and matching `v_b_t`."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tep import (  # noqa: E501
+        modeling as sm103_tep,
+    )
+
+    cfg = SimpleNamespace(**_TINY[4])
+    shell = _Shell(_TINY[4], world=4, rank=0, device="cpu")
+    W.MODEL_WEIGHTS.load(shell, _tiny_checkpoint(4))
+    core = SimpleNamespace(
+        w=shell.model.w,
+        num_layers=cfg.num_hidden_layers,
+        heads=cfg.num_attention_heads // 4,
+        nope=cfg.qk_nope_head_dim,
+        qk_dim=cfg.qk_nope_head_dim + cfg.qk_rope_head_dim,
+        v_dim=cfg.v_head_dim,
+        kv_lora=cfg.kv_lora_rank,
+        nope_layer=cfg.nope_layer_flags,
+        indexer_nope=cfg.nope_layer_flags,
+        kv_source=cfg.kv_source_layers,
+        full_indexer=[r == "full" for r in cfg.index_sharing],
+        dense_layers=cfg.first_k_dense_replace,
+    )
+    layers = sm103_tep._layer_views(core)
+    assert len(layers) == cfg.num_hidden_layers
+    for i, layer in enumerate(layers):
+        nope = core.qk_dim if core.nope_layer[i] else core.nope
+        expected_v_b = core.w[f"l{i}_wkv_b"][core.heads * nope :].reshape(
+            core.heads, core.v_dim, core.kv_lora
+        )
+        assert layer.v_b.is_contiguous()
+        assert tuple(layer.v_b.shape) == (core.heads, core.v_dim, core.kv_lora)
+        assert tuple(layer.v_b_t.shape) == (core.heads, core.kv_lora, core.v_dim)
+        torch.testing.assert_close(layer.v_b, expected_v_b)
+        torch.testing.assert_close(layer.v_b_t, expected_v_b.transpose(1, 2))
+
+
+def test_tep_decode_indexer_waits_keys_ready_before_q_side_fused(monkeypatch):
+    """`DecodeTarget._indexer` synchronizes `keys_ready` before reading `kw` in Q-side fusion."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tep import (  # noqa: E501
+        modeling as sm103_tep,
+    )
+
+    events: list[str] = []
+
+    class _FakeEvent:
+        def wait(self) -> None:
+            events.append("keys_ready.wait")
+
+    rows, heads, dim, topk = 4, 2, 4, 2
+    kw = torch.arange(rows * (dim + heads), dtype=torch.bfloat16).reshape(rows, dim + heads)
+    captured_kw_w: list[torch.Tensor] = []
+
+    monkeypatch.setattr(
+        sm103_tep,
+        "layer_norm",
+        lambda x, *a: (events.append("layer_norm"), x)[1],
+    )
+
+    def _fake_q_side_fused(q, pos, s, b, table, kw_w, weight_scale, q_fp8, weights):
+        events.append("ssmax_indexer_q_side_fused")
+        captured_kw_w.append(kw_w.clone())
+        return q_fp8, weights
+
+    monkeypatch.setattr(sm103_tep, "ssmax_indexer_q_side_fused", _fake_q_side_fused)
+    monkeypatch.setattr(
+        sm103_tep,
+        "cute_dsl_fp8_paged_mqa_logits",
+        lambda *a: (events.append("paged_mqa_logits"), torch.zeros(rows, 16))[1],
+    )
+    monkeypatch.setattr(
+        sm103_tep,
+        "dsa_indexer_topk_decode",
+        lambda *a, **k: events.append("dsa_indexer_topk_decode"),
+    )
+
+    core = SimpleNamespace(
+        idx_dim=dim,
+        idx_heads=heads,
+        idx_topk=topk,
+        idx_eps=1e-5,
+        idx_weight_scale=1.0,
+        _rope=SimpleNamespace(indexer=torch.zeros(16, 4), identity=torch.zeros(16, 4)),
+        _max_ctx_len=16,
+        _ix_topk_selector=object(),
+    )
+    target = SimpleNamespace(
+        core=core,
+        _linear_fp8=lambda *a: (
+            events.append("linear_fp8"),
+            torch.zeros(rows, heads * dim, dtype=torch.bfloat16),
+        )[1],
+    )
+    ix = SimpleNamespace(
+        rope=True,
+        q_norm_w=None,
+        q_norm_b=None,
+        wq_b=None,
+        wq_b_s=None,
+        ssmax_s=None,
+        ssmax_b=None,
+    )
+    step = dict(
+        num_seqs=1,
+        ix_pools={0: torch.empty(1)},
+        kv_lens_cuda=torch.tensor([16], dtype=torch.int32),
+        indexer_k_cache_block_offsets=torch.zeros(1, 1, dtype=torch.int32),
+        scheduler_metadata_buffer=object(),
+        radix_aux_indices=object(),
+        radix_aux_logits=object(),
+    )
+    sm103_tep.DecodeTarget._indexer(
+        target,
+        step,
+        torch.zeros(rows, dim, dtype=torch.bfloat16),
+        torch.arange(rows, dtype=torch.int32),
+        SimpleNamespace(index=0, indexer=ix),
+        torch.empty(rows, topk, dtype=torch.int32),
+        False,
+        kw=kw,
+        keys_ready=_FakeEvent(),
+    )
+    assert events == [
+        "layer_norm",
+        "linear_fp8",
+        "keys_ready.wait",
+        "ssmax_indexer_q_side_fused",
+        "paged_mqa_logits",
+        "dsa_indexer_topk_decode",
+    ]
+    assert len(captured_kw_w) == 1
+    torch.testing.assert_close(captured_kw_w[0], kw[:, dim:])
