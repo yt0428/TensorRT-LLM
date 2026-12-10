@@ -50,8 +50,46 @@ from .spool_adapter import DEFAULT_WATCHER_STALE_S, SessionHealthStatus, check_s
 LeaseRole = Literal["bench", "dev", "any"]
 LeaseAction = Literal["NOOP", "SUBMIT_SUCCESSOR", "RECOVER_STALE", "RELEASE_EXPIRED", "RECLAIMED"]
 LeaseDemandAction = Literal[
-    "NOOP", "PROVISIONED", "ALREADY_PENDING", "EXCEEDS_MAX_WALL", "RECLAIMED"
+    "NOOP",
+    "PROVISIONED",
+    "ALREADY_PENDING",
+    "EXCEEDS_MAX_WALL",
+    "RECLAIMED",
+    "MAINTENANCE_BLOCKED",
 ]
+
+#: Case-insensitive substrings in Slurm pending reasons indicating maintenance/partition outage.
+MAINTENANCE_REASON_TOKENS: tuple[str, ...] = (
+    "reserved for maintenance",
+    "maintenance",
+    "partitiondown",
+    "partitioninactive",
+)
+
+_SHORT_SLURM_STATES: dict[str, str] = {
+    "PD": "PENDING",
+    "R": "RUNNING",
+    "CF": "CONFIGURING",
+    "CG": "COMPLETING",
+    "CD": "COMPLETED",
+    "CA": "CANCELLED",
+    "F": "FAILED",
+    "TO": "TIMEOUT",
+    "NF": "NODE_FAIL",
+    "PR": "PREEMPTED",
+    "OOM": "OUT_OF_MEMORY",
+    "DL": "DEADLINE",
+    "BF": "BOOT_FAIL",
+}
+
+
+def is_maintenance_reason(raw_reason: str) -> bool:
+    """Return True when a Slurm pending reason indicates a maintenance or partition outage."""
+    low = str(raw_reason or "").strip().lower()
+    if not low:
+        return False
+    return any(token in low for token in MAINTENANCE_REASON_TOKENS)
+
 
 VALID_LEASE_ROLES: frozenset[str] = frozenset({"bench", "dev", "any"})
 ACTIVE_SLURM_STATES: frozenset[str] = frozenset({"PENDING", "CONFIGURING", "RUNNING", "COMPLETING"})
@@ -2360,27 +2398,86 @@ def _inspect_alive_watcher_allocations(
 
 def _parse_squeue_active_jobs(stdout: str) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
+    known_states = ACTIVE_SLURM_STATES | TERMINAL_SLURM_STATES
     for raw_line in stdout.splitlines():
         line = raw_line.strip()
         if not line or "|" not in line:
             continue
-        parts = line.split("|")
+        parts = line.split("|", 6)
         if len(parts) < 5:
             continue
         job_id = parts[0].strip()
-        if not job_id:
+        if not job_id or job_id.upper() == "JOBID":
+            continue
+        col1_state = _SHORT_SLURM_STATES.get(parts[1].strip().upper(), parts[1].strip().upper())
+        col2_state = _SHORT_SLURM_STATES.get(parts[2].strip().upper(), parts[2].strip().upper())
+        if col1_state not in known_states and col2_state in known_states and len(parts) >= 6:
+            # Support `%i|%j|%T|%D|%l|%M|%R` ordering in addition to `%i|%T|%D|%l|%L|%j|%R`.
+            jobs.append(
+                {
+                    "job_id": job_id,
+                    "job_name": parts[1].strip(),
+                    "state": col2_state,
+                    "nodes": parts[3].strip(),
+                    "time_limit": parts[4].strip(),
+                    "time_elapsed": parts[5].strip(),
+                    "reason": parts[6].strip() if len(parts) > 6 else "",
+                }
+            )
             continue
         jobs.append(
             {
                 "job_id": job_id,
-                "state": parts[1].strip(),
+                "state": col1_state if col1_state in known_states else parts[1].strip(),
                 "nodes": parts[2].strip(),
                 "time_limit": parts[3].strip(),
                 "time_left": parts[4].strip(),
                 "job_name": parts[5].strip() if len(parts) > 5 else "",
+                "reason": parts[6].strip() if len(parts) > 6 else "",
             }
         )
     return jobs
+
+
+def list_active_slurm_jobs(
+    runner: LeaseCommandRunner,
+    *,
+    partition: str = "",
+) -> list[dict[str, Any]]:
+    """Query active Slurm jobs owned by the current user via ``squeue --me``.
+
+    Requests ``%i|%T|%D|%l|%L|%j|%R`` so the trailing ``reason`` column preserves
+    parentheses and commas verbatim (e.g. ``(ReqNodeNotAvail, Reserved for maintenance)``).
+    Raises :class:`RuntimeError` on transport/auth failures so callers can hold
+    conservatively without double-submitting leases.
+    """
+    argv = ["squeue", "-h", "--me", "-o", "%i|%T|%D|%l|%L|%j|%R"]
+    if partition.strip():
+        argv.extend(["-p", partition.strip()])
+    sq_res = runner(argv)
+    if _is_transport_or_auth_error(sq_res):
+        raise RuntimeError(
+            f"squeue query failed with transport/auth error (rc={sq_res.returncode})"
+        )
+    if sq_res.returncode != 0:
+        return []
+    return _parse_squeue_active_jobs(sq_res.stdout)
+
+
+def _extract_entry_reason(entry: Mapping[str, Any]) -> str:
+    for key in (
+        "reason",
+        "Reason",
+        "state_reason",
+        "StateReason",
+        "pending_reason",
+        "nodelist_reason",
+        "NODELIST(REASON)",
+    ):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
 
 
 def _extract_entry_int(entry: Mapping[str, Any], keys: Sequence[str]) -> int | None:
@@ -2487,6 +2584,7 @@ def _collect_pool_active_leases(
 
         is_pending = state in QUEUED_SLURM_STATES
         is_incoming = is_pending or (state == "RUNNING" and jid not in known_watcher_job_ids)
+        entry_reason = _extract_entry_reason(entry)
         seen_jids.add(jid)
         active_leases.append(
             {
@@ -2496,6 +2594,7 @@ def _collect_pool_active_leases(
                 "wall_s": entry_wall_s,
                 "is_pending": is_pending,
                 "is_incoming": is_incoming,
+                "reason": entry_reason,
             }
         )
 
@@ -2516,6 +2615,7 @@ def _collect_pool_active_leases(
                 "wall_s": alloc_wall_s,
                 "is_pending": False,
                 "is_incoming": False,
+                "reason": "",
             }
         )
     return active_leases
@@ -3424,17 +3524,14 @@ def ensure_capacity_for_pending(
             )
     else:
         assert eff_runner is not None
-        sq_res = eff_runner(["squeue", "-h", "--me", "-o", "%i|%T|%D|%l|%L|%j"])
-        if _is_transport_or_auth_error(sq_res):
+        try:
+            active_entries = list_active_slurm_jobs(eff_runner)
+        except RuntimeError as exc:
             return LeaseDemandDecision(
                 action="NOOP",
-                reason=(
-                    "squeue query failed with transport/auth error "
-                    f"(rc={sq_res.returncode}); holding to avoid duplicate lease"
-                ),
+                reason=f"{exc}; holding to avoid duplicate lease",
                 pending_jobs=blocked_ids,
             )
-        active_entries = _parse_squeue_active_jobs(sq_res.stdout) if sq_res.returncode == 0 else []
         enforce_name_prefix = True
 
     if reclaimed_job_ids:
@@ -3455,6 +3552,50 @@ def ensure_capacity_for_pending(
         allocations=allocations,
         enforce_name_prefix=enforce_name_prefix,
     )
+
+    maint_blocked_leases = [
+        item
+        for item in active_leases
+        if item["is_pending"] and is_maintenance_reason(str(item.get("reason") or ""))
+    ]
+    if maint_blocked_leases:
+        cancelled_ids: list[str] = []
+        cancel_failed_ids: list[str] = []
+        blocked_details: list[str] = []
+        for item in maint_blocked_leases:
+            jid = str(item["job_id"]).strip()
+            item_reason = str(item.get("reason") or "").strip()
+            blocked_details.append(f"{jid} ({item_reason})" if item_reason else jid)
+            if not jid:
+                continue
+            try:
+                if eff_broker is not None:
+                    cancel_res = eff_broker.cancel(jid, spec=spec)
+                else:
+                    assert eff_runner is not None
+                    cancel_res = eff_runner(["scancel", jid])
+            except (OSError, RuntimeError):
+                cancel_failed_ids.append(jid)
+                continue
+            if cancel_res.returncode == 0 or _is_already_gone_cancel_error(cancel_res):
+                cancelled_ids.append(jid)
+            else:
+                cancel_failed_ids.append(jid)
+
+        detail_suffix = ", ".join(blocked_details)
+        if cancel_failed_ids:
+            detail_suffix = f"{detail_suffix}; cancel failed for: {', '.join(cancel_failed_ids)}"
+        return LeaseDemandDecision(
+            action="MAINTENANCE_BLOCKED",
+            job_id=",".join(cancelled_ids),
+            nodes=sum(int(item["nodes"]) for item in maint_blocked_leases),
+            reason=(
+                f"site blocked by maintenance reservation; "
+                f"cancelled {len(cancelled_ids)} blocked pending lease(s): {detail_suffix}"
+            ),
+            pending_jobs=blocked_ids,
+            reclaimed=reclaimed_payload,
+        )
     running_leases_count = sum(1 for item in active_leases if item["state"] == "RUNNING")
     pending_leases_count = sum(1 for item in active_leases if item["is_pending"])
     incoming_leases = [item for item in active_leases if item["is_incoming"]]
@@ -4875,6 +5016,8 @@ class LeaseSupervisor:
     def _sync_reclaimed_state(
         self,
         reclaimed_items: Sequence[Mapping[str, Any] | LeaseDemandDecision],
+        *,
+        decision_label: str = "RECLAIMED",
     ) -> None:
         if not reclaimed_items or not self.state_path.is_file():
             return
@@ -4904,7 +5047,7 @@ class LeaseSupervisor:
                     job_id="",
                     previous_job_ids=prev,
                     status="RELEASED",
-                    last_decision="RECLAIMED",
+                    last_decision=decision_label,
                     last_reason=reason,
                 )
                 changed = True
@@ -4919,7 +5062,7 @@ class LeaseSupervisor:
                     successor_job_id="",
                     successor_attempt_id="",
                     previous_job_ids=prev,
-                    last_decision="RECLAIMED",
+                    last_decision=decision_label,
                     last_reason=reason,
                 )
                 changed = True
@@ -4978,6 +5121,14 @@ class LeaseSupervisor:
             self._sync_reclaimed_state(decision.reclaimed)
         elif decision.action == "RECLAIMED":
             self._sync_reclaimed_state([decision])
+        if decision.action == "MAINTENANCE_BLOCKED" and decision.job_id:
+            cancelled_items = [
+                {"job_id": jid.strip(), "reason": decision.reason}
+                for jid in decision.job_id.split(",")
+                if jid.strip()
+            ]
+            if cancelled_items:
+                self._sync_reclaimed_state(cancelled_items, decision_label="MAINTENANCE_BLOCKED")
         if decision.action == "PROVISIONED" and decision.job_id:
             state = self.load_state()
             if not state.job_id:
@@ -5053,6 +5204,7 @@ __all__ = [
     "ENV_SLURM_HELPER_ARGS",
     "ENV_SLURM_PYTHON",
     "LEASE_STATE_FILENAME",
+    "MAINTENANCE_REASON_TOKENS",
     "MAX_BROKER_STEPS",
     "MIN_BROKER_STEPS",
     "QUEUED_SLURM_STATES",
@@ -5084,6 +5236,8 @@ __all__ = [
     "default_slurm_python",
     "ensure_capacity_for_pending",
     "is_enroot_registry_uri",
+    "is_maintenance_reason",
+    "list_active_slurm_jobs",
     "make_slurm_runner",
     "normalize_enroot_image",
     "parse_pending_spool_demands",

@@ -39,6 +39,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     ENV_SLURM_HELPER,
     ENV_SLURM_HELPER_ARGS,
     ENV_SLURM_PYTHON,
+    MAINTENANCE_REASON_TOKENS,
     AccessPreflightResult,
     BrokerLeaseBackend,
     BrokerStepSpec,
@@ -52,6 +53,8 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     default_scratch_mount,
     ensure_capacity_for_pending,
     is_enroot_registry_uri,
+    is_maintenance_reason,
+    list_active_slurm_jobs,
     make_slurm_runner,
     normalize_enroot_image,
     parse_pending_spool_demands,
@@ -3177,3 +3180,220 @@ def test_short_multinode_verification_wall_cap_and_long_benchmark_preservation(
     assert d_5400.action == "PROVISIONED"
     assert d_5400.nodes == 3
     assert d_5400.wall_time == "04:00:00"
+
+
+def test_list_active_slurm_jobs_preserves_maintenance_reason_with_commas() -> None:
+    """list_active_slurm_jobs preserves full trailing %R reason containing commas/parentheses."""
+    assert "reserved for maintenance" in MAINTENANCE_REASON_TOKENS
+    assert is_maintenance_reason("(ReqNodeNotAvail, Reserved for maintenance)") is True
+    assert is_maintenance_reason("ReqNodeNotAvail, Reserved for maintenance") is True
+    assert is_maintenance_reason("(PartitionDown)") is True
+    assert is_maintenance_reason("(PartitionInactive)") is True
+    assert is_maintenance_reason("(Resources)") is False
+
+    seen_argvs: list[list[str]] = []
+
+    def _runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = [str(a) for a in argv]
+        seen_argvs.append(cmd)
+        return CommandOutput(
+            0,
+            stdout="\n".join(
+                [
+                    "9101|PENDING|4|4:00:00|4:00:00|perfopt-bench-lease-4n-aaaa1111|"
+                    "(ReqNodeNotAvail, Reserved for maintenance)",
+                    "9102|PENDING|2|4:00:00|4:00:00|perfopt-bench-lease-2n-bbbb2222|"
+                    "ReqNodeNotAvail, Reserved for maintenance",
+                    "9103|RUNNING|1|4:00:00|3:20:00|perfopt-bench-lease-1n-cccc3333|node01",
+                ]
+            )
+            + "\n",
+        )
+
+    jobs = list_active_slurm_jobs(_runner, partition="gpu-part")
+    assert seen_argvs == [
+        ["squeue", "-h", "--me", "-o", "%i|%T|%D|%l|%L|%j|%R", "-p", "gpu-part"],
+    ]
+    assert len(jobs) == 3
+    assert jobs[0]["job_id"] == "9101"
+    assert jobs[0]["state"] == "PENDING"
+    assert jobs[0]["nodes"] == "4"
+    assert jobs[0]["job_name"] == "perfopt-bench-lease-4n-aaaa1111"
+    assert jobs[0]["reason"] == "(ReqNodeNotAvail, Reserved for maintenance)"
+    assert jobs[1]["reason"] == "ReqNodeNotAvail, Reserved for maintenance"
+    assert jobs[2]["state"] == "RUNNING"
+    assert jobs[2]["reason"] == "node01"
+
+    # Transport/auth failure raises RuntimeError so callers conservatively hold.
+    with pytest.raises(RuntimeError, match="transport/auth error"):
+        list_active_slurm_jobs(lambda _argv: CommandOutput(124, stderr="timed out"))
+
+
+def test_ensure_capacity_for_pending_cancels_maintenance_blocked_pending_leases(
+    tmp_path: Path,
+) -> None:
+    """Own PENDING leases stuck on Reserved for maintenance are cancelled without resubmitting."""
+    # 1. Native Slurm (squeue + scancel) via LeaseSupervisor.ensure_capacity_for_pending().
+    spool = tmp_path / "spool-maint-native"
+    pdir = spool / "pending"
+    pdir.mkdir(parents=True)
+    (pdir / "bench-1.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho bench\n",
+        encoding="utf-8",
+    )
+    entry = spool / "session_entry.sh"
+    entry.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+
+    spec = LeaseSpec(
+        cluster="site-b",
+        role="bench",
+        spool=str(spool),
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="04:00:00",
+        container_image="/raid/images/trtllm.sqsh",
+        storage_mode="shared_fs",
+        max_concurrent_leases=4,
+    )
+
+    now = 80_000.0
+    # One busy RUNNING lease 9100 on the pool (cannot run bench-1 immediately).
+    _write_watcher(
+        spool,
+        watcher="n0-9100",
+        slurm_job="9100",
+        alive_epoch=now - 5.0,
+        ends_at_epoch=now + 1200.0,
+        devices=["0", "1", "2", "3"],
+        free=[],
+        running=[{"id": "other-job", "devices": ["0", "1", "2", "3"], "wall_s": 1200}],
+    )
+
+    cancelled: list[str] = []
+    sbatch_calls: list[tuple[str, ...]] = []
+
+    def _native_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if cmd[0] == "squeue":
+            return CommandOutput(
+                0,
+                stdout="\n".join(
+                    [
+                        "9100|RUNNING|1|4:00:00|0:20:00|perfopt-bench-lease-1n-run00001|node01",
+                        "9101|PENDING|1|4:00:00|4:00:00|perfopt-bench-lease-1n-blk00001|"
+                        "(ReqNodeNotAvail, Reserved for maintenance)",
+                        "9102|PENDING|2|4:00:00|4:00:00|perfopt-bench-lease-2n-blk00002|"
+                        "(ReqNodeNotAvail, Reserved for maintenance)",
+                        "9999|PENDING|4|4:00:00|4:00:00|unrelated-training-job|"
+                        "(ReqNodeNotAvail, Reserved for maintenance)",
+                    ]
+                )
+                + "\n",
+            )
+        if cmd[0] == "scancel":
+            cancelled.append(cmd[1])
+            return CommandOutput(0, stdout="")
+        if cmd[0] == "sbatch" or (cmd[0] in ("sh", "bash") and "sbatch" in " ".join(cmd)):
+            sbatch_calls.append(cmd)
+            return CommandOutput(0, stdout="9998;site-b\n")
+        return CommandOutput(1, stderr=f"unexpected command: {cmd}")
+
+    from dataclasses import replace
+
+    sup = LeaseSupervisor(spec, entry, runner=_native_runner)
+    sup.save_state(
+        replace(
+            LeaseState.from_spec(
+                spec,
+                job_id="9100",
+                status="HANDOVER",
+                attempt_id="att-maint-test",
+            ),
+            successor_job_id="9101",
+        )
+    )
+
+    decision = sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=now)
+    assert decision.action == "MAINTENANCE_BLOCKED"
+    assert decision.job_id == "9101,9102"
+    assert decision.nodes == 3
+    assert "site blocked by maintenance reservation" in decision.reason
+    assert "cancelled 2 blocked pending lease(s)" in decision.reason
+    assert cancelled == ["9101", "9102"]  # Only own blocked PENDING leases cancelled!
+    assert sbatch_calls == []  # Zero new leases submitted into maintenance window!
+    persisted = LeaseState.load(sup.state_path)
+    assert persisted.job_id == "9100"
+    assert persisted.successor_job_id == ""
+    assert "9101" in persisted.previous_job_ids
+    assert persisted.last_decision == "MAINTENANCE_BLOCKED"
+
+    # 2. BrokerLeaseBackend path also cancels maintenance-blocked PENDING leases via broker.cancel.
+    spool_b = tmp_path / "spool-maint-broker"
+    (spool_b / "pending").mkdir(parents=True)
+    (spool_b / "pending" / "bench-2.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho bench\n",
+        encoding="utf-8",
+    )
+    broker_spec = LeaseSpec(
+        cluster="slurm_broker",
+        role="bench",
+        spool=str(spool_b),
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="04:00:00",
+        container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+        use_gres=False,
+        storage_mode="shared_fs",
+        helper_extra_args=("--cluster", "cluster-b"),
+        max_concurrent_leases=4,
+    )
+    broker_cancels: list[tuple[str, ...]] = []
+    broker_submits: list[tuple[str, ...]] = []
+
+    def _broker_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "list" in cmd:
+            return CommandOutput(
+                0,
+                stdout=json.dumps(
+                    [
+                        {
+                            "job_id": "7701",
+                            "job_name": "perfopt-bench-lease-1n-dead01",
+                            "state": "PENDING",
+                            "nodes": 1,
+                            "time_limit": "04:00:00",
+                            "reason": "(ReqNodeNotAvail, Reserved for maintenance)",
+                        }
+                    ]
+                ),
+            )
+        if "cancel" in cmd:
+            broker_cancels.append(cmd)
+            return CommandOutput(0, stdout="ok\n")
+        if "submit" in cmd:
+            broker_submits.append(cmd)
+            return CommandOutput(0, stdout=json.dumps({"job_id": "7799"}))
+        return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+    backend = BrokerLeaseBackend(
+        spec=broker_spec,
+        broker_cli="/opt/bin/slurm-broker",
+        command_runner=_broker_runner,
+    )
+    d_broker = ensure_capacity_for_pending(
+        broker_spec,
+        spool_b,
+        broker_backend=backend,
+        max_wall_s=14400,
+        max_nodes=8,
+        now=now,
+    )
+    assert d_broker.action == "MAINTENANCE_BLOCKED"
+    assert d_broker.job_id == "7701"
+    assert broker_cancels == [("/opt/bin/slurm-broker", "job", "cancel", "cluster-b", "7701")]
+    assert broker_submits == []
