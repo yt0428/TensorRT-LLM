@@ -441,8 +441,8 @@ TEST(BounceAgentE2E, VramToDeviceMappedDramBitExact)
     // Keep default min_descriptor_count (1024) and max_average_descriptor_size (16 KiB) to verify
     // kVRAM->kDRAM bypasses the small-descriptor gate and never falls back to RoCE.
     cfgS.bounceParams.erase("min_descriptor_count");
-    auto cfgR = cfgS;
-    cfgR.name = "dramBounceR";
+    auto cfgR = makeBounceConfig("dramBounceR", /*arenaSizeMb=*/4, /*granularityBytes=*/"4096");
+    cfgR.bounceParams = cfgS.bounceParams;
 
     auto sender = tryMakeAgent(cfgS, skipMsg);
     auto recv = sender ? tryMakeAgent(cfgR, skipMsg) : nullptr;
