@@ -93,6 +93,10 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.vp_markov impo
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.worker import (
     MistralLarge4DSparkWorker,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
+    layer_norm_fp8_quantize_dg,
+    v_up_fp8_quantize_dg,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.activation.silu_and_mul_fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
     silu_and_mul_fp8_quantize_1x128_packed_ue8m0,
 )
@@ -105,12 +109,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_ds
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
     cute_dsl_ds_mla_sparse_decode,
     cute_dsl_ds_mla_sparse_decode_vup,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_fp8_mqa_logits import (  # noqa: E501
-    build as build_ix_logits,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_fp8_mqa_logits import (  # noqa: E501
-    cute_dsl_fp8_mqa_logits,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_fp8_paged_mqa_logits import (  # noqa: E501
     cute_dsl_fp8_paged_mqa_logits,
@@ -135,6 +133,10 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.dsa_ind
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_ctx import (
     flash_mla_sparse_ctx,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.fp8_mqa_logits import (
+    fp8_mqa_logits,
+    mqa_logits_schedule,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.indexer_k_cache_gather_op import (  # noqa: E501
     indexer_k_cache_gather_op,
@@ -192,6 +194,7 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ..common import (
     _CTX_DECODE_ROWS,
+    _CTX_WORKSPACE_ROWS,
     _FLASH_MLA_HEADS,
     _LATENT_LAYOUT,
     _MOE_ACT_SWIGLU,
@@ -200,16 +203,36 @@ from ..common import (
     _NVFP4_SF_VEC,
     _ctx_host_offsets,
     _ctx_kv_offsets,
-    _ctx_workspace_rows,
     _indexer_blocks,
     _moe_scalars,
+    _most_ctx_kv,
     _prefill_logits_budget,
-    _prefill_tiles,
     _rope_tables,
     _step_common,
 )
 from ..deployment import check_deployment as _check_deployment
 from ..draft import DraftModel as _BaseDraftModel
+from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_ix_q_fused import (
+    DEFAULT_MAX_TOKENS as _ML4_IXQ_DEFAULT_MAX_TOKENS,
+)
+from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_ix_q_fused import ml4_ix_q_fused
+from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_ix_q_fused import (
+    precompile as precompile_ml4_ix_q_fused,
+)
+from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_mx_gemv import (
+    MAX_TOKENS as _ML4_GEMV_MAX_TOKENS,
+)
+from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_mx_gemv import (
+    MMA_WIDTHS as _ML4_GEMV_MMA_WIDTHS,
+)
+from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_mx_gemv import (
+    ml4_mx_gemv,
+    ml4_mx_gemv_swiglu,
+    prepare_r128c4_weight_scale,
+)
+from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_mx_gemv import (
+    precompile as precompile_ml4_gemv,
+)
 from ..runtime_hooks import build_tep_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from ..weights_tp import prepare_decode_v_b
@@ -228,6 +251,33 @@ _TOPK_VERIFY_ROWS = tuple(range(4, 65, 4))
 _LOGITS_GATHER_ROWS = 64
 _TARGET_LOGITS_SLOT = 0
 _DRAFT_LOGITS_SLOT = 1
+# Minimum token count for fused Triton LayerNorm + FP8 quantization prologue before ix_wq_b.
+_TRITON_LN_MIN_TOKENS = 24
+# Minimum prefill row count for fused Triton V-up + FP8 quantization prologue before wo.
+_PREFILL_VUP_FP8_MIN_ROWS = 256
+# Upper context workspace ceiling (1.125 GiB): holds one 1M-context request whole and keeps
+# layer 35's shared NoPE latent cached across all 9 sharer layers up to 512K context KV.
+_CTX_WORKSPACE_MAX_ROWS = 1 << 20
+# Small-context query-row crossover below which unpadded paged-FP8 `cute_dsl_ds_mla_sparse_decode`
+# beats `ds_mla_dequant_gather_tiled` + 64-head `flash_mla_sparse_prefill`.
+_CTX_SMALL_DECODE_BASE_ROWS = 256
+_CTX_SMALL_DECODE_MAX_ROWS = 1024
+# Minimum context query rows and total indexer logit work (tc * n_k) for model-side TP query-split.
+_IX_QSPLIT_MIN_ROWS = 64
+_IX_QSPLIT_MIN_WORK = 60_000_000
+
+
+def _ctx_workspace_rows(md) -> int:
+    """Held context workspace rows: up to `max_seq_len` clamped to `[2**19, 2**20]`."""
+    if md.max_num_tokens <= _CTX_SMALL_DECODE_BASE_ROWS:
+        return 0
+    ceiling = min(max(md.max_seq_len, _CTX_WORKSPACE_ROWS), _CTX_WORKSPACE_MAX_ROWS)
+    return min(2 * _most_ctx_kv(md), ceiling)
+
+
+def _ctx_small_decode_threshold(n_kv: int) -> int:
+    """Query-row crossover below which direct paged-FP8 decode beats workspace prefill."""
+    return min(_CTX_SMALL_DECODE_MAX_ROWS, _CTX_SMALL_DECODE_BASE_ROWS + (n_kv >> 10))
 
 
 def _cublas_linear(
@@ -252,12 +302,65 @@ def _run_parallel_in_capture(
     return r0, r1
 
 
-def _layer_views(core: "MistralLarge4TepModelingV2") -> list[SimpleNamespace]:
+def _precompile_target_gemv(
+    core: "MistralLarge4TepModelingV2", layers: list[SimpleNamespace]
+) -> None:
+    """Precompile low-M FP8 GEMV and fused indexer Q-side kernels ahead of CUDA-graph capture."""
+    if not layers or not layers[0].wq.is_cuda or torch.cuda.is_current_stream_capturing():
+        return
+    L0 = layers[0]
+    dense_layer = next((L for L in layers if L.moe is None), None)
+    moe_layer = next((L for L in layers if L.moe is not None), None)
+    ix_layer = next((L for L in layers if L.indexer is not None), None)
+    m_buckets = [w for w in _ML4_GEMV_MMA_WIDTHS if w <= core.max_num_tokens]
+    if 0 < core.max_num_tokens <= _ML4_GEMV_MAX_TOKENS and core.max_num_tokens not in m_buckets:
+        m_buckets.append(core.max_num_tokens)
+    for m in sorted(set(m_buckets)):
+        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m)
+        precompile_ml4_gemv(L0.wo, L0.wo_s_r128c4, m)
+        if dense_layer is not None:
+            precompile_ml4_gemv(dense_layer.mlp_gu, dense_layer.mlp_gu_s_r128c4, m)
+            precompile_ml4_gemv(dense_layer.mlp_dn, dense_layer.mlp_dn_s_r128c4, m, x_swiglu=True)
+            precompile_ml4_gemv(dense_layer.mlp_dn, dense_layer.mlp_dn_s_r128c4, m, x_swiglu=False)
+        if moe_layer is not None:
+            precompile_ml4_gemv(moe_layer.mlp_gu, moe_layer.mlp_gu_s_r128c4, m)
+            precompile_ml4_gemv(moe_layer.mlp_dn, moe_layer.mlp_dn_s_r128c4, m, x_swiglu=True)
+            precompile_ml4_gemv(moe_layer.mlp_dn, moe_layer.mlp_dn_s_r128c4, m, x_swiglu=False)
+        if ix_layer is not None:
+            precompile_ml4_gemv(ix_layer.indexer.wq_b, ix_layer.indexer.wq_b_s_r128c4, m)
+    if ix_layer is not None and core.max_num_tokens > 0:
+        precompile_ml4_ix_q_fused(
+            ix_layer.indexer.wq_b,
+            ix_layer.indexer.wq_b_s_r128c4,
+            min(_ML4_IXQ_DEFAULT_MAX_TOKENS, core.max_num_tokens),
+            inline_wp=False,
+            use_pdl=core._use_pdl,
+        )
+        if core.max_num_tokens >= _TRITON_LN_MIN_TOKENS:
+            dummy_x = torch.zeros(
+                (_TRITON_LN_MIN_TOKENS, core.hidden),
+                dtype=L0.attn_norm.dtype,
+                device=L0.wq.device,
+            )
+            layer_norm_fp8_quantize_dg(
+                dummy_x,
+                ix_layer.indexer.q_norm_w,
+                ix_layer.indexer.q_norm_b,
+                core.idx_eps,
+                use_pdl=core._use_pdl,
+            )
+
+
+def _layer_views(
+    core: "MistralLarge4TepModelingV2", *, prepare_r128c4: bool = False
+) -> list[SimpleNamespace]:
     """Every layer's operands, as the views the entries read: GEMM operands transposed (`.t()`,
     the column-major `[K, N]` cuBLAS and the FP8 GEMM read), the FP8 scale storage transposed to
-    the MN-major operand, `wkv_b` split into the absorption pair, and the NVFP4 MoE's call
-    scalars (`_moe_scalars`). `next_norm` is the next layer's input norm, the final norm after
-    the last layer. A sharer's absorption pair is its own `wkv_b`; its latent is its source's."""
+    the MN-major operand (plus precomputed R128c4 uint8 scales when `prepare_r128c4=True` for
+    low-M decode GEMV and fused indexer Q), `wkv_b` split into the absorption pair, and the NVFP4
+    MoE's call scalars (`_moe_scalars`). `next_norm` is the next layer's input norm, the final norm
+    after the last layer. A sharer's absorption pair is its own `wkv_b`; its latent is its
+    source's."""
     w = core.w
     heads, v_dim, kv_lora = core.heads, core.v_dim, core.kv_lora
     layers = []
@@ -270,11 +373,17 @@ def _layer_views(core: "MistralLarge4TepModelingV2") -> list[SimpleNamespace]:
         v_b, v_b_t = prepare_decode_v_b(kvb, heads, nope, v_dim, kv_lora)
         ix = None
         if core.full_indexer[i]:
+            ix_wq_b_s = w[p + "ix_wq_b_s"].t()
             ix = SimpleNamespace(
                 q_norm_w=w[p + "ix_q_norm_w"],
                 q_norm_b=w[p + "ix_q_norm_b"],
                 wq_b=w[p + "ix_wq_b"],
-                wq_b_s=w[p + "ix_wq_b_s"].t(),
+                wq_b_s=ix_wq_b_s,
+                wq_b_s_r128c4=(
+                    prepare_r128c4_weight_scale(ix_wq_b_s, w[p + "ix_wq_b"].shape[1])
+                    if prepare_r128c4
+                    else None
+                ),
                 wk_wp=w[p + "ix_wk_wp"].t(),
                 k_norm_w=w[p + "ix_k_norm_w"],
                 k_norm_b=w[p + "ix_k_norm_b"],
@@ -292,6 +401,10 @@ def _layer_views(core: "MistralLarge4TepModelingV2") -> list[SimpleNamespace]:
                 fc2_s=w[p + "fc2_s"],
                 **vars(_moe_scalars(w[p + "isc1"], w[p + "isc2"], w[p + "ws2_13"], w[p + "ws2_2"])),
             )
+        wq_s = w[p + "wq_s"].t()
+        wo_s = w[p + "wo_s"].t()
+        mlp_gu_s = w[p + "mlp_gu_s"].t()
+        mlp_dn_s = w[p + "mlp_dn_s"].t()
         layers.append(
             SimpleNamespace(
                 index=i,
@@ -301,7 +414,12 @@ def _layer_views(core: "MistralLarge4TepModelingV2") -> list[SimpleNamespace]:
                 kv_source=core.kv_source[i],
                 attn_norm=w[p + "attn_norm"],
                 wq=w[p + "wq"],
-                wq_s=w[p + "wq_s"].t(),
+                wq_s=wq_s,
+                wq_s_r128c4=(
+                    prepare_r128c4_weight_scale(wq_s, w[p + "wq"].shape[1])
+                    if prepare_r128c4
+                    else None
+                ),
                 ssmax_s=w[p + "ssmax_s"],
                 ssmax_b=w[p + "ssmax_b"],
                 wkv_a=w[p + "wkv_a"].t() if owner else None,
@@ -310,12 +428,27 @@ def _layer_views(core: "MistralLarge4TepModelingV2") -> list[SimpleNamespace]:
                 v_b=v_b,
                 v_b_t=v_b_t,
                 wo=w[p + "wo"],
-                wo_s=w[p + "wo_s"].t(),
+                wo_s=wo_s,
+                wo_s_r128c4=(
+                    prepare_r128c4_weight_scale(wo_s, w[p + "wo"].shape[1])
+                    if prepare_r128c4
+                    else None
+                ),
                 ffn_norm=w[p + "ffn_norm"],
                 mlp_gu=w[p + "mlp_gu"],
-                mlp_gu_s=w[p + "mlp_gu_s"].t(),
+                mlp_gu_s=mlp_gu_s,
+                mlp_gu_s_r128c4=(
+                    prepare_r128c4_weight_scale(mlp_gu_s, w[p + "mlp_gu"].shape[1])
+                    if prepare_r128c4
+                    else None
+                ),
                 mlp_dn=w[p + "mlp_dn"],
-                mlp_dn_s=w[p + "mlp_dn_s"].t(),
+                mlp_dn_s=mlp_dn_s,
+                mlp_dn_s_r128c4=(
+                    prepare_r128c4_weight_scale(mlp_dn_s, w[p + "mlp_dn"].shape[1])
+                    if prepare_r128c4
+                    else None
+                ),
                 indexer=ix,
                 moe=moe,
                 next_norm=(
@@ -402,9 +535,8 @@ class MistralLarge4TepModelingV2(DecoderModel):
         # The engine's sizes, fixed on the first step (`_derive_first_step`).
         self.prefill_logits_budget = 0
         self.ctx_workspace_rows = 0
-        # The decode top-k selector and prefill scorer handles.
+        # The decode top-k selector handle.
         self._ix_topk_selector = None
-        self._ix_logits = None
         self._prefill = self._decode = None
 
     def initialize_dummy_state(self, low: float, high: float, seed: int) -> None:
@@ -439,7 +571,7 @@ class MistralLarge4TepModelingV2(DecoderModel):
 
     def build_kernels(self, dev: int) -> None:
         """The rank-local derivations: the rope tables, the generation rows' sparse decode
-        at this rank's heads, the CuTe DSL prefill scorer, and both K-cache layouts."""
+        at this rank's heads, and both K-cache layouts."""
         self._rope = _rope_tables(
             self.model_config.pretrained_config,
             self.w["lerope_alpha"],
@@ -448,7 +580,6 @@ class MistralLarge4TepModelingV2(DecoderModel):
             self.w["final_norm"].device,
         )
         self._mla_decode = build_ds_mla_decode(dev, num_heads=self.heads)
-        self._ix_logits = build_ix_logits(dev)
         self._ix_k = {
             contiguous: build_ix_k_cache(dev, is_neox=False, cache_contiguous=contiguous)
             for contiguous in (False, True)
@@ -508,8 +639,6 @@ class MistralLarge4TepModelingV2(DecoderModel):
             verify_columns=_TOPK_VERIFY_COLUMNS,
             verify_rows=_TOPK_VERIFY_ROWS,
         )
-        if self._ix_logits is None:
-            self._ix_logits = build_ix_logits(dev)
         # Both key-pool layouts: a launcher compiled for a contiguous view addresses a strided
         # one as if it were dense.
         if self._ix_k is None:
@@ -770,11 +899,83 @@ class PrefillTarget:
         flashinfer_rmsnorm(kv, L.kv_norm, core.eps, out=nope_lat[:, : core.kv_lora])
         return nope_lat
 
+    def _ctx_q_split(self, step, tc: int) -> SimpleNamespace | None:
+        """TP query-split plan for context indexer rows, cached once per step on host ints.
+
+        Reuses the engine's ``indexer_prefill_q_split`` when set (switching to uniform allgather
+        when per-rank counts are equal). Below the engine threshold, splits context rows across TP
+        ranks with a uniform tail-padded allgather once both row count and total logit work exceed
+        the empirical GB300 crossover.
+        """
+        if "ctx_q_split" in step:
+            return step["ctx_q_split"]
+        core = self.core
+        q_split = step["indexer_prefill_q_split"]
+        if q_split is not None:
+            q_begin, q_end, q_sizes = q_split
+            uniform = bool(q_sizes) and all(s == q_sizes[0] for s in q_sizes)
+            res = SimpleNamespace(
+                q_begin=q_begin,
+                q_end=q_end,
+                q_sizes=None if uniform else q_sizes,
+                per=q_sizes[0] if uniform else 0,
+                local_split=False,
+            )
+            step["ctx_q_split"] = res
+            return res
+        tp_size = getattr(core, "tp_size", 1)
+        if tp_size > 1 and tc >= _IX_QSPLIT_MIN_ROWS:
+            total_work = sum(
+                (b.token_end - b.token_start) * max(0, b.k_token_end - b.k_token_start)
+                for b in step["indexer_blocks"]
+            )
+            if total_work >= _IX_QSPLIT_MIN_WORK:
+                per = (tc + tp_size - 1) // tp_size
+                q_begin = min(getattr(core, "tp_rank", 0) * per, tc)
+                q_end = min(q_begin + per, tc)
+                res = SimpleNamespace(
+                    q_begin=q_begin,
+                    q_end=q_end,
+                    q_sizes=None,
+                    per=per,
+                    local_split=True,
+                )
+                step["ctx_q_split"] = res
+                return res
+        step["ctx_q_split"] = None
+        return None
+
+    def _indexer_q_side(
+        self, x: torch.Tensor, pos: torch.Tensor, kw_w: torch.Tensor, L, table: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """LayerNorm + FP8 wq_b + fused SSMax/RoPE/FP8 quant + head-weight folding for a slice."""
+        core = self.core
+        ix = L.indexer
+        n = x.shape[0]
+        if x.is_cuda and n >= _TRITON_LN_MIN_TOKENS and x.shape[1] % 128 == 0:
+            codes, scale = layer_norm_fp8_quantize_dg(
+                x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, use_pdl=getattr(core, "_use_pdl", False)
+            )
+            q = torch.reshape(
+                fp8_prequantized_swap_ab_gemm(
+                    codes, scale, ix.wq_b, ix.wq_b_s, torch.bfloat16, True
+                ),
+                [n, core.idx_heads, -1],
+            )
+        else:
+            qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
+            q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [n, core.idx_heads, -1])
+        q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
+        weights = torch.empty([n, core.idx_heads], dtype=torch.float32, device=x.device)
+        return ssmax_indexer_q_side_fused(
+            q, pos, ix.ssmax_s, ix.ssmax_b, table, kw_w, core.idx_weight_scale, q_fp8, weights
+        )
+
     def _indexer(self, step, x, pos, L, topk_buf, tc: int, skip_ctx: bool, skip_gen: bool):
         """Append this step's keys to the layer's key pool; select `index_topk` positions per
-        row into `topk_buf` for the rows whose phase the engine did not skip. Under the
-        engine's query split each rank selects its share of the context rows, and the shares
-        are gathered into rows [0, tc) before any layer reads them."""
+        row into `topk_buf` for the rows whose phase the engine did not skip. Under query split
+        (engine-driven or model-side TP split), each rank computes Q-side and selects for its
+        share of context rows only, then allgathers the selections into rows [0, tc)."""
         core = self.core
         ix = L.indexer
         rows = x.shape[0]
@@ -790,39 +991,76 @@ class PrefillTarget:
             validate=not core._ix_k_checked,
         )  # fmt: skip
         core._ix_k_checked = True
-        if skip_ctx and skip_gen:
-            return
-        qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
-        q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
-        q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
-        weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
-        # SSMax, rope, e4m3 and the head weights (read in place out of `kw`) in one launch.
-        q_fp8, weights = ssmax_indexer_q_side_fused(
-            q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
-            core.idx_weight_scale, q_fp8, weights,
-        )  # fmt: skip
-        if tc and not skip_ctx:
-            self._select_ctx(step, k_pool, q_fp8, weights, topk_buf)
-            q_split = step["indexer_prefill_q_split"]
-            if q_split is not None:
-                # The chunks covered this rank's share only. Every rank of the group makes
-                # this call once per selecting layer, in layer order: the communicator pairs
-                # calls by position.
-                q_begin, q_end, q_sizes = q_split
-                topk_buf[:tc].copy_(
-                    allgather(topk_buf[q_begin:q_end], q_sizes, core.tp_group, core.tp_pg)
-                )
+        ctx_active = bool(tc and not skip_ctx)
         gen = rows - tc
-        if gen and not skip_gen:
+        gen_active = bool(gen and not skip_gen)
+        if not ctx_active and not gen_active:
+            return
+        ctx_q_split = PrefillTarget._ctx_q_split(self, step, tc) if ctx_active else None
+        if ctx_active and gen_active and ctx_q_split is None:
+            q_fp8, weights = PrefillTarget._indexer_q_side(
+                self, x, pos, kw[:, core.idx_dim :], L, table
+            )
+            q_fp8_ctx, weights_ctx = q_fp8[:tc], weights[:tc]
+            q_fp8_gen, weights_gen = q_fp8[tc:], weights[tc:]
+        else:
+            q_fp8_ctx = weights_ctx = q_fp8_gen = weights_gen = None
+            if ctx_active:
+                q_begin = ctx_q_split.q_begin if ctx_q_split is not None else 0
+                q_end = ctx_q_split.q_end if ctx_q_split is not None else tc
+                if q_end > q_begin:
+                    q_fp8_ctx, weights_ctx = PrefillTarget._indexer_q_side(
+                        self,
+                        x[q_begin:q_end],
+                        pos[q_begin:q_end],
+                        kw[q_begin:q_end, core.idx_dim :],
+                        L,
+                        table,
+                    )
+            if gen_active:
+                q_fp8_gen, weights_gen = PrefillTarget._indexer_q_side(
+                    self, x[tc:], pos[tc:], kw[tc:, core.idx_dim :], L, table
+                )
+        if ctx_active:
+            self._select_ctx(
+                step, k_pool, q_fp8_ctx, weights_ctx, topk_buf, ctx_q_split=ctx_q_split
+            )
+            if ctx_q_split is not None:
+                q_begin, q_end = ctx_q_split.q_begin, ctx_q_split.q_end
+                if ctx_q_split.local_split:
+                    per = ctx_q_split.per
+                    if tc == core.tp_size * per:
+                        topk_buf[:tc].copy_(
+                            allgather(topk_buf[q_begin:q_end], None, core.tp_group, core.tp_pg)
+                        )
+                    else:
+                        local_pad = step.get("ix_qsplit_pad")
+                        if local_pad is None:
+                            local_pad = step["ix_qsplit_pad"] = torch.empty(
+                                [per, core.idx_topk], dtype=torch.int32, device=topk_buf.device
+                            )
+                        local_n = q_end - q_begin
+                        if local_n > 0:
+                            local_pad[:local_n].copy_(topk_buf[q_begin:q_end])
+                        topk_buf[:tc].copy_(
+                            allgather(local_pad, None, core.tp_group, core.tp_pg)[:tc]
+                        )
+                else:
+                    topk_buf[:tc].copy_(
+                        allgather(
+                            topk_buf[q_begin:q_end], ctx_q_split.q_sizes, core.tp_group, core.tp_pg
+                        )
+                    )
+        if gen_active:
             ctx = step["num_contexts"]
             num_gens = step["num_seqs"] - ctx
             assert gen % num_gens == 0, (gen, num_gens)
             next_n = gen // num_gens
             kv_lens = step["kv_lens_cuda"][ctx : ctx + num_gens]
             logits = cute_dsl_fp8_paged_mqa_logits(
-                torch.reshape(q_fp8[tc:], [num_gens, next_n, core.idx_heads, core.idx_dim]),
+                torch.reshape(q_fp8_gen, [num_gens, next_n, core.idx_heads, core.idx_dim]),
                 k_pool,
-                weights[tc:],
+                weights_gen,
                 kv_lens,
                 step["indexer_k_cache_block_offsets"][ctx : ctx + num_gens],
                 step["scheduler_metadata_buffer"],
@@ -834,55 +1072,69 @@ class PrefillTarget:
                 selector=core._ix_topk_selector,
             )  # fmt: skip
 
-    def _ix_plan(self, step) -> list[SimpleNamespace]:
+    def _ix_plan(self, step, ctx_q_split: SimpleNamespace | None = None) -> list[SimpleNamespace]:
         """The step's indexer scoring plan, the same for each of its indexer layers."""
         core = self.core
+        local_split = ctx_q_split is not None and ctx_q_split.local_split
         plan = []
         for block in step["indexer_blocks"]:
-            n_k = block.k_token_end - block.k_token_start
-            if block.token_end <= block.token_start:
+            b_lo = max(block.token_start, ctx_q_split.q_begin) if local_split else block.token_start
+            b_hi = min(block.token_end, ctx_q_split.q_end) if local_split else block.token_end
+            if b_hi <= b_lo:
                 continue
+            n_k = block.k_token_end - block.k_token_start
             tiles = []
             if n_k > 0:
-                for lo, hi in _prefill_tiles(
-                    block.token_start, block.token_end, n_k, core.prefill_logits_budget
-                ):
+                tile = max(1, core.prefill_logits_budget // n_k)
+                for lo in range(b_lo, b_hi, tile):
+                    hi = min(lo + tile, b_hi)
                     # The windows are the block's own, indexed from its first row.
                     ks = block.cu_seqlen_ks[lo - block.token_start : hi - block.token_start]
                     ke = block.cu_seqlen_ke[lo - block.token_start : hi - block.token_start]
                     tiles.append((lo, hi, ks, ke))
             plan.append(
                 SimpleNamespace(
-                    token_start=block.token_start,
-                    token_end=block.token_end,
+                    token_start=b_lo,
+                    token_end=b_hi,
                     k_token_start=block.k_token_start,
                     n_k=n_k,
                     tiles=tiles,
+                    scheds=None,
                 )
             )
         return plan
 
-    def _select_ctx(self, step, k_pool, q_fp8, weights, topk_buf) -> None:
+    def _select_ctx(
+        self,
+        step,
+        k_pool,
+        q_fp8,
+        weights,
+        topk_buf,
+        *,
+        ctx_q_split: SimpleNamespace | None = None,
+    ) -> None:
         """Select `index_topk` positions, window-local, for each context row this rank scores."""
         core = self.core
         plan = step.get("ix_plan")
         if plan is None:
-            plan = step["ix_plan"] = self._ix_plan(step)
+            plan = step["ix_plan"] = self._ix_plan(step, ctx_q_split)
         if self._gvr_ws is None:
             # On the first context step, which the KV-capacity estimate's profiling forward
             # is: the pool is sized with the top-k's scratch held, and every top-k launch this
             # engine's tiles reach compiles here rather than on a served step (each tile holds
             # at most the logits budget, one block at most max_seq_len keys).
-            self._gvr_ws = gvr_workspace(q_fp8.device)
+            self._gvr_ws = gvr_workspace(topk_buf.device)
             t0 = time.monotonic()
             calls = gvr_warmup(
-                core.idx_topk, core._max_ctx_len, core.prefill_logits_budget, q_fp8.device,
+                core.idx_topk, core._max_ctx_len, core.prefill_logits_budget, topk_buf.device,
                 self._gvr_ws,
             )  # fmt: skip
             logger.info(
                 f"modeling_v2 Mistral Large 4 NVFP4: indexer prefill top-k compiled for this "
                 f"engine's tiles ({calls} warm calls, {time.monotonic() - t0:.1f} s)"
             )
+        q_offset = ctx_q_split.q_begin if ctx_q_split is not None else 0
         for block in plan:
             if block.n_k <= 0:
                 # No key to select from: every slot of the block's rows is empty.
@@ -893,9 +1145,23 @@ class PrefillTarget:
                 block.k_token_start, block.n_k, core.idx_dim,
             )  # fmt: skip
             cs = torch.reshape(cs, [-1])
-            for lo, hi, ks, ke in block.tiles:
-                logits = cute_dsl_fp8_mqa_logits(
-                    q_fp8[lo:hi], (ck, cs), weights[lo:hi], ks, ke, compiled=core._ix_logits
+            scheds = block.scheds
+            if scheds is None:
+                scheds = block.scheds = [
+                    mqa_logits_schedule(ks, ke, block.n_k, core.idx_heads)
+                    for _, _, ks, ke in block.tiles
+                ]
+            for (lo, hi, ks, ke), sched in zip(block.tiles, scheds):
+                q_lo = lo - q_offset
+                q_hi = hi - q_offset
+                logits = fp8_mqa_logits(
+                    q_fp8[q_lo:q_hi],
+                    (ck, cs),
+                    weights[q_lo:q_hi],
+                    ks,
+                    ke,
+                    clean_logits=True,
+                    schedule_meta=sched,
                 )
                 cute_dsl_gvr_topk_prefill(
                     logits, ks, ke, topk_buf[lo:hi], core.idx_topk, self._gvr_ws
@@ -924,6 +1190,7 @@ class PrefillTarget:
             tokens_per_block=step["tokens_per_block"],
             stride_factor=core._stride_factor,
             idx_topk=core.idx_topk,
+            mla_decode=core._mla_decode,
         )
 
     def _mlp(self, o, L):
@@ -996,17 +1263,43 @@ class PrefillTarget:
         pos = torch.reshape(position_ids, [-1])
         req_idx = step["req_idx_per_token"][:rows]
         topk_buf = self._topk_buf(step, rows, tc, skip_ctx, skip_gen)
-        scratch = self._scratch(rows, h.dtype, dev)
         ctx = self._ctx_workspace(step, tc, dev) if tc else None
+        pad_heads = ctx is not None and (ctx.ws_buf is not None or core._mla_decode is None)
+        fuse_vup_wo = (
+            rows >= _PREFILL_VUP_FP8_MIN_ROWS
+            and h.is_cuda
+            and core.v_dim == 128
+            and core.kv_lora % 64 == 0
+        )
+        scratch = self._scratch(
+            rows, h.dtype, dev, pad_heads=pad_heads, alloc_attn_out=not fuse_vup_wo
+        )
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
         residual = h
         spec_metadata = kwargs.get("spec_metadata")
         for layer_idx, L in enumerate(self._layers):
             attn_out = self._attention(
-                step, L, x, pos, req_idx, topk_buf, scratch, ctx, tc, skip_ctx, skip_gen
+                step,
+                L,
+                x,
+                pos,
+                req_idx,
+                topk_buf,
+                scratch,
+                ctx,
+                tc,
+                skip_ctx,
+                skip_gen,
+                run_vup=not fuse_vup_wo,
             )
-            partial = self._linear_fp8(attn_out, L.wo, L.wo_s)
+            if fuse_vup_wo:
+                codes, scale = v_up_fp8_quantize_dg(scratch.lat_out, L.v_b_t, use_pdl=core._use_pdl)
+                partial = fp8_prequantized_swap_ab_gemm(
+                    codes, scale, L.wo, L.wo_s, torch.bfloat16, True
+                )
+            else:
+                partial = self._linear_fp8(attn_out, L.wo, L.wo_s)
             o = cute_dsl_allreduce_add_rmsnorm(
                 partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
             )
@@ -1018,47 +1311,50 @@ class PrefillTarget:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
 
-    def _scratch(self, rows: int, dtype, dev) -> SimpleNamespace:
+    def _scratch(
+        self, rows: int, dtype, dev, *, pad_heads: bool = True, alloc_attn_out: bool = True
+    ) -> SimpleNamespace:
         """Per-step scratch every layer rewrites in turn: the attention output, the absorbed
-        query at the prefill kernel's 64 heads (this rank's first, the rest zero for the step),
-        the latent attention output, a NoPE owner's 576-wide latent rows (the rope key zero for
-        the step), and, under `gen_attn_flash_mla`, the generation rows' FlashMLA scheduler,
-        filled by the step's first decode call and shared by the rest."""
+        query (padded to 64 heads with zero tail for workspace prefill, or unpadded at this
+        rank's heads for direct paged-FP8 decode), the latent attention output, a NoPE owner's
+        576-wide latent rows (the rope key zero for the step), and the legacy FlashMLA
+        scheduler slot."""
         core = self.core
         bf16 = dict(dtype=dtype, device=dev)
+        fused_q = (
+            torch.zeros([rows, _FLASH_MLA_HEADS, core.lat_dim], **bf16)
+            if pad_heads
+            else torch.empty([rows, core.heads, core.lat_dim], **bf16)
+        )
         return SimpleNamespace(
-            attn_out=torch.empty([rows, core.heads * core.v_dim], **bf16),
-            fused_q=torch.zeros([rows, _FLASH_MLA_HEADS, core.lat_dim], **bf16),
+            attn_out=(
+                torch.empty([rows, core.heads * core.v_dim], **bf16) if alloc_attn_out else None
+            ),
+            fused_q=fused_q,
             lat_out=torch.empty([rows, core.heads, core.kv_lora], **bf16),
             nope_lat=torch.zeros([rows, core.lat_dim], **bf16),
             sched=None,
         )
 
     def _ctx_workspace(self, step, tc: int, dev) -> SimpleNamespace:
-        """The context rows' path for the step, chosen once on host ints by its context KV:
-        every context request's cached prefix and new tokens (the host
-        `ctx_kv_indptr[num_contexts]`; the engine's `num_ctx_kv_tokens` counts the new ones
-        only, and under chunked prefill every chunk after a prompt's first has a prefix).
+        """The context rows' path for the step, chosen once on host ints by its context KV and
+        query-row count.
 
         The held workspace, bf16 `[core.ctx_workspace_rows, 576]` (`_ctx_workspace_rows`), is
-        allocated on the first context step, whichever path that step takes, and held. The
-        engine's KV-capacity estimate runs context steps as its profiling forward and sizes the
-        pool after their peak memory (`KvCacheCreator.configure_kv_cache_capacity`), so the pool
-        is sized with the workspace held. A generation-only engine runs no context step and
-        holds none.
+        allocated on the first context step when `ctx_workspace_rows > 0` so the KV-capacity
+        estimate's profiling forward holds it when sizing the pool.
 
-        The workspace path, a step whose context KV fits the held rows: request and position
-        per workspace row as the dequantizing gather and the prefill kernel address them, each
-        request's offset, the held workspace's first `n_kv` rows, which every layer's gather
-        rewrites, and, when the context KV fits twice, the next `n_kv` rows (`kept`), where a
-        shared owner's gather stays for the step (`ws`).
+        The direct decode path (`ws_buf=None`) handles both small-context steps
+        (`tc <= _ctx_small_decode_threshold(n_kv)`) and steps whose total context KV exceeds the
+        held workspace, routing directly to unpadded paged-FP8 `cute_dsl_ds_mla_sparse_decode`
+        without dequant-gather or 64-head padding.
 
-        The decode path, a step past the held rows, with no workspace: the context rows'
-        sub-batches of at most `_CTX_DECODE_ROWS`, and one FlashMLA scheduler per sub-batch
-        size, filled by its first call and shared by the step's layers."""
+        The workspace path (`ws_buf is not None`) gathers dequantized bf16 latent rows once per
+        owner layer (`ds_mla_dequant_gather_tiled`) and runs `flash_mla_sparse_prefill`, caching
+        shared-source layer 35 in `kept` whenever `2 * n_kv <= held`."""
         # Under KV reuse a context request attends over its cached prefix and its new tokens.
         n_kv = step["ctx_cached_tokens"] + step["num_ctx_tokens"]
-        if self._ws_buf is None:
+        if self._ws_buf is None and self.core.ctx_workspace_rows > 0:
             # On the first context step: the KV-capacity estimate's profiling forward is one,
             # so the peak it measures, which sizes the pool, holds this buffer.
             self._ws_buf = torch.empty(
@@ -1068,17 +1364,23 @@ class PrefillTarget:
                 f"modeling_v2 Mistral Large 4 NVFP4: context workspace held, {self._ws_buf.shape[0]} "
                 f"rows x {self.core.lat_dim} bf16 ({self._ws_buf.nbytes / 2**20:.0f} MiB)"
             )
-        held = self._ws_buf.shape[0]
-        if n_kv > held:
+        held = self._ws_buf.shape[0] if self._ws_buf is not None else 0
+        has_mla_decode = getattr(self.core, "_mla_decode", None) is not None
+        if n_kv > held or (has_mla_decode and tc <= _ctx_small_decode_threshold(n_kv)):
             bounds = [(lo, min(lo + _CTX_DECODE_ROWS, tc)) for lo in range(0, tc, _CTX_DECODE_ROWS)]
             logger.debug(
-                f"modeling_v2 Mistral Large 4 NVFP4: context KV {n_kv} past the held {held} rows: "
+                f"modeling_v2 Mistral Large 4 NVFP4: context tc={tc}, n_kv={n_kv}, held={held}: "
                 f"decode path, {len(bounds)} sub-batches"
+            )
+            sched = (
+                {}
+                if has_mla_decode
+                else {rows: get_mla_metadata()[0] for rows in {hi - lo for lo, hi in bounds}}
             )
             return SimpleNamespace(
                 ws_buf=None,
                 sub_batches=bounds,
-                sched={rows: get_mla_metadata()[0] for rows in {hi - lo for lo, hi in bounds}},
+                sched=sched,
             )
         ctx = step["num_contexts"]
         cu = step["cu_ctx_kv"]
@@ -1101,11 +1403,11 @@ class PrefillTarget:
             ws={},
         )
 
-    def _attention(self, step, L, x, pos, req_idx, topk_buf, s, ctx, tc, skip_ctx, skip_gen):
-        """One layer's attention block, both phases, into `s.attn_out` (returned): the query
-        with SSMax, the indexer's selection, the absorbed query, the owner's rope and
-        fp8_ds_mla append, sparse MLA over the context and the generation rows, and the V
-        up-projection."""
+    def _attention(
+        self, step, L, x, pos, req_idx, topk_buf, s, ctx, tc, skip_ctx, skip_gen, *, run_vup=True
+    ):
+        """One layer's attention block, both phases, into `s.attn_out` (returned when `run_vup`),
+        or into `s.lat_out` when the caller fuses V-up with FP8 quantization before `wo`."""
         core = self.core
         rows = x.shape[0]
         q = self._linear_fp8(x, L.wq, L.wq_s)
@@ -1142,6 +1444,8 @@ class PrefillTarget:
                 stride_factor=core._stride_factor,
                 layer_id=core._pool_row[L.kv_source],
             )
+        if not run_vup:
+            return s.lat_out
         bmm_out(
             torch.transpose(s.lat_out, 0, 1),
             L.v_b_t,
@@ -1183,7 +1487,7 @@ class DecodeTarget:
         fixes is read off `self.core` at the call."""
         self.core = core
         self._contract_pending = step_contract_enabled()
-        self._layers = _layer_views(core)
+        self._layers = _layer_views(core, prepare_r128c4=True)
         self._embed = core.w["embed"]
         self._norm0 = core.w["l0_attn_norm"]
         self._shared_stream = torch.cuda.Stream()
@@ -1195,6 +1499,7 @@ class DecodeTarget:
         self._keys_fork = torch.cuda.Event()
         self._keys_ready = torch.cuda.Event()
         self._latent_ready = torch.cuda.Event()
+        _precompile_target_gemv(core, self._layers)
 
     def _check_step_contract(self, md) -> None:
         """Opt-in first-forward fail-fast: calling `step_args` reads every metadata field this
@@ -1214,12 +1519,6 @@ class DecodeTarget:
         step = _step_common(md, self.core.indexer_layers)
         step.update(num_contexts=0, num_ctx_tokens=0)
         return step
-
-    def _linear_fp8(self, x, w, w_s):
-        """`x @ w.T`: the bf16 activation quantized 1x128 with power-of-two scales, then the
-        DeepGEMM block-scale GEMM against the load-time UE8M0 weight scales."""
-        codes, scale = fp8_quantize_1x128_packed_ue8m0(x)
-        return fp8_prequantized_swap_ab_gemm(codes, scale, w, w_s, torch.bfloat16, True)
 
     def _latent(self, x, L, nope_lat):
         """`[RMSNorm(c_kv) | k_pe]`, 576 wide: a RoPE owner's kv_a row, normalized in place; a
@@ -1271,17 +1570,47 @@ class DecodeTarget:
         ix = L.indexer
         rows = x.shape[0]
         table = core._rope.indexer if ix.rope else core._rope.identity
-        qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
-        q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
-        q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
+        q_fp8 = torch.empty(
+            [rows, core.idx_heads, core.idx_dim], dtype=torch.float8_e4m3fn, device=x.device
+        )
         weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
-        if keys_ready is not None:
-            keys_ready.wait()
-        # SSMax, rope, e4m3 and the head weights (read in place out of `kw`) in one launch.
-        q_fp8, weights = ssmax_indexer_q_side_fused(
-            q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
-            core.idx_weight_scale, q_fp8, weights,
-        )  # fmt: skip
+        if x.is_cuda and rows >= _TRITON_LN_MIN_TOKENS and x.shape[1] % 128 == 0:
+            codes, scale = layer_norm_fp8_quantize_dg(
+                x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, use_pdl=getattr(core, "_use_pdl", False)
+            )
+            q = torch.reshape(
+                fp8_prequantized_swap_ab_gemm(
+                    codes, scale, ix.wq_b, ix.wq_b_s, torch.bfloat16, True
+                ),
+                [rows, core.idx_heads, -1],
+            )
+            if keys_ready is not None:
+                keys_ready.wait()
+            # SSMax, rope, e4m3 and the head weights (read in place out of `kw`) in one launch.
+            q_fp8, weights = ssmax_indexer_q_side_fused(
+                q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
+                core.idx_weight_scale, q_fp8, weights,
+            )  # fmt: skip
+        else:
+            ml4_ix_q_fused(
+                x,
+                ix.q_norm_w,
+                ix.q_norm_b,
+                core.idx_eps,
+                ix.wq_b,
+                ix.wq_b_s_r128c4,
+                pos,
+                ix.ssmax_s,
+                ix.ssmax_b,
+                table,
+                core.idx_weight_scale,
+                q_fp8,
+                weights,
+                kw_w=kw[:, core.idx_dim :],
+                weight_scale_dg=ix.wq_b_s,
+                keys_ready=keys_ready,
+                use_pdl=getattr(core, "_use_pdl", False),
+            )
         num_gens = step["num_seqs"]
         next_n = rows // num_gens
         kv_lens = step["kv_lens_cuda"][:num_gens]
@@ -1301,12 +1630,9 @@ class DecodeTarget:
         )  # fmt: skip
 
     def _shared_mlp(self, o, L):
-        """Dense layer-0 or shared-expert SwiGLU MLP using fused SwiGLU+FP8 quant and DeepGEMM."""
-        gu = self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s)
-        codes, scale = silu_and_mul_fp8_quantize_1x128_packed_ue8m0(gu)
-        return fp8_prequantized_swap_ab_gemm(
-            codes, scale, L.mlp_dn, L.mlp_dn_s, torch.bfloat16, True
-        )
+        """Dense layer-0 or shared-expert SwiGLU MLP using low-M tcgen05 GEMV with DeepGEMM fallback."""
+        gu = ml4_mx_gemv(o, L.mlp_gu, L.mlp_gu_s_r128c4, weight_scale_dg=L.mlp_gu_s)
+        return ml4_mx_gemv_swiglu(gu, L.mlp_dn, L.mlp_dn_s_r128c4, weight_scale_dg=L.mlp_dn_s)
 
     def _routed_and_shared_mlp(self, o, L, xq, xs):
         """Run routed NVFP4 MoE on the main stream overlapped with shared MLP on `_shared_stream`."""
@@ -1370,7 +1696,7 @@ class DecodeTarget:
         spec_metadata = kwargs.get("spec_metadata")
         for layer_idx, L in enumerate(self._layers):
             attn_out = self._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen)
-            partial = self._linear_fp8(attn_out, L.wo, L.wo_s)
+            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s)
             if L.moe is None:
                 o = cute_dsl_allreduce_add_rmsnorm(
                     partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
@@ -1441,7 +1767,7 @@ class DecodeTarget:
                 self._latent_ready.record()
 
         def query():
-            q = self._linear_fp8(x, L.wq, L.wq_s)
+            q = ml4_mx_gemv(x, L.wq, L.wq_s_r128c4, weight_scale_dg=L.wq_s)
             q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
             ssmax_scaling_fused_q(
                 q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope

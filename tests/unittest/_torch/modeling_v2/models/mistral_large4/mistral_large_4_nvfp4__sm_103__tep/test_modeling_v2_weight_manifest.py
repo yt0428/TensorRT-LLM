@@ -923,10 +923,26 @@ def test_tep_layer_views_prepares_contiguous_decode_v_b():
         assert tuple(layer.v_b_t.shape) == (core.heads, core.kv_lora, core.v_dim)
         torch.testing.assert_close(layer.v_b, expected_v_b)
         torch.testing.assert_close(layer.v_b_t, expected_v_b.transpose(1, 2))
+        assert layer.wq_s_r128c4 is None and layer.wo_s_r128c4 is None
+        assert layer.mlp_gu_s_r128c4 is None and layer.mlp_dn_s_r128c4 is None
+        if layer.indexer is not None:
+            assert layer.indexer.wq_b_s_r128c4 is None
+
+    decode_layers = sm103_tep._layer_views(core, prepare_r128c4=True)
+    for layer in decode_layers:
+        assert layer.wq_s_r128c4 is not None and layer.wq_s_r128c4.dtype == torch.uint8
+        assert layer.wo_s_r128c4 is not None and layer.wo_s_r128c4.dtype == torch.uint8
+        assert layer.mlp_gu_s_r128c4 is not None and layer.mlp_gu_s_r128c4.dtype == torch.uint8
+        assert layer.mlp_dn_s_r128c4 is not None and layer.mlp_dn_s_r128c4.dtype == torch.uint8
+        if layer.indexer is not None:
+            assert (
+                layer.indexer.wq_b_s_r128c4 is not None
+                and layer.indexer.wq_b_s_r128c4.dtype == torch.uint8
+            )
 
 
 def test_tep_decode_indexer_waits_keys_ready_before_q_side_fused(monkeypatch):
-    """`DecodeTarget._indexer` synchronizes `keys_ready` before reading `kw` in Q-side fusion."""
+    """`DecodeTarget._indexer` synchronizes `keys_ready` before reading `kw` on both low-M and M>=24 paths."""
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tep import (  # noqa: E501
         modeling as sm103_tep,
     )
@@ -937,26 +953,38 @@ def test_tep_decode_indexer_waits_keys_ready_before_q_side_fused(monkeypatch):
         def wait(self) -> None:
             events.append("keys_ready.wait")
 
-    rows, heads, dim, topk = 4, 2, 4, 2
-    kw = torch.arange(rows * (dim + heads), dtype=torch.bfloat16).reshape(rows, dim + heads)
+    heads, dim, topk = 2, 4, 2
     captured_kw_w: list[torch.Tensor] = []
 
-    monkeypatch.setattr(
-        sm103_tep,
-        "layer_norm",
-        lambda x, *a: (events.append("layer_norm"), x)[1],
-    )
+    def _fake_ix_q_fused(*args, **kwargs):
+        events.append("ml4_ix_q_fused")
+        if kwargs.get("keys_ready") is not None:
+            kwargs["keys_ready"].wait()
+        captured_kw_w.append(kwargs["kw_w"].clone())
+        assert kwargs["weight_scale_dg"] is ix.wq_b_s
+        return True
+
+    def _fake_ln_fp8(x, *a, **kw):
+        events.append("layer_norm_fp8_quantize_dg")
+        return None, None
+
+    def _fake_dg_gemm(*a, **kw):
+        events.append("fp8_prequantized_swap_ab_gemm")
+        return torch.zeros(24, heads * dim, dtype=torch.bfloat16)
 
     def _fake_q_side_fused(q, pos, s, b, table, kw_w, weight_scale, q_fp8, weights):
         events.append("ssmax_indexer_q_side_fused")
         captured_kw_w.append(kw_w.clone())
         return q_fp8, weights
 
+    monkeypatch.setattr(sm103_tep, "ml4_ix_q_fused", _fake_ix_q_fused)
+    monkeypatch.setattr(sm103_tep, "layer_norm_fp8_quantize_dg", _fake_ln_fp8)
+    monkeypatch.setattr(sm103_tep, "fp8_prequantized_swap_ab_gemm", _fake_dg_gemm)
     monkeypatch.setattr(sm103_tep, "ssmax_indexer_q_side_fused", _fake_q_side_fused)
     monkeypatch.setattr(
         sm103_tep,
         "cute_dsl_fp8_paged_mqa_logits",
-        lambda *a: (events.append("paged_mqa_logits"), torch.zeros(rows, 16))[1],
+        lambda *a: (events.append("paged_mqa_logits"), torch.zeros(a[2].shape[0], 16))[1],
     )
     monkeypatch.setattr(
         sm103_tep,
@@ -970,23 +998,19 @@ def test_tep_decode_indexer_waits_keys_ready_before_q_side_fused(monkeypatch):
         idx_topk=topk,
         idx_eps=1e-5,
         idx_weight_scale=1.0,
+        _use_pdl=False,
         _rope=SimpleNamespace(indexer=torch.zeros(16, 4), identity=torch.zeros(16, 4)),
         _max_ctx_len=16,
         _ix_topk_selector=object(),
     )
-    target = SimpleNamespace(
-        core=core,
-        _linear_fp8=lambda *a: (
-            events.append("linear_fp8"),
-            torch.zeros(rows, heads * dim, dtype=torch.bfloat16),
-        )[1],
-    )
+    target = SimpleNamespace(core=core)
     ix = SimpleNamespace(
         rope=True,
         q_norm_w=None,
         q_norm_b=None,
         wq_b=None,
-        wq_b_s=None,
+        wq_b_s=object(),
+        wq_b_s_r128c4=object(),
         ssmax_s=None,
         ssmax_b=None,
     )
@@ -999,24 +1023,211 @@ def test_tep_decode_indexer_waits_keys_ready_before_q_side_fused(monkeypatch):
         radix_aux_indices=object(),
         radix_aux_logits=object(),
     )
+
+    # Low-M (rows=4): routes to ml4_ix_q_fused with keys_ready forwarded.
+    kw4 = torch.arange(4 * (dim + heads), dtype=torch.bfloat16).reshape(4, dim + heads)
     sm103_tep.DecodeTarget._indexer(
         target,
         step,
-        torch.zeros(rows, dim, dtype=torch.bfloat16),
-        torch.arange(rows, dtype=torch.int32),
+        torch.zeros(4, dim, dtype=torch.bfloat16),
+        torch.arange(4, dtype=torch.int32),
         SimpleNamespace(index=0, indexer=ix),
-        torch.empty(rows, topk, dtype=torch.int32),
+        torch.empty(4, topk, dtype=torch.int32),
         False,
-        kw=kw,
+        kw=kw4,
         keys_ready=_FakeEvent(),
     )
     assert events == [
-        "layer_norm",
-        "linear_fp8",
+        "ml4_ix_q_fused",
+        "keys_ready.wait",
+        "paged_mqa_logits",
+        "dsa_indexer_topk_decode",
+    ]
+    torch.testing.assert_close(captured_kw_w[-1], kw4[:, dim:])
+
+    # Mid/high-M (rows=24, CUDA): routes to layer_norm_fp8_quantize_dg + DeepGEMM + keys_ready.wait + q_side.
+    events.clear()
+    kw24 = torch.arange(24 * (dim + heads), dtype=torch.bfloat16).reshape(24, dim + heads)
+    fake_cuda_x = SimpleNamespace(shape=(24, 128), is_cuda=True, device=torch.device("cpu"))
+    sm103_tep.DecodeTarget._indexer(
+        target,
+        step,
+        fake_cuda_x,
+        torch.arange(24, dtype=torch.int32),
+        SimpleNamespace(index=0, indexer=ix),
+        torch.empty(24, topk, dtype=torch.int32),
+        False,
+        kw=kw24,
+        keys_ready=_FakeEvent(),
+    )
+    assert events == [
+        "layer_norm_fp8_quantize_dg",
+        "fp8_prequantized_swap_ab_gemm",
         "keys_ready.wait",
         "ssmax_indexer_q_side_fused",
         "paged_mqa_logits",
         "dsa_indexer_topk_decode",
     ]
-    assert len(captured_kw_w) == 1
-    torch.testing.assert_close(captured_kw_w[0], kw[:, dim:])
+    torch.testing.assert_close(captured_kw_w[-1], kw24[:, dim:])
+
+
+def test_tep_wave2_prefill_parity_and_no_c4_contract(monkeypatch):
+    """Verify TEP Wave-2/3 prefill workspace/small-ctx/Q-split/MQA-sched, 37c26682 prologues, and no-C=4."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
+        _v_up_launch_config,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._indexer_k_cache_gather_kernel import (  # noqa: E501
+        TRITON_MIN_TOKENS,
+        can_use_triton_kcache_gather,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tep import (  # noqa: E501
+        modeling as sm103_tep,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_radix_topk_decode import (  # noqa: E501
+        DEFAULT_VERIFY_CLUSTERS,
+    )
+
+    # No C=4 in decode top-k verification ladder.
+    assert DEFAULT_VERIFY_CLUSTERS == (8, 16, 32)
+    assert sm103_tep._TOPK_VERIFY_ROWS == tuple(range(4, 65, 4))
+    assert not hasattr(sm103_tep, "_TOPK_VERIFY_CLUSTERS")
+
+    # 37c266828fb4 tuned V-up launch configs (2 CTAs/SM for rows > 128, never (64, 64, 8, 5)).
+    assert _v_up_launch_config(32) == (16, 128, 4, 4)
+    assert _v_up_launch_config(64) == (32, 64, 4, 4)
+    assert _v_up_launch_config(128) == (64, 64, 8, 4)
+    assert _v_up_launch_config(256) == (128, 64, 8, 3)
+
+    # Triton K-cache gather rejects CPU and below-threshold windows.
+    kc = torch.zeros((4, 32, 1, 132), dtype=torch.uint8)
+    sm = torch.zeros((TRITON_MIN_TOKENS,), dtype=torch.int64)
+    assert not can_use_triton_kcache_gather(kc, sm, sm, 0, TRITON_MIN_TOKENS, 128)
+    assert not can_use_triton_kcache_gather(kc, sm, sm, 0, TRITON_MIN_TOKENS - 1, 128)
+
+    # 2**20 workspace scaling and dynamic small-context threshold.
+    def _md(max_seq_len: int, max_num_tokens: int):
+        return SimpleNamespace(
+            max_seq_len=max_seq_len,
+            max_num_tokens=max_num_tokens,
+            max_num_requests=20,
+            runtime_features=SimpleNamespace(chunked_prefill=True, cache_reuse=True),
+        )
+
+    assert sm103_tep._ctx_workspace_rows(_md(1 << 20, 16384)) == 1 << 20
+    assert sm103_tep._ctx_workspace_rows(_md(131072, 16384)) == 1 << 19
+    assert sm103_tep._ctx_workspace_rows(_md(1 << 20, 256)) == 0
+    assert sm103_tep._ctx_small_decode_threshold(32_768) == 288
+    assert sm103_tep._ctx_small_decode_threshold(330_000) == 578
+    assert sm103_tep._ctx_small_decode_threshold(1_048_576) == 1024
+
+    def _target(tp_rank: int = 0, tp_size: int = 4, ctx_ws_rows: int = 1024):
+        t = sm103_tep.PrefillTarget.__new__(sm103_tep.PrefillTarget)
+        t.core = SimpleNamespace(
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            ctx_workspace_rows=ctx_ws_rows,
+            lat_dim=576,
+            heads=64 // tp_size,
+            v_dim=128,
+            kv_lora=512,
+            idx_heads=32,
+            idx_dim=128,
+            idx_topk=2048,
+            prefill_logits_budget=1 << 28,
+            _max_ctx_len=1 << 20,
+            _mla_decode=object(),
+        )
+        t._ws_buf = None
+        t._gvr_ws = object()
+        return t
+
+    dev = torch.device("cpu")
+    t0 = _target()
+    ctx_small = t0._ctx_workspace(
+        dict(
+            num_contexts=1,
+            ctx_cached_tokens=436,
+            num_ctx_tokens=64,
+            cu_ctx_kv=torch.tensor([0, 500], dtype=torch.int64),
+        ),
+        64,
+        dev,
+    )
+    assert ctx_small.ws_buf is None and ctx_small.sched == {}
+    s_fused = t0._scratch(256, torch.bfloat16, dev, pad_heads=False, alloc_attn_out=False)
+    assert s_fused.attn_out is None and s_fused.fused_q.shape == (256, 16, 576)
+
+    # TP4 local Q-split partitions tc=5755 across 2 blocks cleanly and caches mqa_logits_schedule once.
+    blocks = [
+        SimpleNamespace(
+            token_start=0,
+            token_end=3000,
+            k_token_start=0,
+            k_token_end=330_000,
+            cu_seqlen_ks=torch.arange(0, 3000, dtype=torch.int32),
+            cu_seqlen_ke=torch.arange(0, 3000, dtype=torch.int32) + 10,
+        ),
+        SimpleNamespace(
+            token_start=3000,
+            token_end=5755,
+            k_token_start=330_000,
+            k_token_end=660_000,
+            cu_seqlen_ks=torch.arange(3000, 5755, dtype=torch.int32),
+            cu_seqlen_ke=torch.arange(3000, 5755, dtype=torch.int32) + 10,
+        ),
+    ]
+    covered = []
+    for rank in range(4):
+        tr = _target(tp_rank=rank, tp_size=4)
+        st = dict(indexer_prefill_q_split=None, indexer_blocks=blocks)
+        qs = tr._ctx_q_split(st, 5755)
+        assert qs is not None and qs.local_split and qs.q_sizes is None
+        for pb in tr._ix_plan(st, qs):
+            for lo, hi, ks, _ in pb.tiles:
+                assert qs.q_begin <= lo < hi <= qs.q_end
+                assert torch.equal(ks, torch.arange(lo, hi, dtype=torch.int32))
+                covered.extend(range(lo, hi))
+    assert covered == list(range(5755))
+
+    # _select_ctx builds mqa_logits_schedule once per step and reuses it across layers.
+    sched_calls = 0
+    mqa_calls = 0
+
+    def _fake_gather(*a):
+        return torch.empty((16, 128), dtype=torch.float8_e4m3fn), torch.ones((16, 1))
+
+    def _fake_sched(*a):
+        nonlocal sched_calls
+        sched_calls += 1
+        return torch.zeros(4, dtype=torch.int32)
+
+    def _fake_mqa(*a, **kw):
+        nonlocal mqa_calls
+        mqa_calls += 1
+        assert kw["clean_logits"] is True and kw["schedule_meta"] is not None
+        return torch.zeros((a[0].shape[0], 16))
+
+    monkeypatch.setattr(sm103_tep, "indexer_k_cache_gather_op", _fake_gather)
+    monkeypatch.setattr(sm103_tep, "mqa_logits_schedule", _fake_sched)
+    monkeypatch.setattr(sm103_tep, "fp8_mqa_logits", _fake_mqa)
+    monkeypatch.setattr(sm103_tep, "cute_dsl_gvr_topk_prefill", lambda *a: None)
+
+    small_block = SimpleNamespace(
+        token_start=0,
+        token_end=8,
+        k_token_start=0,
+        k_token_end=16,
+        cu_seqlen_ks=torch.zeros(8, dtype=torch.int32),
+        cu_seqlen_ke=torch.full((8,), 16, dtype=torch.int32),
+    )
+    step_ctx = dict(
+        indexer_blocks=[small_block],
+        slot_mapping_fp8_fullkv=None,
+        slot_mapping_scale_fullkv=None,
+    )
+    q_fp8 = torch.empty((8, 32, 128), dtype=torch.float8_e4m3fn)
+    weights = torch.ones((8, 32), dtype=torch.float32)
+    topk_buf = torch.empty((8, 2048), dtype=torch.int32)
+    t0._select_ctx(step_ctx, None, q_fp8, weights, topk_buf)
+    t0._select_ctx(step_ctx, None, q_fp8, weights, topk_buf)
+    assert sched_calls == 1 and mqa_calls == 2
