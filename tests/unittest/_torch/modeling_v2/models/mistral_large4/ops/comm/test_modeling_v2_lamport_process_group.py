@@ -203,6 +203,9 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     monkeypatch.setattr(_lamport._ar, "compile_fused_for_rank", _rec("fused"))
     monkeypatch.setattr(_lamport._ar, "compile_fused_out_quant_for_rank", _rec("quant"))
     monkeypatch.setattr(_lamport._ar, "compile_fused_twoshot_for_rank", _rec("twoshot"))
+    monkeypatch.setattr(
+        _lamport._ar, "compile_fused_twoshot_out_quant_for_rank", _rec("twoshot_quant")
+    )
 
     ws = _lamport.build_workspace(
         hidden=8, eps=1e-5, max_rows=32768, rank=0, world=8, add_second_input=True
@@ -253,6 +256,7 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
         world=4,
         add_second_input=True,
         skip_publish=True,
+        twoshot_quant=True,
     )
     assert ws_mc.fused_skip_publish == "fused_skip_publish"
     assert recorded["fused_skip_publish"]["skip_publish"] is True
@@ -262,6 +266,9 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert recorded["quant_skip_publish"]["skip_publish"] is True
     assert recorded["quant_skip_publish"]["multicast_publish"] is True
     assert recorded["quant_skip_publish"]["elide_self_rank"] is False
+    assert ws_mc.fused_twoshot_quant == "twoshot_quant"
+    assert recorded["twoshot_quant"]["pdl_release_policy"] == "output_safe"
+    assert ws.fused_twoshot_quant is None
 
     # Other capabilities explicitly disable parallel_poll_peers on fused compiles.
     cap[0] = (10, 0)

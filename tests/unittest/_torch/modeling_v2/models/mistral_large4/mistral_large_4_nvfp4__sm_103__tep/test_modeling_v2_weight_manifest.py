@@ -1089,7 +1089,7 @@ def test_tep_wave2_prefill_parity_and_no_c4_contract(monkeypatch):
 
     # No C=4 in decode top-k verification ladder.
     assert DEFAULT_VERIFY_CLUSTERS == (8, 16, 32)
-    assert sm103_tep._TOPK_VERIFY_ROWS == tuple(range(4, 65, 4))
+    assert sm103_tep._TOPK_VERIFY_ROWS == tuple(range(4, 81, 4))
     assert not hasattr(sm103_tep, "_TOPK_VERIFY_CLUSTERS")
 
     # 37c266828fb4 tuned V-up launch configs (2 CTAs/SM for rows > 128, never (64, 64, 8, 5)).
@@ -1116,9 +1116,10 @@ def test_tep_wave2_prefill_parity_and_no_c4_contract(monkeypatch):
     assert sm103_tep._ctx_workspace_rows(_md(1 << 20, 16384)) == 1 << 20
     assert sm103_tep._ctx_workspace_rows(_md(131072, 16384)) == 1 << 19
     assert sm103_tep._ctx_workspace_rows(_md(1 << 20, 256)) == 0
-    assert sm103_tep._ctx_small_decode_threshold(32_768) == 288
-    assert sm103_tep._ctx_small_decode_threshold(330_000) == 578
-    assert sm103_tep._ctx_small_decode_threshold(1_048_576) == 1024
+    assert sm103_tep._ctx_small_decode_threshold(32_768) == 256
+    assert sm103_tep._ctx_small_decode_threshold(330_000) == 644
+    assert sm103_tep._ctx_small_decode_threshold(524_288) == 1024
+    assert sm103_tep._ctx_small_decode_threshold(1_048_576) == 2048
 
     def _target(tp_rank: int = 0, tp_size: int = 4, ctx_ws_rows: int = 1024):
         t = sm103_tep.PrefillTarget.__new__(sm103_tep.PrefillTarget)
@@ -1137,7 +1138,7 @@ def test_tep_wave2_prefill_parity_and_no_c4_contract(monkeypatch):
             _max_ctx_len=1 << 20,
             _mla_decode=object(),
         )
-        t._ws_buf = None
+        t._ws_profiled = False
         t._gvr_ws = object()
         return t
 
@@ -1154,8 +1155,7 @@ def test_tep_wave2_prefill_parity_and_no_c4_contract(monkeypatch):
         dev,
     )
     assert ctx_small.ws_buf is None and ctx_small.sched == {}
-    s_fused = t0._scratch(256, torch.bfloat16, dev, pad_heads=False, alloc_attn_out=False)
-    assert s_fused.attn_out is None and s_fused.fused_q.shape == (256, 16, 576)
+    assert not hasattr(t0, "_ws_buf") and not hasattr(sm103_tep.PrefillTarget, "_scratch")
 
     # TP4 local Q-split partitions tc=5755 across 2 blocks cleanly and caches mqa_logits_schedule once.
     blocks = [

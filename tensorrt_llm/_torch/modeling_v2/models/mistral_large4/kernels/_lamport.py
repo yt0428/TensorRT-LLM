@@ -176,6 +176,8 @@ class LamportWorkspace:
     fused_skip_publish: object = None
     #: The one-shot fused+NVFP4-quant kernel whose caller already pushed into Lamport multicast.
     fused_quant_skip_publish: object = None
+    #: The two-shot fused+NVFP4-quant kernel, or None when not built.
+    fused_twoshot_quant: object = None
 
 
 def build_workspace(
@@ -187,6 +189,7 @@ def build_workspace(
     add_second_input: bool = False,
     parallel_poll_peers: bool | None = None,
     skip_publish: bool = False,
+    twoshot_quant: bool = False,
 ) -> LamportWorkspace:
     """Bring up the group, pin the peer buffers, agree multicast, compile the kernels.
 
@@ -339,6 +342,17 @@ def build_workspace(
         use_pdl=use_pdl,
         pdl_release_policy=_PDL_POLICY,
     )
+    fused_twoshot_quant = None
+    if twoshot_quant:
+        fused_twoshot_quant = _ar.compile_fused_twoshot_out_quant_for_rank(
+            rank,
+            world,
+            dev.index,
+            hidden,
+            eps=eps,
+            use_pdl=use_pdl,
+            pdl_release_policy=_PDL_POLICY,
+        )
     return LamportWorkspace(
         hidden=hidden,
         eps=eps,
@@ -358,6 +372,7 @@ def build_workspace(
         fused_add2=fused_add2,
         fused_skip_publish=fused_skip_publish,
         fused_quant_skip_publish=fused_quant_skip_publish,
+        fused_twoshot_quant=fused_twoshot_quant,
     )
 
 

@@ -495,7 +495,7 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
         elif rows <= ONE_SHOT_ROWS:
             compiled = workspace.fused_quant
         else:
-            compiled = None
+            compiled = workspace.fused_twoshot_quant
         if compiled is not None:
             hidden = partial.shape[1]
             codes = torch.empty(

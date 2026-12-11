@@ -4223,7 +4223,7 @@ def _twoshot_row_epilogue(
             peer_max = cute.arch.shuffle_sync_bfly(block_max, 1)
             if peer_max > block_max:
                 block_max = peer_max
-            sf_unquantized = global_scale * block_max * cutlass.Float32(1.0 / 6.0)
+            sf_unquantized = global_scale * (block_max * cute.arch.rcp_approx(cutlass.Float32(6.0)))
             sf_packed = prims.cvt_f32x2_to_f8x2(
                 sf_unquantized,
                 sf_unquantized,
@@ -5243,6 +5243,70 @@ def _tp_allreduce_residual_rms_norm_bf16_twoshot_nvls(
     )
 
 
+@cute.jit
+def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_twoshot_nvls(
+    input_tensor: cute.Tensor,
+    residual_tensor: cute.Tensor,
+    norm_weight_tensor: cute.Tensor,
+    global_scale_tensor: cute.Tensor,
+    norm_output_tensor: cute.Tensor,
+    fp4_output_tensor: cute.Tensor,
+    scale_output_tensor: cute.Tensor,
+    residual_output_tensor: cute.Tensor,
+    buffers: list[cute.Tensor],
+    ready_flags: list[cute.Tensor],
+    signal_state: cute.Tensor,
+    multicast_base: cutlass.Int64,
+    signal: cutlass.Int64,
+    stream: cuda.CUstream,
+    eps: cutlass.Constexpr[cutlass.Float32],
+    N: cutlass.Constexpr[int],
+    LOCAL_RANK: cutlass.Constexpr[int],
+    WORLD_SIZE: cutlass.Constexpr[int],
+    THREADS_PER_BLOCK: cutlass.Constexpr[int],
+    ROWS_PER_CTA: cutlass.Constexpr[int],
+    USE_DEVICE_SIGNAL_STATE: cutlass.Constexpr[bool],
+    USE_PDL: cutlass.Constexpr[bool],
+    PDL_RELEASE_AT_ENTRY: cutlass.Constexpr[bool],
+) -> None:
+    M = input_tensor.shape[0]
+    grid_x = (M + ROWS_PER_CTA * WORLD_SIZE - 1) // (ROWS_PER_CTA * WORLD_SIZE)
+    if cutlass.const_expr(_TWOSHOT_MAX_CTAS > 0):
+        grid_x = cutlass.min(grid_x, cutlass.Int32(_TWOSHOT_MAX_CTAS))
+    if cutlass.const_expr(_TWOSHOT_CONSUMER_CTAS > 0):
+        grid_x = grid_x + cutlass.Int32(_TWOSHOT_CONSUMER_CTAS)
+    _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
+        input_tensor,
+        residual_tensor,
+        norm_weight_tensor,
+        global_scale_tensor,
+        norm_output_tensor,
+        fp4_output_tensor,
+        scale_output_tensor,
+        residual_output_tensor,
+        buffers,
+        ready_flags,
+        signal_state,
+        multicast_base,
+        signal,
+        eps,
+        N,
+        LOCAL_RANK,
+        WORLD_SIZE,
+        THREADS_PER_BLOCK,
+        ROWS_PER_CTA,
+        USE_DEVICE_SIGNAL_STATE,
+        USE_PDL,
+        PDL_RELEASE_AT_ENTRY,
+        True,
+    ).launch(
+        grid=(grid_x, 1, 1),
+        block=(THREADS_PER_BLOCK, 1, 1),
+        stream=stream,
+        use_pdl=USE_PDL,
+    )
+
+
 def compile_pure_for_rank(
     local_rank: int = 0,
     world_size: int = 1,
@@ -5997,4 +6061,35 @@ def compile_fused_twoshot_for_rank(
         threads_per_block=threads_per_block,
         rows_per_cta=rows_per_cta,
         emit_nvfp4=False,
+    )
+
+
+def compile_fused_twoshot_out_quant_for_rank(
+    local_rank: int = 0,
+    world_size: int = 1,
+    device_id: int = 0,
+    n: int = _DEFAULT_N,
+    eps: float = _RMS_EPS,
+    use_device_signal_state: bool = _USES_DEVICE_SIGNAL_STATE,
+    use_pdl: bool | None = None,
+    pdl_release_policy: str = "output_safe",
+    threads_per_block: int = _TWOSHOT_THREADS_PER_BLOCK,
+    rows_per_cta: int = _TWOSHOT_ROWS_PER_CTA,
+    **_ignored_oneshot_options,
+):
+    """Fused residual-add + RMSNorm + linear-scale NVFP4 quantization two-shot NVLS kernel; same
+    launch signature as ``compile_fused_out_quant_for_rank`` so adapters can pick by M."""
+    return _compile_twoshot_common(
+        _tp_allreduce_residual_rms_norm_out_quant_nvfp4_twoshot_nvls,
+        local_rank=local_rank,
+        world_size=world_size,
+        device_id=device_id,
+        n=n,
+        eps=eps,
+        use_device_signal_state=use_device_signal_state,
+        use_pdl=use_pdl,
+        pdl_release_policy=pdl_release_policy,
+        threads_per_block=threads_per_block,
+        rows_per_cta=rows_per_cta,
+        emit_nvfp4=True,
     )

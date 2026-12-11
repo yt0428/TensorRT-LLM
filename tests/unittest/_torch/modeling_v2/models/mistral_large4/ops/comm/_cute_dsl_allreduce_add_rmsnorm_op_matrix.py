@@ -1004,13 +1004,15 @@ def _run_one_rank(mpi: bool) -> int:
     for max_rows in sorted({op.CELLS[i].spec["max_rows"] for i in _mine()}):
         t0 = time.monotonic()
         free = torch.cuda.mem_get_info()[0]
+        is_sm10x = torch.cuda.get_device_capability() in ((10, 3), (10, 7))
         ws = _lamport.build_workspace(
             HIDDEN,
             EPS,
             max_rows,
             rank,
             world,
-            add_second_input=(torch.cuda.get_device_capability() in ((10, 3), (10, 7))),
+            add_second_input=is_sm10x,
+            twoshot_quant=is_sm10x,
         )
         WORKSPACES[max_rows] = (ws, _Mirror(ws))
         torch.cuda.synchronize()

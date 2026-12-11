@@ -85,7 +85,6 @@ from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner impo
     fp4_block_scale_moe_runner,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
-from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.vp_markov import (
     SoftcapVocabParallelHead,
     rnn_markov_chain_tokens,
@@ -94,8 +93,11 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.worker import 
     MistralLarge4DSparkWorker,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
+    SCALE_LD_ALIGN as _VUP_SCALE_LD_ALIGN,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
     layer_norm_fp8_quantize_dg,
-    v_up_fp8_quantize_dg,
+    v_up_fp8_quantize_into,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.activation.silu_and_mul_fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
     silu_and_mul_fp8_quantize_1x128_packed_ue8m0,
@@ -151,6 +153,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.cache.cache_manag
     MistralLarge4CacheManager,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.cute_dsl_allreduce_add_rmsnorm import (  # noqa: E501
+    ONE_SHOT_ROWS as _LAMPORT_ONE_SHOT_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.cute_dsl_allreduce_add_rmsnorm import (  # noqa: E501
     allreduce_add2_rmsnorm,
     allreduce_add_rmsnorm_nvfp4,
     cute_dsl_allreduce_add_rmsnorm,
@@ -199,8 +204,6 @@ from ..common import (
     _LATENT_LAYOUT,
     _MOE_ACT_SWIGLU,
     _MOE_ROUTING_METHOD,
-    _NVFP4_SF_LINEAR,
-    _NVFP4_SF_VEC,
     _ctx_host_offsets,
     _ctx_kv_offsets,
     _indexer_blocks,
@@ -215,6 +218,9 @@ from ..draft import DraftModel as _BaseDraftModel
 from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_ix_q_fused import (
     DEFAULT_MAX_TOKENS as _ML4_IXQ_DEFAULT_MAX_TOKENS,
 )
+from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_ix_q_fused import (
+    TRITON_LN_MIN_TOKENS as _ML4_IXQ_TRITON_MIN_TOKENS,
+)
 from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_ix_q_fused import ml4_ix_q_fused
 from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_ix_q_fused import (
     precompile as precompile_ml4_ix_q_fused,
@@ -226,6 +232,7 @@ from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_mx_gemv import (
     MMA_WIDTHS as _ML4_GEMV_MMA_WIDTHS,
 )
 from ..mistral_large_4_nvfp4__sm_103__tp.ops.gemm.ml4_mx_gemv import (
+    ar_push_tuple_from_lamport,
     ml4_mx_gemv,
     ml4_mx_gemv_swiglu,
     prepare_r128c4_weight_scale,
@@ -246,22 +253,28 @@ from . import weights as _weights
 _PREFILL_LOGITS_CEILING = 1 << 28
 # DSpark verification (next_n=4) rows and columns served by cluster_radix_topk_decode.
 _TOPK_VERIFY_COLUMNS = (20480, 1048584)
-_TOPK_VERIFY_ROWS = tuple(range(4, 65, 4))
-# Symmetric logits gather capacity for TEP4/TEP8 fallback (64 rows x 2 slots).
-_LOGITS_GATHER_ROWS = 64
+_TOPK_VERIFY_ROWS = tuple(range(4, 81, 4))
+# Symmetric logits gather capacity for TEP4/TEP8 fallback (80 rows x 2 slots).
+_LOGITS_GATHER_ROWS = 80
 _TARGET_LOGITS_SLOT = 0
 _DRAFT_LOGITS_SLOT = 1
 # Minimum token count for fused Triton LayerNorm + FP8 quantization prologue before ix_wq_b.
 _TRITON_LN_MIN_TOKENS = 24
 # Minimum prefill row count for fused Triton V-up + FP8 quantization prologue before wo.
 _PREFILL_VUP_FP8_MIN_ROWS = 256
+# Maximum decode tokens for fused wq+ssmax epilogue (TP4/TP8) and tp4_wo 128b AR-push.
+_ML4_WQ_SSMAX_MAX_TOKENS = 24
+_ML4_WO_AR_PUSH_MAX_TOKENS = 16
+# Zero-record_stream event-synced side-stream shared-MLP overlap window in PrefillTarget._mlp.
+_PREFILL_OVERLAP_MIN_ROWS = 2049
+_PREFILL_OVERLAP_MAX_ROWS = 16384
 # Upper context workspace ceiling (1.125 GiB): holds one 1M-context request whole and keeps
 # layer 35's shared NoPE latent cached across all 9 sharer layers up to 512K context KV.
 _CTX_WORKSPACE_MAX_ROWS = 1 << 20
 # Small-context query-row crossover below which unpadded paged-FP8 `cute_dsl_ds_mla_sparse_decode`
 # beats `ds_mla_dequant_gather_tiled` + 64-head `flash_mla_sparse_prefill`.
 _CTX_SMALL_DECODE_BASE_ROWS = 256
-_CTX_SMALL_DECODE_MAX_ROWS = 1024
+_CTX_SMALL_DECODE_MAX_ROWS = 2048
 # Minimum context query rows and total indexer logit work (tc * n_k) for model-side TP query-split.
 _IX_QSPLIT_MIN_ROWS = 64
 _IX_QSPLIT_MIN_WORK = 60_000_000
@@ -277,7 +290,7 @@ def _ctx_workspace_rows(md) -> int:
 
 def _ctx_small_decode_threshold(n_kv: int) -> int:
     """Query-row crossover below which direct paged-FP8 decode beats workspace prefill."""
-    return min(_CTX_SMALL_DECODE_MAX_ROWS, _CTX_SMALL_DECODE_BASE_ROWS + (n_kv >> 10))
+    return min(_CTX_SMALL_DECODE_MAX_ROWS, max(_CTX_SMALL_DECODE_BASE_ROWS, n_kv >> 9))
 
 
 def _cublas_linear(
@@ -302,6 +315,19 @@ def _run_parallel_in_capture(
     return r0, r1
 
 
+def _wo_ar_push_for_core(core: "MistralLarge4TepModelingV2") -> tuple | None:
+    """Return TP4 ``wo`` 128-bit multicast AR-push tuple when Lamport skip-publish is available."""
+    lamport = getattr(core, "_lamport", None)
+    if (
+        core.tp_size == 4
+        and lamport is not None
+        and getattr(lamport, "fused_skip_publish", None) is not None
+        and getattr(lamport, "fused_quant_skip_publish", None) is not None
+    ):
+        return ar_push_tuple_from_lamport(lamport, ar_push=2)
+    return None
+
+
 def _precompile_target_gemv(
     core: "MistralLarge4TepModelingV2", layers: list[SimpleNamespace]
 ) -> None:
@@ -309,6 +335,7 @@ def _precompile_target_gemv(
     if not layers or not layers[0].wq.is_cuda or torch.cuda.is_current_stream_capturing():
         return
     L0 = layers[0]
+    wo_ar = _wo_ar_push_for_core(core)
     dense_layer = next((L for L in layers if L.moe is None), None)
     moe_layer = next((L for L in layers if L.moe is not None), None)
     ix_layer = next((L for L in layers if L.indexer is not None), None)
@@ -318,6 +345,8 @@ def _precompile_target_gemv(
     for m in sorted(set(m_buckets)):
         precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m)
         precompile_ml4_gemv(L0.wo, L0.wo_s_r128c4, m)
+        if wo_ar is not None and m <= _ML4_WO_AR_PUSH_MAX_TOKENS:
+            precompile_ml4_gemv(L0.wo, L0.wo_s_r128c4, m, ar=wo_ar)
         if dense_layer is not None:
             precompile_ml4_gemv(dense_layer.mlp_gu, dense_layer.mlp_gu_s_r128c4, m)
             precompile_ml4_gemv(dense_layer.mlp_dn, dense_layer.mlp_dn_s_r128c4, m, x_swiglu=True)
@@ -328,6 +357,15 @@ def _precompile_target_gemv(
             precompile_ml4_gemv(moe_layer.mlp_dn, moe_layer.mlp_dn_s_r128c4, m, x_swiglu=False)
         if ix_layer is not None:
             precompile_ml4_gemv(ix_layer.indexer.wq_b, ix_layer.indexer.wq_b_s_r128c4, m)
+    ssmax_buckets = [w for w in (8, 16, _ML4_WQ_SSMAX_MAX_TOKENS) if w <= core.max_num_tokens]
+    if (
+        0 < core.max_num_tokens <= _ML4_WQ_SSMAX_MAX_TOKENS
+        and core.max_num_tokens not in ssmax_buckets
+    ):
+        ssmax_buckets.append(core.max_num_tokens)
+    for m in sorted(set(ssmax_buckets)):
+        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=True)
+        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=False)
     if ix_layer is not None and core.max_num_tokens > 0:
         precompile_ml4_ix_q_fused(
             ix_layer.indexer.wq_b,
@@ -336,9 +374,9 @@ def _precompile_target_gemv(
             inline_wp=False,
             use_pdl=core._use_pdl,
         )
-        if core.max_num_tokens >= _TRITON_LN_MIN_TOKENS:
+        if core.max_num_tokens >= _ML4_IXQ_TRITON_MIN_TOKENS:
             dummy_x = torch.zeros(
-                (_TRITON_LN_MIN_TOKENS, core.hidden),
+                (_ML4_IXQ_TRITON_MIN_TOKENS, core.hidden),
                 dtype=L0.attn_norm.dtype,
                 device=L0.wq.device,
             )
@@ -562,6 +600,8 @@ class MistralLarge4TepModelingV2(DecoderModel):
             self.tp_rank,
             self.tp_size,
             add_second_input=True,
+            skip_publish=True,
+            twoshot_quant=True,
         )
         # The gather's communicator flavor, as the engine's own collectives pick it.
         if mpi_disabled():
@@ -701,10 +741,10 @@ def _dspark_block(
     values = torch.empty(
         rows, core.heads, core.v_dim, dtype=noise_embedding.dtype, device=noise_embedding.device
     )
-    residual = noise_embedding.reshape(rows, hidden).clone()
-    normalized = torch.empty_like(residual)
-    x = flashinfer_rmsnorm(residual, draft._layers[0].attn_norm, core.eps)
     if not noise_embedding.is_cuda:
+        residual = noise_embedding.reshape(rows, hidden).clone()
+        normalized = torch.empty_like(residual)
+        x = flashinfer_rmsnorm(residual, draft._layers[0].attn_norm, core.eps)
         page_size = ctx_kv_cache[0].shape[3]
         for i, layer in enumerate(draft._layers):
             q = cublas_mm(x, layer.q, None, None).view(batch, block, core.heads, core.qk_dim)
@@ -759,6 +799,10 @@ def _dspark_block(
                 mlp, residual, layer.next_norm, normalized, core._lamport
             )
         return x
+    residual_in = noise_embedding.reshape(rows, hidden)
+    residual = torch.empty_like(residual_in)
+    normalized = torch.empty_like(residual_in)
+    x = flashinfer_rmsnorm(residual_in, draft._layers[0].attn_norm, core.eps)
     flat_positions = query_positions.reshape(rows)
     draft._ensure_kv_stream(noise_embedding.device)
     for i, layer in enumerate(draft._layers):
@@ -808,9 +852,19 @@ def _dspark_block(
             values.transpose(0, 1),
         )
         partial = cublas_mm(values.reshape(rows, -1), layer.out, None, None)
-        o = cute_dsl_allreduce_add_rmsnorm(
-            partial, residual, layer.ffn_norm, normalized, core._lamport
-        )
+        if i == 0:
+            o = cute_dsl_allreduce_add_rmsnorm(
+                partial,
+                residual_in,
+                layer.ffn_norm,
+                normalized,
+                core._lamport,
+                residual_out=residual,
+            )
+        else:
+            o = cute_dsl_allreduce_add_rmsnorm(
+                partial, residual, layer.ffn_norm, normalized, core._lamport
+            )
         activated = flashinfer_silu_and_mul(cublas_mm(o, layer.gate_up, None, None))
         mlp = cublas_mm(activated, layer.down, None, None)
         x = cute_dsl_allreduce_add_rmsnorm(
@@ -822,9 +876,6 @@ def _dspark_block(
 class PrefillTarget:
     """The general case: context rows, and possibly generation rows behind them."""
 
-    # The held context workspace, bf16 [core.ctx_workspace_rows, 576]: allocated on the first
-    # context step and held from then on (`_ctx_workspace`).
-    _ws_buf: torch.Tensor | None = None
     # The indexer's prefill top-k scratch (`gvr_workspace`, 20 MiB): allocated on the first
     # context step that selects and held, used on the main stream only (`_select_ctx`).
     _gvr_ws: torch.Tensor | None = None
@@ -839,6 +890,16 @@ class PrefillTarget:
         self._layers = _layer_views(core)
         self._embed = core.w["embed"]
         self._norm0 = core.w["l0_attn_norm"]
+        self._ws_profiled = False
+        self._shared_stream: torch.cuda.Stream | None = None
+        self._shared_fork: torch.cuda.Event | None = None
+        self._shared_join: torch.cuda.Event | None = None
+
+    def _ensure_shared_stream(self, device: torch.device) -> None:
+        if self._shared_stream is None or self._shared_stream.device != device:
+            self._shared_stream = torch.cuda.Stream(device=device)
+            self._shared_fork = torch.cuda.Event()
+            self._shared_join = torch.cuda.Event()
 
     def _check_step_contract(self, md) -> None:
         """Opt-in first-forward fail-fast: calling `step_args` reads every metadata field this
@@ -962,14 +1023,18 @@ class PrefillTarget:
                 ),
                 [n, core.idx_heads, -1],
             )
+            del codes, scale
         else:
             qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
             q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [n, core.idx_heads, -1])
+            del qn
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
         weights = torch.empty([n, core.idx_heads], dtype=torch.float32, device=x.device)
-        return ssmax_indexer_q_side_fused(
+        out = ssmax_indexer_q_side_fused(
             q, pos, ix.ssmax_s, ix.ssmax_b, table, kw_w, core.idx_weight_scale, q_fp8, weights
         )
+        del q
+        return out
 
     def _indexer(self, step, x, pos, L, topk_buf, tc: int, skip_ctx: bool, skip_gen: bool):
         """Append this step's keys to the layer's key pool; select `index_topk` positions per
@@ -1021,6 +1086,7 @@ class PrefillTarget:
                 q_fp8_gen, weights_gen = PrefillTarget._indexer_q_side(
                     self, x[tc:], pos[tc:], kw[tc:, core.idx_dim :], L, table
                 )
+        del kw
         if ctx_active:
             self._select_ctx(
                 step, k_pool, q_fp8_ctx, weights_ctx, topk_buf, ctx_q_split=ctx_q_split
@@ -1193,24 +1259,44 @@ class PrefillTarget:
             mla_decode=core._mla_decode,
         )
 
-    def _mlp(self, o, L):
-        """This rank's share of the layer's MLP, a partial sum: the dense SwiGLU slice on the
-        dense layer; on a MoE layer the expert window (32 experts at tep4, 16 at tep8) plus the
-        shared expert's slice."""
-        core = self.core
+    def _shared_mlp(self, o, L):
+        """Dense layer-0 or shared-expert FP8 SwiGLU MLP slice."""
         gu = self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s)
         codes, scale = silu_and_mul_fp8_quantize_1x128_packed_ue8m0(gu)
-        shared = fp8_prequantized_swap_ab_gemm(
+        del gu
+        out = fp8_prequantized_swap_ab_gemm(
             codes, scale, L.mlp_dn, L.mlp_dn_s, torch.bfloat16, True
         )
+        del codes, scale
+        return out
+
+    def _shared_mlp_into(self, o, L, out: torch.Tensor) -> None:
+        tmp = self._shared_mlp(o, L)
+        out.copy_(tmp)
+        del tmp
+
+    def _mlp(self, o, L, xq, xs, *, shared_buf: torch.Tensor | None = None):
+        """Run this rank's routed NVFP4 expert window on the main stream and the TP-sharded shared
+        expert overlapped on `_shared_stream` via zero-`record_stream` event sync when enabled.
+        Caller must keep `o` alive until `_mlp` returns (`main.wait_event(_shared_join)`)."""
+        core = self.core
         m = L.moe
-        if m is None:
-            return shared
+        overlap = shared_buf is not None and o.is_cuda
+        if overlap:
+            self._ensure_shared_stream(o.device)
+            main = torch.cuda.current_stream(o.device)
+            side = self._shared_stream
+            self._shared_fork.record(main)
+            side.wait_event(self._shared_fork)
+            with torch.cuda.stream(side):
+                self._shared_mlp_into(o, L, shared_buf)
+                self._shared_join.record(side)
+            shared = shared_buf
+        else:
+            shared = self._shared_mlp(o, L)
         logits = cublas_mm(o, m.router, None, torch.float32)
         ids, weights = renorm_moe_routing_op(logits, core.topk, torch.bfloat16)
-        # One NVFP4 quantization under the layer's static scale serves every expert on every
-        # rank: the windows' partials sum.
-        xq, xs = fp4_quantize(o, m.gscale, _NVFP4_SF_VEC, False, _NVFP4_SF_LINEAR)
+        del logits
         routed = fp4_block_scale_moe_runner(
             None, None, xq, xs.view(torch.float8_e4m3fn), m.fc1_w, m.fc1_s, None, None, None,
             None, m.fc2_w, m.fc2_s, None, m.out1, m.out1_gate, m.out2, core.num_experts,
@@ -1218,7 +1304,10 @@ class PrefillTarget:
             _MOE_ROUTING_METHOD, True, _MOE_ACT_SWIGLU, topk_weights=weights, topk_ids=ids,
             tune_max_num_tokens=core.max_num_tokens,
         )[0]  # fmt: skip
-        return torch.add(routed, shared)
+        del ids, weights
+        if overlap:
+            main.wait_event(self._shared_join)
+        return routed, shared
 
     def _topk_buf(self, step, rows: int, tc: int, skip_ctx: bool, skip_gen: bool):
         """Where this step's selections land, request-local positions. A phase the engine
@@ -1264,112 +1353,99 @@ class PrefillTarget:
         req_idx = step["req_idx_per_token"][:rows]
         topk_buf = self._topk_buf(step, rows, tc, skip_ctx, skip_gen)
         ctx = self._ctx_workspace(step, tc, dev) if tc else None
-        pad_heads = ctx is not None and (ctx.ws_buf is not None or core._mla_decode is None)
+        pad_heads = ctx is not None and (ctx.use_ws or core._mla_decode is None)
         fuse_vup_wo = (
             rows >= _PREFILL_VUP_FP8_MIN_ROWS
             and h.is_cuda
             and core.v_dim == 128
             and core.kv_lora % 64 == 0
         )
-        scratch = self._scratch(
-            rows, h.dtype, dev, pad_heads=pad_heads, alloc_attn_out=not fuse_vup_wo
+        nope_lat = torch.zeros([rows, core.lat_dim], dtype=h.dtype, device=dev)
+        shared_buf = (
+            torch.empty([rows, core.hidden], dtype=h.dtype, device=dev)
+            if _PREFILL_OVERLAP_MIN_ROWS <= rows <= _PREFILL_OVERLAP_MAX_ROWS and h.is_cuda
+            else None
         )
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
         residual = h
         spec_metadata = kwargs.get("spec_metadata")
         for layer_idx, L in enumerate(self._layers):
-            attn_out = self._attention(
+            partial = self._attention(
                 step,
                 L,
                 x,
                 pos,
                 req_idx,
                 topk_buf,
-                scratch,
+                nope_lat,
                 ctx,
                 tc,
                 skip_ctx,
                 skip_gen,
-                run_vup=not fuse_vup_wo,
+                pad_heads=pad_heads,
+                fuse_vup_wo=fuse_vup_wo,
             )
-            if fuse_vup_wo:
-                codes, scale = v_up_fp8_quantize_dg(scratch.lat_out, L.v_b_t, use_pdl=core._use_pdl)
-                partial = fp8_prequantized_swap_ab_gemm(
-                    codes, scale, L.wo, L.wo_s, torch.bfloat16, True
+            if L.moe is None:
+                o = cute_dsl_allreduce_add_rmsnorm(
+                    partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
                 )
+                del partial
+                mlp = self._shared_mlp(o, L)
+                del o
+                x = cute_dsl_allreduce_add_rmsnorm(
+                    mlp, residual, L.next_norm, torch.empty_like(mlp), core._lamport
+                )
+                del mlp
             else:
-                partial = self._linear_fp8(attn_out, L.wo, L.wo_s)
-            o = cute_dsl_allreduce_add_rmsnorm(
-                partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
-            )
-            mlp = self._mlp(o, L)
-            x = cute_dsl_allreduce_add_rmsnorm(
-                mlp, residual, L.next_norm, torch.empty_like(mlp), core._lamport
-            )
+                o, xq, xs = allreduce_add_rmsnorm_nvfp4(
+                    partial, residual, L.ffn_norm, L.moe.gscale, core._lamport
+                )
+                del partial
+                routed, shared = self._mlp(o, L, xq, xs, shared_buf=shared_buf)
+                del o, xq, xs
+                if rows <= _LAMPORT_ONE_SHOT_ROWS:
+                    x = allreduce_add2_rmsnorm(
+                        routed,
+                        shared,
+                        residual,
+                        L.next_norm,
+                        torch.empty_like(routed),
+                        core._lamport,
+                    )
+                    del routed, shared
+                else:
+                    routed.add_(shared)
+                    del shared
+                    x = cute_dsl_allreduce_add_rmsnorm(
+                        routed, residual, L.next_norm, torch.empty_like(routed), core._lamport
+                    )
+                    del routed
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
-
-    def _scratch(
-        self, rows: int, dtype, dev, *, pad_heads: bool = True, alloc_attn_out: bool = True
-    ) -> SimpleNamespace:
-        """Per-step scratch every layer rewrites in turn: the attention output, the absorbed
-        query (padded to 64 heads with zero tail for workspace prefill, or unpadded at this
-        rank's heads for direct paged-FP8 decode), the latent attention output, a NoPE owner's
-        576-wide latent rows (the rope key zero for the step), and the legacy FlashMLA
-        scheduler slot."""
-        core = self.core
-        bf16 = dict(dtype=dtype, device=dev)
-        fused_q = (
-            torch.zeros([rows, _FLASH_MLA_HEADS, core.lat_dim], **bf16)
-            if pad_heads
-            else torch.empty([rows, core.heads, core.lat_dim], **bf16)
-        )
-        return SimpleNamespace(
-            attn_out=(
-                torch.empty([rows, core.heads * core.v_dim], **bf16) if alloc_attn_out else None
-            ),
-            fused_q=fused_q,
-            lat_out=torch.empty([rows, core.heads, core.kv_lora], **bf16),
-            nope_lat=torch.zeros([rows, core.lat_dim], **bf16),
-            sched=None,
-        )
 
     def _ctx_workspace(self, step, tc: int, dev) -> SimpleNamespace:
         """The context rows' path for the step, chosen once on host ints by its context KV and
         query-row count.
 
-        The held workspace, bf16 `[core.ctx_workspace_rows, 576]` (`_ctx_workspace_rows`), is
-        allocated on the first context step when `ctx_workspace_rows > 0` so the KV-capacity
-        estimate's profiling forward holds it when sizing the pool.
+        No persistent context workspace is pinned across steps: on workspace steps (`use_ws=True`),
+        `_attention` allocates per-step `ws_rows` (`core.ctx_workspace_rows` on the first
+        profiling forward, `n_kv` thereafter) and frees it before `_mlp`, keeping only layer 35's
+        shared latent in `ctx.ws[35]` when `2 * n_kv <= core.ctx_workspace_rows`.
 
-        The direct decode path (`ws_buf=None`) handles both small-context steps
-        (`tc <= _ctx_small_decode_threshold(n_kv)`) and steps whose total context KV exceeds the
-        held workspace, routing directly to unpadded paged-FP8 `cute_dsl_ds_mla_sparse_decode`
-        without dequant-gather or 64-head padding.
-
-        The workspace path (`ws_buf is not None`) gathers dequantized bf16 latent rows once per
-        owner layer (`ds_mla_dequant_gather_tiled`) and runs `flash_mla_sparse_prefill`, caching
-        shared-source layer 35 in `kept` whenever `2 * n_kv <= held`."""
+        The direct decode path (`use_ws=False`, `ws_buf=None`) handles both small-context steps
+        (`tc <= _ctx_small_decode_threshold(n_kv)`) and steps whose total context KV exceeds
+        `core.ctx_workspace_rows`, routing directly to unpadded paged-FP8
+        `cute_dsl_ds_mla_sparse_decode` without dequant-gather or 64-head padding."""
         # Under KV reuse a context request attends over its cached prefix and its new tokens.
         n_kv = step["ctx_cached_tokens"] + step["num_ctx_tokens"]
-        if self._ws_buf is None and self.core.ctx_workspace_rows > 0:
-            # On the first context step: the KV-capacity estimate's profiling forward is one,
-            # so the peak it measures, which sizes the pool, holds this buffer.
-            self._ws_buf = torch.empty(
-                [self.core.ctx_workspace_rows, self.core.lat_dim], dtype=torch.bfloat16, device=dev
-            )
-            logger.info(
-                f"modeling_v2 Mistral Large 4 NVFP4: context workspace held, {self._ws_buf.shape[0]} "
-                f"rows x {self.core.lat_dim} bf16 ({self._ws_buf.nbytes / 2**20:.0f} MiB)"
-            )
-        held = self._ws_buf.shape[0] if self._ws_buf is not None else 0
+        room = self.core.ctx_workspace_rows
         has_mla_decode = getattr(self.core, "_mla_decode", None) is not None
-        if n_kv > held or (has_mla_decode and tc <= _ctx_small_decode_threshold(n_kv)):
+        if n_kv > room or (has_mla_decode and tc <= _ctx_small_decode_threshold(n_kv)):
             bounds = [(lo, min(lo + _CTX_DECODE_ROWS, tc)) for lo in range(0, tc, _CTX_DECODE_ROWS)]
             logger.debug(
-                f"modeling_v2 Mistral Large 4 NVFP4: context tc={tc}, n_kv={n_kv}, held={held}: "
+                f"modeling_v2 Mistral Large 4 NVFP4: context tc={tc}, n_kv={n_kv}, room={room}: "
                 f"decode path, {len(bounds)} sub-batches"
             )
             sched = (
@@ -1379,6 +1455,9 @@ class PrefillTarget:
             )
             return SimpleNamespace(
                 ws_buf=None,
+                use_ws=False,
+                n_kv=0,
+                can_keep_shared=False,
                 sub_batches=bounds,
                 sched=sched,
             )
@@ -1389,54 +1468,107 @@ class PrefillTarget:
             torch.arange(ctx, dtype=torch.int32, device=dev), lens, output_size=n_kv
         )
         kv_pos = (torch.arange(n_kv, device=dev) - cu[:-1][kv_req]).to(torch.int32)
-        keep = 2 * n_kv <= held
+        keep = 2 * n_kv <= room
         logger.debug(
-            f"modeling_v2 Mistral Large 4 NVFP4: context KV {n_kv} of the held {held} rows: "
+            f"modeling_v2 Mistral Large 4 NVFP4: context KV {n_kv} of room {room} rows: "
             f"workspace path, the shared source {'kept' if keep else 'gathered again'}"
         )
         return SimpleNamespace(
             kv_req=kv_req,
             kv_pos=kv_pos,
             ws_off=cu[:-1].to(torch.int32),
-            ws_buf=self._ws_buf[:n_kv],
-            kept=self._ws_buf[n_kv : 2 * n_kv] if keep else None,
+            ws_buf=None,
+            kept=None,
             ws={},
+            use_ws=True,
+            n_kv=n_kv,
+            can_keep_shared=keep,
         )
 
     def _attention(
-        self, step, L, x, pos, req_idx, topk_buf, s, ctx, tc, skip_ctx, skip_gen, *, run_vup=True
+        self,
+        step,
+        L,
+        x,
+        pos,
+        req_idx,
+        topk_buf,
+        nope_lat,
+        ctx,
+        tc,
+        skip_ctx,
+        skip_gen,
+        *,
+        pad_heads: bool = True,
+        fuse_vup_wo: bool = False,
     ):
-        """One layer's attention block, both phases, into `s.attn_out` (returned when `run_vup`),
-        or into `s.lat_out` when the caller fuses V-up with FP8 quantization before `wo`."""
+        """One layer's attention + output projection (`partial`), running `_indexer` ahead of
+        `q_buf`, allocating per-step `ws_rows` freed before V-up/wo, and aliasing `codes` or
+        `attn_out` onto `q_buf`."""
         core = self.core
         rows = x.shape[0]
-        q = self._linear_fp8(x, L.wq, L.wq_s)
-        q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
-        fq = s.fused_q[:, : core.heads]
-        # SSMax in place; its rope half (a NoPE layer's zero) into the absorbed query's tail.
-        ssmax_scaling_fused_q(q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope)
         if L.indexer is not None:
             self._indexer(step, x, pos, L, topk_buf, tc, skip_ctx, skip_gen)
+        q_heads = _FLASH_MLA_HEADS if pad_heads else core.heads
+        q_buf = torch.empty([rows, q_heads, core.lat_dim], dtype=x.dtype, device=x.device)
+        if pad_heads and q_heads > core.heads:
+            q_buf[:, core.heads :].zero_()
+        fq = q_buf[:, : core.heads]
+        q = self._linear_fp8(x, L.wq, L.wq_s)
+        q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
+        # SSMax in place; its rope half (a NoPE layer's zero) into the absorbed query's tail.
+        ssmax_scaling_fused_q(q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope)
         bmm_out(
             torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
             torch.transpose(fq[..., : core.kv_lora], 0, 1),
         )  # fmt: skip
+        del q, q3
         if L.owner:
             # Every row's latent, context and generation, before either phase reads the pool;
             # the query tail is roped in the same call.
             ds_mla_rope_append(
-                self._latent(x, L, s.nope_lat), fq, pos, core._rope.indexer, req_idx,
+                self._latent(x, L, nope_lat), fq, pos, core._rope.indexer, req_idx,
                 step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
             )  # fmt: skip
+        lat_out = torch.empty([rows, core.heads, core.kv_lora], dtype=x.dtype, device=x.device)
         if tc:
-            self._attn_ctx(step, L, s.fused_q[:tc], s.lat_out[:tc], req_idx, topk_buf, ctx)
+            if ctx.use_ws:
+                src = L.kv_source
+                ws_cached = ctx.ws.get(src)
+                ws_rows = None
+                if ws_cached is None:
+                    keep_shared = ctx.can_keep_shared and core.shared_source[src]
+                    if keep_shared:
+                        ctx.kept = torch.empty(
+                            [ctx.n_kv, core.lat_dim], dtype=torch.bfloat16, device=x.device
+                        )
+                        ctx.ws_buf = ctx.kept
+                    else:
+                        ws_cap = core.ctx_workspace_rows if not self._ws_profiled else ctx.n_kv
+                        self._ws_profiled = True
+                        ws_rows = torch.empty(
+                            [ws_cap, core.lat_dim], dtype=torch.bfloat16, device=x.device
+                        )
+                        ctx.ws_buf = ws_rows[: ctx.n_kv]
+                else:
+                    ctx.ws_buf = ws_cached
+                try:
+                    self._attn_ctx(step, L, q_buf[:tc], lat_out[:tc], req_idx, topk_buf, ctx)
+                finally:
+                    ctx.ws_buf = None
+                    del ws_rows
+                    if L.index == core.num_layers - 1:
+                        ctx.ws.clear()
+                        ctx.kept = None
+            else:
+                self._attn_ctx(step, L, q_buf[:tc], lat_out[:tc], req_idx, topk_buf, ctx)
         if rows > tc:
             cute_dsl_ds_mla_sparse_decode(
-                s.fused_q[tc:],
+                q_buf[tc:],
                 step["latent_kv"],
                 topk_buf[tc:],
                 core.softmax_scale,
-                s.lat_out[tc:],
+                lat_out[tc:],
                 compiled=core._mla_decode,
                 req_id=req_idx[tc:],
                 block_table=step["block_table"],
@@ -1444,14 +1576,42 @@ class PrefillTarget:
                 stride_factor=core._stride_factor,
                 layer_id=core._pool_row[L.kv_source],
             )
-        if not run_vup:
-            return s.lat_out
-        bmm_out(
-            torch.transpose(s.lat_out, 0, 1),
-            L.v_b_t,
-            torch.transpose(torch.reshape(s.attn_out, [rows, core.heads, core.v_dim]), 0, 1),
+        if fuse_vup_wo:
+            scale_ld = (rows + _VUP_SCALE_LD_ALIGN - 1) // _VUP_SCALE_LD_ALIGN * _VUP_SCALE_LD_ALIGN
+            n_words = (core.heads + 3) // 4
+            codes = (
+                q_buf.view(torch.uint8)
+                .reshape(-1)[: rows * core.heads * core.v_dim]
+                .view(torch.float8_e4m3fn)
+                .view(rows, core.heads * core.v_dim)
+            )
+            scale_buf = (
+                torch.empty((n_words, scale_ld), dtype=torch.int32, device=x.device)
+                if core.heads % 4 == 0
+                else torch.zeros((n_words, scale_ld), dtype=torch.int32, device=x.device)
+            )
+            if rows:
+                v_up_fp8_quantize_into(
+                    lat_out, L.v_b_t, codes, scale_buf, 0, scale_ld, use_pdl=core._use_pdl
+                )
+            del lat_out
+            partial = fp8_prequantized_swap_ab_gemm(
+                codes, scale_buf[:, :rows].t(), L.wo, L.wo_s, torch.bfloat16, True
+            )
+            del codes, scale_buf, q_buf
+            return partial
+        attn_out = q_buf.reshape(-1)[: rows * core.heads * core.v_dim].view(
+            rows, core.heads * core.v_dim
         )
-        return s.attn_out
+        bmm_out(
+            torch.transpose(lat_out, 0, 1),
+            L.v_b_t,
+            torch.transpose(torch.reshape(attn_out, [rows, core.heads, core.v_dim]), 0, 1),
+        )
+        del lat_out
+        partial = self._linear_fp8(attn_out, L.wo, L.wo_s)
+        del attn_out, q_buf
+        return partial
 
     def dspark_forward(
         self,
@@ -1499,6 +1659,7 @@ class DecodeTarget:
         self._keys_fork = torch.cuda.Event()
         self._keys_ready = torch.cuda.Event()
         self._latent_ready = torch.cuda.Event()
+        self._wo_ar_push = _wo_ar_push_for_core(core)
         _precompile_target_gemv(core, self._layers)
 
     def _check_step_contract(self, md) -> None:
@@ -1574,7 +1735,7 @@ class DecodeTarget:
             [rows, core.idx_heads, core.idx_dim], dtype=torch.float8_e4m3fn, device=x.device
         )
         weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
-        if x.is_cuda and rows >= _TRITON_LN_MIN_TOKENS and x.shape[1] % 128 == 0:
+        if x.is_cuda and rows >= _ML4_IXQ_TRITON_MIN_TOKENS and x.shape[1] % 128 == 0:
             codes, scale = layer_norm_fp8_quantize_dg(
                 x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, use_pdl=getattr(core, "_use_pdl", False)
             )
@@ -1694,12 +1855,18 @@ class DecodeTarget:
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
         residual = h
         spec_metadata = kwargs.get("spec_metadata")
+        wo_ar = self._wo_ar_push if rows <= _ML4_WO_AR_PUSH_MAX_TOKENS else None
         for layer_idx, L in enumerate(self._layers):
             attn_out = self._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen)
-            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s)
+            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s, ar=wo_ar)
             if L.moe is None:
                 o = cute_dsl_allreduce_add_rmsnorm(
-                    partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
+                    partial,
+                    residual,
+                    L.ffn_norm,
+                    torch.empty_like(partial),
+                    core._lamport,
+                    skip_publish=(wo_ar is not None),
                 )
                 mlp = self._shared_mlp(o, L)
                 x = cute_dsl_allreduce_add_rmsnorm(
@@ -1707,7 +1874,12 @@ class DecodeTarget:
                 )
             else:
                 o, xq, xs = allreduce_add_rmsnorm_nvfp4(
-                    partial, residual, L.ffn_norm, L.moe.gscale, core._lamport
+                    partial,
+                    residual,
+                    L.ffn_norm,
+                    L.moe.gscale,
+                    core._lamport,
+                    skip_publish=(wo_ar is not None),
                 )
                 routed, shared = self._routed_and_shared_mlp(o, L, xq, xs)
                 x = allreduce_add2_rmsnorm(
@@ -1767,11 +1939,21 @@ class DecodeTarget:
                 self._latent_ready.record()
 
         def query():
-            q = ml4_mx_gemv(x, L.wq, L.wq_s_r128c4, weight_scale_dg=L.wq_s)
-            q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
-            ssmax_scaling_fused_q(
-                q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
-            )
+            if rows <= _ML4_WQ_SSMAX_MAX_TOKENS and pos.dtype == torch.int32:
+                q = ml4_mx_gemv(
+                    x,
+                    L.wq,
+                    L.wq_s_r128c4,
+                    weight_scale_dg=L.wq_s,
+                    ssmax=(pos, L.ssmax_s, L.ssmax_b, fq[..., core.kv_lora :], L.rope),
+                )
+                q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
+            else:
+                q = ml4_mx_gemv(x, L.wq, L.wq_s_r128c4, weight_scale_dg=L.wq_s)
+                q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
+                ssmax_scaling_fused_q(
+                    q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
+                )
             bmm_out(
                 torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
                 torch.transpose(fq[..., : core.kv_lora], 0, 1),
@@ -1847,6 +2029,11 @@ class DraftModel(_BaseDraftModel):
         self._kv_stream = None
         self._kv_fork = None
         self._kv_join = None
+        self._hproj_fork = None
+        self._hproj_join = None
+        self._w_joint_se = None
+        self._w_joint_h_t = None
+        self._proj_zeros = None
 
     @property
     def markov_vocab_size(self) -> int:
@@ -1863,6 +2050,39 @@ class DraftModel(_BaseDraftModel):
             self._kv_stream = torch.cuda.Stream(device=device)
             self._kv_fork = torch.cuda.Event()
             self._kv_join = torch.cuda.Event()
+            self._hproj_fork = torch.cuda.Event()
+            self._hproj_join = torch.cuda.Event()
+
+    def _ensure_markov_joint_split(self) -> None:
+        if self._w_joint_se is not None:
+            return
+        w = self.core.w
+        if "draft_joint" in w and tuple(w["draft_joint"].shape) == (1536, 7168):
+            w_joint = w["draft_joint"]
+            self._w_joint_se = w_joint[:, :1024].contiguous()
+            self._w_joint_h_t = w_joint[:, 1024:].contiguous().t()
+
+    def launch_markov_h_proj(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.cuda.Event | None]:
+        """Launch ``hidden_states @ W_h^T`` on ``_kv_stream`` overlapped with ``local_logits``."""
+        self._ensure_markov_joint_split()
+        if (
+            self._w_joint_h_t is None
+            or not hidden_states.is_cuda
+            or hidden_states.shape[-1] != self._w_joint_h_t.shape[0]
+        ):
+            return None, None
+        self._ensure_kv_stream(hidden_states.device)
+        cur = torch.cuda.current_stream(hidden_states.device)
+        self._hproj_fork.record(cur)
+        with torch.cuda.stream(self._kv_stream):
+            self._kv_stream.wait_event(self._hproj_fork)
+            h_proj = cublas_mm(hidden_states, self._w_joint_h_t, None, None)
+            self._hproj_join.record(self._kv_stream)
+        if not torch.cuda.is_current_stream_capturing():
+            hidden_states.record_stream(self._kv_stream)
+        return h_proj, self._hproj_join
 
     def logits_processor(self, hidden, lm_head, attn_metadata, gather):
         if (
@@ -1908,6 +2128,14 @@ class DraftModel(_BaseDraftModel):
         if kv_a_rows:
             self._fused_kv_a = torch.cat(kv_a_rows, dim=0).contiguous().t()
             self._fused_kv_norm = torch.stack(kv_norms, dim=0).contiguous()
+        if "draft_target_norm" in w:
+            norm_w = w["draft_target_norm"]
+            self._proj_zeros = torch.zeros(
+                (256, core.hidden), dtype=norm_w.dtype, device=norm_w.device
+            )
+        self._ensure_markov_joint_split()
+        if "draft_joint" in w and w["draft_joint"].is_cuda:
+            self._ensure_kv_stream(w["draft_joint"].device)
 
     def embed_draft_block(self, anchors, block_size):
         weight = self.core.w["embed"]
@@ -1915,6 +2143,22 @@ class DraftModel(_BaseDraftModel):
         if anchors.is_cuda:
             return triton_embed_draft_block(anchors, weight, masks, block_size)
         return triton_embed_draft_block.reference(anchors, weight, masks, block_size)
+
+    def _ensure_proj_zeros(
+        self, rows: int, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        if rows > 256:
+            return torch.zeros((rows, self.core.hidden), dtype=dtype, device=device)
+        if (
+            self._proj_zeros is not None
+            and self._proj_zeros.device == device
+            and self._proj_zeros.dtype == dtype
+        ):
+            return self._proj_zeros[:rows]
+        if torch.cuda.is_current_stream_capturing():
+            return torch.zeros((rows, self.core.hidden), dtype=dtype, device=device)
+        self._proj_zeros = torch.zeros((256, self.core.hidden), dtype=dtype, device=device)
+        return self._proj_zeros[:rows]
 
     def project_target_hidden(self, hidden):
         w = self.core.w
@@ -1926,12 +2170,18 @@ class DraftModel(_BaseDraftModel):
             return flashinfer_rmsnorm(projected, w["draft_target_norm"], self.core.eps)
         k_shard = w_proj.shape[1]
         k_start = self.core.tp_rank * k_shard
-        hidden_shard = hidden[:, k_start : k_start + k_shard].contiguous()
-        partial = cublas_mm(hidden_shard, w_proj.t(), None, None)
-        zeros = torch.zeros_like(partial)
+        hidden_shard = hidden[:, k_start : k_start + k_shard]
+        partial = torch.mm(hidden_shard, w_proj.t())
+        zeros = self._ensure_proj_zeros(partial.shape[0], partial.dtype, partial.device)
         out = torch.empty_like(partial)
+        res_scratch = torch.empty_like(partial)
         return cute_dsl_allreduce_add_rmsnorm(
-            partial, zeros, w["draft_target_norm"], out, self.core._lamport
+            partial,
+            zeros,
+            w["draft_target_norm"],
+            out,
+            self.core._lamport,
+            residual_out=res_scratch,
         )
 
     def precompute_context_kv(self, projected_hidden, positions):
@@ -1961,6 +2211,18 @@ class DraftModel(_BaseDraftModel):
         vp_head: SoftcapVocabParallelHead,
     ) -> torch.Tensor:
         w = self.core.w
+        self._ensure_markov_joint_split()
+        h_proj = vp_head.consume_last_h_proj(hidden_states)
+        if h_proj is None and self._w_joint_h_t is not None and hidden_states.is_cuda:
+            num_reqs, block_len, hidden_dim = hidden_states.shape
+            h_proj = cublas_mm(
+                hidden_states.reshape(num_reqs * block_len, hidden_dim),
+                self._w_joint_h_t,
+                None,
+                None,
+            )
+        if h_proj is not None:
+            h_proj = h_proj.view(hidden_states.shape[0], hidden_states.shape[1], -1)
         return vp_head.rnn_markov_tokens(
             local_block,
             first_prev_tokens,
@@ -1971,6 +2233,8 @@ class DraftModel(_BaseDraftModel):
             w["draft_markov_output"],
             linear_fn=_cublas_linear,
             gate_fn=triton_markov_gate,
+            markov_joint_se=self._w_joint_se,
+            h_proj=h_proj,
         )
 
     def vocab_parallel_markov_logits(
