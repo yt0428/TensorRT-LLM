@@ -173,6 +173,19 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.symm_logits_
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.symm_logits_gather import (
     symm_logits_gather_softcap,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dsa.cute_hist_topk import (
+    DG_SCHEDULE_BLOCK_KV,
+    ISS_DEFAULT_L_THRESH,
+    ISS_MAX_BATCH_SIZE,
+    MAX_SHARD,
+    SHARD_ALIGN,
+    build_hist_topk_workspace,
+    cute_hist_shard_meta,
+    cute_hist_topk,
+    hist_topk_supported,
+    shard_capacity,
+    should_use_iss,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark.draft_ops import (
     triton_draft_attention,
     triton_embed_draft_block,
@@ -197,6 +210,7 @@ from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModel
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._utils import mpi_disabled
+from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 from tensorrt_llm.flash_mla import get_mla_metadata
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -723,6 +737,9 @@ class MistralLarge4TpModelingV2(DecoderModel):
         self.ctx_workspace_rows = 0
         # The decode top-k selector handle.
         self._ix_topk_selector = None
+        self._hist_workspace = None
+        self._hist_buffers: dict[int, dict] = {}
+        self._iss_logged_capture: set[int] = set()
         self._prefill = self._decode = self._decode_low_m = None
 
     def initialize_dummy_state(self, low: float, high: float, seed: int) -> None:
@@ -754,6 +771,13 @@ class MistralLarge4TpModelingV2(DecoderModel):
         # The selection gather's communicator flavor, as the engine's own collectives pick it:
         # the MPI session's, or the TP process group's when MPI is disabled.
         mapping = self.model_config.mapping
+        if hist_topk_supported(mapping):
+            self._hist_workspace = build_hist_topk_workspace(self.tp_rank, self.tp_size)
+            if self._hist_workspace is not None and self.tp_rank == 0:
+                logger.info(
+                    f"[ML4-ISS-CuTe] initialized ISS-{self.tp_size} workspace "
+                    f"(max_shard={MAX_SHARD}, l_thresh={ISS_DEFAULT_L_THRESH})"
+                )
         self.tp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
@@ -836,7 +860,104 @@ class MistralLarge4TpModelingV2(DecoderModel):
                 contiguous: build_ix_k_cache(dev, is_neox=False, cache_contiguous=contiguous)
                 for contiguous in (False, True)
             }
+        if (
+            self._hist_workspace is not None
+            and md.tokens_per_block > 0
+            and SHARD_ALIGN % md.tokens_per_block == 0
+            and shard_capacity(self._max_ctx_len, self.tp_size) <= MAX_SHARD
+        ):
+            cap = min(self._max_ctx_len, MAX_SHARD)
+            if cap > 0:
+                dev_t = torch.device("cuda", dev)
+                for b in range(1, ISS_MAX_BATCH_SIZE + 1):
+                    buf = self._ensure_hist_buffers(b, cap, md.tokens_per_block, dev_t)
+                    dummy_lens = torch.ones(b, dtype=torch.int32, device=dev_t)
+                    dummy_bt = torch.zeros(
+                        (b, buf["shard_block_table"].shape[1]), dtype=torch.int32, device=dev_t
+                    )
+                    cute_hist_shard_meta(
+                        dummy_lens,
+                        dummy_bt,
+                        buf["shard_ctx"],
+                        buf["shard_block_table"],
+                        self.tp_size,
+                        self.tp_rank,
+                        md.tokens_per_block,
+                        ISS_DEFAULT_L_THRESH,
+                    )
+                    buf["schedule"].copy_(
+                        get_paged_mqa_logits_metadata(
+                            buf["shard_ctx"].view(-1, 1), DG_SCHEDULE_BLOCK_KV, buf["sms"]
+                        ),
+                        non_blocking=True,
+                    )
         self._derived_for = md.kv_cache_manager
+
+    def _ensure_hist_buffers(
+        self, num_seqs: int, capacity: int, tokens_per_block: int, device: torch.device
+    ) -> dict:
+        buffers = self._hist_buffers.get(num_seqs)
+        if (
+            buffers is None
+            or buffers["capacity"] < capacity
+            or buffers["tokens_per_block"] != tokens_per_block
+            or buffers["shard_ctx"].device != device
+        ):
+            sms = torch.cuda.get_device_properties(device).multi_processor_count
+            buffers = dict(
+                capacity=capacity,
+                tokens_per_block=tokens_per_block,
+                shard_ctx=torch.zeros(num_seqs, dtype=torch.int32, device=device),
+                shard_block_table=torch.zeros(
+                    (num_seqs, -(-capacity // tokens_per_block)), dtype=torch.int32, device=device
+                ),
+                schedule=torch.zeros((sms + 1, 2), dtype=torch.int32, device=device),
+                sms=sms,
+            )
+            self._hist_buffers[num_seqs] = buffers
+        return buffers
+
+    def _prepare_iss_step(self, step: dict, rows: int, skip_gen: bool) -> dict | None:
+        num_seqs = step["num_seqs"]
+        tokens_per_block = step["tokens_per_block"]
+        if not should_use_iss(
+            self._max_ctx_len,
+            num_seqs,
+            rows,
+            self.tp_size,
+            tokens_per_block,
+            has_workspace=self._hist_workspace is not None,
+            skip_gen=skip_gen,
+        ):
+            return None
+        cap = min(self._max_ctx_len, MAX_SHARD)
+        kv_lens_cuda = step["kv_lens_cuda"][:num_seqs]
+        buffers = self._ensure_hist_buffers(num_seqs, cap, tokens_per_block, kv_lens_cuda.device)
+        if torch.cuda.is_current_stream_capturing() and self.tp_rank == 0:
+            if rows not in self._iss_logged_capture:
+                self._iss_logged_capture.add(rows)
+                logger.info(
+                    f"[ML4-ISS-CuTe] captured ISS-{self.tp_size} decode graph: "
+                    f"B={num_seqs}, rows={rows}, cap={cap}, max_ctx_len={self._max_ctx_len}, "
+                    f"l_thresh={ISS_DEFAULT_L_THRESH}, tpb={tokens_per_block}"
+                )
+        cute_hist_shard_meta(
+            kv_lens_cuda,
+            step["indexer_k_cache_block_offsets"][:num_seqs],
+            buffers["shard_ctx"],
+            buffers["shard_block_table"],
+            self.tp_size,
+            self.tp_rank,
+            tokens_per_block,
+            ISS_DEFAULT_L_THRESH,
+        )
+        buffers["schedule"].copy_(
+            get_paged_mqa_logits_metadata(
+                buffers["shard_ctx"].view(-1, 1), DG_SCHEDULE_BLOCK_KV, buffers["sms"]
+            ),
+            non_blocking=True,
+        )
+        return buffers
 
     def _select_target(self, attn_metadata) -> "PrefillTarget | LowMDecodeTarget | DecodeTarget":
         """Which target runs this step: one host-side integer read. A mixed batch goes to
@@ -1763,6 +1884,7 @@ class DecodeTarget:
         L,
         topk_buf,
         skip_gen: bool,
+        iss=None,
         *,
         kw=None,
         keys_ready=None,
@@ -1803,6 +1925,25 @@ class DecodeTarget:
         num_gens = step["num_seqs"]
         next_n = rows // num_gens
         kv_lens = step["kv_lens_cuda"][:num_gens]
+        if iss is not None:
+            logits = cute_dsl_fp8_paged_mqa_logits(
+                torch.reshape(q_fp8, [num_gens, next_n, core.idx_heads, core.idx_dim]),
+                step["ix_pools"][L.index],
+                weights,
+                iss["shard_ctx"],
+                iss["shard_block_table"],
+                iss["schedule"],
+                iss["capacity"],
+            )
+            cute_hist_topk(
+                logits,
+                kv_lens,
+                topk_buf,
+                core._hist_workspace,
+                next_n,
+                ISS_DEFAULT_L_THRESH,
+            )
+            return
         logits = cute_dsl_fp8_paged_mqa_logits(
             torch.reshape(q_fp8, [num_gens, next_n, core.idx_heads, core.idx_dim]),
             step["ix_pools"][L.index],
@@ -1878,6 +2019,7 @@ class DecodeTarget:
             topk_buf = step["topk_indices_buffer"][:rows]
         else:
             topk_buf = torch.empty([rows, core.idx_topk], dtype=torch.int32, device=dev)
+        iss = core._prepare_iss_step(step, rows, skip_gen)
         scratch = self._scratch(rows, h.dtype, dev)
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
@@ -1885,7 +2027,7 @@ class DecodeTarget:
         spec_metadata = kwargs.get("spec_metadata")
         wo_ar = self._wo_ar_push if rows <= _ML4_WO_AR_PUSH_MAX_TOKENS else None
         for layer_idx, L in enumerate(self._layers):
-            attn_out = self._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen)
+            attn_out = self._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen, iss)
             partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s, ar=wo_ar)
             if L.moe is None:
                 o = cute_dsl_allreduce_add_rmsnorm(
@@ -1935,7 +2077,7 @@ class DecodeTarget:
             lat_out=torch.empty([rows, core.heads, core.kv_lora], **bf16),
         )
 
-    def _attention(self, step, L, x, pos, req_idx, topk_buf, s, skip_gen: bool):
+    def _attention(self, step, L, x, pos, req_idx, topk_buf, s, skip_gen: bool, iss=None):
         """One layer's attention block into `s.attn_out` (returned) with CUDA-graph side-stream
         overlap (`_keys_fork`, `_latent_stream`) and direct-index `cute_dsl_ds_mla_sparse_decode_vup`."""
         core = self.core
@@ -1960,7 +2102,7 @@ class DecodeTarget:
 
         def select():
             if L.indexer is not None and not skip_gen:
-                self._indexer(step, x, pos, L, topk_buf, False, kw=kw, keys_ready=keys_ready)
+                self._indexer(step, x, pos, L, topk_buf, False, iss, kw=kw, keys_ready=keys_ready)
             if latent_on_main:
                 lat = self._latent(x, L, s.nope_lat)
                 ds_mla_rope_append(
@@ -2458,6 +2600,7 @@ class LowMDecodeTarget:
             topk_buf = step["topk_indices_buffer"][:rows]
         else:
             topk_buf = torch.empty([rows, core.idx_topk], dtype=torch.int32, device=dev)
+        iss = core._prepare_iss_step(step, rows, skip_gen)
         scratch = decode._scratch(rows, h.dtype, dev)
         moe_handles = decode._moe_layers[rows]
 
@@ -2467,7 +2610,7 @@ class LowMDecodeTarget:
         wo_ar = decode._wo_ar_push if rows <= _ML4_WO_AR_PUSH_MAX_TOKENS else None
         ar_push = self._ar_push if rows <= self._ar_push_max_tokens else None
         for layer_idx, L in enumerate(decode._layers):
-            attn_out = decode._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen)
+            attn_out = decode._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen, iss)
             partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s, ar=wo_ar)
             o = cute_dsl_allreduce_add_rmsnorm(
                 partial,
