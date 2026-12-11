@@ -60,6 +60,7 @@ LeaseDemandAction = Literal[
     "EXCEEDS_MAX_WALL",
     "RECLAIMED",
     "MAINTENANCE_BLOCKED",
+    "QUEUE_FAILOVER",
     "SITE_UNREACHABLE",
 ]
 
@@ -148,6 +149,7 @@ DEFAULT_SCRATCH_MOUNT = ""
 DEFAULT_SLURM_TIMEOUT_S = 60
 DEFAULT_DEMAND_HANDOVER_MARGIN_S = 120
 DEFAULT_STALLED_IDLE_WITH_PENDING_S: float = 600.0
+DEFAULT_PENDING_QUEUE_FAILOVER_S: float = 2700.0
 DEFAULT_MAINTENANCE_COOLDOWN_S: float = 600.0
 DEFAULT_MAINTENANCE_MAX_COOLDOWN_S: float = 3600.0
 MAINTENANCE_BACKOFF_SCHEDULE_S: tuple[float, ...] = (600.0, 1800.0, 3600.0)
@@ -156,6 +158,7 @@ SITE_MAINTENANCE_FILENAME: str = ".site_maintenance.json"
 SUBMITTED_LEASES_FILENAME: str = ".submitted_leases.json"
 RC_MAINTENANCE_BLOCKED: int = 75
 MAINTENANCE_BLOCKED_REASON: str = "maintenance_blocked"
+PENDING_QUEUE_FAILOVER_REASON: str = "pending_queue_failover"
 SHORT_MULTINODE_WALL_THRESHOLD_S = 3600
 SHORT_MULTINODE_LEASE_MIN_WALL_S = 3600
 SHORT_MULTINODE_LEASE_BUFFER_S = 1800
@@ -163,6 +166,7 @@ LEASE_STATE_FILENAME = "lease_state.json"
 _SPOOL_HEADER_SCAN_LINES = 64
 _DEFAULT_IDLE_SINCE_BY_SPOOL: dict[str, dict[str, float]] = {}
 _DEFAULT_ZERO_RUNNING_SINCE_BY_SPOOL: dict[str, dict[str, float]] = {}
+_DEFAULT_PENDING_FIRST_SEEN_BY_SPOOL: dict[str, dict[str, float]] = {}
 _LEASE_DURATION_UNIT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([smhd])$", re.IGNORECASE)
 _LEASE_DURATION_HMS_RE = re.compile(r"^(?:(\d+)-)?(\d+):(\d{1,2})(?::(\d{1,2}))?$")
 _JOB_NAME_NODES_RE = re.compile(r"-(\d+)n(?:-|$)", re.IGNORECASE)
@@ -3530,6 +3534,53 @@ def _normalize_stalled_idle_threshold(value: Any) -> float:
     return float(value)
 
 
+def _normalize_pending_queue_failover_threshold(value: Any) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+    ):
+        raise ValueError(f"pending_queue_failover_s must be a finite number, got {value!r}")
+    return float(value)
+
+
+def _has_running_spool_jobs(spool_root: Path) -> bool:
+    running_dir = spool_root / "running"
+    try:
+        if not running_dir.is_dir():
+            return False
+        for path in running_dir.glob("*.sh"):
+            if not path.name.startswith(".") and path.is_file():
+                return True
+    except OSError as exc:
+        if _is_mount_unreachable_oserror(exc):
+            raise
+        return False
+    return False
+
+
+def _oldest_pending_script_age_s(
+    spool_root: Path,
+    pending_job_ids: Sequence[str],
+    *,
+    now_ts: float,
+) -> float:
+    pending_dir = spool_root / "pending"
+    oldest_age = 0.0
+    for jid in pending_job_ids:
+        script_path = pending_dir / f"{jid}.sh"
+        try:
+            st = script_path.stat()
+        except OSError as exc:
+            if _is_mount_unreachable_oserror(exc):
+                raise
+            continue
+        age = now_ts - float(st.st_mtime)
+        if age > oldest_age:
+            oldest_age = age
+    return oldest_age
+
+
 def _reclaim_idle_leases_impl(
     spec: LeaseSpec,
     spool_local_dir: str | Path,
@@ -3831,6 +3882,9 @@ def ensure_capacity_for_pending(
     zero_running_since: dict[str, float] | None = None,
     stalled_idle_with_pending_s: float = DEFAULT_STALLED_IDLE_WITH_PENDING_S,
     submitted_leases: dict[str, dict[str, Any]] | None = None,
+    pending_queue_failover_s: float = DEFAULT_PENDING_QUEUE_FAILOVER_S,
+    has_healthy_peer_site: bool = False,
+    pending_first_seen: dict[str, float] | None = None,
 ) -> LeaseDemandDecision:
     """Ensure active or queued Slurm capacity can serve pending spool jobs elastically.
 
@@ -3875,6 +3929,10 @@ def ensure_capacity_for_pending(
         ):
             raise ValueError(f"max_nodes must be an integer >= 1, got {raw_max_nodes!r}")
         eff_max_nodes = raw_max_nodes
+
+    eff_pending_queue_failover_s = _normalize_pending_queue_failover_threshold(
+        pending_queue_failover_s
+    )
 
     spool_root = Path(spool_local_dir)
     gpn = max(1, int(spec.gpus_per_node or 1))
@@ -4269,6 +4327,177 @@ def ensure_capacity_for_pending(
             pending_jobs=blocked_ids,
             reclaimed=reclaimed_payload,
         )
+
+    try:
+        spool_key = (
+            str(spool_root.resolve()) if spool_root.exists() else os.path.normpath(str(spool_root))
+        )
+    except OSError as exc:
+        if _is_mount_unreachable_oserror(exc):
+            return LeaseDemandDecision(
+                action="SITE_UNREACHABLE",
+                reason=f"spool mount unreachable ({exc})",
+                pending_jobs=blocked_ids,
+                reclaimed=reclaimed_payload,
+            )
+        spool_key = os.path.normpath(str(spool_root))
+    pending_tracker = (
+        pending_first_seen
+        if pending_first_seen is not None
+        else _DEFAULT_PENDING_FIRST_SEEN_BY_SPOOL.setdefault(spool_key, {})
+    )
+    pending_pool_leases = [
+        item
+        for item in active_leases
+        if item["state"] == "PENDING"
+        and str(item.get("job_id") or "").strip()
+        and not is_maintenance_reason(str(item.get("reason") or ""))
+    ]
+    current_pending_jids = {str(item["job_id"]).strip() for item in pending_pool_leases}
+    for tracked_jid in list(pending_tracker):
+        if tracked_jid not in current_pending_jids:
+            pending_tracker.pop(tracked_jid, None)
+
+    starved_pending_leases: list[tuple[dict[str, Any], float]] = []
+    fresh_pending_leases: list[dict[str, Any]] = []
+    for item in pending_pool_leases:
+        jid = str(item["job_id"]).strip()
+        sub_meta = eff_submitted.get(jid)
+        raw_sub_at = sub_meta.get("submitted_at") if isinstance(sub_meta, Mapping) else None
+        if (
+            isinstance(raw_sub_at, (int, float))
+            and not isinstance(raw_sub_at, bool)
+            and math.isfinite(float(raw_sub_at))
+        ):
+            pending_since = float(raw_sub_at)
+            pending_tracker.pop(jid, None)
+        else:
+            pending_since = pending_tracker.setdefault(jid, now_ts)
+        wait_s = max(0.0, now_ts - pending_since)
+        if eff_pending_queue_failover_s > 0.0 and wait_s >= eff_pending_queue_failover_s:
+            starved_pending_leases.append((item, wait_s))
+        else:
+            fresh_pending_leases.append(item)
+
+    if (
+        has_healthy_peer_site
+        and eff_pending_queue_failover_s > 0.0
+        and running_leases_count == 0
+        and not allocations
+        and starved_pending_leases
+    ):
+        try:
+            has_running_jobs = _has_running_spool_jobs(spool_root)
+            oldest_pending_age_s = (
+                _oldest_pending_script_age_s(spool_root, blocked_ids, now_ts=now_ts)
+                if has_running_jobs
+                else 0.0
+            )
+        except OSError as exc:
+            logger.warning(
+                "spool mount unreachable checking pending queue failover(%s): %s",
+                spool_root,
+                exc,
+            )
+            if pending_first_seen is None and not pending_tracker:
+                _DEFAULT_PENDING_FIRST_SEEN_BY_SPOOL.pop(spool_key, None)
+            return LeaseDemandDecision(
+                action="SITE_UNREACHABLE",
+                reason=f"spool mount unreachable ({exc})",
+                pending_jobs=blocked_ids,
+                reclaimed=reclaimed_payload,
+            )
+        if not has_running_jobs or oldest_pending_age_s >= eff_pending_queue_failover_s:
+            cancelled_ids = []
+            cancel_failed_ids = []
+            submitted_dirty = False
+            for item, _wait_s in starved_pending_leases:
+                jid = str(item["job_id"]).strip()
+                if not jid:
+                    continue
+                try:
+                    if eff_broker is not None:
+                        cancel_res = eff_broker.cancel(jid, spec=spec)
+                    else:
+                        assert eff_runner is not None
+                        cancel_res = eff_runner(["scancel", jid])
+                except (OSError, RuntimeError):
+                    cancel_failed_ids.append(jid)
+                    continue
+                if cancel_res.returncode == 0 or _is_already_gone_cancel_error(cancel_res):
+                    cancelled_ids.append(jid)
+                    pending_tracker.pop(jid, None)
+                    if jid in eff_submitted:
+                        eff_submitted.pop(jid, None)
+                        submitted_dirty = True
+                else:
+                    cancel_failed_ids.append(jid)
+            if submitted_dirty:
+                _write_submitted_leases(spool_root, eff_submitted)
+            if pending_first_seen is None and not pending_tracker:
+                _DEFAULT_PENDING_FIRST_SEEN_BY_SPOOL.pop(spool_key, None)
+            if not cancelled_ids:
+                if reclaimed_decisions:
+                    return _summarize_reclaimed_decisions(reclaimed_decisions)
+                return LeaseDemandDecision(
+                    action="ALREADY_PENDING",
+                    job_id=cancel_failed_ids[0] if cancel_failed_ids else "",
+                    nodes=sum(int(item["nodes"]) for item, _ in starved_pending_leases),
+                    reason=(
+                        f"pending lease(s) starved >={int(eff_pending_queue_failover_s)}s "
+                        f"but cancel failed for {', '.join(cancel_failed_ids)}; holding pending jobs"
+                    ),
+                    pending_jobs=blocked_ids,
+                )
+            configuring_leases_count = sum(
+                1 for item in active_leases if item["state"] == "CONFIGURING"
+            )
+            remaining_pending_count = (
+                len(fresh_pending_leases) + configuring_leases_count + len(cancel_failed_ids)
+            )
+            failed_over_ids = []
+            if running_leases_count == 0 and remaining_pending_count == 0:
+                failover_detail = (
+                    f"pending lease(s) starved >={int(eff_pending_queue_failover_s)}s "
+                    f"with healthy peer site available; cancelled {cancelled_ids}"
+                )
+                failed_over_ids = failover_pending_jobs_for_maintenance(
+                    spool_root,
+                    reason=PENDING_QUEUE_FAILOVER_REASON,
+                    detail=failover_detail,
+                )
+                failover_reason = (
+                    f"pending lease(s) starved >={int(eff_pending_queue_failover_s)}s "
+                    f"with healthy peer site available; cancelled {cancelled_ids} "
+                    "and failed over pending jobs"
+                )
+                if failed_over_ids:
+                    failover_reason = (
+                        f"{failover_reason} "
+                        f"(rc={RC_MAINTENANCE_BLOCKED}: {', '.join(failed_over_ids)})"
+                    )
+            else:
+                failover_reason = (
+                    f"pending lease(s) starved >={int(eff_pending_queue_failover_s)}s "
+                    f"with healthy peer site available; cancelled {cancelled_ids}; "
+                    f"preserved pending jobs for {remaining_pending_count} remaining pending lease(s)"
+                )
+                if cancel_failed_ids:
+                    failover_reason = (
+                        f"{failover_reason}; cancel failed for: {', '.join(cancel_failed_ids)}"
+                    )
+            return LeaseDemandDecision(
+                action="QUEUE_FAILOVER",
+                job_id=",".join(cancelled_ids),
+                nodes=sum(int(item["nodes"]) for item, _ in starved_pending_leases),
+                reason=failover_reason,
+                pending_jobs=blocked_ids,
+                reclaimed=reclaimed_payload,
+            )
+
+    if pending_first_seen is None and not pending_tracker:
+        _DEFAULT_PENDING_FIRST_SEEN_BY_SPOOL.pop(spool_key, None)
+
     pending_leases_count = sum(1 for item in active_leases if item["is_pending"])
     incoming_leases = [item for item in active_leases if item["is_incoming"]]
     incoming_leases_count = len(incoming_leases)
@@ -5287,6 +5516,7 @@ class LeaseSupervisor:
         timeout_seconds: int = DEFAULT_SLURM_TIMEOUT_S,
         maintenance_cooldown_s: float = DEFAULT_MAINTENANCE_COOLDOWN_S,
         stalled_idle_with_pending_s: float = DEFAULT_STALLED_IDLE_WITH_PENDING_S,
+        pending_queue_failover_s: float = DEFAULT_PENDING_QUEUE_FAILOVER_S,
         clock: Callable[[], float] | None = None,
     ) -> None:
         if (
@@ -5301,6 +5531,9 @@ class LeaseSupervisor:
             )
         self.stalled_idle_with_pending_s: float = _normalize_stalled_idle_threshold(
             stalled_idle_with_pending_s
+        )
+        self.pending_queue_failover_s: float = _normalize_pending_queue_failover_threshold(
+            pending_queue_failover_s
         )
         self.spec = spec
         self.session_entry_script = str(session_entry_script)
@@ -5341,6 +5574,7 @@ class LeaseSupervisor:
         self._maintenance_had_running_leases: bool = False
         self._lease_idle_since: dict[str, float] = {}
         self._lease_zero_running_since: dict[str, float] = {}
+        self._pending_first_seen: dict[str, float] = {}
         self._submitted_leases: dict[str, dict[str, Any]] = _read_submitted_leases(self.local_spool)
         self._sync_maintenance_from_disk(float(self._clock()))
 
@@ -5932,6 +6166,8 @@ class LeaseSupervisor:
         now: float | None = None,
         handover_margin_s: int = DEFAULT_DEMAND_HANDOVER_MARGIN_S,
         stalled_idle_with_pending_s: float | None = None,
+        pending_queue_failover_s: float | None = None,
+        has_healthy_peer_site: bool = False,
     ) -> LeaseDemandDecision:
         """Reclaim idle leases and provision capacity when pending spool jobs need it."""
         now_ts = float(self._clock()) if now is None else float(now)
@@ -5939,6 +6175,11 @@ class LeaseSupervisor:
             self.stalled_idle_with_pending_s
             if stalled_idle_with_pending_s is None
             else _normalize_stalled_idle_threshold(stalled_idle_with_pending_s)
+        )
+        eff_pending_queue_failover_s = (
+            self.pending_queue_failover_s
+            if pending_queue_failover_s is None
+            else _normalize_pending_queue_failover_threshold(pending_queue_failover_s)
         )
         self._sync_maintenance_from_disk(now_ts)
         if self._maintenance_blocked_until > 0.0 and now_ts < self._maintenance_blocked_until:
@@ -6010,6 +6251,9 @@ class LeaseSupervisor:
             zero_running_since=self._lease_zero_running_since,
             stalled_idle_with_pending_s=eff_stalled_s,
             submitted_leases=self._submitted_leases,
+            pending_queue_failover_s=eff_pending_queue_failover_s,
+            has_healthy_peer_site=has_healthy_peer_site,
+            pending_first_seen=self._pending_first_seen,
         )
         if decision.reclaimed:
             self._sync_reclaimed_state(decision.reclaimed)
@@ -6055,6 +6299,18 @@ class LeaseSupervisor:
                     self._sync_reclaimed_state(
                         cancelled_items, decision_label="MAINTENANCE_BLOCKED"
                     )
+        elif decision.action == "QUEUE_FAILOVER":
+            self._maintenance_blocked_until = 0.0
+            self._maintenance_blocked_reason = ""
+            self._maintenance_had_running_leases = False
+            if decision.job_id:
+                cancelled_items = [
+                    {"job_id": jid.strip(), "reason": decision.reason}
+                    for jid in decision.job_id.split(",")
+                    if jid.strip()
+                ]
+                if cancelled_items:
+                    self._sync_reclaimed_state(cancelled_items, decision_label="QUEUE_FAILOVER")
         else:
             self._maintenance_blocked_until = 0.0
             self._maintenance_blocked_reason = ""
@@ -6137,6 +6393,7 @@ __all__ = [
     "DEFAULT_MAINTENANCE_COOLDOWN_S",
     "DEFAULT_MAINTENANCE_MAX_COOLDOWN_S",
     "DEFAULT_MAX_CONCURRENT_LEASES",
+    "DEFAULT_PENDING_QUEUE_FAILOVER_S",
     "DEFAULT_SCRATCH_MOUNT",
     "DEFAULT_SLURM_TIMEOUT_S",
     "DEFAULT_STALLED_IDLE_WITH_PENDING_S",
@@ -6155,6 +6412,7 @@ __all__ = [
     "MAX_BROKER_STEPS",
     "MIN_BROKER_STEPS",
     "MOUNT_UNREACHABLE_ERRNOS",
+    "PENDING_QUEUE_FAILOVER_REASON",
     "QUEUED_SLURM_STATES",
     "RC_MAINTENANCE_BLOCKED",
     "SHORT_MULTINODE_LEASE_BUFFER_S",

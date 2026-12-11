@@ -16,16 +16,19 @@ from typing import Any, Mapping, Sequence
 import pytest
 
 from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
+    SUBMITTED_LEASES_FILENAME,
     BrokerLeaseBackend,
     CommandOutput,
     LeaseDemandDecision,
     LeaseSpec,
+    LeaseSupervisor,
 )
 from agent_flow.workflows.perf_optimize_v2.execution.multi_site import (
     DEFAULT_MAINTENANCE_MAX_COOLDOWN_S,
     DEFAULT_MAINTENANCE_UNAVAILABLE_TTL_S,
     DEFAULT_MIN_PROBE_INTERVAL_S,
     DEFAULT_MOUNT_UNREACHABLE_TTL_S,
+    DEFAULT_PENDING_QUEUE_FAILOVER_COOLDOWN_S,
     MAINTENANCE_BACKOFF_SCHEDULE_S,
     MAINTENANCE_NODE_STATES,
     MAINTENANCE_REASON_TOKENS,
@@ -4227,3 +4230,495 @@ def test_multi_site_auto_refreshes_compute_runtime_after_outage_and_caches(
     assert multi._ensure_site_compute_runtime_fresh(ep_a, now=t4 + 5.0) is True
     assert "site-a" in multi._compute_staged_sites
     assert stage_calls == [spool_a, spool_b, spool_b, spool_a, spool_a]
+
+
+def test_multi_site_pending_queue_failover_end_to_end_and_cooldown_recovery(
+    tmp_path: Path,
+) -> None:
+    """Verify dual-site QUEUE_FAILOVER cancel, rc=75 failover, 1800s in-memory cooldown, and recovery."""
+    from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import poll_spool_job
+
+    assert DEFAULT_PENDING_QUEUE_FAILOVER_COOLDOWN_S == pytest.approx(1800.0)
+
+    exec_a, spool_a, remote_spool_a = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, remote_spool_b = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+    runner_dir = _make_runner_dir(tmp_path)
+    base_cfg = tmp_path / "base_cfg.yaml"
+    base_cfg.write_text("tensor_parallel_size: 4\n", encoding="utf-8")
+
+    spec_a = LeaseSpec(
+        cluster="slurm_broker",
+        spool=remote_spool_a,
+        nodes=1,
+        gpus_per_node=4,
+        helper_extra_args=("--cluster", "cluster-a"),
+    )
+    spec_b = LeaseSpec(
+        cluster="slurm_broker",
+        spool=remote_spool_b,
+        nodes=1,
+        gpus_per_node=4,
+        helper_extra_args=("--cluster", "cluster-b"),
+    )
+
+    t0 = 150_000.0
+    (spool_a / SUBMITTED_LEASES_FILENAME).write_text(
+        json.dumps(
+            {
+                "8101": {"nodes": 1, "wall_s": 14400, "submitted_at": t0},
+                "8102": {"nodes": 2, "wall_s": 14400, "submitted_at": t0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (spool_a / "pending" / "bench-starved-1.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-qf-1 wall=1800\necho s1\n",
+        encoding="utf-8",
+    )
+    (spool_a / "pending" / "bench-starved-2.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=8 nodes=2 token=tok-qf-2 wall=1800\necho s2\n",
+        encoding="utf-8",
+    )
+
+    state_a: dict[str, Any] = {
+        "jobs": [
+            {
+                "job_id": "8101",
+                "job_name": "perfopt-bench-lease-1n-s1",
+                "state": "PENDING",
+                "nodes": 1,
+                "time_limit": "04:00:00",
+                "reason": "(Priority)",
+            },
+            {
+                "job_id": "8102",
+                "job_name": "perfopt-bench-lease-2n-s2",
+                "state": "PENDING",
+                "nodes": 2,
+                "time_limit": "04:00:00",
+                "reason": "(Priority)",
+            },
+        ],
+        "lists": 0,
+        "cancels": [],
+        "submits": [],
+        "next_id": 8190,
+    }
+    state_b: dict[str, Any] = {
+        "jobs": [],
+        "lists": 0,
+        "cancels": [],
+        "submits": [],
+        "next_id": 5201,
+    }
+
+    def _runner_a(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "list" in cmd:
+            state_a["lists"] += 1
+            return CommandOutput(0, stdout=json.dumps(state_a["jobs"]))
+        if "cancel" in cmd:
+            jid = cmd[-1]
+            state_a["cancels"].append(jid)
+            state_a["jobs"] = [j for j in state_a["jobs"] if j["job_id"] != jid]
+            return CommandOutput(0, stdout="ok\n")
+        if "submit" in cmd:
+            state_a["submits"].append(cmd)
+            jid = str(state_a["next_id"])
+            state_a["next_id"] += 1
+            return CommandOutput(0, stdout=json.dumps({"job_id": jid}))
+        return CommandOutput(1, stderr=f"unexpected a: {cmd}")
+
+    def _runner_b(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if "list" in cmd:
+            state_b["lists"] += 1
+            return CommandOutput(0, stdout=json.dumps(state_b["jobs"]))
+        if "cancel" in cmd:
+            jid = cmd[-1]
+            state_b["cancels"].append(jid)
+            state_b["jobs"] = [j for j in state_b["jobs"] if j["job_id"] != jid]
+            return CommandOutput(0, stdout="ok\n")
+        if "submit" in cmd:
+            state_b["submits"].append(cmd)
+            jid = str(state_b["next_id"])
+            state_b["next_id"] += 1
+            return CommandOutput(0, stdout=json.dumps({"job_id": jid}))
+        return CommandOutput(1, stderr=f"unexpected b: {cmd}")
+
+    be_a = BrokerLeaseBackend(
+        spec=spec_a, broker_cli="/opt/bin/slurm-broker", command_runner=_runner_a
+    )
+    be_b = BrokerLeaseBackend(
+        spec=spec_b, broker_cli="/opt/bin/slurm-broker", command_runner=_runner_b
+    )
+
+    probe_a_calls = 0
+
+    def _probe_a() -> SiteQueueSnapshot:
+        nonlocal probe_a_calls
+        probe_a_calls += 1
+        return SiteQueueSnapshot("site-a", healthy=True, idle_nodes=32, schedulable_pending_jobs=0)
+
+    clock_now = [t0 + 1200.0]
+    router = AdaptiveSiteRouter(
+        [
+            SiteEndpoint(
+                "site-a",
+                exec_a,
+                lease_spec=spec_a,
+                broker_backend=be_a,
+                gpus_per_node=4,
+                max_nodes=8,
+                priority=0,
+                queue_probe_fn=_probe_a,
+            ),
+            SiteEndpoint(
+                "site-b",
+                exec_b,
+                lease_spec=spec_b,
+                broker_backend=be_b,
+                gpus_per_node=4,
+                max_nodes=8,
+                priority=1,
+                queue_probe_fn=lambda: SiteQueueSnapshot(
+                    "site-b", healthy=True, idle_nodes=4, schedulable_pending_jobs=0
+                ),
+            ),
+        ],
+        clock=lambda: clock_now[0],
+    )
+    multi = MultiSiteSpoolExecutor(router)
+
+    # 1. Below threshold (1200s < 2700s): stays ALREADY_PENDING without cancelling.
+    s_early = multi.ensure_capacity_for_pending(now=clock_now[0])
+    assert s_early["action"] == "ALREADY_PENDING"
+    assert s_early["site_id"] == "site-a"
+    assert state_a["cancels"] == []
+    assert router.is_site_unavailable("site-a", now=clock_now[0]) is False
+    assert (spool_a / "pending" / "bench-starved-1.sh").is_file()
+    assert (spool_a / "pending" / "bench-starved-2.sh").is_file()
+
+    # 2. At threshold (2700s): site-a triggers QUEUE_FAILOVER!
+    t_failover = t0 + 2700.0
+    clock_now[0] = t_failover
+    s_failover = multi.ensure_capacity_for_pending(now=t_failover)
+    assert s_failover["action"] == "QUEUE_FAILOVER"
+    assert s_failover["site_id"] == "site-a"
+    assert s_failover["job_id"] == "8101,8102"
+    assert state_a["cancels"] == ["8101", "8102"]
+    assert state_a["submits"] == []
+    lists_after_failover = state_a["lists"]
+
+    # Stranded pending jobs failed over with rc=75 and reason="pending_queue_failover".
+    for jid, tok in (("bench-starved-1", "tok-qf-1"), ("bench-starved-2", "tok-qf-2")):
+        assert not (spool_a / "pending" / f"{jid}.sh").exists()
+        assert (spool_a / "done" / f"{jid}.rc").read_text(encoding="utf-8").strip() == "75"
+        rec = json.loads((spool_a / "done" / f"{jid}.json").read_text(encoding="utf-8"))
+        assert rec["rc"] == 75
+        assert rec["reason"] == "pending_queue_failover"
+        assert rec["token"] == tok
+        polled = poll_spool_job(spool_a, jid, token=tok)
+        assert polled.done is True
+        assert polled.rc == 75
+        assert polled.reason == "pending_queue_failover"
+
+    # site-a entered 1800s in-memory congestion cooldown with NO .site_maintenance.json on disk!
+    assert router.is_site_unavailable("site-a", now=t_failover) is True
+    assert router.is_site_unavailable("site-a", now=t_failover + 1799.0) is True
+    assert not (spool_a / SITE_MAINTENANCE_FILENAME).exists()
+    assert multi.free_gpus() == 4
+
+    # Subsequent new submissions route 100% to healthy site-b (zero probes to site-a).
+    for idx in range(3):
+        meta = multi.submit_bench_candidate(
+            {"id": f"rerouted-{idx}", "gpus": 4},
+            commit_sha="abc1234",
+            runner_dir=runner_dir,
+            out_dir=tmp_path / f"out-rerouted-{idx}",
+            base_config_path=base_cfg,
+            wall_s=1800,
+        )
+        assert meta["site_id"] == "site-b"
+    assert probe_a_calls == 0
+
+    # 3. During cooldown (t_failover + 60s): 0 broker calls to site-a; stray job gets pending_queue_failover.
+    (spool_a / "pending" / "bench-stray.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-stray wall=1800\necho stray\n",
+        encoding="utf-8",
+    )
+    clock_now[0] = t_failover + 60.0
+    decs_cool = multi.ensure_capacity_for_all_sites(now=clock_now[0])
+    dec_a_cool = next(d for d in decs_cool if d["site_id"] == "site-a")
+    assert dec_a_cool["action"] == "QUEUE_FAILOVER"
+    assert "queue failover cooldown active" in dec_a_cool["reason"]
+    assert state_a["lists"] == lists_after_failover
+    assert not (spool_a / "pending" / "bench-stray.sh").exists()
+    stray_rec = json.loads((spool_a / "done" / "bench-stray.json").read_text(encoding="utf-8"))
+    assert stray_rec["rc"] == 75
+    assert stray_rec["reason"] == "pending_queue_failover"
+
+    # 4. After 1800s cooldown expires: site-a automatically recovers for on-demand probing/provisioning!
+    t_recover = t_failover + 1800.0
+    clock_now[0] = t_recover
+    assert router.is_site_unavailable("site-a", now=t_recover) is False
+    assert multi.free_gpus() == 8
+    (spool_a / "pending" / "bench-after-cooldown.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-rec wall=1800\necho recovered\n",
+        encoding="utf-8",
+    )
+    decs_rec = multi.ensure_capacity_for_all_sites(now=t_recover)
+    dec_a_rec = next(d for d in decs_rec if d["site_id"] == "site-a")
+    assert dec_a_rec["action"] == "PROVISIONED"
+    assert dec_a_rec["job_id"] == "8190"
+    assert len(state_a["submits"]) == 1
+
+
+def test_multi_site_pending_queue_failover_safety_controls_and_no_cascade(
+    tmp_path: Path,
+) -> None:
+    """Verify queue failover safety controls: no peer, running lease present, anti-cascade, and supervisor."""
+    t0 = 250_000.0
+
+    def _build_pair(
+        subdir: str,
+        *,
+        jobs_a: list[dict[str, Any]],
+        jobs_b: list[dict[str, Any]],
+        sub_a: dict[str, dict[str, Any]],
+        sub_b: dict[str, dict[str, Any]],
+        use_supervisor: bool = False,
+    ) -> tuple[
+        AdaptiveSiteRouter,
+        MultiSiteSpoolExecutor,
+        Path,
+        Path,
+        dict[str, Any],
+        dict[str, Any],
+    ]:
+        root = tmp_path / subdir
+        exec_a, spool_a, remote_a = _make_mounted_executor(root, "site-a", gpus_per_node=4)
+        exec_b, spool_b, remote_b = _make_mounted_executor(root, "site-b", gpus_per_node=4)
+        spec_a = LeaseSpec(
+            cluster="slurm_broker",
+            spool=remote_a,
+            nodes=1,
+            gpus_per_node=4,
+            helper_extra_args=("--cluster", "cluster-a"),
+        )
+        spec_b = LeaseSpec(
+            cluster="slurm_broker",
+            spool=remote_b,
+            nodes=1,
+            gpus_per_node=4,
+            helper_extra_args=("--cluster", "cluster-b"),
+        )
+        if sub_a:
+            (spool_a / SUBMITTED_LEASES_FILENAME).write_text(json.dumps(sub_a), encoding="utf-8")
+        if sub_b:
+            (spool_b / SUBMITTED_LEASES_FILENAME).write_text(json.dumps(sub_b), encoding="utf-8")
+
+        st_a: dict[str, Any] = {"jobs": list(jobs_a), "cancels": [], "submits": []}
+        st_b: dict[str, Any] = {"jobs": list(jobs_b), "cancels": [], "submits": []}
+
+        def _make_runner(st: dict[str, Any]) -> Any:
+            def _run(argv: Sequence[str]) -> CommandOutput:
+                cmd = tuple(str(a) for a in argv)
+                if "list" in cmd:
+                    return CommandOutput(0, stdout=json.dumps(st["jobs"]))
+                if "cancel" in cmd:
+                    jid = cmd[-1]
+                    st["cancels"].append(jid)
+                    st["jobs"] = [j for j in st["jobs"] if j["job_id"] != jid]
+                    return CommandOutput(0, stdout="ok\n")
+                if "submit" in cmd:
+                    st["submits"].append(cmd)
+                    return CommandOutput(0, stdout=json.dumps({"job_id": "9991"}))
+                return CommandOutput(1, stderr=f"unexpected: {cmd}")
+
+            return _run
+
+        be_a = BrokerLeaseBackend(
+            spec=spec_a, broker_cli="/opt/bin/slurm-broker", command_runner=_make_runner(st_a)
+        )
+        be_b = BrokerLeaseBackend(
+            spec=spec_b, broker_cli="/opt/bin/slurm-broker", command_runner=_make_runner(st_b)
+        )
+        sup_a = (
+            LeaseSupervisor(
+                spec_a,
+                f"{remote_a}/session_entry.sh",
+                local_spool=spool_a,
+                backend=be_a,
+            )
+            if use_supervisor
+            else None
+        )
+        sup_b = (
+            LeaseSupervisor(
+                spec_b,
+                f"{remote_b}/session_entry.sh",
+                local_spool=spool_b,
+                backend=be_b,
+            )
+            if use_supervisor
+            else None
+        )
+        router = AdaptiveSiteRouter(
+            [
+                SiteEndpoint(
+                    "site-a",
+                    exec_a,
+                    lease_spec=spec_a,
+                    broker_backend=be_a,
+                    gpus_per_node=4,
+                    max_nodes=8,
+                    priority=0,
+                    queue_probe_fn=lambda: SiteQueueSnapshot("site-a", healthy=True, idle_nodes=2),
+                    lease_supervisor=sup_a,
+                ),
+                SiteEndpoint(
+                    "site-b",
+                    exec_b,
+                    lease_spec=spec_b,
+                    broker_backend=be_b,
+                    gpus_per_node=4,
+                    max_nodes=8,
+                    priority=1,
+                    queue_probe_fn=lambda: SiteQueueSnapshot("site-b", healthy=True, idle_nodes=2),
+                    lease_supervisor=sup_b,
+                ),
+            ]
+        )
+        return router, MultiSiteSpoolExecutor(router), spool_a, spool_b, st_a, st_b
+
+    # Safety Control A: site-b in maintenance circuit-breaker -> site-a NEVER cancels even at 4000s!
+    router_a, multi_a, spool_a1, _spool_b1, st_a1, _st_b1 = _build_pair(
+        "ctrl-a",
+        jobs_a=[
+            {
+                "job_id": "7101",
+                "job_name": "perfopt-bench-lease-1n-ca1",
+                "state": "PENDING",
+                "nodes": 1,
+                "time_limit": "04:00:00",
+                "reason": "(Priority)",
+            }
+        ],
+        jobs_b=[],
+        sub_a={"7101": {"nodes": 1, "wall_s": 14400, "submitted_at": t0}},
+        sub_b={},
+    )
+    (spool_a1 / "pending" / "bench-ca.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-ca wall=1800\necho ca\n",
+        encoding="utf-8",
+    )
+    router_a.mark_site_unavailable(
+        "site-b",
+        reason="site-b in scheduled maintenance",
+        ttl_s=7200.0,
+        now=t0,
+        persist=False,
+    )
+    decs_a = multi_a.ensure_capacity_for_all_sites(now=t0 + 4000.0)
+    dec_a1 = next(d for d in decs_a if d["site_id"] == "site-a")
+    assert dec_a1["action"] == "ALREADY_PENDING"
+    assert st_a1["cancels"] == []
+    assert (spool_a1 / "pending" / "bench-ca.sh").is_file()
+    assert router_a.is_site_unavailable("site-a", now=t0 + 4000.0) is False
+
+    # Safety Control B: site-a has 1 RUNNING lease + 1 PENDING lease (4000s) -> NEVER cancels either!
+    router_b, multi_b, spool_a2, _spool_b2, st_a2, _st_b2 = _build_pair(
+        "ctrl-b",
+        jobs_a=[
+            {
+                "job_id": "7200",
+                "job_name": "perfopt-bench-lease-1n-run",
+                "state": "RUNNING",
+                "nodes": 1,
+                "time_limit": "04:00:00",
+            },
+            {
+                "job_id": "7201",
+                "job_name": "perfopt-bench-lease-1n-pd",
+                "state": "PENDING",
+                "nodes": 1,
+                "time_limit": "04:00:00",
+                "reason": "(Priority)",
+            },
+        ],
+        jobs_b=[],
+        sub_a={"7201": {"nodes": 1, "wall_s": 14400, "submitted_at": t0}},
+        sub_b={},
+    )
+    _write_watcher(
+        spool_a2,
+        "w-7200",
+        alive_epoch=t0 + 3995.0,
+        free=(),
+        devices=("0", "1", "2", "3"),
+        remaining_s=1200.0,
+        slurm_job="7200",
+    )
+    (spool_a2 / "pending" / "bench-cb.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-cb wall=1800\necho cb\n",
+        encoding="utf-8",
+    )
+    decs_b = multi_b.ensure_capacity_for_all_sites(now=t0 + 4000.0)
+    dec_a2 = next(d for d in decs_b if d["site_id"] == "site-a")
+    assert dec_a2["action"] == "ALREADY_PENDING"
+    assert st_a2["cancels"] == []
+    assert (spool_a2 / "pending" / "bench-cb.sh").is_file()
+    assert router_b.is_site_unavailable("site-a", now=t0 + 4000.0) is False
+
+    # Safety Control C + LeaseSupervisor path: both site-a and site-b starved simultaneously ->
+    # site-a fails over and enters 1800s cooldown; site-b immediately sees has_healthy_peer=False
+    # and keeps its queue (zero cascade!).
+    router_c, multi_c, spool_a3, spool_b3, st_a3, st_b3 = _build_pair(
+        "ctrl-c-sup",
+        jobs_a=[
+            {
+                "job_id": "7301",
+                "job_name": "perfopt-bench-lease-1n-sa",
+                "state": "PENDING",
+                "nodes": 1,
+                "time_limit": "04:00:00",
+                "reason": "(Priority)",
+            }
+        ],
+        jobs_b=[
+            {
+                "job_id": "7302",
+                "job_name": "perfopt-bench-lease-1n-sb",
+                "state": "PENDING",
+                "nodes": 1,
+                "time_limit": "04:00:00",
+                "reason": "(Priority)",
+            }
+        ],
+        sub_a={"7301": {"nodes": 1, "wall_s": 14400, "submitted_at": t0}},
+        sub_b={"7302": {"nodes": 1, "wall_s": 14400, "submitted_at": t0}},
+        use_supervisor=True,
+    )
+    (spool_a3 / "pending" / "job-a3.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-a3 wall=1800\necho a3\n",
+        encoding="utf-8",
+    )
+    (spool_b3 / "pending" / "job-b3.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-b3 wall=1800\necho b3\n",
+        encoding="utf-8",
+    )
+    decs_c = multi_c.ensure_capacity_for_all_sites(now=t0 + 4000.0)
+    dec_a3 = next(d for d in decs_c if d["site_id"] == "site-a")
+    dec_b3 = next(d for d in decs_c if d["site_id"] == "site-b")
+    assert dec_a3["action"] == "QUEUE_FAILOVER"
+    assert st_a3["cancels"] == ["7301"]
+    assert not (spool_a3 / "pending" / "job-a3.sh").exists()
+    assert router_c.is_site_unavailable("site-a", now=t0 + 4000.0) is True
+    assert not (spool_a3 / SITE_MAINTENANCE_FILENAME).exists()
+
+    # site-b MUST stay ALREADY_PENDING because site-a just entered cooldown!
+    assert dec_b3["action"] == "ALREADY_PENDING"
+    assert st_b3["cancels"] == []
+    assert (spool_b3 / "pending" / "job-b3.sh").is_file()
+    assert router_c.is_site_unavailable("site-b", now=t0 + 4000.0) is False
