@@ -6,8 +6,9 @@
 (44 full indexer layers, top-2048). Attention is data parallel over 4 or 8 ranks; routed
 experts (128 total, NVFP4 W4A4, top-4 softmax renormalized) are expert parallel (32/rank
 at dep4, 16/rank at dep8). FP8 linears run via DeepGEMM (`fp8_prequantized_swap_ab_gemm`)
-with dynamic 1x128 UE8M0 quantization (`fp8_quantize_1x128_packed_ue8m0` and fused
-`silu_and_mul_fp8_quantize`).
+with dynamic 1x128 UE8M0 quantization (`fp8_quantize_1x128_packed_ue8m0`, fused
+`silu_and_mul_fp8_quantize`, fused `layer_norm_fp8_block_scale_linear`, and fused
+`mla_v_up_fp8_block_scale_linear`).
 
 Context path:
 - DeepGEMM FP8 MQA prefill scorer (`fp8_mqa_logits`) with per-step split-KV schedule
@@ -125,7 +126,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fp8_prequant
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.renorm_moe_routing_op import (
     renorm_moe_routing_op,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.norm.layer_norm import layer_norm
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
     fp8_quantize_1x128_packed_ue8m0,
 )
@@ -165,13 +165,18 @@ from .ops.activation.triton_widen_softcap import triton_widen_softcap
 from .ops.attention.flash_mla_sparse_ctx import flash_mla_sparse_ctx
 from .ops.comm.moe_combine import moe_combine
 from .ops.comm.moe_dispatch import build_moe_comm_handle, moe_combine_payload, moe_dispatch
+from .ops.gemm.layer_norm_fp8_block_scale_linear import layer_norm_fp8_block_scale_linear
+from .ops.gemm.mla_v_up_fp8_block_scale_linear import (
+    mla_v_up_fp8_block_scale_linear,
+    v_up_fp8_quantize_into,
+)
 from .ops.moe.moe_finalize import moe_finalize
 
 # capacity: fixed: 512 MiB fp32 prefill logits tile (128 rows at 1M keys, 406 at 330K).
 _PREFILL_LOGITS_CEILING = 1 << 27
 # DSpark verification (next_n=4) rows and columns served by cluster_radix_topk_decode.
 _TOPK_VERIFY_COLUMNS = (20480, 1048584)
-_TOPK_VERIFY_ROWS = tuple(range(4, 65, 4))
+_TOPK_VERIFY_ROWS = tuple(range(4, 257, 4))
 # Max gathered tokens per MoE runner call (per world size, eager vs chunked prefill).
 _EXPERT_CALL_TOKENS = {4: 131072, 8: 32768}
 _EXPERT_CALL_TOKENS_CHUNKED = {4: 32768, 8: 32768}
@@ -761,8 +766,10 @@ class PrefillTarget:
         core._ix_k_checked = True
         if skip_ctx and skip_gen:
             return
-        qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
-        q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
+        q = layer_norm_fp8_block_scale_linear(
+            x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, ix.wq_b, ix.wq_b_s
+        )
+        q = torch.reshape(q, [rows, core.idx_heads, -1])
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
         weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
         q_fp8, weights = ssmax_indexer_q_side_fused(
@@ -874,14 +881,17 @@ class PrefillTarget:
                 )
                 del logits
 
-    def _attn_ctx(self, step, L, fused_q, attn_out, req_idx, topk_buf, ctx, ws_rows):
+    def _attn_ctx(
+        self, step, L, fused_q, codes, scale_buf, req_idx, topk_buf, ctx, ws_rows, has_gen: bool
+    ):
         core = self.core
         selects = L.indexer is not None and not step["skip_ctx"]
         shared = getattr(core, "shared_source", None)
         keep_ws = bool(
             getattr(ctx, "can_keep_shared", False) and shared is not None and shared[L.kv_source]
         )
-        for g in ctx.groups:
+        last_group = len(ctx.groups) - 1
+        for idx, g in enumerate(ctx.groups):
             q0, q1 = g.rows
             lat = flash_mla_sparse_ctx(
                 fused_q[q0:q1],
@@ -901,15 +911,11 @@ class PrefillTarget:
                 recompute_idx=selects,
                 keep_ws=keep_ws,
             )
-            self._v_up(L, lat, attn_out[q0:q1])
+            scale_end = scale_buf.shape[1] if (not has_gen and idx == last_group) else q1
+            self._v_up_quantize_into(L, lat, codes, scale_buf, q0, scale_end)
 
-    def _v_up(self, L, lat, out):
-        core = self.core
-        bmm_out(
-            torch.transpose(lat, 0, 1),
-            L.v_b_t,
-            torch.transpose(torch.reshape(out, [out.shape[0], core.heads, core.v_dim]), 0, 1),
-        )
+    def _v_up_quantize_into(self, L, lat, codes, scale_buf, row_offset: int, scale_end: int):
+        v_up_fp8_quantize_into(lat, L.v_b_t, codes, scale_buf, row_offset, scale_end)
 
     def _dense(self, o, L):
         gu = self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s)
@@ -1022,7 +1028,11 @@ class PrefillTarget:
                 self._latent(x, L, s.nope_lat), fq, pos, core._rope.indexer, req_idx,
                 step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
             )  # fmt: skip
-        attn_out = q_buf[: rows * core.heads * core.v_dim].view(rows, core.heads * core.v_dim)
+        codes = q_buf.view(torch.float8_e4m3fn)[: rows * core.heads * core.v_dim].view(
+            rows, core.heads * core.v_dim
+        )
+        scale_ld = (rows + 3) // 4 * 4
+        scale_buf = torch.empty((core.heads // 4, scale_ld), dtype=torch.int32, device=x.device)
         if tc:
             keep_shared = ctx.can_keep_shared and core.shared_source[L.kv_source]
             if ctx.ws_rows_needed > 0 and not keep_shared:
@@ -1031,7 +1041,9 @@ class PrefillTarget:
                 ws_rows = torch.empty([ws_cap, core.lat_dim], dtype=torch.bfloat16, device=x.device)
             else:
                 ws_rows = None
-            self._attn_ctx(step, L, fq[:tc], attn_out[:tc], req_idx, topk_buf, ctx, ws_rows)
+            self._attn_ctx(
+                step, L, fq[:tc], codes, scale_buf, req_idx, topk_buf, ctx, ws_rows, rows > tc
+            )
             del ws_rows
         if rows > tc:
             slots = convert_req_index_to_global(
@@ -1044,8 +1056,10 @@ class PrefillTarget:
             flash_mla_sparse_decode(
                 fq[tc:], step["latent_kv"], slots, s.sched, core.softmax_scale, lat
             )
-            self._v_up(L, lat, attn_out[tc:])
-        return attn_out
+            self._v_up_quantize_into(L, lat, codes, scale_buf, tc, scale_ld)
+        return fp8_prequantized_swap_ab_gemm(
+            codes, scale_buf[:, :rows].t(), L.wo, L.wo_s, torch.bfloat16, True
+        )
 
     def forward(
         self,
@@ -1085,11 +1099,9 @@ class PrefillTarget:
         residual = h if inputs_embeds is None else h.clone()
         spec_metadata = kwargs.get("spec_metadata")
         for layer_idx, L in enumerate(self._layers):
-            attn_out = self._attention(
+            wo_out = self._attention(
                 step, L, x, pos, req_idx, topk_buf, scratch, ctx, tc, skip_ctx, skip_gen
             )
-            wo_out = self._linear_fp8(attn_out, L.wo, L.wo_s)
-            del attn_out
             o, residual = flashinfer_fused_add_rmsnorm(wo_out, residual, L.ffn_norm, core.eps)
             del wo_out
             if L.moe is None:
@@ -1198,8 +1210,10 @@ class DecodeTarget:
         ix = L.indexer
         rows = x.shape[0]
         table = core._rope.indexer if ix.rope else core._rope.identity
-        qn = layer_norm(x, ix.q_norm_w, ix.q_norm_b, core.idx_eps)
-        q = torch.reshape(self._linear_fp8(qn, ix.wq_b, ix.wq_b_s), [rows, core.idx_heads, -1])
+        q = layer_norm_fp8_block_scale_linear(
+            x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, ix.wq_b, ix.wq_b_s
+        )
+        q = torch.reshape(q, [rows, core.idx_heads, -1])
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
         weights = torch.empty([rows, core.idx_heads], dtype=torch.float32, device=x.device)
         if keys_ready is not None:
@@ -1321,12 +1335,7 @@ class DecodeTarget:
             s.fused_q, step["latent_kv"], slots, s.sched, core.softmax_scale, None,
             topk_length=s.topk_len,
         )  # fmt: skip
-        bmm_out(
-            torch.transpose(lat, 0, 1),
-            L.v_b_t,
-            torch.transpose(torch.reshape(s.attn_out, [rows, core.heads, core.v_dim]), 0, 1),
-        )
-        return self._linear_fp8(s.attn_out, L.wo, L.wo_s)
+        return mla_v_up_fp8_block_scale_linear(lat, L.v_b_t, L.wo, L.wo_s)
 
     def forward(
         self,
@@ -1364,7 +1373,6 @@ class DecodeTarget:
             else torch.empty([rows, core.idx_topk], dtype=torch.int32, device=dev)
         )
         scratch = SimpleNamespace(
-            attn_out=torch.empty([rows, core.heads * core.v_dim], dtype=h.dtype, device=dev),
             fused_q=torch.empty([rows, _FLASH_MLA_HEADS, core.lat_dim], dtype=h.dtype, device=dev),
             nope_lat=torch.zeros([rows, core.lat_dim], dtype=h.dtype, device=dev),
             sched=get_mla_metadata()[0],

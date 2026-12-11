@@ -64,6 +64,8 @@ def draft_attention_partial_kernel(
     acc_ptr,
     scale,
     max_pos,
+    num_table_rows,
+    num_pages,
     PAGE: tl.constexpr,
     WINDOW: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -94,18 +96,26 @@ def draft_attention_partial_kernel(
     if split < NSPLIT:
         length = tl.load(len_ptr + b)
         table_row = tl.load(row_ptr + b)
+        row_valid = (table_row >= 0) & (table_row < num_table_rows)
+        safe_row = tl.where(row_valid, table_row, 0).to(tl.int64)
         start = tl.maximum(length - WINDOW, 0)
         keys: tl.constexpr = WINDOW // NSPLIT
         split_start = split * keys
         split_end = tl.minimum(split_start + keys, tl.maximum(length - start, 0))
+        safe_max_pos = tl.maximum(max_pos, 0)
         for t0 in range(split_start, split_end, BLOCK_T):
             pos = start + t0 + t
-            valid = pos < length
-            safe = tl.minimum(pos, max_pos)
-            page = tl.load(table_ptr + table_row * table_s_row + safe // PAGE)
-            page = tl.maximum(page, 0).to(tl.int64)
-            k_ptrs = pool_ptr + page * pool_s_page + (safe % PAGE) * pool_s_slot
-            m_i, l_i, acc = _attend(q_lat, q_pe, k_ptrs, valid, m_i, l_i, acc, scale, LAT, PE)
+            in_bounds = row_valid & (pos >= 0) & (pos < length) & (pos <= max_pos)
+            safe = tl.minimum(tl.maximum(pos, 0), safe_max_pos)
+            page = tl.load(
+                table_ptr + safe_row * table_s_row + safe // PAGE,
+                mask=in_bounds,
+                other=-1,
+            )
+            page_valid = in_bounds & (page >= 0) & (page < num_pages)
+            safe_page = tl.where(page_valid, page, 0).to(tl.int64)
+            k_ptrs = pool_ptr + safe_page * pool_s_page + (safe % PAGE) * pool_s_slot
+            m_i, l_i, acc = _attend(q_lat, q_pe, k_ptrs, page_valid, m_i, l_i, acc, scale, LAT, PE)
     else:
         valid = t < BLOCK
         k_ptrs = blk_ptr + (b * BLOCK + t).to(tl.int64) * (LAT + PE)

@@ -208,7 +208,7 @@ class TritonDraftAttention(OpWrapper):
         _kernels.draft_attention_partial_kernel[grid](
             query, pool, pool.stride(0), pool.stride(1), page_table, page_table.stride(0),
             table_rows, lengths, block_kv, partial_max, partial_sum, partial_out, float(scale),
-            page_table.shape[1] * page - 1,
+            page_table.shape[1] * page - 1, page_table.shape[0], pool.shape[0],
             PAGE=page, WINDOW=window, BLOCK=block, QROWS=qrows, NSPLIT=nsplit,
             BLOCK_T=block_t, ROWS=rows_per, LAT=LAT, PE=PE, num_warps=warps,
             enable_fp_fusion=False, **launch,
@@ -232,13 +232,26 @@ class TritonDraftAttention(OpWrapper):
     ) -> torch.Tensor:
         batch, block = query.shape[:2]
         page = pool.shape[1]
+        num_table_rows = page_table.shape[0]
+        num_pages = pool.shape[0]
         lengths = lengths[:batch].long()
         offsets = torch.arange(window, device=query.device)
         positions = (lengths - window).clamp_min(0)[:, None] + offsets[None, :]
-        valid = positions < lengths[:, None]
-        table = page_table.index_select(0, table_rows.long()).long()
-        safe = positions.clamp(max=table.shape[1] * page - 1)
-        pages = table.gather(1, safe // page).clamp_min(0)
+        max_pos = page_table.shape[1] * page - 1
+        row_ids = table_rows[:batch].long()
+        row_valid = (row_ids >= 0) & (row_ids < num_table_rows)
+        safe_rows = row_ids.clamp(0, max(num_table_rows - 1, 0))
+        valid = (
+            row_valid[:, None]
+            & (positions >= 0)
+            & (positions < lengths[:, None])
+            & (positions <= max_pos)
+        )
+        table = page_table.index_select(0, safe_rows).long()
+        safe = positions.clamp(0, max(max_pos, 0))
+        raw_pages = table.gather(1, safe // page)
+        valid = valid & (raw_pages >= 0) & (raw_pages < num_pages)
+        pages = raw_pages.clamp(0, max(num_pages - 1, 0))
         context = pool[pages, safe % page].masked_fill(~valid.unsqueeze(-1), 0)
         keys = torch.cat((context, block_kv), dim=1)
         key_valid = torch.cat(

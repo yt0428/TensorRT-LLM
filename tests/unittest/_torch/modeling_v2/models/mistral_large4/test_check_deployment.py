@@ -174,13 +174,17 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
     dep_graph = build_dep_runtime_hooks(mapping, use_cuda_graph=True)
     assert dep_graph.kv_cache_manager_cls is MistralLarge4PerfCacheManager
     assert issubclass(dep_graph.kv_cache_manager_cls, MistralLarge4CacheManager)
-    assert dep_graph.attention_backend_cls is None
-    assert dep_graph.steady_decode_prepare is False
+    assert dep_graph.attention_backend_cls is MistralLarge4SteadyDSABackend
+    assert dep_graph.steady_decode_prepare is True
+    assert dep_graph.pack_spec_rng_uploads is True
     assert dep_graph.spec_offsets_op is fused_spec_offsets_op
     assert not hasattr(dep_graph.executor_events, "disable_gc")
 
     dep_eager = build_dep_runtime_hooks(mapping, use_cuda_graph=False)
     assert dep_eager.kv_cache_manager_cls is MistralLarge4CacheManager
+    assert dep_eager.attention_backend_cls is None
+    assert dep_eager.steady_decode_prepare is False
+    assert dep_eager.pack_spec_rng_uploads is False
     assert dep_eager.pack_step_inputs is False
     assert dep_eager.skip_unchanged_h2d is False
     assert not hasattr(dep_eager.executor_events, "disable_gc")

@@ -306,3 +306,37 @@ def test_markov_logits_nan_rows_return_valid_token() -> None:
     assert torch.equal(tokens, ref_tokens)
     assert bool(((tokens >= 0) & (tokens < VOCAB)).all())
     assert tokens.tolist() == [0, 5000, 12345]
+
+
+def test_draft_attention_bounds_guards_padded_slots() -> None:
+    """Out-of-range table_rows and sentinel/OOB page entries are masked without faulting or reading page 0."""
+    spec = dict(batch=4, heads=64, block=3, window=2048, page=64, lengths=(256, 256, 256, 256))
+    ctx = _Context(spec, seed=9091)
+    # Poison page 0 with NaN so attending to a clamped -1 sentinel page would immediately surface.
+    ctx.pool[0].fill_(float("nan"))
+    table_rows = ctx.table_rows.clone()
+    table_rows[1] = -1
+    table_rows[2] = ctx.table.shape[0] + 5
+    # Inject sentinel -1 and OOB page indices into slot 3's page table.
+    row3 = int(table_rows[3])
+    ctx.table[row3, 0] = -1
+    ctx.table[row3, 1] = ctx.pool.shape[0] + 3
+
+    gen = _gen(9092)
+    query = _randn(ctx.batch, spec["block"], spec["heads"], LAT + PE, gen=gen)
+    block_kv = _randn(ctx.batch, spec["block"], LAT + PE, gen=gen)
+    args = (
+        query,
+        ctx.pool,
+        ctx.table,
+        table_rows,
+        ctx.length_t,
+        block_kv,
+        SCALE,
+        spec["window"],
+    )
+    out = attention(*args)
+    with _fp32_reduced_bf16_matmul():
+        ref = attention.reference(*args)
+    assert bool(torch.isfinite(out).all())
+    assert_within_ulp(out, ref, element_ulp=8, rms_ulp=1.5)

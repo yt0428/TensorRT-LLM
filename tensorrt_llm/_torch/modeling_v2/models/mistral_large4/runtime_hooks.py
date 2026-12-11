@@ -787,7 +787,7 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
     schedule) that ``on_update_kv_lens()`` recomputes inside the captured graph.
     """
 
-    DSA_BLOCK_PATCH_MAX_SPAN = 64
+    DSA_BLOCK_PATCH_MAX_SPAN = 128
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -1032,9 +1032,10 @@ def _build_runtime_hooks(
     use_cuda_graph: bool,
     enable_attention_dp: bool,
 ) -> RuntimeHooks:
+    del enable_attention_dp
     local_rank = getattr(mapping, "local_rank", None)
     graph_worker = bool(use_cuda_graph)
-    steady_non_adp = graph_worker and (not enable_attention_dp)
+    steady_decode = graph_worker
     events = Ml4ExecutorEvents(
         local_rank=local_rank if isinstance(local_rank, int) else None,
     )
@@ -1042,7 +1043,7 @@ def _build_runtime_hooks(
         kv_cache_manager_cls=(
             MistralLarge4PerfCacheManager if graph_worker else MistralLarge4CacheManager
         ),
-        attention_backend_cls=MistralLarge4SteadyDSABackend if steady_non_adp else None,
+        attention_backend_cls=MistralLarge4SteadyDSABackend if steady_decode else None,
         pack_step_inputs=graph_worker,
         pack_parallel_scatter=graph_worker,
         pack_in_graph=graph_worker,
@@ -1053,8 +1054,8 @@ def _build_runtime_hooks(
         kv_lens_update_once=True,
         spec_offsets_op=fused_spec_offsets_op,
         loop_on_execution_stream=True,
-        steady_decode_prepare=steady_non_adp,
-        pack_spec_rng_uploads=steady_non_adp,
+        steady_decode_prepare=steady_decode,
+        pack_spec_rng_uploads=steady_decode,
         iteration_timing_one_event=True,
         perf_metrics_timing_side_stream=True,
     )

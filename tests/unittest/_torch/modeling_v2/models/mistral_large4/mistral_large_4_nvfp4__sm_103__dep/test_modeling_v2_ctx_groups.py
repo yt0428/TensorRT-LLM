@@ -11,13 +11,15 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
-from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep import (  # noqa: E501
     modeling as M,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm._moe_workspace import (  # noqa: E501
     MoeCommHandle,
     use_one_shot,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.gemm.mla_v_up_fp8_block_scale_linear import (  # noqa: E501
+    v_up_fp8_quantize,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.convert_req_index_to_global import (  # noqa: E501
     convert_req_index_to_global,
@@ -80,13 +82,6 @@ def _target(held: int):
         _pool_row=[_OWNERS.index(_SOURCES[i]) for i in range(_LAYERS)],
     )
     return target
-
-
-def _rows_of(view: torch.Tensor, base: torch.Tensor) -> tuple[int, int]:
-    assert view.untyped_storage().data_ptr() == base.untyped_storage().data_ptr()
-    row = base[0].numel() * base.element_size()
-    lo = (view.data_ptr() - base.data_ptr()) // row
-    return lo, lo + view.shape[0]
 
 
 @pytest.mark.cpu_only
@@ -538,14 +533,16 @@ def test_ctx_groups_gpu(env, contexts, expected_groups, seed) -> None:
     target = _target(_HELD)
     ctx = target._ctx_workspace(s.step, s.tc, env.dev)
     ws = torch.empty(_HELD, _LAT_DIM, dtype=torch.bfloat16, device=env.dev)
-    rows_of_attn = torch.empty(s.tc, 1, device=env.dev)
+    scale_ld = (s.tc + 3) // 4 * 4
+    codes = torch.empty((s.tc, _HEADS * 128), dtype=torch.float8_e4m3fn, device=env.dev)
+    scale_buf = torch.empty((_HEADS // 4, scale_ld), dtype=torch.int32, device=env.dev)
     out = torch.empty(s.tc, _HEADS, _NOPE, dtype=torch.bfloat16, device=env.dev)
 
-    def capture(L, lat, attn_rows):
-        lo, hi = _rows_of(attn_rows, rows_of_attn)
-        out[lo:hi].copy_(lat)
+    def capture(L, lat, out_codes, out_scale, row_offset, scale_end):
+        assert out_codes is codes and out_scale is scale_buf
+        out[row_offset : row_offset + lat.shape[0]].copy_(lat)
 
-    target._v_up = capture
+    target._v_up_quantize_into = capture
     kinds = ["decode" if g.n_kv is None else "workspace" for g in ctx.groups]
     assert list(zip([g.rows for g in ctx.groups], kinds)) == expected_groups
     new_starts = _cumsum([n for _, n in contexts]).tolist()
@@ -557,7 +554,7 @@ def test_ctx_groups_gpu(env, contexts, expected_groups, seed) -> None:
         out.fill_(float("nan"))
         ws.fill_(float("nan"))
         L = SimpleNamespace(kv_source=src, indexer=None if layer == 39 else object())
-        target._attn_ctx(s.step, L, s.q, rows_of_attn, s.req_idx, s.topk, ctx, ws)
+        target._attn_ctx(s.step, L, s.q, codes, scale_buf, s.req_idx, s.topk, ctx, ws, False)
         assert bool(torch.isfinite(out).all())
         for grp in ctx.groups:
             q0, q1 = grp.rows
@@ -601,22 +598,22 @@ def test_ctx_groups_gpu(env, contexts, expected_groups, seed) -> None:
 
 
 def test_v_projection_by_group_is_bitwise_equal(env) -> None:
-    """Group-wise `_v_up` projection inside `_attn_ctx` matches whole-step `bmm_out` bitwise."""
+    """Group-wise `_v_up_quantize_into` inside `_attn_ctx` matches whole-step `v_up_fp8_quantize` bitwise."""
     s = _step(env, [(1500, 500), (9000, 700), (2000, 300), (12000, 600), (500, 400)], seed=6)
     target = _target(_HELD)
     ctx = target._ctx_workspace(s.step, s.tc, env.dev)
     ws = torch.empty(_HELD, _LAT_DIM, dtype=torch.bfloat16, device=env.dev)
-    attn = torch.empty(s.tc, _HEADS * 128, dtype=torch.bfloat16, device=env.dev)
+    scale_ld = (s.tc + 3) // 4 * 4
+    codes = torch.empty((s.tc, _HEADS * 128), dtype=torch.float8_e4m3fn, device=env.dev)
+    scale_buf = torch.full((_HEADS // 4, scale_ld), -1, dtype=torch.int32, device=env.dev)
     lat = torch.empty(s.tc, _HEADS, _NOPE, dtype=torch.bfloat16, device=env.dev)
-    project = target._v_up
+    project = target._v_up_quantize_into
 
-    def capture(L, group_lat, rows):
-        lo, hi = _rows_of(rows, attn)
-        lat[lo:hi].copy_(group_lat)
-        project(L, group_lat, rows)
+    def capture(L, group_lat, out_codes, out_scale, row_offset, scale_end):
+        lat[row_offset : row_offset + group_lat.shape[0]].copy_(group_lat)
+        project(L, group_lat, out_codes, out_scale, row_offset, scale_end)
 
-    target._v_up = capture
-    whole = torch.empty_like(attn)
+    target._v_up_quantize_into = capture
     g = torch.Generator(device=env.dev).manual_seed(_SEED + 9)
     v_b_t = torch.transpose(
         (torch.randn(_HEADS, 128, _NOPE, generator=g, device=env.dev) * 0.05).to(torch.bfloat16),
@@ -627,14 +624,13 @@ def test_v_projection_by_group_is_bitwise_equal(env) -> None:
         L = SimpleNamespace(
             kv_source=_SOURCES[layer], indexer=None if layer == 39 else object(), v_b_t=v_b_t
         )
-        attn.fill_(float("nan"))
-        target._attn_ctx(s.step, L, s.q, attn, s.req_idx, s.topk, ctx, ws)
-        bmm_out(
-            torch.transpose(lat, 0, 1),
-            v_b_t,
-            torch.transpose(whole.view(s.tc, _HEADS, 128), 0, 1),
-        )
-        assert torch.equal(attn.view(torch.int16), whole.view(torch.int16)), layer
+        codes.view(torch.uint8).fill_(0xFF)
+        scale_buf.fill_(-1)
+        target._attn_ctx(s.step, L, s.q, codes, scale_buf, s.req_idx, s.topk, ctx, ws, False)
+        whole_codes, whole_scale = v_up_fp8_quantize(lat, v_b_t)
+        assert torch.equal(codes.view(torch.uint8), whole_codes.view(torch.uint8)), layer
+        assert torch.equal(scale_buf[:, : s.tc].t(), whole_scale), layer
+        assert not bool(scale_buf[:, s.tc :].any()), layer
 
 
 def test_shared_nope_layer35_reuse_gpu(env, monkeypatch) -> None:
@@ -660,20 +656,22 @@ def test_shared_nope_layer35_reuse_gpu(env, monkeypatch) -> None:
 
     out_l35 = torch.empty(s.tc, _HEADS, _NOPE, dtype=torch.bfloat16, device=env.dev)
     out_l39 = torch.empty(s.tc, _HEADS, _NOPE, dtype=torch.bfloat16, device=env.dev)
-    rows_of_attn = torch.empty(s.tc, 1, device=env.dev)
+    scale_ld = (s.tc + 3) // 4 * 4
+    codes = torch.empty((s.tc, _HEADS * 128), dtype=torch.float8_e4m3fn, device=env.dev)
+    scale_buf = torch.empty((_HEADS // 4, scale_ld), dtype=torch.int32, device=env.dev)
     active_out = [out_l35]
 
-    def capture(L, lat, attn_rows):
-        lo, hi = _rows_of(attn_rows, rows_of_attn)
-        active_out[0][lo:hi].copy_(lat)
+    def capture(L, lat, out_codes, out_scale, row_offset, scale_end):
+        assert out_codes is codes and out_scale is scale_buf
+        active_out[0][row_offset : row_offset + lat.shape[0]].copy_(lat)
 
-    target._v_up = capture
+    target._v_up_quantize_into = capture
     L35 = SimpleNamespace(kv_source=_SHARED, indexer=object())
     L39 = SimpleNamespace(kv_source=_SHARED, indexer=None)
-    target._attn_ctx(s.step, L35, s.q, rows_of_attn, s.req_idx, s.topk, ctx, None)
+    target._attn_ctx(s.step, L35, s.q, codes, scale_buf, s.req_idx, s.topk, ctx, None, False)
     assert gather_calls == [target.core._pool_row[_SHARED]]
 
     active_out[0] = out_l39
-    target._attn_ctx(s.step, L39, s.q, rows_of_attn, s.req_idx, s.topk, ctx, None)
+    target._attn_ctx(s.step, L39, s.q, codes, scale_buf, s.req_idx, s.topk, ctx, None, False)
     assert gather_calls == [target.core._pool_row[_SHARED]]
     assert torch.equal(out_l35.view(torch.int16), out_l39.view(torch.int16))

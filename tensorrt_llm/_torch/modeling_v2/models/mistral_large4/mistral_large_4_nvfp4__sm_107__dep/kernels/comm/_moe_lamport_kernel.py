@@ -62,6 +62,19 @@ def _widest(c0, c1, c2, c3, c4, c5, c6, c7):
 
 
 @triton.jit
+def _fence_acq_rel_sys():
+    """System-scope acquire-release memory fence ordering peer stores and sentinel clears."""
+    tl.inline_asm_elementwise(
+        "fence.acq_rel.sys; mov.u32 $0, 0;",
+        "=r,~{memory}",
+        [],
+        dtype=tl.uint32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
 def _advance(state, programs):
     """The last program to arrive moves the workspace to its next slot. Every program read the
     slot before it arrived, so none reads the advanced one."""
@@ -307,6 +320,8 @@ def dispatch_kernel(
                 WEIGHTS,
             )
             tl.store(src, sentinel, mask=in_row, cache_modifier=".cs")
+    tl.debug_barrier()
+    _fence_acq_rel_sys()
     _advance(state, programs)
 
 
@@ -392,4 +407,6 @@ def combine_kernel(
                     mask=live,
                     cache_modifier=".cs",
                 )
+    tl.debug_barrier()
+    _fence_acq_rel_sys()
     _advance(state, programs)
