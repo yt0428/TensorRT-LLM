@@ -738,10 +738,10 @@ def _dspark_block(
     values = torch.empty(
         rows, core.heads, core.v_dim, dtype=noise_embedding.dtype, device=noise_embedding.device
     )
-    residual = noise_embedding.reshape(rows, hidden).clone()
-    normalized = torch.empty_like(residual)
-    x = flashinfer_rmsnorm(residual, draft._layers[0].attn_norm, core.eps)
     if not noise_embedding.is_cuda:
+        residual = noise_embedding.reshape(rows, hidden).clone()
+        normalized = torch.empty_like(residual)
+        x = flashinfer_rmsnorm(residual, draft._layers[0].attn_norm, core.eps)
         page_size = ctx_kv_cache[0].shape[3]
         for i, layer in enumerate(draft._layers):
             q = cublas_mm(x, layer.q, None, None).view(batch, block, core.heads, core.qk_dim)
@@ -796,6 +796,10 @@ def _dspark_block(
                 mlp, residual, layer.next_norm, normalized, core._lamport
             )
         return x
+    residual_in = noise_embedding.reshape(rows, hidden)
+    residual = torch.empty_like(residual_in)
+    normalized = torch.empty_like(residual_in)
+    x = flashinfer_rmsnorm(residual_in, draft._layers[0].attn_norm, core.eps)
     flat_positions = query_positions.reshape(rows)
     draft._ensure_kv_stream(noise_embedding.device)
     for i, layer in enumerate(draft._layers):
@@ -845,9 +849,19 @@ def _dspark_block(
             values.transpose(0, 1),
         )
         partial = cublas_mm(values.reshape(rows, -1), layer.out, None, None)
-        o = cute_dsl_allreduce_add_rmsnorm(
-            partial, residual, layer.ffn_norm, normalized, core._lamport
-        )
+        if i == 0:
+            o = cute_dsl_allreduce_add_rmsnorm(
+                partial,
+                residual_in,
+                layer.ffn_norm,
+                normalized,
+                core._lamport,
+                residual_out=residual,
+            )
+        else:
+            o = cute_dsl_allreduce_add_rmsnorm(
+                partial, residual, layer.ffn_norm, normalized, core._lamport
+            )
         activated = flashinfer_silu_and_mul(cublas_mm(o, layer.gate_up, None, None))
         mlp = cublas_mm(activated, layer.down, None, None)
         x = cute_dsl_allreduce_add_rmsnorm(
@@ -1805,6 +1819,10 @@ class DraftModel(_BaseDraftModel):
         self._kv_stream = None
         self._kv_fork = None
         self._kv_join = None
+        self._hproj_fork = None
+        self._hproj_join = None
+        self._w_joint_se = None
+        self._w_joint_h_t = None
         self._proj_zeros = None
 
     @property
@@ -1822,6 +1840,39 @@ class DraftModel(_BaseDraftModel):
             self._kv_stream = torch.cuda.Stream(device=device)
             self._kv_fork = torch.cuda.Event()
             self._kv_join = torch.cuda.Event()
+            self._hproj_fork = torch.cuda.Event()
+            self._hproj_join = torch.cuda.Event()
+
+    def _ensure_markov_joint_split(self) -> None:
+        if self._w_joint_se is not None:
+            return
+        w = self.core.w
+        if "draft_joint" in w and tuple(w["draft_joint"].shape) == (1536, 7168):
+            w_joint = w["draft_joint"]
+            self._w_joint_se = w_joint[:, :1024].contiguous()
+            self._w_joint_h_t = w_joint[:, 1024:].contiguous().t()
+
+    def launch_markov_h_proj(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.cuda.Event | None]:
+        """Launch ``hidden_states @ W_h^T`` on ``_kv_stream`` overlapped with ``local_logits``."""
+        self._ensure_markov_joint_split()
+        if (
+            self._w_joint_h_t is None
+            or not hidden_states.is_cuda
+            or hidden_states.shape[-1] != self._w_joint_h_t.shape[0]
+        ):
+            return None, None
+        self._ensure_kv_stream(hidden_states.device)
+        cur = torch.cuda.current_stream(hidden_states.device)
+        self._hproj_fork.record(cur)
+        with torch.cuda.stream(self._kv_stream):
+            self._kv_stream.wait_event(self._hproj_fork)
+            h_proj = cublas_mm(hidden_states, self._w_joint_h_t, None, None)
+            self._hproj_join.record(self._kv_stream)
+        if not torch.cuda.is_current_stream_capturing():
+            hidden_states.record_stream(self._kv_stream)
+        return h_proj, self._hproj_join
 
     def logits_processor(self, hidden, lm_head, attn_metadata, gather):
         if (
@@ -1872,6 +1923,9 @@ class DraftModel(_BaseDraftModel):
             self._proj_zeros = torch.zeros(
                 (256, core.hidden), dtype=norm_w.dtype, device=norm_w.device
             )
+        self._ensure_markov_joint_split()
+        if "draft_joint" in w and w["draft_joint"].is_cuda:
+            self._ensure_kv_stream(w["draft_joint"].device)
 
     def embed_draft_block(self, anchors, block_size):
         weight = self.core.w["embed"]
@@ -1947,6 +2001,18 @@ class DraftModel(_BaseDraftModel):
         vp_head: SoftcapVocabParallelHead,
     ) -> torch.Tensor:
         w = self.core.w
+        self._ensure_markov_joint_split()
+        h_proj = vp_head.consume_last_h_proj(hidden_states)
+        if h_proj is None and self._w_joint_h_t is not None and hidden_states.is_cuda:
+            num_reqs, block_len, hidden_dim = hidden_states.shape
+            h_proj = cublas_mm(
+                hidden_states.reshape(num_reqs * block_len, hidden_dim),
+                self._w_joint_h_t,
+                None,
+                None,
+            )
+        if h_proj is not None:
+            h_proj = h_proj.view(hidden_states.shape[0], hidden_states.shape[1], -1)
         return vp_head.rnn_markov_tokens(
             local_block,
             first_prev_tokens,
@@ -1957,6 +2023,8 @@ class DraftModel(_BaseDraftModel):
             w["draft_markov_output"],
             linear_fn=_cublas_linear,
             gate_fn=triton_markov_gate,
+            markov_joint_se=self._w_joint_se,
+            h_proj=h_proj,
         )
 
     def vocab_parallel_markov_logits(

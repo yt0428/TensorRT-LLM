@@ -129,3 +129,26 @@ def fused_spec_offsets_kernel(
     kv = tl.load(kv_lens_ptr + offs, mask=kv_mask, other=0)
     kv_off = tl.load(kv_offsets_ptr + offs, mask=kv_mask, other=0)
     tl.store(kv_lens_ptr + offs, kv + kv_off, mask=kv_mask)
+
+
+@triton.jit(do_not_specialize=["row_offset", "width", "stride_src", "stride_dst"])
+def rebase_ctx_block_tables_kernel(
+    src_ptr,
+    stride_src,
+    dst_ptr,
+    stride_dst,
+    base_pages_ptr,
+    row_offset,
+    width,
+    BLOCK_W: tl.constexpr,
+):
+    """Single-launch in-place rebase: ``dst[row_offset + i, j] = src[row_offset + i, min(j + base[i], width - 1)]``."""
+    i = tl.program_id(0).to(tl.int64)
+    col_block = tl.program_id(1)
+    j = col_block * BLOCK_W + tl.arange(0, BLOCK_W)
+    mask = j < width
+    base = tl.load(base_pages_ptr + i).to(tl.int64)
+    src_col = tl.minimum(tl.maximum(j.to(tl.int64) + base, 0), width - 1)
+    row = row_offset.to(tl.int64) + i
+    vals = tl.load(src_ptr + row * stride_src + src_col, mask=mask, other=0)
+    tl.store(dst_ptr + row * stride_dst + j.to(tl.int64), vals, mask=mask)

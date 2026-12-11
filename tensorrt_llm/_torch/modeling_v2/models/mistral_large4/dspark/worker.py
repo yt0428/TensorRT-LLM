@@ -51,6 +51,7 @@ from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 from ..ops.dspark.ctx_ops import (
     compute_gen_ctx_positions,
     prepare_next_new_tokens,
+    rebase_ctx_block_tables,
     scatter_context_latents,
 )
 from .vp_markov import SoftcapVocabParallelHead
@@ -127,6 +128,10 @@ class MistralLarge4DSparkWorker(DSparkWorker):
             self._vocab_parallel.head, SoftcapVocabParallelHead
         ):
             self._markov_tp_exchange = self._vocab_parallel.head.exchange
+            hook = getattr(draft_model, "launch_markov_h_proj", None)
+            self._vocab_parallel.head.bind_draft_h_proj(
+                hook if getattr(draft_model, "has_markov_head", False) and callable(hook) else None
+            )
             return
         mapping = self.mapping
         if (
@@ -381,6 +386,7 @@ class MistralLarge4DSparkWorker(DSparkWorker):
             vp = self._vocab_parallel
             if vp is not None and isinstance(vp.head, SoftcapVocabParallelHead):
                 vp.head.consume_last_local_hidden()
+                vp.head.drain_pending_h_proj()
 
     def sample_and_accept_draft_tokens(self, logits, attn_metadata, spec_metadata):
         num_contexts = attn_metadata.num_contexts
@@ -505,9 +511,22 @@ class MistralLarge4DSparkWorker(DSparkWorker):
             gen_rows = torch.arange(
                 num_contexts, num_contexts + num_gens, dtype=torch.long, device=prep.bonus.device
             )
-        self._ctx_block_tables_read[gen_rows] = dflash_rebased_ctx_rows(
-            self._ctx_block_tables[gen_rows], prep.rebase_pages
-        )
+        if (
+            self._ctx_block_tables.is_cuda
+            and self._ctx_block_tables_read.is_cuda
+            and self._ctx_block_tables.stride(1) == 1
+            and self._ctx_block_tables_read.stride(1) == 1
+        ):
+            rebase_ctx_block_tables(
+                self._ctx_block_tables,
+                self._ctx_block_tables_read,
+                num_contexts,
+                prep.rebase_pages,
+            )
+        else:
+            self._ctx_block_tables_read[gen_rows] = dflash_rebased_ctx_rows(
+                self._ctx_block_tables[gen_rows], prep.rebase_pages
+            )
         return {
             "lilicorr_anchor": None,
             "noise_embedding": noise_embedding,

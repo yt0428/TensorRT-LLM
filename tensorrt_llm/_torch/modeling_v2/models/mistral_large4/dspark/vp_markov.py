@@ -74,6 +74,8 @@ class SymmPairExchange(_PairExchange):
         multicast_base: int,
         compiled: object,
         fallback: _PairExchange,
+        compiled_fused_step0: object = None,
+        compiled_fused_stepn: object = None,
     ) -> None:
         super().__init__(fallback.all_reduce, tp_size, tp_rank)
         self.max_rows = max_rows
@@ -83,9 +85,13 @@ class SymmPairExchange(_PairExchange):
         self.state = state
         self.multicast_base = multicast_base
         self.compiled = compiled
+        self.compiled_fused_step0 = compiled_fused_step0
+        self.compiled_fused_stepn = compiled_fused_stepn
         self._fallback = fallback
         self._dummy_tok = torch.empty((max_rows,), dtype=torch.int64, device=uc_buf.device)
+        self._dummy_tok_i32 = torch.empty((max_rows, 1), dtype=torch.int32, device=uc_buf.device)
         self._scratch_pairs = torch.empty((max_rows, 2), dtype=torch.float32, device=uc_buf.device)
+        self._scratch_tok = torch.empty((max_rows,), dtype=torch.int32, device=uc_buf.device)
 
     def _uses_symm(self, rows: int, device: torch.device) -> bool:
         return device.type == "cuda" and 0 < rows <= self.max_rows and device == self.uc_buf.device
@@ -113,6 +119,8 @@ class SymmPairExchange(_PairExchange):
             cutlass.Int32(layout.splits),
             out_pairs,
             self._dummy_tok[:rows],
+            self._dummy_tok_i32[:rows],
+            cutlass.Int32(0),
             cutlass.Int32(0),
             self.uc_buf,
             self.peer_ptrs,
@@ -139,6 +147,8 @@ class SymmPairExchange(_PairExchange):
             cutlass.Int32(layout.splits),
             self._scratch_pairs[:rows],
             out_tok,
+            self._dummy_tok_i32[:rows],
+            cutlass.Int32(0),
             cutlass.Int32(1),
             self.uc_buf,
             self.peer_ptrs,
@@ -146,6 +156,79 @@ class SymmPairExchange(_PairExchange):
             cutlass.Int64(self.multicast_base),
         )
         return out_tok if out_dtype == torch.int64 else out_tok.to(out_dtype)
+
+    def exchange_argmax_into(self, layout: _PairLayout, tokens_i32: torch.Tensor, col: int) -> bool:
+        """Single-launch MNNVL exchange storing int32 argmax directly into ``tokens_i32[:, col]``."""
+        rows = int(layout.buffer.shape[0])
+        if rows == 0:
+            return True
+        if (
+            layout.zero_width != 0
+            or not self._uses_symm(rows, layout.buffer.device)
+            or tokens_i32.dtype != torch.int32
+            or tokens_i32.dim() != 2
+            or tokens_i32.stride(1) != 1
+        ):
+            return False
+        import cutlass
+
+        self.compiled(
+            layout.buffer,
+            cutlass.Int32(layout.splits),
+            self._scratch_pairs[:rows],
+            self._dummy_tok[:rows],
+            tokens_i32,
+            cutlass.Int32(col),
+            cutlass.Int32(2),
+            self.uc_buf,
+            self.peer_ptrs,
+            self.state,
+            cutlass.Int64(self.multicast_base),
+        )
+        return True
+
+    def fused_markov_step(
+        self,
+        *,
+        do_exchange: bool,
+        local_pairs: torch.Tensor,
+        splits: int,
+        anchor_tok: torch.Tensor,
+        tokens_out: torch.Tensor,
+        write_col: int,
+        emb_w: torch.Tensor,
+        state_in: torch.Tensor,
+        w_se: torch.Tensor,
+        h_proj: torch.Tensor,
+        joint_bias: torch.Tensor,
+        state_out: torch.Tensor,
+        emitted_out: torch.Tensor,
+    ) -> None:
+        """Launch fused (optional SymmPairExchange) + emb/state gather + W_se GEMV + MarkovGate."""
+        import cutlass
+
+        fn = self.compiled_fused_stepn if do_exchange else self.compiled_fused_step0
+        assert fn is not None
+        fn(
+            local_pairs,
+            cutlass.Int32(splits),
+            anchor_tok,
+            tokens_out,
+            cutlass.Int32(write_col),
+            emb_w,
+            cutlass.Int32(emb_w.shape[0]),
+            state_in,
+            w_se,
+            h_proj,
+            joint_bias,
+            state_out,
+            emitted_out,
+            self.uc_buf,
+            self.peer_ptrs,
+            self.state,
+            self._scratch_tok,
+            cutlass.Int64(self.multicast_base),
+        )
 
 
 def build_symm_pair_exchange(
@@ -220,6 +303,7 @@ def build_symm_pair_exchange(
         with torch.cuda.device(dev):
             sym_rows, sym_cols = cute.sym_int(), cute.sym_int()
             sym_stride = cute.sym_int64()
+            sym_k, sym_k_stride = cute.sym_int(), cute.sym_int64()
             fake_local = make_fake_tensor(
                 cutlass.Float32, (sym_rows, sym_cols), stride=(sym_stride, 1), assumed_align=4
             )
@@ -227,6 +311,9 @@ def build_symm_pair_exchange(
                 cutlass.Float32, (sym_rows, 2), stride_order=(1, 0), assumed_align=4
             )
             fake_out_t = make_fake_compact_tensor(cutlass.Int64, (sym_rows,), assumed_align=8)
+            fake_out_t32 = make_fake_tensor(
+                cutlass.Int32, (sym_rows, sym_k), stride=(sym_k_stride, 1), assumed_align=4
+            )
             fake_uc = make_fake_compact_tensor(
                 cutlass.Int32,
                 (_spk.PING_PONG, max_rows, world, 4),
@@ -238,12 +325,13 @@ def build_symm_pair_exchange(
                 cutlass.Int32, (_spk.STATE_WORDS,), assumed_align=4
             )
             stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+            use_pdl = get_env_enable_pdl()
             kernel = _spk.SymmPairExchangeKernel(
                 tp_rank=rank,
                 world_size=world,
                 max_rows=max_rows,
                 use_multicast=use_mc,
-                use_pdl=get_env_enable_pdl(),
+                use_pdl=use_pdl,
             )
             compiled = cute.compile(
                 kernel,
@@ -251,12 +339,90 @@ def build_symm_pair_exchange(
                 cutlass.Int32(1),
                 fake_out_p,
                 fake_out_t,
+                fake_out_t32,
+                cutlass.Int32(0),
                 cutlass.Int32(0),
                 fake_uc,
                 fake_ptrs,
                 fake_state,
                 cutlass.Int64(0),
                 stream,
+                options="--enable-tvm-ffi",
+            )
+
+            sym_v = cute.sym_int()
+            sym_h_stride = cute.sym_int64()
+            fake_emb = make_fake_compact_tensor(
+                cutlass.BFloat16,
+                (sym_v, _spk.MARKOV_RANK),
+                stride_order=(1, 0),
+                assumed_align=16,
+            )
+            fake_st = make_fake_compact_tensor(
+                cutlass.BFloat16,
+                (sym_rows, _spk.MARKOV_RANK),
+                stride_order=(1, 0),
+                assumed_align=16,
+            )
+            fake_wse = make_fake_compact_tensor(
+                cutlass.BFloat16,
+                (3 * _spk.MARKOV_RANK, 2 * _spk.MARKOV_RANK),
+                stride_order=(1, 0),
+                assumed_align=16,
+            )
+            fake_hproj = make_fake_tensor(
+                cutlass.BFloat16,
+                (sym_rows, 3 * _spk.MARKOV_RANK),
+                stride=(sym_h_stride, 1),
+                assumed_align=16,
+            )
+            fake_jbias = make_fake_compact_tensor(
+                cutlass.BFloat16, (3 * _spk.MARKOV_RANK,), assumed_align=16
+            )
+            fake_scratch_tok = make_fake_compact_tensor(cutlass.Int32, (max_rows,), assumed_align=4)
+            fused_args = (
+                fake_local,
+                cutlass.Int32(1),
+                fake_out_t,
+                fake_out_t32,
+                cutlass.Int32(0),
+                fake_emb,
+                cutlass.Int32(1),
+                fake_st,
+                fake_wse,
+                fake_hproj,
+                fake_jbias,
+                fake_st,
+                fake_st,
+                fake_uc,
+                fake_ptrs,
+                fake_state,
+                fake_scratch_tok,
+                cutlass.Int64(0),
+                stream,
+            )
+            compiled_fused_step0 = cute.compile(
+                _spk.FusedSymmExchangeMarkovGateKernel(
+                    tp_rank=rank,
+                    world_size=world,
+                    max_rows=max_rows,
+                    do_exchange=False,
+                    use_multicast=use_mc,
+                    use_pdl=use_pdl,
+                ),
+                *fused_args,
+                options="--enable-tvm-ffi",
+            )
+            compiled_fused_stepn = cute.compile(
+                _spk.FusedSymmExchangeMarkovGateKernel(
+                    tp_rank=rank,
+                    world_size=world,
+                    max_rows=max_rows,
+                    do_exchange=True,
+                    use_multicast=use_mc,
+                    use_pdl=use_pdl,
+                ),
+                *fused_args,
                 options="--enable-tvm-ffi",
             )
         torch.cuda.synchronize(dev)
@@ -275,6 +441,8 @@ def build_symm_pair_exchange(
         multicast_base=mc_base,
         compiled=compiled,
         fallback=fallback,
+        compiled_fused_step0=compiled_fused_step0,
+        compiled_fused_stepn=compiled_fused_stepn,
     )
     _SYMM_EXCHANGE_CACHE[key] = ex
     return ex
@@ -356,6 +524,8 @@ def rnn_markov_chain_tokens(
     gate_fn: Optional[
         Callable[[torch.Tensor, Optional[torch.Tensor]], tuple[torch.Tensor, torch.Tensor]]
     ] = None,
+    markov_joint_se: Optional[torch.Tensor] = None,
+    h_proj: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Vocab-parallel greedy RNN-Markov block chain over shard block logits."""
     num_reqs, block_size, n_cols = block_logits.shape
@@ -369,6 +539,69 @@ def rnn_markov_chain_tokens(
     lin = _default_linear if linear_fn is None else linear_fn
     gate = _default_rnn_markov_gate if gate_fn is None else gate_fn
 
+    # Fused MNNVL fast path: pre-projected h_proj + fused
+    # SymmPairExchange/reduce_input/W_se/MarkovGate + direct final-token store.
+    if (
+        markov_joint_se is not None
+        and h_proj is not None
+        and markov_joint_bias is not None
+        and biased_out is None
+        and rank == 512
+        and device.type == "cuda"
+        and block_logits.dtype == torch.bfloat16
+        and markov_output_rows.dtype == torch.bfloat16
+        and markov_output_rows.is_contiguous()
+        and isinstance(exchange, SymmPairExchange)
+        and exchange._uses_symm(num_reqs, device)
+        and exchange.compiled_fused_step0 is not None
+        and exchange.compiled_fused_stepn is not None
+    ):
+        anchor_i64 = (
+            first_prev_tokens
+            if first_prev_tokens.dtype == torch.int64 and first_prev_tokens.is_contiguous()
+            else first_prev_tokens.to(torch.int64).contiguous()
+        )
+        layout = exchange.layout(num_reqs, n_cols, device)
+        pair_buf = layout.buffer
+        out_splits = layout.splits
+
+        state_a = torch.empty((num_reqs, rank), dtype=torch.bfloat16, device=device)
+        state_b = torch.empty((num_reqs, rank), dtype=torch.bfloat16, device=device)
+        emitted = torch.empty((num_reqs, rank), dtype=torch.bfloat16, device=device)
+        cur_state = state_a
+        next_state = state_b
+
+        for step in range(block_size):
+            exchange.fused_markov_step(
+                do_exchange=step > 0,
+                local_pairs=pair_buf,
+                splits=out_splits,
+                anchor_tok=anchor_i64,
+                tokens_out=tokens,
+                write_col=step - 1 if step > 0 else 0,
+                emb_w=markov_embedding,
+                state_in=cur_state,
+                w_se=markov_joint_se,
+                h_proj=h_proj[:, step],
+                joint_bias=markov_joint_bias,
+                state_out=next_state,
+                emitted_out=emitted,
+            )
+            cur_state, next_state = next_state, cur_state
+            step_logits = block_logits[:, step]
+            local_bias = lin(emitted, markov_output_rows, None)
+            rnn_markov_add_local_argmax(
+                step_logits,
+                local_bias,
+                col_base,
+                layout,
+                softcap=softcap,
+                biased_out=None,
+            )
+        if need_final_tokens:
+            exchange.exchange_argmax_into(layout, tokens, block_size - 1)
+        return tokens
+
     joint_in = hidden_states.new_empty((num_reqs, 2 * rank + hidden_dim))
     layout = exchange.layout(num_reqs, n_cols, device)
     use_fused_gate_bias = (
@@ -376,10 +609,16 @@ def rnn_markov_chain_tokens(
         and device.type == "cuda"
         and getattr(type(gate), "__name__", "") == "TritonMarkovGate"
     )
+    can_direct_final = (
+        need_final_tokens
+        and isinstance(exchange, SymmPairExchange)
+        and layout.zero_width == 0
+        and exchange._uses_symm(num_reqs, device)
+    )
     state: Optional[torch.Tensor] = None
     pairs: torch.Tensor = first_prev_tokens
     n_slots = 1
-    total_steps = block_size + (1 if need_final_tokens else 0)
+    total_steps = block_size + (1 if (need_final_tokens and not can_direct_final) else 0)
     for step in range(total_steps):
         build_input = step < block_size
         step_hidden = hidden_states[:, step] if build_input else hidden_states[:, 0]
@@ -415,13 +654,24 @@ def rnn_markov_chain_tokens(
             softcap=softcap,
             biased_out=step_biased,
         )
-        if step + 1 < total_steps:
+        if step + 1 < block_size:
             pairs, n_slots = exchange.exchange(layout)
+        elif need_final_tokens:
+            if can_direct_final:
+                exchange.exchange_argmax_into(layout, tokens, block_size - 1)
+            else:
+                pairs, n_slots = exchange.exchange(layout)
     return tokens
 
 
 class SoftcapVocabParallelHead(VocabParallelHead):
     """``VocabParallelHead`` with exact fused tanh soft-capping and RNN-Markov drafting."""
+
+    _h_proj_hook: Optional[Callable[[torch.Tensor], tuple[torch.Tensor, torch.cuda.Event]]] = None
+    _pending_h_proj: Optional[torch.Tensor] = None
+    _pending_h_proj_event: Optional[torch.cuda.Event] = None
+    _pending_h_proj_ptr: int = 0
+    _pending_h_proj_numel: int = 0
 
     def __init__(
         self,
@@ -437,6 +687,11 @@ class SoftcapVocabParallelHead(VocabParallelHead):
         self.softcap: Optional[float] = float(softcap) if softcap else None
         self._gather_fn = gather_fn
         self._last_local_hidden: Optional[torch.Tensor] = None
+        self._h_proj_hook = None
+        self._pending_h_proj = None
+        self._pending_h_proj_event = None
+        self._pending_h_proj_ptr = 0
+        self._pending_h_proj_numel = 0
         if self.softcap is not None:
             logger.info(
                 f"Softcap vocab-parallel LM-head token selection: "
@@ -444,6 +699,22 @@ class SoftcapVocabParallelHead(VocabParallelHead):
                 f"vocab={self.vocab_size}, softcap={self.softcap}, "
                 f"symm_exchange={isinstance(self._exchange, SymmPairExchange)}"
             )
+
+    def bind_draft_h_proj(
+        self, hook: Optional[Callable[[torch.Tensor], tuple[torch.Tensor, torch.cuda.Event]]]
+    ) -> None:
+        """Register an async side-stream ``hidden @ W_h^T`` hook overlapped with ``local_logits``."""
+        self._h_proj_hook = hook
+
+    def drain_pending_h_proj(self) -> None:
+        """Wait for and clear any unconsumed side-stream ``h_proj`` event."""
+        ev = self._pending_h_proj_event
+        if ev is not None:
+            torch.cuda.current_stream().wait_event(ev)
+        self._pending_h_proj = None
+        self._pending_h_proj_event = None
+        self._pending_h_proj_ptr = 0
+        self._pending_h_proj_numel = 0
 
     def maybe_upgrade_symm_exchange(self) -> None:
         """Upgrade ``_exchange`` to :class:`SymmPairExchange` once the process group is ready."""
@@ -465,7 +736,41 @@ class SoftcapVocabParallelHead(VocabParallelHead):
     def local_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's ``[rows, shard]`` logits; remembers ``hidden_states`` for RNN-Markov."""
         self._last_local_hidden = hidden_states
+        hook = self._h_proj_hook
+        if (
+            hook is not None
+            and hidden_states.is_cuda
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] > 0
+            and isinstance(self._exchange, SymmPairExchange)
+        ):
+            self.drain_pending_h_proj()
+            h_proj, ev = hook(hidden_states)
+            if h_proj is not None:
+                self._pending_h_proj = h_proj
+                self._pending_h_proj_event = ev
+                self._pending_h_proj_ptr = int(hidden_states.data_ptr())
+                self._pending_h_proj_numel = int(hidden_states.numel())
         return self.lm_head.apply_linear(hidden_states, self.lm_head.bias)
+
+    def consume_last_h_proj(self, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
+        """Wait for and return the overlapped ``h_proj`` matching ``hidden_states``, if any."""
+        h_proj = self._pending_h_proj
+        ev = self._pending_h_proj_event
+        matched = (
+            h_proj is not None
+            and int(hidden_states.data_ptr()) == self._pending_h_proj_ptr
+            and int(hidden_states.numel()) == self._pending_h_proj_numel
+        )
+        if ev is not None:
+            torch.cuda.current_stream().wait_event(ev)
+        if matched and h_proj.is_cuda and not torch.cuda.is_current_stream_capturing():
+            h_proj.record_stream(torch.cuda.current_stream())
+        self._pending_h_proj = None
+        self._pending_h_proj_event = None
+        self._pending_h_proj_ptr = 0
+        self._pending_h_proj_numel = 0
+        return h_proj if matched else None
 
     def consume_last_local_hidden(self) -> Optional[torch.Tensor]:
         """Return and clear the hidden states passed to the preceding :meth:`local_logits` call."""
@@ -541,6 +846,8 @@ class SoftcapVocabParallelHead(VocabParallelHead):
         gate_fn: Optional[
             Callable[[torch.Tensor, Optional[torch.Tensor]], tuple[torch.Tensor, torch.Tensor]]
         ] = None,
+        markov_joint_se: Optional[torch.Tensor] = None,
+        h_proj: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Greedy DSpark RNN-Markov block draft tokens from shard block logits."""
         w_out_rows = (
@@ -561,4 +868,6 @@ class SoftcapVocabParallelHead(VocabParallelHead):
             softcap=self.softcap,
             linear_fn=linear_fn,
             gate_fn=gate_fn,
+            markov_joint_se=markov_joint_se,
+            h_proj=h_proj,
         )

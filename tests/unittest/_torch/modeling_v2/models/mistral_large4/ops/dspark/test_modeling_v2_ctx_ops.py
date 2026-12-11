@@ -11,6 +11,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark.ctx_ops im
     compute_gen_ctx_positions,
     fused_spec_offsets_op,
     prepare_next_new_tokens,
+    rebase_ctx_block_tables,
     scatter_context_latents,
 )
 
@@ -138,6 +139,44 @@ def test_fused_spec_offsets_cells(cell, certifying) -> None:  # noqa: F811
     assert torch.equal(kv, want_kv)
 
 
+@pytest.mark.parametrize(
+    "cell",
+    rebase_ctx_block_tables.CELLS,
+    ids=[c.why[:48] for c in rebase_ctx_block_tables.CELLS],
+)
+def test_rebase_ctx_block_tables_cells(cell, certifying) -> None:  # noqa: F811
+    certifying(rebase_ctx_block_tables)
+    spec = cell.spec
+    num_rows, row_offset, num_gens, width = (
+        spec["num_rows"],
+        spec["row_offset"],
+        spec["num_gens"],
+        spec["width"],
+    )
+    gen = torch.Generator(device="cuda").manual_seed(cell.seed_base())
+    src = torch.randint(
+        0, 10000, (num_rows, width), dtype=torch.int32, device="cuda", generator=gen
+    )
+    dst = torch.full((num_rows, width), -7, dtype=torch.int32, device="cuda")
+    base_pages = torch.randint(
+        0, max(2, width // 2), (num_gens,), dtype=torch.int32, device="cuda", generator=gen
+    )
+    want = rebase_ctx_block_tables.reference(src, dst, row_offset, base_pages)
+    got = rebase_ctx_block_tables(src, dst, row_offset, base_pages)
+    assert got is dst and torch.equal(got, want)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        rebase_ctx_block_tables(src, dst, row_offset, base_pages)
+    base_pages.copy_(
+        torch.randint(
+            0, max(2, width), (num_gens,), dtype=torch.int32, device="cuda", generator=gen
+        )
+    )
+    dst.fill_(-7)
+    graph.replay()
+    assert torch.equal(dst, rebase_ctx_block_tables.reference(src, dst, row_offset, base_pages))
+
+
 def test_ctx_ops_guards() -> None:
     with validating(compute_gen_ctx_positions), pytest.raises(ValueError, match="positive"):
         compute_gen_ctx_positions(
@@ -151,6 +190,13 @@ def test_ctx_ops_guards() -> None:
             torch.zeros((1, 3), dtype=torch.int32, device="cuda"),
             torch.ones((1,), dtype=torch.int32, device="cuda"),
             2,
+        )
+    with validating(rebase_ctx_block_tables), pytest.raises(ValueError, match="out of bounds"):
+        rebase_ctx_block_tables(
+            torch.zeros((2, 16), dtype=torch.int32, device="cuda"),
+            torch.zeros((2, 16), dtype=torch.int32, device="cuda"),
+            1,
+            torch.zeros((2,), dtype=torch.int32, device="cuda"),
         )
     assert (
         fused_spec_offsets_op(

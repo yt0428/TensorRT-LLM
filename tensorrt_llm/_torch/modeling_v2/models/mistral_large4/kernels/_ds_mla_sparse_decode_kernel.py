@@ -394,6 +394,57 @@ def _butterfly_sum(terms):
     return terms[0]
 
 
+@dsl_user_op
+def _atom_add_release_gpu_u32(addr, val, *, loc=None, ip=None):
+    return cutlass.Uint32(
+        _llvm.inline_asm(
+            _T.i32(),
+            [
+                cutlass.Int64(addr).ir_value(loc=loc, ip=ip),
+                cutlass.Uint32(val).ir_value(loc=loc, ip=ip),
+            ],
+            "atom.add.release.gpu.u32 $0, [$1], $2;",
+            "=r,l,r,~{memory}",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_acquire_gpu_u32(addr, *, loc=None, ip=None):
+    return cutlass.Uint32(
+        _llvm.inline_asm(
+            _T.i32(),
+            [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.acquire.gpu.u32 $0, [$1];",
+            "=r,l,~{memory}",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _create_evict_first_policy(*, loc=None, ip=None):
+    return cutlass.Int64(
+        _llvm.inline_asm(
+            _T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=False,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
 def _issue_tile_raw(
     kt,
@@ -406,6 +457,8 @@ def _issue_tile_raw(
     sRaw,
     tma_raw,
     num_raw: cutlass.Constexpr[int] = NUM_RAW,
+    skip_empty_wait: cutlass.Constexpr[bool] = False,
+    cache_hint: cutlass.Int64 = cutlass.Int64(0),
 ) -> None:
     """Gather the raw slots q = parity, parity + 2 of tile kt (16 whole 656-byte rows each)
     into the shared ring; lanes 0..3 issue one gather4 each."""
@@ -420,8 +473,9 @@ def _issue_tile_raw(
         ).load(count=4, alignment=16)
         g = kt * cutlass.Int32(RAW_PER_TILE) + cutlass.Int32(q)
         slot = g % cutlass.Int32(num_raw)
-        gph = (g // cutlass.Int32(num_raw)) % cutlass.Int32(2)
-        _wait(raw_empty.data_ptr() + slot, gph ^ cutlass.Int32(1))
+        if cutlass.const_expr(not skip_empty_wait):
+            gph = (g // cutlass.Int32(num_raw)) % cutlass.Int32(2)
+            _wait(raw_empty.data_ptr() + slot, gph ^ cutlass.Int32(1))
         if prims.elect_sync():
             prims.mbarrier_arrive_expect_tx(raw_full.data_ptr() + slot, RAW_SLOT_BYTES)
         prims.bar_warp_sync(0xFFFFFFFF)
@@ -437,6 +491,7 @@ def _issue_tile_raw(
                 rows4[1],
                 rows4[2],
                 rows4[3],
+                cache_hint,
             )
 
 
@@ -447,7 +502,9 @@ def _wait(bar, phase):
 
 
 @cute.jit
-def _tma_gather4_lanes(smem_dst, tma_desc, mbarrier, col, row0, row1, row2, row3) -> None:
+def _tma_gather4_lanes(
+    smem_dst, tma_desc, mbarrier, col, row0, row1, row2, row3, cache_hint=cutlass.Int64(0)
+) -> None:
     """Every lane issues its own `tile::gather4` TMA transaction (4 rows of one box): one
     warp instruction moves 128 rows."""
     local_barrier = prims.cvta_to(mbarrier, prims.CvtaSpace.SHARED)
@@ -464,7 +521,7 @@ def _tma_gather4_lanes(smem_dst, tma_desc, mbarrier, col, row0, row1, row2, row3
             row2,
             row3,
             local_barrier,
-            cutlass.Int64(0),
+            cache_hint,
         ],
     )
 
@@ -485,10 +542,15 @@ def _dsmla_decode_kernel(
     layer_id: cutlass.Int32,
     max_blocks: cutlass.Int32,
     bt_stride: cutlass.Int32,
+    v_b: cute.Tensor,
+    out_vup: cute.Tensor,
+    bar_buf: cute.Tensor,
     num_heads: cutlass.Constexpr[int],
     num_splits: cutlass.Constexpr[int],
     global_partials: cutlass.Constexpr[bool] = False,
     resolve_req_idx: cutlass.Constexpr[bool] = False,
+    coop_vup: cutlass.Constexpr[bool] = False,
+    evict_first_kv: cutlass.Constexpr[bool] = False,
 ) -> None:
     tidx, _, _ = cute.arch.thread_idx()
     warp = cute.arch.warp_idx()
@@ -551,12 +613,16 @@ def _dsmla_decode_kernel(
     o_full = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem)
     o_empty = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem)
     fin_full = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem)
+    vb_bar = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem)
     tmem_i32 = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem)
 
-    fast_idx: cutlass.Constexpr[bool] = resolve_req_idx and num_kt <= 2
+    fast_idx: cutlass.Constexpr[bool] = resolve_req_idx and num_kt <= 4
+    kv_hint = (
+        _create_evict_first_policy() if cutlass.const_expr(evict_first_kv) else cutlass.Int64(0)
+    )
     if warp == 0:
         if prims.elect_sync():
-            prims.mbarrier_init(q_full, 1)
+            prims.mbarrier_init(q_full, 2 if num_heads < N_MMA else 1)
             for i in cutlass.range_constexpr(st_i):
                 prims.mbarrier_init(idx_full.data_ptr() + i, 2 if fast_idx else 1)
                 prims.mbarrier_init(idx_empty.data_ptr() + i, 6)
@@ -564,7 +630,7 @@ def _dsmla_decode_kernel(
                 prims.mbarrier_init(raw_full.data_ptr() + i, 1)
                 prims.mbarrier_init(raw_empty.data_ptr() + i, 4)
             for b in cutlass.range_constexpr(num_bufs):
-                prims.mbarrier_init(kv_full.data_ptr() + b, 4 * RAW_PER_TILE)
+                prims.mbarrier_init(kv_full.data_ptr() + b, 4)
                 prims.mbarrier_init(kv_empty.data_ptr() + b, 1)
             for i in cutlass.range_constexpr(st_s):
                 prims.mbarrier_init(s_full.data_ptr() + i, 1)
@@ -578,6 +644,8 @@ def _dsmla_decode_kernel(
             prims.mbarrier_init(o_full, 1)
             prims.mbarrier_init(o_empty, 4)
             prims.mbarrier_init(fin_full, 1)
+            if cutlass.const_expr(coop_vup):
+                prims.mbarrier_init(vb_bar, 1)
     prims.fence_mbarrier_init()
     if cutlass.const_expr(eff_cluster > 1):
         prims.barrier_cluster_arrive_relaxed()
@@ -596,7 +664,11 @@ def _dsmla_decode_kernel(
     fast_layer_off = cutlass.Int32(0)
     fast_block_mask = cutlass.Int32(0)
     if cutlass.const_expr(fast_idx):
-        if (warp >= cutlass.Int32(10)) & (warp < cutlass.Int32(10 + 2 * num_kt)):
+        if cutlass.const_expr(num_kt <= 2):
+            is_fast_w = (warp >= cutlass.Int32(10)) & (warp < cutlass.Int32(10 + 2 * num_kt))
+        else:
+            is_fast_w = (warp >= cutlass.Int32(10)) | (warp < cutlass.Int32(2))
+        if is_fast_w:
             req_val_f = req_id.iterator.raw_ptr()[row]
             fast_bt_base = cutlass.Int64(req_val_f) * cutlass.Int64(bt_stride)
             fast_layer_off = layer_id * block_size
@@ -606,14 +678,22 @@ def _dsmla_decode_kernel(
     prims.griddepcontrol(prims.GridDepAction.WAIT)
 
     if cutlass.const_expr(fast_idx):
-        # Cooperative 2*num_kt-warp (64 or 128 threads, 1 token/thread) inline req_idx -> page_table
-        # lookup overlapped with W9's sQ zeroing & Q TMA. W10+W11 fill sIdx[0..63] (kt=0) and
-        # W12+W13 fill sIdx[64..127] (kt=1) simultaneously.
-        if (warp >= cutlass.Int32(10)) & (warp < cutlass.Int32(10 + 2 * num_kt)):
+        # Cooperative 2*num_kt-warp (1 token/thread) inline req_idx -> page_table lookup overlapped
+        # with W9's sQ zeroing & Q TMA. W10+W11 fill kt=0, W12+W13 kt=1, and for num_kt==4
+        # W14+W15 fill kt=2 and W0+W1 fill kt=3 simultaneously (ST_I=4, zero ring wrap).
+        if cutlass.const_expr(num_kt <= 2):
+            is_fast_w2 = (warp >= cutlass.Int32(10)) & (warp < cutlass.Int32(10 + 2 * num_kt))
+            idx_slot_f = warp - cutlass.Int32(10)
+        else:
+            is_fast_w2 = (warp >= cutlass.Int32(10)) | (warp < cutlass.Int32(2))
+            idx_slot_f = warp - cutlass.Int32(10)
+            if warp < cutlass.Int32(2):
+                idx_slot_f = warp + cutlass.Int32(6)
+        if is_fast_w2:
             idx_ptr_f = indices.iterator.raw_ptr()
             bt_ptr_f = block_table.iterator.raw_ptr()
-            kt_f = (warp - cutlass.Int32(10)) >> cutlass.Int32(1)
-            half_f = (warp - cutlass.Int32(10)) & cutlass.Int32(1)
+            kt_f = idx_slot_f >> cutlass.Int32(1)
+            half_f = idx_slot_f & cutlass.Int32(1)
             col_f = half_f * cutlass.Int32(32) + lane
             tok_f = idx_ptr_f[tok_base + kt_f * cutlass.Int32(BT) + col_f]
             slot_f = cutlass.Int32(-1)
@@ -636,17 +716,6 @@ def _dsmla_decode_kernel(
     # W9: query TMA (9 chunks of 64 bf16 x heads, SW128) and the per-tile index ring.
     # =====================================================================================
     if warp == W_IDX:
-        if cutlass.const_expr(num_heads < N_MMA):
-            # Rows num_heads..15 of every query chunk are zero (4/8-head modes run N = 16).
-            zero = cutlass.Vector.from_elements(
-                tuple(cutlass.Int32(0) for _ in range(4)), dtype=cutlass.Int32
-            )
-            for c in cutlass.range_constexpr(9):
-                for rep_ in cutlass.range_constexpr((N_MMA - num_heads) * 128 // 16 // 32):
-                    off = c * (Q_CHUNK_BYTES // 4) + num_heads * 32 + (lane + rep_ * 32) * 4
-                    (sQ.data_ptr() + off).store(zero, alignment=16)
-            prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
-            prims.bar_warp_sync(0xFFFFFFFF)
         if prims.elect_sync():
             prims.mbarrier_arrive_expect_tx(q_full, 9 * num_heads * 128)
             for c in cutlass.range_constexpr(9):
@@ -656,11 +725,37 @@ def _dsmla_decode_kernel(
                     [c * 64, 0, row],
                     q_full,
                 )
-        if cutlass.const_expr(fast_idx):
+        if cutlass.const_expr(num_heads < N_MMA):
+            # Rows num_heads..15 of every query chunk are zero (overlapped with tma_q flight).
+            zero = cutlass.Vector.from_elements(
+                tuple(cutlass.Int32(0) for _ in range(4)), dtype=cutlass.Int32
+            )
+            for c in cutlass.range_constexpr(9):
+                for rep_ in cutlass.range_constexpr((N_MMA - num_heads) * 128 // 16 // 32):
+                    off = c * (Q_CHUNK_BYTES // 4) + num_heads * 32 + (lane + rep_ * 32) * 4
+                    (sQ.data_ptr() + off).store(zero, alignment=16)
+            prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
+            prims.bar_warp_sync(0xFFFFFFFF)
+            if prims.elect_sync():
+                prims.mbarrier_arrive(q_full)
+        if cutlass.const_expr(fast_idx and num_kt > 2):
             for kt in cutlass.range(0, num_kt, 1, unroll=1):
                 _wait(idx_full.data_ptr() + kt, cutlass.Int32(0))
-                _issue_tile_raw(kt, kt, 1, lane, sIdx, raw_full, raw_empty, sRaw, tma_raw, num_raw)
-        else:
+                _issue_tile_raw(
+                    kt,
+                    kt,
+                    1,
+                    lane,
+                    sIdx,
+                    raw_full,
+                    raw_empty,
+                    sRaw,
+                    tma_raw,
+                    num_raw,
+                    False,
+                    kv_hint,
+                )
+        elif cutlass.const_expr(not fast_idx):
             idx_ptr = indices.iterator.raw_ptr()
             bt_ptr = block_table.iterator.raw_ptr()
             bt_row_base = cutlass.Int64(0)
@@ -704,7 +799,20 @@ def _dsmla_decode_kernel(
                     prims.mbarrier_arrive(idx_full.data_ptr() + st)
                 # W9 also issues the odd raw slots of this tile (W10 the even ones): the TMA unit
                 # serves one warp's requests one after another, two warps' in parallel.
-                _issue_tile_raw(kt, st, 1, lane, sIdx, raw_full, raw_empty, sRaw, tma_raw, num_raw)
+                _issue_tile_raw(
+                    kt,
+                    st,
+                    1,
+                    lane,
+                    sIdx,
+                    raw_full,
+                    raw_empty,
+                    sRaw,
+                    tma_raw,
+                    num_raw,
+                    False,
+                    kv_hint,
+                )
                 prims.bar_warp_sync(0xFFFFFFFF)
                 if prims.elect_sync():
                     prims.mbarrier_arrive(idx_empty.data_ptr() + st)
@@ -719,7 +827,20 @@ def _dsmla_decode_kernel(
             st = kt % cutlass.Int32(st_i)
             ph = (kt // cutlass.Int32(st_i)) % cutlass.Int32(2)
             _wait(idx_full.data_ptr() + st, ph)
-            _issue_tile_raw(kt, st, 0, lane, sIdx, raw_full, raw_empty, sRaw, tma_raw, num_raw)
+            _issue_tile_raw(
+                kt,
+                st,
+                0,
+                lane,
+                sIdx,
+                raw_full,
+                raw_empty,
+                sRaw,
+                tma_raw,
+                num_raw,
+                num_kt == 1,
+                kv_hint,
+            )
             if cutlass.const_expr(not fast_idx):
                 prims.bar_warp_sync(0xFFFFFFFF)
                 if prims.elect_sync():
@@ -744,7 +865,7 @@ def _dsmla_decode_kernel(
                 slot = g % cutlass.Int32(num_raw)
                 gph = (g // cutlass.Int32(num_raw)) % cutlass.Int32(2)
                 _wait(raw_full.data_ptr() + slot, gph)
-                if cutlass.const_expr(q == 0):
+                if cutlass.const_expr(q == 0 and num_kt > 1):
                     _wait(kv_empty.data_ptr() + b, (u % cutlass.Int32(2)) ^ cutlass.Int32(1))
                 rrow = (
                     slot * cutlass.Int32(RAW_SLOT_WORDS)
@@ -799,11 +920,14 @@ def _dsmla_decode_kernel(
                     + ((part ^ sw) * cutlass.Int32(4))
                 )
                 (sKV.data_ptr() + rdst).store(rope4.bitcast(cutlass.Float32), alignment=16)
-                prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
-                prims.bar_warp_sync(0xFFFFFFFF)
-                if prims.elect_sync():
-                    prims.mbarrier_arrive(raw_empty.data_ptr() + slot)
-                    prims.mbarrier_arrive(kv_full.data_ptr() + b)
+                if cutlass.const_expr(num_kt > 1):
+                    prims.bar_warp_sync(0xFFFFFFFF)
+                    if prims.elect_sync():
+                        prims.mbarrier_arrive(raw_empty.data_ptr() + slot)
+            prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
+            prims.bar_warp_sync(0xFFFFFFFF)
+            if prims.elect_sync():
+                prims.mbarrier_arrive(kv_full.data_ptr() + b)
 
     # =====================================================================================
     # W8: QK. S^T[tok, h] = K[tok, :] . Q[h, :] as FlashMLA's two half-sums (below), each
@@ -822,7 +946,8 @@ def _dsmla_decode_kernel(
         for kt in cutlass.range(0, num_kt, 1, unroll=1):
             sst = kt % cutlass.Int32(st_s)
             sph = (kt // cutlass.Int32(st_s)) % cutlass.Int32(2)
-            _wait(s_empty.data_ptr() + sst, sph ^ cutlass.Int32(1))
+            if cutlass.const_expr(num_kt > 1):
+                _wait(s_empty.data_ptr() + sst, sph ^ cutlass.Int32(1))
             # FlashMLA's dual GEMM (V32 layout): half 0 = rope dims 0-31, then NoPE chunks
             # 0, 2, 4, 6; half 1 = rope dims 32-63, then chunks 1, 3, 5, 7. Each half is its own
             # fp32 accumulator, K = 16 per MMA in that order; the softmax adds the two.
@@ -871,8 +996,27 @@ def _dsmla_decode_kernel(
     # =====================================================================================
     # W11: PV. O^T[d, h] += V^T[d, tok] . P^T[tok, h] per 128-column stripe; V^T is the
     # dequantized NoPE tile read MN-major (two 64-column chunks 16 KB apart).
+    # When fast_idx=True, W11 first issues the odd raw TMA gathers in parallel with W10
+    # (decoupled from W9's tma_q/sQ zeroing), long before p_full[0] can arrive.
     # =====================================================================================
     if warp == W_PV:
+        if cutlass.const_expr(fast_idx and num_kt <= 2):
+            for kt in cutlass.range(0, num_kt, 1, unroll=1):
+                _wait(idx_full.data_ptr() + kt, cutlass.Int32(0))
+                _issue_tile_raw(
+                    kt,
+                    kt,
+                    1,
+                    lane,
+                    sIdx,
+                    raw_full,
+                    raw_empty,
+                    sRaw,
+                    tma_raw,
+                    num_raw,
+                    num_kt == 1,
+                    kv_hint,
+                )
         idesc_pv = prims.Tcgen05InstrDesc.build(
             c_dtype=cutlass.Float32,
             a_dtype=cutlass.BFloat16,
@@ -907,9 +1051,10 @@ def _dsmla_decode_kernel(
                             (kt > cutlass.Int32(0)) or (kk != 0),
                         )
             if prims.elect_sync():
-                prims.tcgen05_commit(kv_empty.data_ptr() + b, group=prims.CTAGroup.CTA_1)
+                if cutlass.const_expr(num_kt > 1):
+                    prims.tcgen05_commit(kv_empty.data_ptr() + b, group=prims.CTAGroup.CTA_1)
+                    prims.tcgen05_commit(p_empty.data_ptr() + pst, group=prims.CTAGroup.CTA_1)
                 prims.tcgen05_commit(o_full, group=prims.CTAGroup.CTA_1)
-                prims.tcgen05_commit(p_empty.data_ptr() + pst, group=prims.CTAGroup.CTA_1)
 
     # =====================================================================================
     # W0-3: online softmax, one token per thread (TMEM lane), 16 heads per thread.
@@ -939,9 +1084,10 @@ def _dsmla_decode_kernel(
             valid = live
             if sIdx[idx_st * cutlass.Int32(BT) + t] == cutlass.Int32(-1):
                 valid = cutlass.Int32(0)
-            prims.bar_warp_sync(0xFFFFFFFF)
-            if prims.elect_sync():
-                prims.mbarrier_arrive(idx_empty.data_ptr() + idx_st)
+            if cutlass.const_expr(not fast_idx and num_kt > 1):
+                prims.bar_warp_sync(0xFFFFFFFF)
+                if prims.elect_sync():
+                    prims.mbarrier_arrive(idx_empty.data_ptr() + idx_st)
             _wait(s_full.data_ptr() + sst, sph)
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             raw = prims.tcgen05_ld(
@@ -951,9 +1097,10 @@ def _dsmla_decode_kernel(
             )
             prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
             prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
-            prims.bar_warp_sync(0xFFFFFFFF)
-            if prims.elect_sync():
-                prims.mbarrier_arrive(s_empty.data_ptr() + sst)
+            if cutlass.const_expr(num_kt > 1):
+                prims.bar_warp_sync(0xFFFFFFFF)
+                if prims.elect_sync():
+                    prims.mbarrier_arrive(s_empty.data_ptr() + sst)
             # The two QK half-sums added (ku::float2_add); invalid tokens masked to -inf.
             sv = [
                 _sel_lit(valid, _add_rn(raw[h], raw[N_MMA + h]), F32_NEG_INF) for h in range(N_MMA)
@@ -987,7 +1134,8 @@ def _dsmla_decode_kernel(
             # P^T [h][tok] bf16, K-major SW128 (one 64-token atom per head row).
             pst = kt % cutlass.Int32(st_p)
             pph = (kt // cutlass.Int32(st_p)) % cutlass.Int32(2)
-            _wait(p_empty.data_ptr() + pst, pph ^ cutlass.Int32(1))
+            if cutlass.const_expr(num_kt > 1):
+                _wait(p_empty.data_ptr() + pst, pph ^ cutlass.Int32(1))
             p_katom = pst * cutlass.Int32(N_MMA * 64)
             for h2 in cutlass.range_constexpr(N_MMA // 2):
                 pk = _bf16x2(pv[2 * h2], pv[2 * h2 + 1])
@@ -1012,15 +1160,17 @@ def _dsmla_decode_kernel(
             # FlashMLA's order), the factor on the old O and l, and whether O is rescaled.
             cst = kt % cutlass.Int32(ST_C)
             cph = (kt // cutlass.Int32(ST_C)) % cutlass.Int32(2)
-            _wait(c_empty.data_ptr() + cst, cph ^ cutlass.Int32(1))
+            if cutlass.const_expr(num_kt > 1):
+                _wait(c_empty.data_ptr() + cst, cph ^ cutlass.Int32(1))
             if live != cutlass.Int32(0):
                 for h in cutlass.range_constexpr(N_MMA):
                     sPf[cutlass.Int32(h * PF_STRIDE) + t] = pv[h]
-            if warp == 0:
-                if lane == cutlass.Int32(0):
-                    for h in cutlass.range_constexpr(N_MMA):
-                        sCorr[cst * cutlass.Int32(N_MMA) + h] = sfo[h]
-                    sFlag[cst] = should
+            if cutlass.const_expr(num_kt > 1):
+                if warp == 0:
+                    if lane == cutlass.Int32(0):
+                        for h in cutlass.range_constexpr(N_MMA):
+                            sCorr[cst * cutlass.Int32(N_MMA) + h] = sfo[h]
+                        sFlag[cst] = should
             prims.bar_warp_sync(0xFFFFFFFF)
             if prims.elect_sync():
                 prims.mbarrier_arrive(c_full.data_ptr() + cst)
@@ -1050,20 +1200,28 @@ def _dsmla_decode_kernel(
             cst = kt % cutlass.Int32(ST_C)
             cph = (kt // cutlass.Int32(ST_C)) % cutlass.Int32(2)
             _wait(c_full.data_ptr() + cst, cph)
-            flag = sFlag[cst]
-            corr = (sCorr.data_ptr() + cst * cutlass.Int32(N_MMA)).load(count=N_MMA, alignment=16)
-            if cw < cutlass.Int32(2):
-                # ku::float2_add chain from 0: d0 + d2 + ... (exact first add), in token order.
-                tsum = sPf[pf0]
-                for i2 in cutlass.range_constexpr(1, 16):
-                    tsum = _add_rn(tsum, sPf[pf0 + cutlass.Int32(2 * i2)])
-                sfo_h = sCorr[cst * cutlass.Int32(N_MMA) + lh]
-                both = _add_ftz(tsum, _shfl_bfly(tsum, 1))
-                li_part = _fma_ftz(li_part, sfo_h, both)
-            prims.bar_warp_sync(0xFFFFFFFF)
-            if prims.elect_sync():
-                prims.mbarrier_arrive(c_empty.data_ptr() + cst)
-            if cutlass.const_expr(num_kt > 1):
+            if cutlass.const_expr(num_kt == 1):
+                if cw < cutlass.Int32(2):
+                    tsum = sPf[pf0]
+                    for i2 in cutlass.range_constexpr(1, 16):
+                        tsum = _add_rn(tsum, sPf[pf0 + cutlass.Int32(2 * i2)])
+                    li_part = _add_ftz(tsum, _shfl_bfly(tsum, 1))
+            else:
+                flag = sFlag[cst]
+                corr = (sCorr.data_ptr() + cst * cutlass.Int32(N_MMA)).load(
+                    count=N_MMA, alignment=16
+                )
+                if cw < cutlass.Int32(2):
+                    # ku::float2_add chain from 0: d0 + d2 + ... (exact first add), in token order.
+                    tsum = sPf[pf0]
+                    for i2 in cutlass.range_constexpr(1, 16):
+                        tsum = _add_rn(tsum, sPf[pf0 + cutlass.Int32(2 * i2)])
+                    sfo_h = sCorr[cst * cutlass.Int32(N_MMA) + lh]
+                    both = _add_ftz(tsum, _shfl_bfly(tsum, 1))
+                    li_part = _fma_ftz(li_part, sfo_h, both)
+                prims.bar_warp_sync(0xFFFFFFFF)
+                if prims.elect_sync():
+                    prims.mbarrier_arrive(c_empty.data_ptr() + cst)
                 if kt > cutlass.Int32(0):
                     _wait(o_full, (kt - cutlass.Int32(1)) % cutlass.Int32(2))
                     prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
@@ -1159,7 +1317,173 @@ def _dsmla_decode_kernel(
         prims.tcgen05_dealloc(
             cutlass.inttoptr(tmem_raw, 6, cutlass.Float32), TMEM_COLS, group="cta_1"
         )
-    if cutlass.const_expr(global_partials):
+    if cutlass.const_expr(coop_vup):
+        # Single-launch cooperative split-K combine + V-up directly inside the partial grid.
+        # Every CTA owns `heads_per_cta` head(s) x `v_total` V-rows (chunked at <= 64 V-rows = 64 KB
+        # in the now-idle sKV), prefetches chunk 0 of v_b BEFORE the monotonic per-row GPU barrier,
+        # combines the head's FP32 partials into 1 KB sQ, and writes coalesced bf16x2 to out_vup.
+        heads_per_cta: cutlass.Constexpr[int] = (
+            num_heads // num_splits if num_heads > num_splits else 1
+        )
+        ctas_per_head: cutlass.Constexpr[int] = (
+            num_splits // num_heads if num_splits > num_heads else 1
+        )
+        v_total: cutlass.Constexpr[int] = 128 // ctas_per_head
+        v_chunk: cutlass.Constexpr[int] = 64 if v_total > 64 else v_total
+        v_chunks: cutlass.Constexpr[int] = v_total // v_chunk
+        v_bytes: cutlass.Constexpr[int] = v_chunk * D_NOPE * 2
+        t_per_v: cutlass.Constexpr[int] = THREADS // v_chunk
+        iters_v4: cutlass.Constexpr[int] = (256 // t_per_v) // 4
+
+        head_base = (
+            split * cutlass.Int32(heads_per_cta)
+            if cutlass.const_expr(num_heads > num_splits)
+            else split // cutlass.Int32(ctas_per_head)
+        )
+        v_slot = (
+            cutlass.Int32(0)
+            if cutlass.const_expr(ctas_per_head == 1)
+            else (split % cutlass.Int32(ctas_per_head)) * cutlass.Int32(v_total)
+        )
+        vb_base_addr = cutlass.Int64(v_b.iterator.toint())
+        sVb_addr = _smem_addr_u32(sKV.data_ptr())
+        vb_bar_addr = _smem_addr_u32(vb_bar.data_ptr())
+
+        # Prefetch chunk 0 of head 0's v_b slice BEFORE arriving at the inter-CTA barrier.
+        if warp == cutlass.Int32(0):
+            if prims.elect_sync():
+                prims.mbarrier_arrive_expect_tx(vb_bar, v_bytes)
+                src0 = vb_base_addr + (
+                    cutlass.Int64(head_base) * cutlass.Int64(128) + cutlass.Int64(v_slot)
+                ) * cutlass.Int64(D_NOPE * 2)
+                _cp_async_bulk_1d(sVb_addr, src0, cutlass.Int32(v_bytes), vb_bar_addr)
+
+        # Wrap-safe monotonic per-row GPU barrier across this row's `num_splits` co-resident CTAs.
+        if tidx == cutlass.Int32(0):
+            bar_addr = cutlass.Int64(bar_buf.iterator.toint()) + cutlass.Int64(row) * cutlass.Int64(
+                4
+            )
+            old_cnt = _atom_add_release_gpu_u32(bar_addr, cutlass.Uint32(1))
+            target_cnt = (old_cnt | cutlass.Uint32(num_splits - 1)) + cutlass.Uint32(1)
+            while (_ld_acquire_gpu_u32(bar_addr) - target_cnt) >= cutlass.Uint32(0x80000000):
+                pass
+        prims.barrier_cta_sync(0)
+
+        p_ptr = out.iterator.raw_ptr()
+        v_local = tidx // cutlass.Int32(t_per_v)
+        tv = tidx % cutlass.Int32(t_per_v)
+        sw_mask = (v_local * cutlass.Int32(t_per_v)) & cutlass.Int32(7)
+        vb_row_base = v_local * cutlass.Int32(D_NOPE // 2)
+
+        for hi in cutlass.range_constexpr(heads_per_cta):
+            h_cur = head_base + cutlass.Int32(hi)
+            row_base = (
+                cutlass.Int64(row) * cutlass.Int64(num_splits * num_heads) + cutlass.Int64(h_cur)
+            ) * cutlass.Int64(516)
+            # Step 1: Warp 0 computes exact FlashMLA softmax weights into sMax[0..num_splits-1].
+            if warp == cutlass.Int32(0):
+                lse_val = cutlass.Float32(-float("inf"))
+                if lane < cutlass.Int32(num_splits):
+                    lse_off = (
+                        row_base
+                        + cutlass.Int64(lane) * cutlass.Int64(num_heads * 516)
+                        + cutlass.Int64(512)
+                    )
+                    lse_val = cutlass.Float32(p_ptr[lse_off])
+                max_lse = lse_val
+                for off in cutlass.range_constexpr(5):
+                    max_lse = _fmax(max_lse, _shfl_bfly(max_lse, 16 >> off))
+                max_lse = _sel_lit(_cmp_i32("ne", max_lse, F32_NEG_INF), max_lse, F32_ZERO)
+                e_val = cutlass.Float32(0.0)
+                if lane < cutlass.Int32(num_splits):
+                    e_val = _ex2(_sub_ftz(lse_val, max_lse))
+                sum_lse = e_val
+                for off in cutlass.range_constexpr(5):
+                    sum_lse = _add_ftz(sum_lse, _shfl_bfly(sum_lse, 16 >> off))
+                global_lse = _sel_lit(
+                    _cmp_i32("ne", sum_lse, F32_ZERO),
+                    _add_ftz(_lg2(sum_lse), max_lse),
+                    F32_POS_INF,
+                )
+                if lane < cutlass.Int32(num_splits):
+                    sMax[lane] = _ex2(_sub_ftz(lse_val, global_lse))
+            prims.barrier_cta_sync(0)
+
+            # Step 2: First 128 threads combine this head's partials into 1 KB sQ[0..255].
+            if tidx < cutlass.Int32(128):
+                acc_c = []
+                for p in cutlass.range_constexpr(num_splits):
+                    w_p = sMax[cutlass.Int32(p)]
+                    o4 = (
+                        p_ptr
+                        + row_base
+                        + cutlass.Int64(p * num_heads * 516)
+                        + cutlass.Int64(tidx * cutlass.Int32(4))
+                    ).load(count=4, alignment=16)
+                    if cutlass.const_expr(p == 0):
+                        acc_c = [_mul_into_zero(w_p, o4[e]) for e in range(4)]
+                    else:
+                        acc_c = [_fma_ftz(w_p, o4[e], acc_c[e]) for e in range(4)]
+                sQ[tidx * cutlass.Int32(2)] = _bf16x2(acc_c[0], acc_c[1])
+                sQ[tidx * cutlass.Int32(2) + cutlass.Int32(1)] = _bf16x2(acc_c[2], acc_c[3])
+            prims.barrier_cta_sync(0)
+
+            # Step 3: Compute v_chunks x v_chunk V-up dot products using all 512 threads.
+            for vc in cutlass.range_constexpr(v_chunks):
+                tma_step: cutlass.Constexpr[int] = hi * v_chunks + vc
+                if cutlass.const_expr(tma_step > 0):
+                    if warp == cutlass.Int32(0):
+                        if prims.elect_sync():
+                            prims.mbarrier_arrive_expect_tx(vb_bar, v_bytes)
+                            src_vc = vb_base_addr + (
+                                cutlass.Int64(h_cur) * cutlass.Int64(128)
+                                + cutlass.Int64(v_slot + cutlass.Int32(vc * v_chunk))
+                            ) * cutlass.Int64(D_NOPE * 2)
+                            _cp_async_bulk_1d(sVb_addr, src_vc, cutlass.Int32(v_bytes), vb_bar_addr)
+                _wait(vb_bar.data_ptr(), cutlass.Int32(tma_step % 2))
+                dot0 = cutlass.Float32(0.0)
+                dot1 = cutlass.Float32(0.0)
+                for c in cutlass.range_constexpr(iters_v4):
+                    eff_chunk = (cutlass.Int32(c * t_per_v) + tv) ^ sw_mask
+                    w_idx = eff_chunk * cutlass.Int32(4)
+                    a4 = (sKV.data_ptr() + vb_row_base + w_idx).load(count=4, alignment=16)
+                    b4 = sQ.load(idx=w_idx, vector_size=4, alignment=16)
+                    for j in cutlass.range_constexpr(4):
+                        aw = a4[j].bitcast(cutlass.Int32)
+                        bw = cutlass.Int32(b4[j])
+                        a_lo = (aw << cutlass.Int32(16)).bitcast(cutlass.Float32)
+                        a_hi = (aw & cutlass.Int32(-65536)).bitcast(cutlass.Float32)
+                        b_lo = (bw << cutlass.Int32(16)).bitcast(cutlass.Float32)
+                        b_hi = (bw & cutlass.Int32(-65536)).bitcast(cutlass.Float32)
+                        dot0 = _fma_ftz(a_lo, b_lo, dot0)
+                        dot1 = _fma_ftz(a_hi, b_hi, dot1)
+                dot = dot0 + dot1
+                if cutlass.const_expr(t_per_v >= 32):
+                    dot = dot + _shfl_bfly(dot, 16)
+                if cutlass.const_expr(t_per_v >= 16):
+                    dot = dot + _shfl_bfly(dot, 8)
+                if cutlass.const_expr(t_per_v >= 8):
+                    dot = dot + _shfl_bfly(dot, 4)
+                if cutlass.const_expr(t_per_v >= 4):
+                    dot = dot + _shfl_bfly(dot, 2)
+                if cutlass.const_expr(t_per_v >= 2):
+                    dot = dot + _shfl_bfly(dot, 1)
+                if tv == cutlass.Int32(0):
+                    sMax[cutlass.Int32(64) + v_local] = dot
+                prims.barrier_cta_sync(0)
+                if tidx < cutlass.Int32(v_chunk // 2):
+                    d_lo = sMax[cutlass.Int32(64) + tidx * cutlass.Int32(2)]
+                    d_hi = sMax[cutlass.Int32(64) + tidx * cutlass.Int32(2) + cutlass.Int32(1)]
+                    out_off = (
+                        (cutlass.Int64(row) * cutlass.Int64(num_heads) + cutlass.Int64(h_cur))
+                        * cutlass.Int64(64)
+                        + cutlass.Int64((v_slot + cutlass.Int32(vc * v_chunk)) >> cutlass.Int32(1))
+                        + cutlass.Int64(tidx)
+                    )
+                    out_vup.iterator.raw_ptr()[out_off] = _bf16x2(d_lo, d_hi)
+                prims.barrier_cta_sync(0)
+        prims.griddepcontrol(prims.GridDepAction.LAUNCH_DEPENDENTS)
+    elif cutlass.const_expr(global_partials):
         prims.griddepcontrol(prims.GridDepAction.LAUNCH_DEPENDENTS)
     if cutlass.const_expr(num_splits > 1 and not global_partials):
         # FlashMLA's combine (smxx/decode/combine/combine.cu) over the cluster's partials:
@@ -1269,9 +1593,14 @@ def _launch(
         zero_i32,
         zero_i32,
         zero_i32,
+        out,
+        out,
+        indices,
         num_heads,
         num_splits,
         global_partials,
+        False,
+        False,
         False,
     ).launch(
         grid=(num_splits, 1, rows),
@@ -1334,10 +1663,15 @@ def _launch_direct(
         layer_id,
         max_blocks,
         bt_stride,
+        out,
+        out,
+        indices,
         num_heads,
         num_splits,
         False,
         True,
+        False,
+        False,
     ).launch(
         grid=(num_splits, 1, rows),
         block=(THREADS, 1, 1),
@@ -1551,7 +1885,7 @@ def _launch_global_combine(
 
 
 _GLOBAL_COMPILED: dict[tuple[int, int, int], tuple[Callable, Callable]] = {}
-_GLOBAL_DIRECT_COMPILED: dict[tuple[int, int, int], tuple[Callable, Callable]] = {}
+_GLOBAL_DIRECT_COMPILED: dict[tuple[int, int, int, bool], tuple[Callable, Callable]] = {}
 
 
 @cute.jit
@@ -1570,6 +1904,7 @@ def _launch_global_direct_partial(
     stream: cuda_driver.CUstream,
     num_heads: cutlass.Constexpr[int],
     num_splits: cutlass.Constexpr[int],
+    evict_first_kv: cutlass.Constexpr[bool] = False,
 ) -> None:
     rows = indices.shape[0]
     h_q = q.shape[1]
@@ -1605,10 +1940,15 @@ def _launch_global_direct_partial(
         layer_id,
         max_blocks,
         bt_stride,
+        workspace,
+        workspace,
+        indices,
         num_heads,
         num_splits,
         True,
         True,
+        False,
+        evict_first_kv,
     ).launch(
         grid=(num_splits, 1, rows),
         block=(THREADS, 1, 1),
@@ -1619,13 +1959,196 @@ def _launch_global_direct_partial(
     )
 
 
+@cute.jit
+def _launch_coop_direct_vup(
+    q: cute.Tensor,
+    pool: cute.Tensor,
+    indices: cute.Tensor,
+    workspace: cute.Tensor,
+    scale_log2: cutlass.Float32,
+    req_id: cute.Tensor,
+    block_table: cute.Tensor,
+    block_size: cutlass.Int32,
+    block_shift: cutlass.Int32,
+    stride_factor: cutlass.Int32,
+    layer_id: cutlass.Int32,
+    v_b: cute.Tensor,
+    out_vup: cute.Tensor,
+    bar_buf: cute.Tensor,
+    stream: cuda_driver.CUstream,
+    num_heads: cutlass.Constexpr[int],
+    num_splits: cutlass.Constexpr[int],
+    evict_first_kv: cutlass.Constexpr[bool] = False,
+) -> None:
+    rows = indices.shape[0]
+    h_q = q.shape[1]
+    tma_q = cuda.create_tensor_map_tiled(
+        global_address=q.iterator.toint(),
+        dtype=cutlass.BFloat16,
+        global_dims=[D_QK, h_q, rows],
+        global_strides=[D_QK * 2 // 16, h_q * (D_QK * 2 // 16)],
+        box_dims=[64, num_heads, 1],
+        swizzle=cuda.TensorMapSwizzle.s128b,
+    )
+    tma_raw = cuda.create_tensor_map_tiled(
+        global_address=pool.iterator.toint(),
+        dtype=cutlass.Int64,
+        global_dims=[ROW_BYTES // 8, pool.shape[0]],
+        global_strides=[ROW_BYTES // 16],
+        box_dims=[ROW_BYTES // 8, 1],
+        swizzle=cuda.TensorMapSwizzle.none,
+    )
+    max_blocks = cutlass.Int32(block_table.shape[1])
+    bt_stride = cutlass.Int32(block_table.stride[0])
+    _dsmla_decode_kernel(
+        tma_q,
+        tma_raw,
+        indices,
+        workspace,
+        scale_log2,
+        req_id,
+        block_table,
+        block_size,
+        block_shift,
+        stride_factor,
+        layer_id,
+        max_blocks,
+        bt_stride,
+        v_b,
+        out_vup,
+        bar_buf,
+        num_heads,
+        num_splits,
+        True,
+        True,
+        True,
+        evict_first_kv,
+    ).launch(
+        grid=(num_splits, 1, rows),
+        block=(THREADS, 1, 1),
+        cluster=(1, 1, 1),
+        stream=stream,
+        min_blocks_per_mp=1,
+        use_pdl=get_env_enable_pdl(),
+    )
+
+
+_COOP_DIRECT_VUP_COMPILED: dict[tuple[int, int, int, bool], Callable] = {}
+
+
+def compile_coop_direct_vup_variant(
+    num_heads: int,
+    num_splits: int,
+    device_index: int,
+    *,
+    evict_first_kv: bool = False,
+) -> Callable:
+    """Compile single-launch cooperative split-K direct decode + combine + V-up kernel."""
+    if num_heads not in SUPPORTED_HEADS or num_splits not in (8, 16, 32):
+        raise ValueError(
+            f"no coop-direct-vup variant for {num_heads} heads and {num_splits} splits"
+        )
+    key = (device_index, num_heads, num_splits, bool(evict_first_kv))
+    if key not in _COOP_DIRECT_VUP_COMPILED:
+        make = cute.runtime.make_fake_compact_tensor
+        make_strided = cute.runtime.make_fake_tensor
+        rows, h_q, n_rows = cute.sym_int64(), cute.sym_int64(), cute.sym_int64()
+        req_rows = cute.sym_int64()
+        bt_rows, bt_cols, bt_st0 = cute.sym_int64(), cute.sym_int64(), cute.sym_int64()
+        bar_len = cute.sym_int64()
+        cutlass.cuda.initialize_cuda_context(device_index)
+        workspace = make(
+            cutlass.Float32,
+            (rows, num_splits, num_heads, 516),
+            stride_order=(3, 2, 1, 0),
+            assumed_align=16,
+        )
+        v_b = make(
+            cutlass.BFloat16, (num_heads * 128, D_NOPE), stride_order=(1, 0), assumed_align=16
+        )
+        out_vup = make(
+            cutlass.Int32, (rows, num_heads, 64), stride_order=(2, 1, 0), assumed_align=16
+        )
+        bar_buf = make(cutlass.Int32, (bar_len,), assumed_align=4)
+        stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False)
+        _COOP_DIRECT_VUP_COMPILED[key] = cute.compile(
+            _launch_coop_direct_vup,
+            make(cutlass.BFloat16, (rows, h_q, D_QK), stride_order=(2, 1, 0), assumed_align=16),
+            make(cutlass.Uint8, (n_rows, ROW_BYTES), stride_order=(1, 0), assumed_align=16),
+            make(cutlass.Int32, (rows, TOPK), stride_order=(1, 0), assumed_align=16),
+            workspace,
+            cutlass.Float32(0.0),
+            make(cutlass.Int32, (req_rows,), assumed_align=4),
+            make_strided(cutlass.Int32, (bt_rows, bt_cols), stride=(bt_st0, 1), assumed_align=4),
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            cutlass.Int32(0),
+            v_b,
+            out_vup,
+            bar_buf,
+            stream,
+            num_heads,
+            num_splits,
+            bool(evict_first_kv),
+            options="--enable-tvm-ffi --opt-level 2",
+        )
+    return _COOP_DIRECT_VUP_COMPILED[key]
+
+
+def launch_coop_direct_vup(
+    coop_fn: Callable,
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    indices: torch.Tensor,
+    v_b_2d: torch.Tensor,
+    out: torch.Tensor,
+    softmax_scale: float,
+    workspace: torch.Tensor,
+    bar_buf: torch.Tensor,
+    *,
+    req_id: torch.Tensor,
+    block_table: torch.Tensor,
+    block_size: int,
+    stride_factor: int,
+    layer_id: int,
+) -> torch.Tensor:
+    """Run single-launch cooperative split-K direct decode + combine + V-up."""
+    stream = cuda_driver.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
+    pool = kv_cache.view(torch.uint8).view(-1, ROW_BYTES)
+    bs = int(block_size)
+    block_shift = (bs.bit_length() - 1) if (bs > 0 and (bs & (bs - 1)) == 0) else -1
+    coop_fn(
+        q,
+        pool,
+        indices,
+        workspace,
+        scale_log2_of(softmax_scale),
+        req_id,
+        block_table,
+        bs,
+        block_shift,
+        int(stride_factor),
+        int(layer_id),
+        v_b_2d,
+        out.view(torch.int32).view(q.shape[0], -1, 64),
+        bar_buf,
+        stream,
+    )
+    return out
+
+
 def compile_global_direct_variant(
-    num_heads: int, num_splits: int, device_index: int
+    num_heads: int,
+    num_splits: int,
+    device_index: int,
+    *,
+    evict_first_kv: bool = False,
 ) -> tuple[Callable, Callable]:
     """Compile cluster-free, zero-atomic split-K decode with inline req-index lookup + combine."""
     if num_heads not in SUPPORTED_HEADS or num_splits not in (8, 16, 32):
         raise ValueError(f"no global-direct variant for {num_heads} heads and {num_splits} splits")
-    key = (device_index, num_heads, num_splits)
+    key = (device_index, num_heads, num_splits, bool(evict_first_kv))
     if key not in _GLOBAL_DIRECT_COMPILED:
         make = cute.runtime.make_fake_compact_tensor
         make_strided = cute.runtime.make_fake_tensor
@@ -1659,6 +2182,7 @@ def compile_global_direct_variant(
             stream,
             num_heads,
             num_splits,
+            bool(evict_first_kv),
             options="--enable-tvm-ffi --opt-level 2",
         )
         combine = cute.compile(
@@ -1783,7 +2307,7 @@ def _launch_global(
 
 
 VUP_BLOCKS = 8
-VUP_BLOCKS_SUPPORTED = (2, 4, 8, 16)
+VUP_BLOCKS_SUPPORTED = (1, 2, 4, 8, 16)
 _COMBINE_VUP_COMPILED: dict[tuple[int, int, int, int], Callable] = {}
 
 

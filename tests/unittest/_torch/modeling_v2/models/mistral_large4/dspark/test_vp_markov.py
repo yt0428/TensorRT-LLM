@@ -58,6 +58,22 @@ def test_softcap_vocab_parallel_head_cpu_behavior(monkeypatch: pytest.MonkeyPatc
     assert head.consume_last_local_hidden() is h
     assert head.consume_last_local_hidden() is None
 
+    # Pending h_proj handoff validates pointer+numel match and clears cleanly on drain.
+    proj_stub = torch.randn(2, 12)
+    head._pending_h_proj = proj_stub
+    head._pending_h_proj_event = None
+    head._pending_h_proj_ptr = int(h.data_ptr())
+    head._pending_h_proj_numel = int(h.numel())
+    assert head.consume_last_h_proj(h.reshape(1, 2, 6)) is proj_stub
+    assert head.consume_last_h_proj(h) is None
+    head._pending_h_proj = proj_stub
+    head._pending_h_proj_ptr = int(h.data_ptr())
+    head._pending_h_proj_numel = int(h.numel())
+    assert head.consume_last_h_proj(torch.randn(2, 6)) is None
+    head._pending_h_proj = proj_stub
+    head.drain_pending_h_proj()
+    assert head._pending_h_proj is None
+
     monkeypatch.setattr(
         vp_markov, "allgather", lambda t, mapping, dim=-1: torch.cat([t, t], dim=dim)
     )
