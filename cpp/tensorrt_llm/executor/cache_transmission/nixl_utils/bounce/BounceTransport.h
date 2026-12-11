@@ -36,6 +36,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -214,7 +215,19 @@ public:
         return !mScattering.empty();
     }
 
+    /// Record a NIXL-registered destination slab (VRAM pool or DEVICEMAP HostSlotPool) after
+    /// verifying GPU accessibility once, so scatterWorkerLoop resolves runs in O(log S) without
+    /// per-descriptor cudaPointerGetAttributes driver-lock calls.
+    void registerVerifiedDstSlab(std::uint64_t addr, std::size_t len);
+    void deregisterVerifiedDstSlab(std::uint64_t addr, std::size_t len);
+
 private:
+    struct VerifiedDstSlab
+    {
+        std::uint64_t lo{};
+        std::uint64_t hi{};
+        std::int64_t devDelta{};
+    };
     struct ScatterJob
     {
         std::string key; // "peer\x1f rid"
@@ -279,6 +292,9 @@ private:
     bool mScatterDrainUnproven{false};
 
     std::chrono::steady_clock::time_point mNextSweep{}; // checkTimeouts() throttle (IO-thread-only)
+
+    mutable std::shared_mutex mVerifiedSlabsMu;
+    std::vector<VerifiedDstSlab> mVerifiedSlabs;
 };
 
 /// Sender role ([S]): submit() announces a WRITE via WANT; GRANT -> gather into a local arena region
@@ -555,6 +571,16 @@ public:
     [[nodiscard]] std::size_t maxChunkSizeBytes() const
     {
         return mCtx.cfg.maxChunkSizeBytes;
+    }
+
+    void registerVerifiedDstSlab(std::uint64_t addr, std::size_t len)
+    {
+        mReceiver.registerVerifiedDstSlab(addr, len);
+    }
+
+    void deregisterVerifiedDstSlab(std::uint64_t addr, std::size_t len)
+    {
+        mReceiver.deregisterVerifiedDstSlab(addr, len);
     }
 
     /// Stop threads, fail any in-flight requests, and join. Idempotent.

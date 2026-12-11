@@ -636,22 +636,68 @@ void BounceReceiver::recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, bool
     }
 }
 
+void BounceReceiver::registerVerifiedDstSlab(std::uint64_t addr, std::size_t len)
+{
+    if (addr == 0 || len == 0)
+    {
+        return;
+    }
+    TLLM_CUDA_CHECK_WARN(cudaSetDevice(mCtx.deviceId));
+    cudaPointerAttributes attr{};
+    cudaError_t const attrErr = cudaPointerGetAttributes(&attr, reinterpret_cast<void*>(addr));
+    if (attrErr != cudaSuccess)
+    {
+        (void) cudaGetLastError();
+        return;
+    }
+    std::uint64_t devBase = addr;
+    if (attr.type == cudaMemoryTypeHost)
+    {
+        if (attr.devicePointer == nullptr)
+        {
+            return;
+        }
+        devBase = reinterpret_cast<std::uint64_t>(attr.devicePointer);
+    }
+    else if (attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeManaged)
+    {
+        return;
+    }
+    VerifiedDstSlab const slab{addr, addr + len, static_cast<std::int64_t>(devBase) - static_cast<std::int64_t>(addr)};
+    std::unique_lock<std::shared_mutex> lk(mVerifiedSlabsMu);
+    auto it = std::lower_bound(mVerifiedSlabs.begin(), mVerifiedSlabs.end(), slab.lo,
+        [](VerifiedDstSlab const& s, std::uint64_t lo) { return s.lo < lo; });
+    if (it != mVerifiedSlabs.end() && it->lo == slab.lo)
+    {
+        if (slab.hi > it->hi)
+        {
+            *it = slab;
+        }
+    }
+    else
+    {
+        mVerifiedSlabs.insert(it, slab);
+    }
+}
+
+void BounceReceiver::deregisterVerifiedDstSlab(std::uint64_t addr, std::size_t len)
+{
+    if (addr == 0 || len == 0)
+    {
+        return;
+    }
+    std::unique_lock<std::shared_mutex> lk(mVerifiedSlabsMu);
+    mVerifiedSlabs.erase(std::remove_if(mVerifiedSlabs.begin(), mVerifiedSlabs.end(),
+                             [addr, hi = addr + len](VerifiedDstSlab const& s) { return s.lo == addr && s.hi == hi; }),
+        mVerifiedSlabs.end());
+}
+
 void BounceReceiver::scatterWorkerLoop()
 {
     bounceNameThread("bounceScatter");
     // Pin this worker to our device. Can't throw out of a thread fn -> warn-only (the loop's CUDA ops
     // would then target the wrong device, so this is a real fault, just non-recoverable here).
     TLLM_CUDA_CHECK_WARN(cudaSetDevice(mCtx.deviceId));
-    // Cache verified GPU-accessible [lo, hi) allocations (VRAM pools + DEVICEMAP HostSlotPools) so
-    // scatter prep avoids calling cudaPointerGetAttributes (~30 us/call) per descriptor run.
-    struct VerifiedRange
-    {
-        std::uint64_t lo;
-        std::uint64_t hi;
-        std::int64_t devDelta;
-    };
-    std::vector<VerifiedRange> verifiedRanges;
-    verifiedRanges.reserve(64);
     while (true)
     {
         ScatterJob job;
@@ -777,26 +823,32 @@ void BounceReceiver::scatterWorkerLoop()
                     auto const bufs = planBufs(ctx, nTotal);
                     std::size_t idx = 0;
                     seen = 0;
+                    std::shared_lock<std::shared_mutex> slabsLock(mVerifiedSlabsMu);
                     for (std::uint32_t i = 0; i < n && srcInBounds; ++i)
                     {
                         auto const& e = job.entries[i];
-                        // Resolve GPU-accessible destination base for both VRAM and DEVICEMAP-pinned DRAM
-                        // (HostSlotPool); reject unregistered/non-device-mapped host pointers cleanly with NACK.
+                        // Fast O(log S) lookup against NIXL-registered VRAM / DEVICEMAP HostSlotPool
+                        // slabs (0 CUDA API calls, 0 driver mutex contention on 80K fragmented runs).
                         std::uint64_t dstDevBase = e.dstAddr;
                         std::uint64_t const runEnd
                             = e.dstAddr + static_cast<std::uint64_t>(e.count - 1) * e.dstStride + e.pieceSize;
-                        bool cachedHit = false;
-                        for (auto const& r : verifiedRanges)
+                        bool verified = false;
+                        if (!mVerifiedSlabs.empty())
                         {
-                            if (e.dstAddr >= r.lo && runEnd <= r.hi)
+                            auto it = std::upper_bound(mVerifiedSlabs.begin(), mVerifiedSlabs.end(), e.dstAddr,
+                                [](std::uint64_t addr, VerifiedDstSlab const& s) { return addr < s.lo; });
+                            if (it != mVerifiedSlabs.begin())
                             {
-                                dstDevBase = static_cast<std::uint64_t>(
-                                    static_cast<std::int64_t>(e.dstAddr) + r.devDelta);
-                                cachedHit = true;
-                                break;
+                                auto const& slab = *std::prev(it);
+                                if (e.dstAddr >= slab.lo && runEnd <= slab.hi)
+                                {
+                                    dstDevBase = static_cast<std::uint64_t>(
+                                        static_cast<std::int64_t>(e.dstAddr) + slab.devDelta);
+                                    verified = true;
+                                }
                             }
                         }
-                        if (!cachedHit)
+                        if (!verified)
                         {
                             cudaPointerAttributes attr{};
                             cudaError_t const attrErr
@@ -837,20 +889,6 @@ void BounceReceiver::scatterWorkerLoop()
                                 srcInBounds = false;
                                 break;
                             }
-                            CUdeviceptr rangeStart = 0;
-                            std::size_t rangeSize = 0;
-                            if (cuPointerGetAttribute(&rangeStart, CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,
-                                    static_cast<CUdeviceptr>(e.dstAddr))
-                                    == CUDA_SUCCESS
-                                && cuPointerGetAttribute(&rangeSize, CU_POINTER_ATTRIBUTE_RANGE_SIZE,
-                                       static_cast<CUdeviceptr>(e.dstAddr))
-                                    == CUDA_SUCCESS
-                                && rangeSize > 0 && verifiedRanges.size() < 256)
-                            {
-                                verifiedRanges.push_back(VerifiedRange{static_cast<std::uint64_t>(rangeStart),
-                                    static_cast<std::uint64_t>(rangeStart) + rangeSize,
-                                    static_cast<std::int64_t>(dstDevBase) - static_cast<std::int64_t>(e.dstAddr)});
-                            }
                         }
                         for (std::uint32_t p = 0; p < e.count; ++p)
                         {
@@ -861,6 +899,7 @@ void BounceReceiver::scatterWorkerLoop()
                                 splitBudget(idx, static_cast<std::size_t>(rawPieces - seen), maxEntries));
                         }
                     }
+                    slabsLock.unlock();
                     if (srcInBounds)
                     {
                         launchErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments);

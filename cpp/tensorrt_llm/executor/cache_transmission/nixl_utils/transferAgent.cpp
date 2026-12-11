@@ -938,6 +938,16 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
     std::string localMD;
     status = mRawAgent->getLocalMD(localMD);
     TLLM_CHECK(status == NIXL_SUCCESS);
+
+#ifdef TLLM_BOUNCE_V2
+    if (mBounce && (descs.getType() == MemoryType::kVRAM || descs.getType() == MemoryType::kDRAM))
+    {
+        for (auto const& desc : descs.getDescs())
+        {
+            mBounce->transport->registerVerifiedDstSlab(static_cast<std::uint64_t>(desc.getAddr()), desc.getLen());
+        }
+    }
+#endif
 }
 
 void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
@@ -950,6 +960,16 @@ void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
     nixl_status_t status;
     status = mRawAgent->deregisterMem(NixlHelper::convertRegDlist(splitDescs), &mExtraParams);
     TLLM_CHECK(status == NIXL_SUCCESS);
+
+#ifdef TLLM_BOUNCE_V2
+    if (mBounce && (descs.getType() == MemoryType::kVRAM || descs.getType() == MemoryType::kDRAM))
+    {
+        for (auto const& desc : descs.getDescs())
+        {
+            mBounce->transport->deregisterVerifiedDstSlab(static_cast<std::uint64_t>(desc.getAddr()), desc.getLen());
+        }
+    }
+#endif
 
     // Remove entries from registry
     if (descs.getType() == MemoryType::kVRAM)

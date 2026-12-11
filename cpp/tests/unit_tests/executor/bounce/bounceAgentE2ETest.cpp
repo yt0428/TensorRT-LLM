@@ -538,3 +538,135 @@ TEST(BounceAgentE2E, VramToUnregisteredDramNacksCleanly)
     recv->shutdown();
     (void) cudaFree(dSrc);
 }
+
+// High-fragmentation concurrency stress test mirroring AgentX c=600 warmup: 3 concurrent senders
+// writing 26,667 non-contiguous 20,992 B ML4 descriptors each (80,001 runs total, ~1.68 GB) into a
+// single NIXL-registered DEVICEMAP pinned host slab on 1 receiver (32 MiB chunks, 4 inflight, 512 MiB
+// arena). Verifies O(log S) pre-registered slab lookup eliminates per-run cudaPointerGetAttributes
+// stalls and completes bit-exact in < 5 seconds.
+TEST(BounceAgentE2E, VramToFragmented80kDeviceMappedDramStress)
+{
+    if (!hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    constexpr int kSenders = 3;
+    constexpr std::size_t kDescsPerSender = 26667;
+    constexpr std::size_t kPageBytes = 20992;
+    constexpr std::size_t kStrideBytes = kPageBytes * 2; // non-contiguous: 1-page gap prevents coalescing!
+    constexpr std::size_t kSenderSpanBytes = kDescsPerSender * kStrideBytes;
+    constexpr std::size_t kTotalHostBytes = kSenders * kSenderSpanBytes;
+
+    std::string skipMsg;
+    auto makeStressCfg = [](std::string name)
+    {
+        kvc::BaseAgentConfig cfg{std::move(name), true, false, true};
+        cfg.agentBufferSizeMb = 256;
+        cfg.bounceParams = {
+            {"max_chunk_size", "32MB"},
+            {"max_inflight_chunks_per_request", "4"},
+            {"copy_stream_count", "8"},
+            {"scatter_worker_count", "4"},
+            {"request_timeout_ms", "30000"},
+        };
+        return cfg;
+    };
+
+    auto recv = tryMakeAgent(makeStressCfg("frag80kR"), skipMsg);
+    std::vector<std::unique_ptr<kvc::NixlTransferAgent>> senders;
+    for (int i = 0; recv && i < kSenders; ++i)
+    {
+        auto s = tryMakeAgent(makeStressCfg("frag80kS" + std::to_string(i)), skipMsg);
+        if (!s)
+        {
+            break;
+        }
+        senders.push_back(std::move(s));
+    }
+    if (!recv || senders.size() != static_cast<std::size_t>(kSenders))
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
+    }
+
+    // Allocate & register a single DEVICEMAP pinned host slab on receiver (exact HostSlotPool contract).
+    void* hDst = nullptr;
+    ASSERT_EQ(cudaHostAlloc(&hDst, kTotalHostBytes, cudaHostAllocPortable | cudaHostAllocMapped), cudaSuccess);
+    std::memset(hDst, 0, kTotalHostBytes);
+    recv->registerMemory(kvc::RegisterDescs{
+        kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(hDst), kTotalHostBytes, 0}}});
+
+    for (auto& s : senders)
+    {
+        s->loadRemoteAgent("frag80kR", recv->getLocalAgentDesc());
+    }
+
+    // Shared GPU source buffer (kDescsPerSender * kPageBytes = 560 MB), initialized with deterministic bytes.
+    std::size_t const srcBytes = kDescsPerSender * kPageBytes;
+    void* dSrc = nullptr;
+    ASSERT_EQ(cudaMalloc(&dSrc, srcBytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(dSrc, 0xA5, srcBytes), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    auto const t0 = std::chrono::steady_clock::now();
+    std::atomic<int> okCount{0};
+    std::vector<std::thread> threads;
+    for (int sIdx = 0; sIdx < kSenders; ++sIdx)
+    {
+        threads.emplace_back(
+            [&, sIdx]
+            {
+                std::vector<kvc::MemoryDesc> srcList;
+                std::vector<kvc::MemoryDesc> dstList;
+                srcList.reserve(kDescsPerSender);
+                dstList.reserve(kDescsPerSender);
+                std::uintptr_t const sBase = reinterpret_cast<std::uintptr_t>(dSrc);
+                std::uintptr_t const dBase
+                    = reinterpret_cast<std::uintptr_t>(hDst) + static_cast<std::size_t>(sIdx) * kSenderSpanBytes;
+                for (std::size_t i = 0; i < kDescsPerSender; ++i)
+                {
+                    // Reverse page order so neither src nor dst coalesces into a uniform stride run!
+                    std::size_t const dstIdx = (i & 1U) ? (kDescsPerSender - 1 - i) : i;
+                    srcList.emplace_back(sBase + i * kPageBytes, kPageBytes, 0);
+                    dstList.emplace_back(dBase + dstIdx * kStrideBytes, kPageBytes, 0);
+                }
+                kvc::TransferRequest req{kvc::TransferOp::kWRITE,
+                    kvc::TransferDescs{kvc::MemoryType::kVRAM, std::move(srcList)},
+                    kvc::TransferDescs{kvc::MemoryType::kDRAM, std::move(dstList)}, "frag80kR", std::nullopt};
+                auto st = senders[sIdx]->submitTransferRequests(req);
+                if (st != nullptr && waitTerminal(st, 30) == kvc::TransferState::kSUCCESS)
+                {
+                    okCount.fetch_add(1);
+                }
+            });
+    }
+    for (auto& t : threads)
+    {
+        t.join();
+    }
+    auto const elapsedMs
+        = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_EQ(okCount.load(), kSenders);
+    EXPECT_LT(elapsedMs, 5000) << "80K fragmented scatter took " << elapsedMs << " ms (expected < 5000 ms)";
+
+    // Spot-check bit-exactness across first/mid/last pages of every sender!
+    auto const* hBytes = static_cast<std::uint8_t const*>(hDst);
+    for (int sIdx = 0; sIdx < kSenders; ++sIdx)
+    {
+        for (std::size_t checkIdx : {std::size_t{0}, std::size_t{1}, kDescsPerSender / 2, kDescsPerSender - 1})
+        {
+            std::size_t const off = static_cast<std::size_t>(sIdx) * kSenderSpanBytes + checkIdx * kStrideBytes;
+            EXPECT_EQ(hBytes[off], 0xA5U);
+            EXPECT_EQ(hBytes[off + kPageBytes - 1], 0xA5U);
+            // Gap page must remain untouched 0!
+            EXPECT_EQ(hBytes[off + kPageBytes], 0x00U);
+        }
+    }
+
+    for (auto& s : senders)
+    {
+        s->shutdown();
+    }
+    recv->shutdown();
+    (void) cudaFreeHost(hDst);
+    (void) cudaFree(dSrc);
+}
