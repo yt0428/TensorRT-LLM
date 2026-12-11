@@ -37,6 +37,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     BROKER_INDETERMINATE_RC,
     DEFAULT_BROKER_BUSY_RETRY_DELAYS_S,
     DEFAULT_HEAD_NODE_ENV,
+    DEFAULT_PENDING_QUEUE_FAILOVER_S,
     DEFAULT_SLURM_TIMEOUT_S,
     DEFAULT_STALLED_IDLE_WITH_PENDING_S,
     ENV_BROKER_CLI,
@@ -46,6 +47,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
     ENV_SLURM_HELPER_ARGS,
     ENV_SLURM_PYTHON,
     MAINTENANCE_REASON_TOKENS,
+    PENDING_QUEUE_FAILOVER_REASON,
     SITE_MAINTENANCE_FILENAME,
     SUBMITTED_LEASES_FILENAME,
     AccessPreflightResult,
@@ -5079,3 +5081,472 @@ def test_ensure_capacity_hol_skips_oversized_job_to_provision_fitting_job(
     assert "max_nodes=8" in d_dup.reason
     assert "hol_fit" not in d_dup.reason
     assert len(sub_dup) == 0
+
+
+def test_pending_queue_failover_cancels_starved_leases_and_fails_over_pending(
+    tmp_path: Path,
+) -> None:
+    """Starved PENDING (Priority/Resources) leases with a healthy peer trigger safe QUEUE_FAILOVER."""
+    from dataclasses import replace
+
+    from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import poll_spool_job
+
+    assert DEFAULT_PENDING_QUEUE_FAILOVER_S == pytest.approx(2700.0)
+    assert PENDING_QUEUE_FAILOVER_REASON == "pending_queue_failover"
+
+    spool = tmp_path / "spool-queue-failover"
+    pdir = spool / "pending"
+    pdir.mkdir(parents=True)
+    entry = spool / "session_entry.sh"
+    entry.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+
+    spec = LeaseSpec(
+        cluster="site-a",
+        role="bench",
+        spool=str(spool),
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        account="perf-acct",
+        wall_time="04:00:00",
+        container_image="/raid/images/trtllm.sqsh",
+        storage_mode="shared_fs",
+        max_concurrent_leases=4,
+    )
+
+    with pytest.raises(ValueError, match="pending_queue_failover_s"):
+        LeaseSupervisor(spec, entry, pending_queue_failover_s=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="pending_queue_failover_s"):
+        LeaseSupervisor(spec, entry, pending_queue_failover_s=float("nan"))
+
+    t0 = 100_000.0
+    (spool / SUBMITTED_LEASES_FILENAME).write_text(
+        json.dumps(
+            {
+                "8101": {"nodes": 1, "wall_s": 14400, "submitted_at": t0},
+                "8102": {"nodes": 2, "wall_s": 14400, "submitted_at": t0 + 100.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pdir / "job-a.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-qf-a wall=1800\necho a\n",
+        encoding="utf-8",
+    )
+    (pdir / "job-b.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=8 nodes=2 token=tok-qf-b wall=1800\necho b\n",
+        encoding="utf-8",
+    )
+
+    state: dict[str, Any] = {
+        "jobs": [
+            {
+                "job_id": "8101",
+                "job_name": "perfopt-bench-lease-1n-p001",
+                "state": "PENDING",
+                "nodes": 1,
+                "reason": "(Priority)",
+            },
+            {
+                "job_id": "8102",
+                "job_name": "perfopt-bench-lease-2n-p002",
+                "state": "PENDING",
+                "nodes": 2,
+                "reason": "(Priority)",
+            },
+        ],
+        "cancelled": [],
+        "submits": [],
+    }
+
+    def _runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if cmd[0] == "squeue":
+            lines = [
+                f"{j['job_id']}|{j['state']}|{j['nodes']}|4:00:00|4:00:00|{j['job_name']}|{j['reason']}"
+                for j in state["jobs"]
+            ]
+            return CommandOutput(0, stdout="\n".join(lines) + ("\n" if lines else ""))
+        if cmd[0] == "scancel":
+            jid = cmd[1]
+            state["cancelled"].append(jid)
+            state["jobs"] = [j for j in state["jobs"] if j["job_id"] != jid]
+            return CommandOutput(0, stdout="")
+        if cmd[0] == "sbatch" or (cmd[0] in ("sh", "bash") and "sbatch" in " ".join(cmd)):
+            state["submits"].append(cmd)
+            return CommandOutput(0, stdout="8999;site-a\n")
+        return CommandOutput(1, stderr=f"unexpected command: {cmd}")
+
+    sup = LeaseSupervisor(spec, entry, runner=_runner)
+    sup.save_state(
+        replace(
+            LeaseState.from_spec(spec, job_id="8101", status="PENDING", attempt_id="att-qf-1"),
+            successor_job_id="8102",
+        )
+    )
+
+    # 1. Below threshold (1200s < 2700s): returns ALREADY_PENDING, zero cancels!
+    d_early = sup.ensure_capacity_for_pending(
+        max_wall_s=14400,
+        max_nodes=8,
+        now=t0 + 1200.0,
+        has_healthy_peer_site=True,
+    )
+    assert d_early.action == "ALREADY_PENDING"
+    assert state["cancelled"] == []
+    assert state["submits"] == []
+    assert (pdir / "job-a.sh").is_file()
+    assert (pdir / "job-b.sh").is_file()
+
+    # 2. Explicitly disabled (pending_queue_failover_s <= 0): never cancels even past 4000s.
+    d_disabled = sup.ensure_capacity_for_pending(
+        max_wall_s=14400,
+        max_nodes=8,
+        now=t0 + 4000.0,
+        pending_queue_failover_s=0.0,
+        has_healthy_peer_site=True,
+    )
+    assert d_disabled.action == "ALREADY_PENDING"
+    assert state["cancelled"] == []
+
+    # 3. Past threshold (both >= 2700s) with healthy peer & running == 0 -> QUEUE_FAILOVER!
+    d_failover = sup.ensure_capacity_for_pending(
+        max_wall_s=14400,
+        max_nodes=8,
+        now=t0 + 2800.0,
+        has_healthy_peer_site=True,
+    )
+    assert d_failover.action == "QUEUE_FAILOVER"
+    assert d_failover.job_id == "8101,8102"
+    assert d_failover.nodes == 3
+    assert "pending lease(s) starved >=2700s with healthy peer site available" in d_failover.reason
+    assert "cancelled ['8101', '8102'] and failed over pending jobs" in d_failover.reason
+    assert state["cancelled"] == ["8101", "8102"]
+    assert state["submits"] == []
+    assert not (spool / SITE_MAINTENANCE_FILENAME).exists()
+    assert sup._maintenance_blocked_until == 0.0
+
+    for jid, tok in (("job-a", "tok-qf-a"), ("job-b", "tok-qf-b")):
+        assert not (pdir / f"{jid}.sh").exists()
+        assert (spool / "done" / f"{jid}.rc").read_text(encoding="utf-8").strip() == "75"
+        rec = json.loads((spool / "done" / f"{jid}.json").read_text(encoding="utf-8"))
+        assert rec["name"] == jid
+        assert rec["rc"] == 75
+        assert rec["reason"] == "pending_queue_failover"
+        assert rec["token"] == tok
+        polled = poll_spool_job(spool, jid, token=tok)
+        assert polled.done is True
+        assert polled.rc == 75
+        assert polled.reason == "pending_queue_failover"
+
+    persisted = LeaseState.load(sup.state_path)
+    assert persisted.job_id == ""
+    assert persisted.successor_job_id == ""
+    assert persisted.status == "RELEASED"
+    assert persisted.last_decision == "QUEUE_FAILOVER"
+    assert "8101" in persisted.previous_job_ids
+    assert "8102" in persisted.previous_job_ids
+
+    # 4. Pre-restart legacy PENDING lease (missing from .submitted_leases.json): tracked via
+    #    _pending_first_seen and cleaned up automatically once no longer PENDING.
+    spool_legacy = tmp_path / "spool-legacy-pending"
+    (spool_legacy / "pending").mkdir(parents=True)
+    (spool_legacy / "pending" / "legacy-job.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 token=tok-leg wall=1800\necho legacy\n",
+        encoding="utf-8",
+    )
+    entry_leg = spool_legacy / "session_entry.sh"
+    entry_leg.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+    spec_leg = replace(spec, spool=str(spool_legacy))
+    leg_state: dict[str, Any] = {
+        "jobs": [
+            {
+                "job_id": "8201",
+                "job_name": "perfopt-bench-lease-1n-old1",
+                "state": "PENDING",
+                "nodes": 1,
+                "reason": "(Resources)",
+            },
+            {
+                "job_id": "8202",
+                "job_name": "perfopt-bench-lease-1n-old2",
+                "state": "PENDING",
+                "nodes": 1,
+                "reason": "(Priority)",
+            },
+        ],
+        "cancelled": [],
+    }
+
+    def _leg_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd = tuple(str(a) for a in argv)
+        if cmd[0] == "squeue":
+            lines = [
+                f"{j['job_id']}|{j['state']}|{j['nodes']}|4:00:00|4:00:00|{j['job_name']}|{j['reason']}"
+                for j in leg_state["jobs"]
+            ]
+            return CommandOutput(0, stdout="\n".join(lines) + ("\n" if lines else ""))
+        if cmd[0] == "scancel":
+            jid = cmd[1]
+            leg_state["cancelled"].append(jid)
+            leg_state["jobs"] = [j for j in leg_state["jobs"] if j["job_id"] != jid]
+            return CommandOutput(0, stdout="")
+        return CommandOutput(1, stderr=f"unexpected command: {cmd}")
+
+    sup_leg = LeaseSupervisor(spec_leg, entry_leg, runner=_leg_runner)
+    t1 = 200_000.0
+    d_l1 = sup_leg.ensure_capacity_for_pending(
+        max_wall_s=14400, max_nodes=8, now=t1, has_healthy_peer_site=True
+    )
+    assert d_l1.action == "ALREADY_PENDING"
+    assert sup_leg._pending_first_seen == {"8201": t1, "8202": t1}
+
+    # Lease 8202 leaves PENDING (cancelled externally) -> auto-pruned from _pending_first_seen.
+    leg_state["jobs"] = [j for j in leg_state["jobs"] if j["job_id"] != "8202"]
+    d_l2 = sup_leg.ensure_capacity_for_pending(
+        max_wall_s=14400, max_nodes=8, now=t1 + 1200.0, has_healthy_peer_site=True
+    )
+    assert d_l2.action == "ALREADY_PENDING"
+    assert sup_leg._pending_first_seen == {"8201": t1}
+    assert leg_state["cancelled"] == []
+
+    # At t1 + 2700s -> 8201 crosses threshold and triggers QUEUE_FAILOVER!
+    d_l3 = sup_leg.ensure_capacity_for_pending(
+        max_wall_s=14400, max_nodes=8, now=t1 + 2700.0, has_healthy_peer_site=True
+    )
+    assert d_l3.action == "QUEUE_FAILOVER"
+    assert d_l3.job_id == "8201"
+    assert leg_state["cancelled"] == ["8201"]
+    assert sup_leg._pending_first_seen == {}
+    assert not (spool_legacy / "pending" / "legacy-job.sh").exists()
+    rec_leg = json.loads((spool_legacy / "done" / "legacy-job.json").read_text(encoding="utf-8"))
+    assert rec_leg["rc"] == 75
+    assert rec_leg["reason"] == "pending_queue_failover"
+    assert rec_leg["token"] == "tok-leg"
+
+
+def test_pending_queue_failover_safety_controls_no_peer_running_lease_and_partial_pending(
+    tmp_path: Path,
+) -> None:
+    """Enforce queue failover safety gates: peer required, running leases untouched, partial pending preserved."""
+    t0 = 300_000.0
+
+    def _make_case(
+        name: str,
+        jobs: list[dict[str, Any]],
+        submitted: dict[str, dict[str, Any]],
+    ) -> tuple[Path, LeaseSupervisor, dict[str, Any]]:
+        spool = tmp_path / name
+        (spool / "pending").mkdir(parents=True)
+        (spool / "pending" / "bench-1.sh").write_text(
+            "#!/bin/bash\n#spool: gpus=4 token=tok-safe wall=1800\necho bench\n",
+            encoding="utf-8",
+        )
+        entry = spool / "session_entry.sh"
+        entry.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+        if submitted:
+            (spool / SUBMITTED_LEASES_FILENAME).write_text(
+                json.dumps(submitted),
+                encoding="utf-8",
+            )
+        spec = LeaseSpec(
+            cluster="site-a",
+            role="bench",
+            spool=str(spool),
+            nodes=1,
+            gpus_per_node=4,
+            partition="gpu-part",
+            account="perf-acct",
+            wall_time="04:00:00",
+            container_image="/raid/images/trtllm.sqsh",
+            storage_mode="shared_fs",
+            max_concurrent_leases=4,
+        )
+        st: dict[str, Any] = {"jobs": list(jobs), "cancelled": [], "submits": []}
+
+        def _runner(argv: Sequence[str]) -> CommandOutput:
+            cmd = tuple(str(a) for a in argv)
+            if cmd[0] == "squeue":
+                lines = [
+                    f"{j['job_id']}|{j['state']}|{j['nodes']}|4:00:00|4:00:00|{j['job_name']}|{j['reason']}"
+                    for j in st["jobs"]
+                ]
+                return CommandOutput(0, stdout="\n".join(lines) + ("\n" if lines else ""))
+            if cmd[0] == "scancel":
+                jid = cmd[1]
+                st["cancelled"].append(jid)
+                st["jobs"] = [j for j in st["jobs"] if j["job_id"] != jid]
+                return CommandOutput(0, stdout="")
+            if cmd[0] == "sbatch" or (cmd[0] in ("sh", "bash") and "sbatch" in " ".join(cmd)):
+                st["submits"].append(cmd)
+                return CommandOutput(0, stdout="9999;site-a\n")
+            return CommandOutput(1, stderr=f"unexpected command: {cmd}")
+
+        return spool, LeaseSupervisor(spec, entry, runner=_runner), st
+
+    # Safety Control A: has_healthy_peer_site=False -> NEVER cancel even after 4000s!
+    spool_a, sup_a, st_a = _make_case(
+        "case-no-peer",
+        jobs=[
+            {
+                "job_id": "9001",
+                "job_name": "perfopt-bench-lease-1n-np1",
+                "state": "PENDING",
+                "nodes": 1,
+                "reason": "(Priority)",
+            }
+        ],
+        submitted={"9001": {"nodes": 1, "wall_s": 14400, "submitted_at": t0}},
+    )
+    d_a = sup_a.ensure_capacity_for_pending(
+        max_wall_s=14400,
+        max_nodes=8,
+        now=t0 + 4000.0,
+        has_healthy_peer_site=False,
+    )
+    assert d_a.action == "ALREADY_PENDING"
+    assert st_a["cancelled"] == []
+    assert (spool_a / "pending" / "bench-1.sh").is_file()
+    assert not (spool_a / "done" / "bench-1.rc").exists()
+
+    # Safety Control B: 1 RUNNING lease + 1 PENDING lease waiting 4000s -> NEVER cancel either!
+    spool_b, sup_b, st_b = _make_case(
+        "case-running-present",
+        jobs=[
+            {
+                "job_id": "9100",
+                "job_name": "perfopt-bench-lease-1n-run1",
+                "state": "RUNNING",
+                "nodes": 1,
+                "reason": "node01",
+            },
+            {
+                "job_id": "9101",
+                "job_name": "perfopt-bench-lease-1n-pd1",
+                "state": "PENDING",
+                "nodes": 1,
+                "reason": "(Priority)",
+            },
+        ],
+        submitted={"9101": {"nodes": 1, "wall_s": 14400, "submitted_at": t0}},
+    )
+    _write_watcher(
+        spool_b,
+        watcher="n0-9100",
+        slurm_job="9100",
+        alive_epoch=t0 + 3995.0,
+        ends_at_epoch=t0 + 5200.0,
+        devices=["0", "1", "2", "3"],
+        free=[],
+        running=[{"id": "active-job", "devices": ["0", "1", "2", "3"], "wall_s": 1200}],
+    )
+    d_b = sup_b.ensure_capacity_for_pending(
+        max_wall_s=14400,
+        max_nodes=8,
+        now=t0 + 4000.0,
+        has_healthy_peer_site=True,
+    )
+    assert d_b.action == "ALREADY_PENDING"
+    assert st_b["cancelled"] == []
+    assert (spool_b / "pending" / "bench-1.sh").is_file()
+    assert not (spool_b / "done" / "bench-1.rc").exists()
+
+    # Safety Control C: 1 starved PENDING (4000s) + 1 fresh PENDING (500s) -> cancel ONLY starved
+    # lease and preserve pending/*.sh for the remaining fresh PENDING lease.
+    spool_c, sup_c, st_c = _make_case(
+        "case-partial-starved",
+        jobs=[
+            {
+                "job_id": "9201",
+                "job_name": "perfopt-bench-lease-1n-old",
+                "state": "PENDING",
+                "nodes": 1,
+                "reason": "(Priority)",
+            },
+            {
+                "job_id": "9202",
+                "job_name": "perfopt-bench-lease-1n-new",
+                "state": "PENDING",
+                "nodes": 1,
+                "reason": "(Resources)",
+            },
+        ],
+        submitted={
+            "9201": {"nodes": 1, "wall_s": 14400, "submitted_at": t0},
+            "9202": {"nodes": 1, "wall_s": 14400, "submitted_at": t0 + 3500.0},
+        },
+    )
+    d_c = sup_c.ensure_capacity_for_pending(
+        max_wall_s=14400,
+        max_nodes=8,
+        now=t0 + 4000.0,
+        has_healthy_peer_site=True,
+    )
+    assert d_c.action == "QUEUE_FAILOVER"
+    assert d_c.job_id == "9201"
+    assert st_c["cancelled"] == ["9201"]
+    assert "preserved pending jobs for 1 remaining pending lease(s)" in d_c.reason
+    assert (spool_c / "pending" / "bench-1.sh").is_file()
+    assert not (spool_c / "done" / "bench-1.rc").exists()
+
+    # Safety Control D: maintenance-blocked PENDING lease takes precedence over QUEUE_FAILOVER.
+    _spool_d, sup_d, st_d = _make_case(
+        "case-maint-precedence",
+        jobs=[
+            {
+                "job_id": "9301",
+                "job_name": "perfopt-bench-lease-1n-m1",
+                "state": "PENDING",
+                "nodes": 1,
+                "reason": "(ReqNodeNotAvail, Reserved for maintenance)",
+            }
+        ],
+        submitted={"9301": {"nodes": 1, "wall_s": 14400, "submitted_at": t0}},
+    )
+    d_d = sup_d.ensure_capacity_for_pending(
+        max_wall_s=14400,
+        max_nodes=8,
+        now=t0 + 4000.0,
+        has_healthy_peer_site=True,
+    )
+    assert d_d.action == "MAINTENANCE_BLOCKED"
+    assert st_d["cancelled"] == ["9301"]
+
+    # Safety Control E: running/*.sh exists -> only triggers once oldest pending script age >= threshold.
+    spool_e, sup_e, st_e = _make_case(
+        "case-running-file-age",
+        jobs=[
+            {
+                "job_id": "9401",
+                "job_name": "perfopt-bench-lease-1n-r1",
+                "state": "PENDING",
+                "nodes": 1,
+                "reason": "(Priority)",
+            }
+        ],
+        submitted={"9401": {"nodes": 1, "wall_s": 14400, "submitted_at": t0}},
+    )
+    (spool_e / "running").mkdir(parents=True)
+    (spool_e / "running" / "in-flight.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    pending_script_e = spool_e / "pending" / "bench-1.sh"
+    os.utime(pending_script_e, (t0 + 3500.0, t0 + 3500.0))
+    d_e_hold = sup_e.ensure_capacity_for_pending(
+        max_wall_s=14400,
+        max_nodes=8,
+        now=t0 + 4000.0,
+        has_healthy_peer_site=True,
+    )
+    assert d_e_hold.action == "ALREADY_PENDING"
+    assert st_e["cancelled"] == []
+
+    os.utime(pending_script_e, (t0, t0))
+    d_e_go = sup_e.ensure_capacity_for_pending(
+        max_wall_s=14400,
+        max_nodes=8,
+        now=t0 + 4000.0,
+        has_healthy_peer_site=True,
+    )
+    assert d_e_go.action == "QUEUE_FAILOVER"
+    assert st_e["cancelled"] == ["9401"]
+    assert not pending_script_e.exists()
+    assert (spool_e / "done" / "bench-1.rc").read_text(encoding="utf-8").strip() == "75"
