@@ -39,6 +39,7 @@ MPI_COMM: Any = None
 WS: Any = None
 dispatch: Any = None
 combine: Any = None
+combine_sparse: Any = None
 gather_list: Any = None
 A2A: Any = None
 a2a_dispatch: Any = None
@@ -406,10 +407,183 @@ def check_unified_moe_dispatch_c10d_ragged() -> None:
                     os.environ[key] = value
 
 
+def _sparse_combine_inputs(counts, seed: int, rank: int, local_experts: int):
+    """Build consistent multi-rank sparse finalize+combine inputs for ``rank``."""
+    ids_per_rank = []
+    wts_per_rank = []
+    for r in range(WORLD):
+        g_r = _gen(seed + 31, r)
+        ids_r = torch.argsort(
+            torch.rand((counts[r], EXPERTS), generator=g_r, device="cuda"), dim=1
+        )[:, :TOPK].to(torch.int32)
+        wts_r = torch.softmax(
+            torch.randn((counts[r], TOPK), generator=g_r, device="cuda"), dim=1
+        ).to(torch.bfloat16)
+        ids_per_rank.append(ids_r)
+        wts_per_rank.append(wts_r)
+    all_ids = torch.cat(ids_per_rank, dim=0)
+    all_wts = torch.cat(wts_per_rank, dim=0)
+    g = _gen(seed + 97, rank)
+    lo_exp = rank * local_experts
+    hi_exp = lo_exp + local_experts
+    inside = (all_ids >= lo_exp) & (all_ids < hi_exp)
+    idx = torch.full_like(all_ids, -1)
+    slots = int(inside.sum())
+    if slots > 0:
+        idx[inside] = torch.randperm(slots, generator=g, device="cuda").to(torch.int32)
+    permuted = (torch.randn((slots + 64, HIDDEN), generator=g, device="cuda") * 2.0).to(
+        torch.bfloat16
+    )
+    n = counts[rank]
+    shared = (torch.randn((n, HIDDEN), device="cuda", generator=g) * 0.3).to(torch.bfloat16)
+    residual = (torch.randn((n, HIDDEN), device="cuda", generator=g) * 4.0).to(torch.bfloat16)
+    return permuted, idx, all_wts, ids_per_rank[rank], shared, residual
+
+
+def _assert_sentinels_clean(where: str) -> None:
+    torch.cuda.synchronize()
+    MPI_COMM.Barrier()
+    dirty = int((WS.buffer.view(torch.int16) != -32768).sum().item())
+    assert dirty == 0, f"{where}: {dirty} non-sentinel words remain in Lamport workspace"
+
+
+def check_one_shot_sparse_combine_cells() -> None:
+    for cell in _cells(combine_sparse):
+        counts = cell.spec["counts"]
+        local_experts = cell.spec["local_experts"]
+        norm = cell.spec["norm"]
+        seed = cell.seed_base()
+        w = _norm_weight(seed) if norm else None
+        if cell.spec.get("graph"):
+            sites = cell.spec["sites"]
+            d_in = [_dispatch_inputs(counts[RANK], 10 + s, RANK) for s in range(sites)]
+            sc_in = [
+                _sparse_combine_inputs(counts, 10 + s, RANK, local_experts) for s in range(sites)
+            ]
+            dispatch(*d_in[0], counts, WS)
+            combine_sparse(
+                sc_in[0][0],
+                sc_in[0][1],
+                sc_in[0][2],
+                sc_in[0][3],
+                sc_in[0][4],
+                sc_in[0][5].clone() if norm else None,
+                w,
+                1e-5,
+                counts,
+                local_experts,
+                WS,
+            )
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                c_out = []
+                for s in range(sites):
+                    dispatch(*d_in[s], counts, WS)
+                    c_out.append(
+                        combine_sparse(
+                            sc_in[s][0],
+                            sc_in[s][1],
+                            sc_in[s][2],
+                            sc_in[s][3],
+                            sc_in[s][4],
+                            sc_in[s][5] if norm else None,
+                            w,
+                            1e-5,
+                            counts,
+                            local_experts,
+                            WS,
+                        )
+                    )
+            for r_idx in range(REPLAYS):
+                rseed = seed + 1000 * (r_idx + 1)
+                for s in range(sites):
+                    fresh = _sparse_combine_inputs(counts, rseed + s, RANK, local_experts)
+                    cap = min(sc_in[s][0].shape[0], fresh[0].shape[0])
+                    sc_in[s][0][:cap].copy_(fresh[0][:cap])
+                    sc_in[s][1].copy_(fresh[1].clamp(max=cap - 1))
+                    sc_in[s][2].copy_(fresh[2])
+                    sc_in[s][3].copy_(fresh[3])
+                    sc_in[s][4].copy_(fresh[4])
+                    sc_in[s][5].copy_(fresh[5])
+                res_in = [sc[5].clone() for sc in sc_in]
+                graph.replay()
+                for s in (0, sites - 1):
+                    every = [
+                        _sparse_combine_inputs(counts, rseed + s, r, local_experts)
+                        for r in range(WORLD)
+                    ]
+                    perms, idxs, wtss = [], [], []
+                    for r in range(WORLD):
+                        cap_r = min(
+                            _sparse_combine_inputs(counts, 10 + s, r, local_experts)[0].shape[0],
+                            every[r][0].shape[0],
+                        )
+                        perms.append(every[r][0][:cap_r])
+                        idxs.append(every[r][1].clamp(max=cap_r - 1))
+                        wtss.append(every[r][2])
+                    ref, ref_res = combine_sparse.reference(
+                        perms,
+                        idxs,
+                        wtss,
+                        sc_in[s][4],
+                        res_in[s] if norm else None,
+                        w,
+                        1e-5,
+                        counts,
+                        WS,
+                    )
+                    if norm:
+                        _bitwise(sc_in[s][5], ref_res, f"sparse graph {counts} site {s} residual")
+                        _within_one_ulp(c_out[s], ref, f"sparse graph {counts} site {s} norm")
+                    else:
+                        _bitwise(c_out[s], ref, f"sparse graph {counts} site {s}")
+        else:
+            d_args = _dispatch_inputs(counts[RANK], seed, RANK)
+            dispatch(*d_args, counts, WS)
+            perm, idx, wts, ids_own, shared, residual = _sparse_combine_inputs(
+                counts, seed, RANK, local_experts
+            )
+            res_in = residual.clone() if norm else None
+            out = combine_sparse(
+                perm,
+                idx,
+                wts,
+                ids_own,
+                shared,
+                residual if norm else None,
+                w,
+                1e-5,
+                counts,
+                local_experts,
+                WS,
+            )
+            every = [_sparse_combine_inputs(counts, seed, r, local_experts) for r in range(WORLD)]
+            ref, ref_res = combine_sparse.reference(
+                [e[0] for e in every],
+                [e[1] for e in every],
+                [e[2] for e in every],
+                shared,
+                res_in,
+                w,
+                1e-5,
+                counts,
+                WS,
+            )
+            if norm:
+                _bitwise(residual, ref_res, f"lamport_moe_combine_sparse {counts} residual")
+                _within_one_ulp(out, ref, f"lamport_moe_combine_sparse {counts} norm")
+            else:
+                _bitwise(out, ref, f"lamport_moe_combine_sparse {counts}")
+            del d_args, perm, idx, wts, ids_own, shared, residual, res_in, out, every, ref, ref_res
+        _assert_sentinels_clean(f"sparse_combine {counts}")
+        DRIVEN[cell.why] = 1
+
+
 MPI_CHECKS: List[Callable[[], None]] = [
     check_allgather_list_cells,
     check_one_shot_eager_cells,
     check_one_shot_graph_cells,
+    check_one_shot_sparse_combine_cells,
     check_a2a_cells,
     check_unified_moe_comm_cells,
     check_unified_moe_dispatch_c10d_ragged,
@@ -428,7 +602,7 @@ def _validating(entry_obj) -> None:
 
 
 def _run_one_mpi_rank() -> int:
-    global RANK, WORLD, NODES, GROUP, MPI_COMM, WS, dispatch, combine, gather_list
+    global RANK, WORLD, NODES, GROUP, MPI_COMM, WS, dispatch, combine, combine_sparse, gather_list
     global A2A, a2a_dispatch, a2a_combine, a2a_payload
     global unified_dispatch, unified_combine, unified_payload, COMM_HANDLE_CLS
     faulthandler.dump_traceback_later(MPI_DEADLINE_S, exit=True)
@@ -458,6 +632,7 @@ def _run_one_mpi_rank() -> int:
     )
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm.lamport_moe_combine import (  # noqa: E501
         lamport_moe_combine,
+        lamport_moe_combine_sparse,
     )
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm.lamport_moe_dispatch import (  # noqa: E501
         build_moe_comm_workspace,
@@ -475,7 +650,12 @@ def _run_one_mpi_rank() -> int:
     MPI_COMM = mpi_comm()
     NODES = len(set(MPI_COMM.allgather(socket.gethostname())))
     GROUP = list(range(WORLD))
-    dispatch, combine, gather_list = lamport_moe_dispatch, lamport_moe_combine, allgather_list
+    dispatch, combine, combine_sparse, gather_list = (
+        lamport_moe_dispatch,
+        lamport_moe_combine,
+        lamport_moe_combine_sparse,
+        allgather_list,
+    )
     a2a_dispatch, a2a_combine, a2a_payload = (
         a2a_moe_dispatch,
         a2a_moe_combine,
@@ -490,6 +670,7 @@ def _run_one_mpi_rank() -> int:
     for e in (
         dispatch,
         combine,
+        combine_sparse,
         gather_list,
         a2a_dispatch,
         a2a_combine,
@@ -497,7 +678,7 @@ def _run_one_mpi_rank() -> int:
         unified_combine,
     ):
         _validating(e)
-    WS = build_moe_comm_workspace(HIDDEN, 1024, RANK, WORLD)
+    WS = build_moe_comm_workspace(HIDDEN, 2048 if WORLD == 4 else 1024, RANK, WORLD)
     if WORLD == 4:
         mapping = Mapping(
             world_size=WORLD, rank=RANK, tp_size=WORLD, moe_ep_size=WORLD, enable_attention_dp=True
@@ -522,6 +703,7 @@ def _run_one_mpi_rank() -> int:
         for cells in (
             lamport_moe_dispatch.CELLS,
             lamport_moe_combine.CELLS,
+            lamport_moe_combine_sparse.CELLS,
             allgather_list.CELLS,
             a2a_moe_dispatch.CELLS,
             a2a_moe_combine.CELLS,

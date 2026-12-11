@@ -11,7 +11,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 
-from ._moe_workspace import MoeCommHandle, use_one_shot
+from ._moe_workspace import MoeCommHandle, get_a2a, use_one_shot
 from ._moe_workspace import build_moe_comm_handle as build_moe_comm_handle
 from ._moe_workspace import moe_combine_payload as moe_combine_payload
 from .a2a_moe_dispatch import a2a_moe_dispatch
@@ -69,9 +69,10 @@ class MoeDispatch(OpWrapper):
         if use_one_shot(counts, comm):
             return lamport_moe_dispatch(codes, scales, ids, weights, counts, comm.lamport)
         scales_2d = scales.view(codes.shape[0], codes.shape[1] // 8)
-        if comm.a2a is not None:
+        a2a = get_a2a(comm)
+        if a2a is not None:
             out_codes, out_scales, out_ids, out_weights = a2a_moe_dispatch(
-                codes, scales_2d, ids, weights, counts, comm.a2a
+                codes, scales_2d, ids, weights, counts, a2a
             )
             return out_codes, out_scales.view(-1), out_ids, out_weights
         sizes = None if len(set(counts)) == 1 else list(counts)
@@ -94,11 +95,12 @@ class MoeDispatch(OpWrapper):
     ):
         if use_one_shot(counts, comm):
             return lamport_moe_dispatch.reference(per_rank_inputs, counts, comm.lamport)
-        if comm.a2a is not None:
+        a2a = get_a2a(comm)
+        if a2a is not None:
             per_rank_2d = [
                 (c, s.view(c.shape[0], c.shape[1] // 8), i, w) for c, s, i, w in per_rank_inputs
             ]
-            return a2a_moe_dispatch.reference(per_rank_2d, comm.a2a.ep_rank, comm.a2a.num_experts)
+            return a2a_moe_dispatch.reference(per_rank_2d, a2a.ep_rank, a2a.num_experts)
         per_rank_2d = [
             (c, s.view(c.shape[0], c.shape[1] // 8), i, w) for c, s, i, w in per_rank_inputs
         ]
@@ -120,8 +122,9 @@ class MoeDispatch(OpWrapper):
             lamport_moe_dispatch.is_valid(codes, scales, ids, weights, counts, comm.lamport)
             return
         scales_2d = scales.view(codes.shape[0], codes.shape[1] // 8)
-        if comm.a2a is not None:
-            a2a_moe_dispatch.is_valid(codes, scales_2d, ids, weights, counts, comm.a2a)
+        a2a = get_a2a(comm)
+        if a2a is not None:
+            a2a_moe_dispatch.is_valid(codes, scales_2d, ids, weights, counts, a2a)
             return
         sizes = None if len(set(counts)) == 1 else list(counts)
         if comm.dp_pg is not None and sizes is not None:

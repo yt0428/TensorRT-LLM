@@ -15,7 +15,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
     flashinfer_fused_add_rmsnorm,
 )
 
-from ._moe_workspace import MoeCommHandle, use_one_shot
+from ._moe_workspace import MoeCommHandle, get_a2a, use_one_shot
 from .a2a_moe_combine import a2a_moe_combine
 from .lamport_moe_combine import lamport_moe_combine
 
@@ -71,8 +71,9 @@ class MoeCombine(OpWrapper):
             )
         # MV2-EXCEPTION(op): shape-boundary fallback past one-shot crossover uses
         # a2a_moe_combine/reducescatter + add + optional flashinfer_fused_add_rmsnorm.
-        if comm.a2a is not None:
-            routed = a2a_moe_combine(partial, comm.a2a)
+        a2a = get_a2a(comm)
+        if a2a is not None:
+            routed = a2a_moe_combine(partial, a2a)
         else:
             sizes = None if len(set(counts)) == 1 else list(counts)
             routed = reducescatter(partial, sizes, comm.dp_group, comm.dp_pg)
@@ -98,7 +99,7 @@ class MoeCombine(OpWrapper):
             return lamport_moe_combine.reference(
                 partials, shared, residual, norm_weight, eps, counts, comm.lamport
             )
-        if comm.a2a is not None:
+        if get_a2a(comm) is not None:
             assert hits is not None
             routed = a2a_moe_combine.reference(partials, hits)
         else:
@@ -133,8 +134,9 @@ class MoeCombine(OpWrapper):
             )
             return
         assert (residual is None) == (norm_weight is None), "residual and norm_weight go together"
-        if comm.a2a is not None:
-            a2a_moe_combine.is_valid(partial, comm.a2a)
+        a2a = get_a2a(comm)
+        if a2a is not None:
+            a2a_moe_combine.is_valid(partial, a2a)
         else:
             assert partial.shape == (sum(counts), comm.hidden) and partial.dtype == torch.bfloat16
         assert shared.shape == (counts[comm.lamport.rank], comm.hidden)

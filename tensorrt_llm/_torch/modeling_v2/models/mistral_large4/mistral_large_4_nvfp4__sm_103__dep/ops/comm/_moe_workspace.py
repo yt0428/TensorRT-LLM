@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import torch
@@ -32,24 +32,27 @@ from ...kernels.comm import _moe_lamport_kernel as _k
 _SLOTS = int(_k.SLOTS.value)
 #: Bitwise bf16 -0.0, the in-band "not arrived" word, as an int16 fill value.
 _SENTINEL = int(_k.SENTINEL.value)
+#: Trailing 64B-aligned words (divisible by 32) per peer slot reserved for multi-round in-band acks.
+_ACK_WORDS = 32
 #: Invalid expert slot id required by TRTLLM-Gen MoE kernels for unrouted rows.
 _INVALID_TOKEN_EXPERT_ID = -1
-#: Total-row ceiling where one-shot Lamport beats MNNVL AlltoAll (4-rank ragged up to 1024, uniform up to 768).
+#: Total-row ceiling where one-shot Lamport beats MNNVL AlltoAll when tiled Lamport is off.
 _A2A_ONE_SHOT_TOTAL_ROWS = 3072
 
 
 @dataclass(frozen=True)
 class MoeCommWorkspace:
-    """The slots the attention-DP expert path's one-shot gather and reduce-scatter move rows
-    through (``lamport_moe_dispatch``, ``lamport_moe_combine``; kernels in
-    ``_moe_lamport_kernel``).
+    """The slots the attention-DP expert path's one-shot and tiled gather/reduce-scatter move rows
+    through (``lamport_moe_dispatch``, ``lamport_moe_combine``, ``lamport_moe_combine_sparse``;
+    kernels in ``_moe_lamport_kernel``).
 
-    ``buffer`` is this rank's ``[3, world, max_rows * hidden]`` bf16 symmetric buffer, region
-    ``p`` of a slot holding what rank ``p`` sent this rank, every word -0.0 until a row lands on
-    it and again once its receiver has read it. ``peers`` holds every rank's buffer address,
-    mapped into this rank, in rank order. ``state`` is the ``[2]`` int32 device slot counter and
-    its arrival count: every launch of either kernel reads and advances it, so the tensors are
-    shared state although the dataclass is frozen. One workspace per rank per process.
+    ``buffer`` is this rank's ``[3, world, region]`` bf16 symmetric buffer where
+    ``region = max_rows * hidden + 32`` (trailing 64B-aligned ack words), region ``p`` of a slot
+    holding what rank ``p`` sent this rank, every word -0.0 until a row lands on it and again once
+    its receiver has read it. ``peers`` holds every rank's buffer address, mapped into this rank,
+    in rank order. ``state`` is the ``[2]`` int32 device slot counter and its arrival count: every
+    launch of either kernel reads and advances it, so the tensors are shared state although the
+    dataclass is frozen. One workspace per rank per process.
     """
 
     hidden: int
@@ -62,13 +65,37 @@ class MoeCommWorkspace:
     handle: object
     peers: torch.Tensor
     state: torch.Tensor
+    region: int = 0
+    peer_buffers: tuple[torch.Tensor, ...] = ()
+
+    @property
+    def region_words(self) -> int:
+        return self.region if self.region > 0 else self.max_rows * self.hidden
+
+    @property
+    def ack_off(self) -> int:
+        return self.max_rows * self.hidden
+
+    def remote_peers(self, dtype: torch.dtype = torch.int16) -> tuple[torch.Tensor, ...]:
+        """Return 7 remote peer buffer views in rotated order ``(rank + 1..world-1) % world``,
+        padded with ``self.buffer`` for unused peer slots so Triton sees 16B-aligned pointer args."""
+        self_v = self.buffer.view(dtype)
+        if not self.peer_buffers:
+            return (self_v,) * 7
+        rems = [
+            self.peer_buffers[(self.rank + step) % self.world].view(dtype)
+            for step in range(1, self.world)
+        ]
+        while len(rems) < 7:
+            rems.append(self_v)
+        return tuple(rems)
 
 
 def build_moe_comm_workspace(hidden: int, max_rows: int, rank: int, world: int) -> MoeCommWorkspace:
     """Bring up the group, pin and rendezvous the slots, fill them not-ready.
 
     Collective: every rank of the group calls it with the same ``hidden`` and ``max_rows``,
-    outside any graph capture. Allocates ``3 * world * max_rows * hidden`` bf16 of symmetric
+    outside any graph capture. Allocates ``3 * world * (max_rows * hidden + 32)`` bf16 of symmetric
     memory per rank and compiles nothing (the kernels are Triton, compiled on their first
     launch). Returns once every rank's slots hold the sentinel, so no rank's first row lands on
     unfilled memory.
@@ -86,12 +113,16 @@ def build_moe_comm_workspace(hidden: int, max_rows: int, rank: int, world: int) 
     ensure_process_group(rank, world)
     created = not already_up
     dev = torch.device("cuda", torch.cuda.current_device())
-    buffer = symm_mem.empty((_SLOTS, world, max_rows * hidden), dtype=torch.bfloat16, device=dev)
+    region = max_rows * hidden + _ACK_WORDS
+    buffer = symm_mem.empty((_SLOTS, world, region), dtype=torch.bfloat16, device=dev)
     buffer.view(torch.int16).fill_(_SENTINEL)
     group = dist.group.WORLD
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
+    peer_buffers = tuple(
+        handle.get_buffer(peer, buffer.shape, buffer.dtype) for peer in range(world)
+    )
     peers = torch.tensor(
-        [handle.get_buffer(peer, buffer.shape, buffer.dtype).data_ptr() for peer in range(world)],
+        [buf.data_ptr() for buf in peer_buffers],
         dtype=torch.int64,
         device=dev,
     )
@@ -115,6 +146,8 @@ def build_moe_comm_workspace(hidden: int, max_rows: int, rank: int, world: int) 
         handle=handle,
         peers=peers,
         state=state,
+        region=region,
+        peer_buffers=peer_buffers,
     )
 
 
@@ -416,8 +449,9 @@ def build_moe_alltoall(
 class MoeCommHandle:
     """Load-time MoE communication bundle for ``moe_dispatch`` and ``moe_combine``.
 
-    Holds the one-shot Lamport workspace (``max(counts) <= one_shot_max_rows``) alongside the
-    large-step backend fixed at load: MNNVL one-sided AlltoAll (``a2a is not None``) or NCCL
+    Holds the Lamport workspace (single-round up to ``one_shot_max_rows``, or multi-round tiled
+    across all step sizes when ``tiled_lamport=True``) alongside the optional large-step fallback:
+    MNNVL one-sided AlltoAll (allocated lazily via ``get_a2a`` only if invoked) or NCCL
     ``allgather_list`` / per-tensor ``allgather`` + ``reducescatter`` (``dp_group``, ``dp_pg``).
     """
 
@@ -427,6 +461,23 @@ class MoeCommHandle:
     dp_pg: Optional[object]
     hidden: int
     one_shot_max_rows: int
+    tiled_lamport: bool = False
+    _a2a_spec: Optional[tuple[Mapping, int, int, int]] = None
+    _a2a_cache: list[Optional[MoeAlltoAllWorkspace]] = field(default_factory=lambda: [None])
+
+
+def get_a2a(comm: MoeCommHandle) -> Optional[MoeAlltoAllWorkspace]:
+    """Return the MNNVL AlltoAll workspace, lazily allocating it on first use if configured."""
+    if comm.a2a is not None:
+        return comm.a2a
+    if comm._a2a_cache[0] is not None:
+        return comm._a2a_cache[0]
+    if comm._a2a_spec is None:
+        return None
+    mapping, num_experts, top_k, max_num_tokens = comm._a2a_spec
+    ws = build_moe_alltoall(mapping, num_experts, top_k, max_num_tokens, comm.hidden)
+    comm._a2a_cache[0] = ws
+    return ws
 
 
 def build_moe_comm_handle(
@@ -442,32 +493,48 @@ def build_moe_comm_handle(
     """Build the rank's load-time MoE communication workspaces and select the large-step backend."""
     dp_group = list(mapping.tp_group)
     lamport = build_moe_comm_workspace(hidden, one_shot_max_rows, mapping.tp_rank, len(dp_group))
-    a2a = (
-        build_moe_alltoall(mapping, num_experts, top_k, max_num_tokens, hidden)
+    tiled_lamport = len(dp_group) == a2a_world
+    a2a_spec = (
+        (mapping, num_experts, top_k, max_num_tokens)
         if max_num_tokens > one_shot_max_rows and len(dp_group) == a2a_world
         else None
     )
     return MoeCommHandle(
         lamport=lamport,
-        a2a=a2a,
+        a2a=None,
         dp_group=dp_group,
         dp_pg=dp_pg,
         hidden=hidden,
         one_shot_max_rows=one_shot_max_rows,
+        tiled_lamport=tiled_lamport,
+        _a2a_spec=a2a_spec,
     )
 
 
+def _has_a2a(comm: MoeCommHandle) -> bool:
+    return comm.a2a is not None or comm._a2a_cache[0] is not None or comm._a2a_spec is not None
+
+
 def use_one_shot(counts: Sequence[int], comm: MoeCommHandle) -> bool:
-    """Return True when ``counts`` routes through one-shot Lamport rather than A2A or NCCL."""
-    if max(counts) > comm.one_shot_max_rows:
+    """Return True when ``counts`` routes through Lamport rather than A2A or NCCL."""
+    widest = max(counts)
+    if comm.tiled_lamport:
+        if widest <= comm.one_shot_max_rows or not _has_a2a(comm):
+            return True
+        # Multi-round tiled sparse Lamport avoids world * widest A2A padding on ragged steps
+        # (fill <= 60%, e.g. 1-2 prefill ranks alongside decode ranks); when most ranks hold
+        # large uniform batches, 1-hop MNNVL A2A avoids the 2-hop Lamport ring copy.
+        return 5 * sum(counts) <= 3 * len(comm.dp_group) * widest
+    if widest > comm.one_shot_max_rows:
         return False
-    return comm.a2a is None or sum(counts) <= _A2A_ONE_SHOT_TOTAL_ROWS
+    return not _has_a2a(comm) or sum(counts) <= _A2A_ONE_SHOT_TOTAL_ROWS
 
 
 def moe_combine_payload(counts: Sequence[int], comm: MoeCommHandle) -> Optional[torch.Tensor]:
     """Return the in-workspace combine payload when this step uses MNNVL AlltoAll, else None."""
-    if use_one_shot(counts, comm) or comm.a2a is None:
+    if use_one_shot(counts, comm):
         return None
-    return comm.a2a.get_combine_payload_tensor_in_workspace(
-        max(counts), comm.hidden, torch.bfloat16
-    )
+    a2a = get_a2a(comm)
+    if a2a is None:
+        return None
+    return a2a.get_combine_payload_tensor_in_workspace(max(counts), comm.hidden, torch.bfloat16)

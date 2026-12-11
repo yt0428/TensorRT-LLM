@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The Triton kernels of the attention-DP expert path's one-shot collectives.
+"""The Triton kernels of the attention-DP expert path's one-shot and tiled Lamport collectives.
 
-``dispatch_kernel`` is ``lamport_moe_dispatch``'s gather of every rank's routed-expert inputs, and
-``combine_kernel`` is ``lamport_moe_combine``'s reduce-scatter of the expert partials with the
-add of the shared expert (and, on request, of the residual and the next layer's RMSNorm).
-Both move rows through a ``MoeCommWorkspace`` (``_moe_workspace.py``): ``[3, world, region]``
-16-bit words of symmetric memory per rank, region ``p`` of a slot holding what rank ``p`` sent
-this rank.
+``dispatch_kernel`` is ``lamport_moe_dispatch``'s gather of every rank's routed-expert inputs,
+``combine_kernel`` is ``lamport_moe_combine``'s reduce-scatter of expert partials, and
+``sparse_combine_kernel`` is ``lamport_moe_combine_sparse``'s fused sparse finalize +
+reduce-scatter with the add of the shared expert (and, on request, of the residual and the next
+layer's RMSNorm). All three move rows through a ``MoeCommWorkspace`` (``_moe_workspace.py``):
+``[3, world, region]`` 16-bit words of symmetric memory per rank, region ``p`` of a slot holding
+what rank ``p`` sent this rank (plus an 8-word aligned in-band ack slot at ``ack_off``).
 
 Lamport readiness, in band: every word of a slot holds bf16 -0.0 (0x8000) until a peer's row
 lands on it, a sender never stores that pattern (it stores +0.0 in its place), and a receiver
@@ -16,9 +17,10 @@ A 16-bit store is never torn, so a word that is not the sentinel holds the sende
 
 Slots rotate on the device: every launch reads the current slot from ``state[0]`` and its last
 program to finish advances it (``state[1]`` counts the arrivals), so a captured graph replays
-onto whichever slot is current. A peer writes slot ``s`` again only three collectives later,
-after it has received this rank's rows of the two in between, which this rank sends only after
-its earlier launch -- the one that read slot ``s`` and stored the sentinel back -- completed.
+onto whichever slot is current. Multi-round tiled calls (and rounds where any rank holds 0 rows)
+enable ``SYNC_ACK`` so program 0 exchanges a 1-word in-band ack per peer on the active slot,
+preserving strict 3-slot causal ordering across consecutive rounds regardless of routing skew
+or ragged rank counts.
 
 Each kernel runs in two phases per program: every send first, then every receive. With no more
 programs than SMs every program is resident, so a program polling for a peer's row never holds
@@ -45,6 +47,13 @@ def _count(q, c0, c1, c2, c3, c4, c5, c6, c7):
 
 
 @triton.jit
+def _rcount(q, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows):
+    """Rank ``q``'s active row count in the tile ``[row_off, row_off + tile_rows)``."""
+    rem = _count(q, c0, c1, c2, c3, c4, c5, c6, c7) - row_off
+    return tl.maximum(0, tl.minimum(tile_rows, rem))
+
+
+@triton.jit
 def _offset(q, c0, c1, c2, c3, c4, c5, c6, c7):
     """Rank ``q``'s first gathered row: the counts of the ranks before it."""
     n = tl.where(q > 0, c0, 0) + tl.where(q > 1, c1, 0) + tl.where(q > 2, c2, 0)
@@ -59,6 +68,13 @@ def _widest(c0, c1, c2, c3, c4, c5, c6, c7):
         tl.maximum(tl.maximum(c0, c1), tl.maximum(c2, c3)),
         tl.maximum(tl.maximum(c4, c5), tl.maximum(c6, c7)),
     )
+
+
+@triton.jit
+def _rwidest(c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows):
+    """The largest rank's active row count in the tile ``[row_off, row_off + tile_rows)``."""
+    rem = _widest(c0, c1, c2, c3, c4, c5, c6, c7) - row_off
+    return tl.maximum(0, tl.minimum(tile_rows, rem))
 
 
 @triton.jit
@@ -86,16 +102,201 @@ def _advance(state, programs):
 
 
 @triton.jit
-def _peer(peers, q):
-    """Rank ``q``'s buffer, mapped into this rank. Symmetric buffers are page-aligned; saying so
-    lets the stores through it vectorize to 16 B."""
-    return tl.multiple_of(tl.load(peers + q), 16).to(tl.pointer_type(tl.int16))
+def _store_remote(step, off, vals, mask, r0, r1, r2, r3, r4, r5, r6, WORLD: tl.constexpr):
+    """Store ``vals`` to remote peer ``(rank + step + 1) % WORLD`` via a direct 16B-aligned ptr."""
+    if WORLD > 1:
+        if step == 0:
+            tl.store(r0 + off, vals, mask=mask)
+    if WORLD > 2:
+        if step == 1:
+            tl.store(r1 + off, vals, mask=mask)
+    if WORLD > 3:
+        if step == 2:
+            tl.store(r2 + off, vals, mask=mask)
+    if WORLD > 4:
+        if step == 3:
+            tl.store(r3 + off, vals, mask=mask)
+    if WORLD > 5:
+        if step == 4:
+            tl.store(r4 + off, vals, mask=mask)
+    if WORLD > 6:
+        if step == 5:
+            tl.store(r5 + off, vals, mask=mask)
+    if WORLD > 7:
+        if step == 6:
+            tl.store(r6 + off, vals, mask=mask)
+
+
+@triton.jit
+def _store_remote_all(off, vals, mask, r0, r1, r2, r3, r4, r5, r6, WORLD: tl.constexpr):
+    """Store ``vals`` to every remote peer via direct 16B-aligned peer buffer pointers."""
+    if WORLD > 1:
+        tl.store(r0 + off, vals, mask=mask)
+    if WORLD > 2:
+        tl.store(r1 + off, vals, mask=mask)
+    if WORLD > 3:
+        tl.store(r2 + off, vals, mask=mask)
+    if WORLD > 4:
+        tl.store(r3 + off, vals, mask=mask)
+    if WORLD > 5:
+        tl.store(r4 + off, vals, mask=mask)
+    if WORLD > 6:
+        tl.store(r5 + off, vals, mask=mask)
+    if WORLD > 7:
+        tl.store(r6 + off, vals, mask=mask)
+
+
+@triton.jit
+def _ack_send(slot_base, rank, region, ack_off, r0, r1, r2, r3, r4, r5, r6, WORLD: tl.constexpr):
+    """Program 0 sends a 1-word non-sentinel ack to every remote peer in the active slot."""
+    zero = tl.zeros((), dtype=tl.int16)
+    off = slot_base + tl.cast(rank, tl.int64) * region + tl.cast(ack_off, tl.int64)
+    if WORLD > 1:
+        tl.store(r0 + off, zero)
+    if WORLD > 2:
+        tl.store(r1 + off, zero)
+    if WORLD > 3:
+        tl.store(r2 + off, zero)
+    if WORLD > 4:
+        tl.store(r3 + off, zero)
+    if WORLD > 5:
+        tl.store(r4 + off, zero)
+    if WORLD > 6:
+        tl.store(r5 + off, zero)
+    if WORLD > 7:
+        tl.store(r6 + off, zero)
+
+
+@triton.jit
+def _ack_recv(buf, slot_base, rank, region, ack_off, WORLD: tl.constexpr):
+    """Program 0 polls every remote peer's ack word in the active slot and clears it."""
+    sentinel = tl.full((), SENTINEL, tl.int16)
+    ack_i64 = tl.cast(ack_off, tl.int64)
+    for q in tl.static_range(WORLD):
+        if q != rank:
+            src = buf + slot_base + tl.cast(q, tl.int64) * region + ack_i64
+            v = tl.load(src, volatile=True)
+            while v == SENTINEL:
+                v = tl.load(src, volatile=True)
+    tl.debug_barrier()
+    for q in tl.static_range(WORLD):
+        if q != rank:
+            src = buf + slot_base + tl.cast(q, tl.int64) * region + ack_i64
+            tl.store(src, sentinel, cache_modifier=".cs")
 
 
 @triton.jit
 def _or_combine(a, b):
     """Bitwise-OR reduction combinator for single-barrier multi-peer sentinel checks."""
     return a | b
+
+
+@triton.jit
+def _round_bf16_f32(x):
+    """Round fp32 to bf16 (RN) and widen back without letting the compiler elide the round."""
+    r = tl.inline_asm_elementwise(
+        "cvt.rn.bf16.f32 $0, $1;", "=h,r", [x], dtype=tl.bfloat16, is_pure=True, pack=1
+    )
+    return r.to(tl.float32)
+
+
+@triton.jit
+def _poll_sparse4(
+    buf,
+    slot_base,
+    region,
+    row_off,
+    live,
+    rank,
+    p0,
+    p1,
+    p2,
+    p3,
+    has_own,
+    own_v,
+    BLOCK_H: tl.constexpr,
+    MAX_REM: tl.constexpr = 4,
+):
+    """Poll up to ``MAX_REM`` (3 or 4) strictly ascending remote peers in a single wave
+    and accumulate remote + local partials into fp32 in strict ascending rank order.
+    """
+    r0 = p0 >= 0
+    r1 = p1 >= 0
+    r2 = p2 >= 0
+    r3 = (p3 >= 0) if MAX_REM > 3 else False
+
+    src0 = buf + slot_base + tl.where(r0, p0, 0).to(tl.int64) * region + row_off
+    src1 = buf + slot_base + tl.where(r1, p1, 0).to(tl.int64) * region + row_off
+    src2 = buf + slot_base + tl.where(r2, p2, 0).to(tl.int64) * region + row_off
+    if MAX_REM > 3:
+        src3 = buf + slot_base + tl.where(r3, p3, 0).to(tl.int64) * region + row_off
+
+    w0 = tl.zeros([BLOCK_H], dtype=tl.int16)
+    w1 = tl.zeros([BLOCK_H], dtype=tl.int16)
+    w2 = tl.zeros([BLOCK_H], dtype=tl.int16)
+    if MAX_REM > 3:
+        w3 = tl.zeros([BLOCK_H], dtype=tl.int16)
+
+    if r0:
+        w0 = tl.load(src0, mask=live, other=0, volatile=True)
+    if r1:
+        w1 = tl.load(src1, mask=live, other=0, volatile=True)
+    if r2:
+        w2 = tl.load(src2, mask=live, other=0, volatile=True)
+    if MAX_REM > 3:
+        if r3:
+            w3 = tl.load(src3, mask=live, other=0, volatile=True)
+
+    if r0:
+        bits = tl.where(w0 == SENTINEL, 1, 0)
+        if r1:
+            bits = bits | tl.where(w1 == SENTINEL, 2, 0)
+        if r2:
+            bits = bits | tl.where(w2 == SENTINEL, 4, 0)
+        if MAX_REM > 3:
+            if r3:
+                bits = bits | tl.where(w3 == SENTINEL, 8, 0)
+        pending = tl.reduce(bits, axis=0, combine_fn=_or_combine)
+
+        while pending != 0:
+            next_bits = tl.zeros([BLOCK_H], dtype=tl.int32)
+            if (pending & 1) != 0:
+                w0 = tl.load(src0, mask=live, other=0, volatile=True)
+                next_bits = next_bits | tl.where(w0 == SENTINEL, 1, 0)
+            if (pending & 2) != 0:
+                w1 = tl.load(src1, mask=live, other=0, volatile=True)
+                next_bits = next_bits | tl.where(w1 == SENTINEL, 2, 0)
+            if (pending & 4) != 0:
+                w2 = tl.load(src2, mask=live, other=0, volatile=True)
+                next_bits = next_bits | tl.where(w2 == SENTINEL, 4, 0)
+            if MAX_REM > 3:
+                if (pending & 8) != 0:
+                    w3 = tl.load(src3, mask=live, other=0, volatile=True)
+                    next_bits = next_bits | tl.where(w3 == SENTINEL, 8, 0)
+            pending = tl.reduce(next_bits, axis=0, combine_fn=_or_combine)
+
+    acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    if r0 & (p0 < rank):
+        acc += w0.to(tl.bfloat16, bitcast=True).to(tl.float32)
+    if r1 & (p1 < rank):
+        acc += w1.to(tl.bfloat16, bitcast=True).to(tl.float32)
+    if r2 & (p2 < rank):
+        acc += w2.to(tl.bfloat16, bitcast=True).to(tl.float32)
+    if MAX_REM > 3:
+        if r3 & (p3 < rank):
+            acc += w3.to(tl.bfloat16, bitcast=True).to(tl.float32)
+    if has_own:
+        acc += own_v
+    if r0 & (p0 > rank):
+        acc += w0.to(tl.bfloat16, bitcast=True).to(tl.float32)
+    if r1 & (p1 > rank):
+        acc += w1.to(tl.bfloat16, bitcast=True).to(tl.float32)
+    if r2 & (p2 > rank):
+        acc += w2.to(tl.bfloat16, bitcast=True).to(tl.float32)
+    if MAX_REM > 3:
+        if r3 & (p3 > rank):
+            acc += w3.to(tl.bfloat16, bitcast=True).to(tl.float32)
+    return acc
 
 
 @triton.jit
@@ -224,7 +425,22 @@ def _dispatch_store(codes, scales, ids, weights, r, row, lanes, CODES, SCALES, I
     tl.store(weights + r * WEIGHTS + (lanes - s2), row, mask=(lanes >= s2) & (lanes < s3))
 
 
-@triton.jit(do_not_specialize=["rank", "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"])
+@triton.jit(
+    do_not_specialize=[
+        "rank",
+        "c0",
+        "c1",
+        "c2",
+        "c3",
+        "c4",
+        "c5",
+        "c6",
+        "c7",
+        "row_off",
+        "tile_rows",
+        "ack_off",
+    ]
+)
 def dispatch_kernel(
     codes,
     scales,
@@ -235,7 +451,13 @@ def dispatch_kernel(
     out_ids,
     out_weights,
     buf,
-    peers,
+    r0,
+    r1,
+    r2,
+    r3,
+    r4,
+    r5,
+    r6,
     state,
     rank,
     c0,
@@ -247,6 +469,9 @@ def dispatch_kernel(
     c6,
     c7,
     region,
+    row_off,
+    tile_rows,
+    ack_off,
     CODES: tl.constexpr,
     SCALES: tl.constexpr,
     IDS: tl.constexpr,
@@ -254,8 +479,11 @@ def dispatch_kernel(
     ROW: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
+    SYNC_ACK: tl.constexpr = False,
+    MULTI_PEER_SEND: tl.constexpr = False,
 ):
-    """Every rank's rows of the four inputs, gathered in rank order.
+    """Every rank's rows of the four inputs for tile ``[row_off, row_off + tile_rows)``,
+    gathered in rank order.
 
     All operands are 16-bit words: ``codes [n, CODES]``, ``scales [n, SCALES]``, ``ids [n, IDS]``
     and ``weights [n, WEIGHTS]`` this rank's ``n = c<rank>`` rows, the four outputs the same
@@ -268,25 +496,28 @@ def dispatch_kernel(
     slot = tl.load(state, volatile=True)
     region = region.to(tl.int64)
     slot_base = slot.to(tl.int64) * WORLD * region
+    if SYNC_ACK:
+        if pid == 0:
+            _ack_send(slot_base, rank, region, ack_off, r0, r1, r2, r3, r4, r5, r6, WORLD)
     lanes = tl.arange(0, BLOCK)
     in_row = lanes < ROW
-    n_own = _count(rank, c0, c1, c2, c3, c4, c5, c6, c7)
+    n_own = _rcount(rank, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows)
     own = _offset(rank, c0, c1, c2, c3, c4, c5, c6, c7)
-    widest = _widest(c0, c1, c2, c3, c4, c5, c6, c7)
-    # Send: this rank's row j to rank q's slot region `rank`, or to its own outputs.
-    # Rotate peer order by `rank` so all ranks do not contend on peer 0 first.
-    for i in range(pid, n_own * WORLD, programs):
-        j = i // WORLD
-        q = (i % WORLD + rank) % WORLD
-        row = _dispatch_row(codes, scales, ids, weights, j, lanes, CODES, SCALES, IDS, WEIGHTS)
-        row = tl.where(row == SENTINEL, 0, row).to(tl.int16)
-        if q == rank:
+    widest = _rwidest(c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows)
+    # Send: this rank's row row_off + j to rank q's slot region `rank`, or to its own outputs.
+    # Direct rotated peer pointers (r0..r6) preserve 16-byte store vectorization over NVLink.
+    if MULTI_PEER_SEND:
+        for j in range(pid, n_own, programs):
+            row = _dispatch_row(
+                codes, scales, ids, weights, row_off + j, lanes, CODES, SCALES, IDS, WEIGHTS
+            )
+            row = tl.where(row == SENTINEL, 0, row).to(tl.int16)
             _dispatch_store(
                 out_codes,
                 out_scales,
                 out_ids,
                 out_weights,
-                own + j,
+                own + row_off + j,
                 row,
                 lanes,
                 CODES,
@@ -294,38 +525,96 @@ def dispatch_kernel(
                 IDS,
                 WEIGHTS,
             )
-        else:
-            dst = _peer(peers, q) + slot_base + rank * region + j * ROW
-            tl.store(dst + lanes, row, mask=in_row)
+            dst_off = (
+                slot_base + tl.cast(rank, tl.int64) * region + tl.cast(j, tl.int64) * ROW + lanes
+            )
+            _store_remote_all(dst_off, row, in_row, r0, r1, r2, r3, r4, r5, r6, WORLD)
+    else:
+        for i in range(pid, n_own * WORLD, programs):
+            j = i // WORLD
+            k = i % WORLD
+            row = _dispatch_row(
+                codes, scales, ids, weights, row_off + j, lanes, CODES, SCALES, IDS, WEIGHTS
+            )
+            row = tl.where(row == SENTINEL, 0, row).to(tl.int16)
+            if k == 0:
+                _dispatch_store(
+                    out_codes,
+                    out_scales,
+                    out_ids,
+                    out_weights,
+                    own + row_off + j,
+                    row,
+                    lanes,
+                    CODES,
+                    SCALES,
+                    IDS,
+                    WEIGHTS,
+                )
+            else:
+                dst_off = (
+                    slot_base
+                    + tl.cast(rank, tl.int64) * region
+                    + tl.cast(j, tl.int64) * ROW
+                    + lanes
+                )
+                _store_remote(k - 1, dst_off, row, in_row, r0, r1, r2, r3, r4, r5, r6, WORLD)
     # Receive: rank q's row j out of this rank's slot region q, clearing sentinels with
     # non-polluting streaming stores after the output writes.
-    sentinel = tl.full([BLOCK], SENTINEL, tl.int16)
-    for i in range(pid, WORLD * widest, programs):
-        q = (i // widest + rank) % WORLD
-        j = i % widest
-        if (q != rank) & (j < _count(q, c0, c1, c2, c3, c4, c5, c6, c7)):
-            src = buf + slot_base + q * region + j * ROW + lanes
-            row = _poll(src, in_row)
-            _dispatch_store(
-                out_codes,
-                out_scales,
-                out_ids,
-                out_weights,
-                _offset(q, c0, c1, c2, c3, c4, c5, c6, c7) + j,
-                row,
-                lanes,
-                CODES,
-                SCALES,
-                IDS,
-                WEIGHTS,
-            )
-            tl.store(src, sentinel, mask=in_row, cache_modifier=".cs")
+    if WORLD > 1:
+        sentinel = tl.full([BLOCK], SENTINEL, tl.int16)
+        rem_peers: tl.constexpr = WORLD - 1
+        for i in range(pid, rem_peers * widest, programs):
+            q = (i % rem_peers + 1 + rank) % WORLD
+            j = i // rem_peers
+            if j < _rcount(q, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows):
+                src = (
+                    buf
+                    + slot_base
+                    + tl.cast(q, tl.int64) * region
+                    + tl.cast(j, tl.int64) * ROW
+                    + lanes
+                )
+                row = _poll(src, in_row)
+                _dispatch_store(
+                    out_codes,
+                    out_scales,
+                    out_ids,
+                    out_weights,
+                    _offset(q, c0, c1, c2, c3, c4, c5, c6, c7) + row_off + j,
+                    row,
+                    lanes,
+                    CODES,
+                    SCALES,
+                    IDS,
+                    WEIGHTS,
+                )
+                tl.store(src, sentinel, mask=in_row, cache_modifier=".cs")
+    if SYNC_ACK:
+        if pid == 0:
+            _ack_recv(buf, slot_base, rank, region, ack_off, WORLD)
     tl.debug_barrier()
     _fence_acq_rel_sys()
     _advance(state, programs)
 
 
-@triton.jit(do_not_specialize=["rank", "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "eps"])
+@triton.jit(
+    do_not_specialize=[
+        "rank",
+        "c0",
+        "c1",
+        "c2",
+        "c3",
+        "c4",
+        "c5",
+        "c6",
+        "c7",
+        "eps",
+        "row_off",
+        "tile_rows",
+        "ack_off",
+    ]
+)
 def combine_kernel(
     partial,
     shared,
@@ -334,7 +623,13 @@ def combine_kernel(
     weight,
     out,
     buf,
-    peers,
+    r0,
+    r1,
+    r2,
+    r3,
+    r4,
+    r5,
+    r6,
     state,
     rank,
     c0,
@@ -347,12 +642,17 @@ def combine_kernel(
     c7,
     region,
     eps,
+    row_off,
+    tile_rows,
+    ack_off,
     H: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
     NORM: tl.constexpr,
+    SYNC_ACK: tl.constexpr = False,
 ):
-    """This rank's rows of the sum of every rank's ``partial``, plus ``shared``.
+    """This rank's rows of the sum of every rank's ``partial``, plus ``shared``, for tile
+    ``[row_off, row_off + tile_rows)``.
 
     ``partial`` is ``[sum(c), H]`` bf16, every rank's rows in rank order; this rank's are rows
     ``[offset, offset + c<rank>)`` of the result. The sum is fp32 in rank order and rounds once
@@ -366,47 +666,604 @@ def combine_kernel(
     slot = tl.load(state, volatile=True)
     region = region.to(tl.int64)
     slot_base = slot.to(tl.int64) * WORLD * region
+    if SYNC_ACK:
+        if pid == 0:
+            _ack_send(slot_base, rank, region, ack_off, r0, r1, r2, r3, r4, r5, r6, WORLD)
     cols = tl.arange(0, BLOCK)
     live = cols < H
-    widest = _widest(c0, c1, c2, c3, c4, c5, c6, c7)
-    for i in range(pid, WORLD * widest, programs):
-        q = (i % WORLD + rank) % WORLD
-        j = i // WORLD
-        if (q != rank) & (j < _count(q, c0, c1, c2, c3, c4, c5, c6, c7)):
-            r = tl.cast(_offset(q, c0, c1, c2, c3, c4, c5, c6, c7) + j, tl.int64)
-            words = tl.load(partial + r * H + cols, mask=live, other=0.0).to(tl.int16, bitcast=True)
-            words = tl.where(words == SENTINEL, 0, words).to(tl.int16)
-            dst = _peer(peers, q) + slot_base + rank * region + j * H
-            tl.store(dst + cols, words, mask=live)
-    n_own = _count(rank, c0, c1, c2, c3, c4, c5, c6, c7)
+    widest = _rwidest(c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows)
+    if WORLD > 1:
+        rem_peers: tl.constexpr = WORLD - 1
+        for i in range(pid, rem_peers * widest, programs):
+            step = i % rem_peers
+            q = (step + 1 + rank) % WORLD
+            j = i // rem_peers
+            if j < _rcount(q, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows):
+                r = tl.cast(_offset(q, c0, c1, c2, c3, c4, c5, c6, c7) + row_off + j, tl.int64)
+                words = tl.load(partial + r * H + cols, mask=live, other=0.0).to(
+                    tl.int16, bitcast=True
+                )
+                words = tl.where(words == SENTINEL, 0, words).to(tl.int16)
+                dst_off = (
+                    slot_base + tl.cast(rank, tl.int64) * region + tl.cast(j, tl.int64) * H + cols
+                )
+                _store_remote(step, dst_off, words, live, r0, r1, r2, r3, r4, r5, r6, WORLD)
+    n_own = _rcount(rank, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows)
     own = _offset(rank, c0, c1, c2, c3, c4, c5, c6, c7)
     sentinel = tl.full([BLOCK], SENTINEL, tl.int16)
     for j in range(pid, n_own, programs):
-        row = tl.cast(j, tl.int64) * H + cols
-        own_v = tl.load(partial + tl.cast(own + j, tl.int64) * H + cols, mask=live, other=0.0)
+        slot_row = tl.cast(j, tl.int64) * H + cols
+        io_row = tl.cast(row_off + j, tl.int64) * H + cols
+        own_v = tl.load(
+            partial + tl.cast(own + row_off + j, tl.int64) * H + cols, mask=live, other=0.0
+        )
         acc = tl.zeros([BLOCK], dtype=tl.float32)
         for wave_base in tl.static_range(0, WORLD, 4):
-            acc = _poll_wave4(buf, slot_base, region, row, live, rank, own_v, acc, wave_base, WORLD)
-        s = tl.load(shared + row, mask=live, other=0.0).to(tl.float32)
+            acc = _poll_wave4(
+                buf, slot_base, region, slot_row, live, rank, own_v, acc, wave_base, WORLD
+            )
+        s = tl.load(shared + io_row, mask=live, other=0.0).to(tl.float32)
         mlp = (acc.to(tl.bfloat16).to(tl.float32) + s).to(tl.bfloat16)
         if NORM:
-            r = tl.load(residual + row, mask=live, other=0.0).to(tl.float32)
+            r = tl.load(residual + io_row, mask=live, other=0.0).to(tl.float32)
             h = (r + mlp.to(tl.float32)).to(tl.bfloat16)
-            tl.store(residual_out + row, h, mask=live)
+            tl.store(residual_out + io_row, h, mask=live)
             hf = h.to(tl.float32)
             inv = tl.math.rsqrt(tl.sum(hf * hf, axis=0) / H + eps)
             w = tl.load(weight + cols, mask=live, other=0.0).to(tl.float32)
-            tl.store(out + row, (hf * inv * w).to(tl.bfloat16), mask=live)
+            tl.store(out + io_row, (hf * inv * w).to(tl.bfloat16), mask=live)
         else:
-            tl.store(out + row, mlp, mask=live)
+            tl.store(out + io_row, mlp, mask=live)
         for p in tl.static_range(WORLD):
             if p != rank:
                 tl.store(
-                    buf + slot_base + p * region + row,
+                    buf + slot_base + p * region + slot_row,
                     sentinel,
                     mask=live,
                     cache_modifier=".cs",
                 )
+    if SYNC_ACK:
+        if pid == 0:
+            _ack_recv(buf, slot_base, rank, region, ack_off, WORLD)
+    tl.debug_barrier()
+    _fence_acq_rel_sys()
+    _advance(state, programs)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "rank",
+        "c0",
+        "c1",
+        "c2",
+        "c3",
+        "c4",
+        "c5",
+        "c6",
+        "c7",
+        "eps",
+        "row_off",
+        "tile_rows",
+        "ack_off",
+    ]
+)
+def sparse_combine_kernel(
+    perm_ptr,
+    perm_st,
+    idx_ptr,
+    wts_ptr,
+    ids_own_ptr,
+    shared,
+    residual,
+    residual_out,
+    weight,
+    out,
+    buf,
+    r0,
+    r1,
+    r2,
+    r3,
+    r4,
+    r5,
+    r6,
+    state,
+    rank,
+    c0,
+    c1,
+    c2,
+    c3,
+    c4,
+    c5,
+    c6,
+    c7,
+    region,
+    eps,
+    row_off,
+    tile_rows,
+    ack_off,
+    H: tl.constexpr,
+    TOPK: tl.constexpr,
+    LOCAL_EXPERTS: tl.constexpr,
+    WORLD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    TILES: tl.constexpr,
+    NORM: tl.constexpr,
+    SYNC_ACK: tl.constexpr = False,
+):
+    """Fused sparse MoE finalize + Lamport reduce-scatter with ``ids``-bitmask skipping for tile
+    ``[row_off, row_off + tile_rows)``.
+
+    Sender phase tiles ``(remote_peer, row, h_tile)`` across all active CTAs, checks
+    ``idx[r, 0..TOPK-1] >= 0``, skips zero-hit rows without touching ``perm_ptr`` or peer slots,
+    and otherwise gathers weighted ``perm_ptr`` rows in fp32 (k-order), rounds once to bf16,
+    scrubs ``0x8000 -> 0x0000``, and stores directly into peer ``q``'s Lamport slot.
+
+    Receiver phase computes ``peer_mask`` deterministically from ``ids_own[row_off + j, 0..TOPK-1]``,
+    polls only the active remote peers in a single wave, folds the finalized local partial at
+    ``p == rank`` in strict ascending rank order, adds ``shared`` (and optional residual + RMSNorm
+    over ``TILES x BLOCK_H``), and ``.cs``-clears only the active remote peers' slots.
+    """
+    pid = tl.program_id(0)
+    programs = tl.num_programs(0)
+    slot = tl.load(state, volatile=True)
+    region = region.to(tl.int64)
+    slot_base = slot.to(tl.int64) * WORLD * region
+    if SYNC_ACK:
+        if pid == 0:
+            _ack_send(slot_base, rank, region, ack_off, r0, r1, r2, r3, r4, r5, r6, WORLD)
+    perm_st = tl.cast(perm_st, tl.int64)
+    widest = _rwidest(c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows)
+    tile_offs = tl.arange(0, BLOCK_H)
+
+    if WORLD > 1:
+        rem_peers: tl.constexpr = WORLD - 1
+        total_send = rem_peers * widest * TILES
+        for task in range(pid, total_send, programs):
+            t = task % TILES
+            row_task = task // TILES
+            step = row_task % rem_peers
+            q = (step + 1 + rank) % WORLD
+            j = row_task // rem_peers
+            if j < _rcount(q, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows):
+                r = tl.cast(_offset(q, c0, c1, c2, c3, c4, c5, c6, c7) + row_off + j, tl.int64)
+                idx_base = idx_ptr + r * TOPK
+                p_k0 = tl.load(idx_base + 0)
+                p_k1 = tl.load(idx_base + 1) if TOPK > 1 else -1
+                p_k2 = tl.load(idx_base + 2) if TOPK > 2 else -1
+                p_k3 = tl.load(idx_base + 3) if TOPK > 3 else -1
+                if (p_k0 >= 0) | (p_k1 >= 0) | (p_k2 >= 0) | (p_k3 >= 0):
+                    cols = t * BLOCK_H + tile_offs
+                    live = cols < H
+                    wts_base = wts_ptr + r * TOPK
+                    send_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+                    if p_k0 >= 0:
+                        w0 = tl.load(wts_base + 0).to(tl.float32)
+                        x0 = tl.load(
+                            perm_ptr + tl.cast(p_k0, tl.int64) * perm_st + cols,
+                            mask=live,
+                            other=0.0,
+                        )
+                        send_acc += w0 * x0.to(tl.float32)
+                    if TOPK > 1:
+                        if p_k1 >= 0:
+                            w1 = tl.load(wts_base + 1).to(tl.float32)
+                            x1 = tl.load(
+                                perm_ptr + tl.cast(p_k1, tl.int64) * perm_st + cols,
+                                mask=live,
+                                other=0.0,
+                            )
+                            send_acc += w1 * x1.to(tl.float32)
+                    if TOPK > 2:
+                        if p_k2 >= 0:
+                            w2 = tl.load(wts_base + 2).to(tl.float32)
+                            x2 = tl.load(
+                                perm_ptr + tl.cast(p_k2, tl.int64) * perm_st + cols,
+                                mask=live,
+                                other=0.0,
+                            )
+                            send_acc += w2 * x2.to(tl.float32)
+                    if TOPK > 3:
+                        if p_k3 >= 0:
+                            w3 = tl.load(wts_base + 3).to(tl.float32)
+                            x3 = tl.load(
+                                perm_ptr + tl.cast(p_k3, tl.int64) * perm_st + cols,
+                                mask=live,
+                                other=0.0,
+                            )
+                            send_acc += w3 * x3.to(tl.float32)
+                    words = send_acc.to(tl.bfloat16).to(tl.int16, bitcast=True)
+                    words = tl.where(words == SENTINEL, 0, words).to(tl.int16)
+                    dst_off = (
+                        slot_base
+                        + tl.cast(rank, tl.int64) * region
+                        + tl.cast(j, tl.int64) * H
+                        + cols
+                    )
+                    _store_remote(step, dst_off, words, live, r0, r1, r2, r3, r4, r5, r6, WORLD)
+
+    n_own = _rcount(rank, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows)
+    own = _offset(rank, c0, c1, c2, c3, c4, c5, c6, c7)
+    sentinel = tl.full([BLOCK_H], SENTINEL, tl.int16)
+    num_experts: tl.constexpr = WORLD * LOCAL_EXPERTS
+    max_rem: tl.constexpr = 3 if WORLD <= 4 else 4
+
+    if NORM:
+        for j in range(pid, n_own, programs):
+            own_j = tl.cast(row_off + j, tl.int64)
+            ids_base = ids_own_ptr + own_j * TOPK
+            peer_mask = tl.zeros((), dtype=tl.int32)
+            for k in tl.static_range(TOPK):
+                e = tl.load(ids_base + k)
+                valid_e = (e >= 0) & (e < num_experts)
+                p_e = tl.where(valid_e, e // LOCAL_EXPERTS, 0)
+                peer_mask = peer_mask | tl.where(valid_e, 1 << p_e, 0)
+            has_own = ((peer_mask >> rank) & 1) != 0
+            rem_mask = peer_mask & ~(1 << rank)
+            p0 = tl.full((), -1, tl.int32)
+            p1 = tl.full((), -1, tl.int32)
+            p2 = tl.full((), -1, tl.int32)
+            p3 = tl.full((), -1, tl.int32)
+            cnt = tl.zeros((), dtype=tl.int32)
+            for p in tl.static_range(WORLD):
+                if ((rem_mask >> p) & 1) != 0:
+                    p0 = tl.where(cnt == 0, p, p0)
+                    p1 = tl.where(cnt == 1, p, p1)
+                    p2 = tl.where(cnt == 2, p, p2)
+                    p3 = tl.where(cnt == 3, p, p3)
+                    cnt += 1
+
+            own_p0 = tl.full((), -1, tl.int32)
+            own_p1 = tl.full((), -1, tl.int32)
+            own_p2 = tl.full((), -1, tl.int32)
+            own_p3 = tl.full((), -1, tl.int32)
+            own_w0 = tl.zeros((), dtype=tl.float32)
+            own_w1 = tl.zeros((), dtype=tl.float32)
+            own_w2 = tl.zeros((), dtype=tl.float32)
+            own_w3 = tl.zeros((), dtype=tl.float32)
+            if has_own:
+                own_r = tl.cast(own, tl.int64) + own_j
+                own_idx_base = idx_ptr + own_r * TOPK
+                own_wts_base = wts_ptr + own_r * TOPK
+                own_p0 = tl.load(own_idx_base + 0)
+                if own_p0 >= 0:
+                    own_w0 = tl.load(own_wts_base + 0).to(tl.float32)
+                if TOPK > 1:
+                    own_p1 = tl.load(own_idx_base + 1)
+                    if own_p1 >= 0:
+                        own_w1 = tl.load(own_wts_base + 1).to(tl.float32)
+                if TOPK > 2:
+                    own_p2 = tl.load(own_idx_base + 2)
+                    if own_p2 >= 0:
+                        own_w2 = tl.load(own_wts_base + 2).to(tl.float32)
+                if TOPK > 3:
+                    own_p3 = tl.load(own_idx_base + 3)
+                    if own_p3 >= 0:
+                        own_w3 = tl.load(own_wts_base + 3).to(tl.float32)
+
+            slot_row_base = tl.cast(j, tl.int64) * H
+            io_row_base = own_j * H
+            if TILES == 1:
+                cols = tile_offs
+                live = cols < H
+                slot_row_off = slot_row_base + cols
+                io_row_off = io_row_base + cols
+                own_v = tl.zeros([BLOCK_H], dtype=tl.float32)
+                if has_own:
+                    if own_p0 >= 0:
+                        x0 = tl.load(
+                            perm_ptr + tl.cast(own_p0, tl.int64) * perm_st + cols,
+                            mask=live,
+                            other=0.0,
+                        )
+                        own_v += own_w0 * x0.to(tl.float32)
+                    if TOPK > 1:
+                        if own_p1 >= 0:
+                            x1 = tl.load(
+                                perm_ptr + tl.cast(own_p1, tl.int64) * perm_st + cols,
+                                mask=live,
+                                other=0.0,
+                            )
+                            own_v += own_w1 * x1.to(tl.float32)
+                    if TOPK > 2:
+                        if own_p2 >= 0:
+                            x2 = tl.load(
+                                perm_ptr + tl.cast(own_p2, tl.int64) * perm_st + cols,
+                                mask=live,
+                                other=0.0,
+                            )
+                            own_v += own_w2 * x2.to(tl.float32)
+                    if TOPK > 3:
+                        if own_p3 >= 0:
+                            x3 = tl.load(
+                                perm_ptr + tl.cast(own_p3, tl.int64) * perm_st + cols,
+                                mask=live,
+                                other=0.0,
+                            )
+                            own_v += own_w3 * x3.to(tl.float32)
+                    own_v = _round_bf16_f32(own_v)
+                acc = _poll_sparse4(
+                    buf,
+                    slot_base,
+                    region,
+                    slot_row_off,
+                    live,
+                    rank,
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    has_own,
+                    own_v,
+                    BLOCK_H,
+                    max_rem,
+                )
+                s = tl.load(shared + io_row_off, mask=live, other=0.0).to(tl.float32)
+                mlp = (acc.to(tl.bfloat16).to(tl.float32) + s).to(tl.bfloat16)
+                r_val = tl.load(residual + io_row_off, mask=live, other=0.0).to(tl.float32)
+                h = (r_val + mlp.to(tl.float32)).to(tl.bfloat16)
+                tl.store(residual_out + io_row_off, h, mask=live)
+                hf = h.to(tl.float32)
+                inv = tl.math.rsqrt(tl.sum(hf * hf, axis=0) / H + eps)
+                w = tl.load(weight + cols, mask=live, other=0.0).to(tl.float32)
+                tl.store(out + io_row_off, (hf * inv * w).to(tl.bfloat16), mask=live)
+                if p0 >= 0:
+                    tl.store(
+                        buf + slot_base + tl.cast(p0, tl.int64) * region + slot_row_off,
+                        sentinel,
+                        mask=live,
+                        cache_modifier=".cs",
+                    )
+                if p1 >= 0:
+                    tl.store(
+                        buf + slot_base + tl.cast(p1, tl.int64) * region + slot_row_off,
+                        sentinel,
+                        mask=live,
+                        cache_modifier=".cs",
+                    )
+                if p2 >= 0:
+                    tl.store(
+                        buf + slot_base + tl.cast(p2, tl.int64) * region + slot_row_off,
+                        sentinel,
+                        mask=live,
+                        cache_modifier=".cs",
+                    )
+                if max_rem > 3:
+                    if p3 >= 0:
+                        tl.store(
+                            buf + slot_base + tl.cast(p3, tl.int64) * region + slot_row_off,
+                            sentinel,
+                            mask=live,
+                            cache_modifier=".cs",
+                        )
+            else:
+                sum_sq = tl.zeros((), dtype=tl.float32)
+                for t in range(TILES):
+                    cols = t * BLOCK_H + tile_offs
+                    live = cols < H
+                    slot_row_off = slot_row_base + cols
+                    io_row_off = io_row_base + cols
+                    own_v = tl.zeros([BLOCK_H], dtype=tl.float32)
+                    if has_own:
+                        if own_p0 >= 0:
+                            x0 = tl.load(
+                                perm_ptr + tl.cast(own_p0, tl.int64) * perm_st + cols,
+                                mask=live,
+                                other=0.0,
+                            )
+                            own_v += own_w0 * x0.to(tl.float32)
+                        if TOPK > 1:
+                            if own_p1 >= 0:
+                                x1 = tl.load(
+                                    perm_ptr + tl.cast(own_p1, tl.int64) * perm_st + cols,
+                                    mask=live,
+                                    other=0.0,
+                                )
+                                own_v += own_w1 * x1.to(tl.float32)
+                        if TOPK > 2:
+                            if own_p2 >= 0:
+                                x2 = tl.load(
+                                    perm_ptr + tl.cast(own_p2, tl.int64) * perm_st + cols,
+                                    mask=live,
+                                    other=0.0,
+                                )
+                                own_v += own_w2 * x2.to(tl.float32)
+                        if TOPK > 3:
+                            if own_p3 >= 0:
+                                x3 = tl.load(
+                                    perm_ptr + tl.cast(own_p3, tl.int64) * perm_st + cols,
+                                    mask=live,
+                                    other=0.0,
+                                )
+                                own_v += own_w3 * x3.to(tl.float32)
+                        own_v = _round_bf16_f32(own_v)
+                    acc = _poll_sparse4(
+                        buf,
+                        slot_base,
+                        region,
+                        slot_row_off,
+                        live,
+                        rank,
+                        p0,
+                        p1,
+                        p2,
+                        p3,
+                        has_own,
+                        own_v,
+                        BLOCK_H,
+                        max_rem,
+                    )
+                    s = tl.load(shared + io_row_off, mask=live, other=0.0).to(tl.float32)
+                    mlp = (acc.to(tl.bfloat16).to(tl.float32) + s).to(tl.bfloat16)
+                    r_val = tl.load(residual + io_row_off, mask=live, other=0.0).to(tl.float32)
+                    h = (r_val + mlp.to(tl.float32)).to(tl.bfloat16)
+                    tl.store(residual_out + io_row_off, h, mask=live)
+                    hf = h.to(tl.float32)
+                    sum_sq += tl.sum(hf * hf, axis=0)
+                    if p0 >= 0:
+                        tl.store(
+                            buf + slot_base + tl.cast(p0, tl.int64) * region + slot_row_off,
+                            sentinel,
+                            mask=live,
+                            cache_modifier=".cs",
+                        )
+                    if p1 >= 0:
+                        tl.store(
+                            buf + slot_base + tl.cast(p1, tl.int64) * region + slot_row_off,
+                            sentinel,
+                            mask=live,
+                            cache_modifier=".cs",
+                        )
+                    if p2 >= 0:
+                        tl.store(
+                            buf + slot_base + tl.cast(p2, tl.int64) * region + slot_row_off,
+                            sentinel,
+                            mask=live,
+                            cache_modifier=".cs",
+                        )
+                    if max_rem > 3:
+                        if p3 >= 0:
+                            tl.store(
+                                buf + slot_base + tl.cast(p3, tl.int64) * region + slot_row_off,
+                                sentinel,
+                                mask=live,
+                                cache_modifier=".cs",
+                            )
+                inv = tl.math.rsqrt(sum_sq / H + eps)
+                for t in range(TILES):
+                    cols = t * BLOCK_H + tile_offs
+                    live = cols < H
+                    io_row_off = io_row_base + cols
+                    hf = tl.load(residual_out + io_row_off, mask=live, other=0.0).to(tl.float32)
+                    w = tl.load(weight + cols, mask=live, other=0.0).to(tl.float32)
+                    tl.store(out + io_row_off, (hf * inv * w).to(tl.bfloat16), mask=live)
+    else:
+        for task in range(pid, n_own * TILES, programs):
+            t = task % TILES
+            j = task // TILES
+            own_j = tl.cast(row_off + j, tl.int64)
+            ids_base = ids_own_ptr + own_j * TOPK
+            peer_mask = tl.zeros((), dtype=tl.int32)
+            for k in tl.static_range(TOPK):
+                e = tl.load(ids_base + k)
+                valid_e = (e >= 0) & (e < num_experts)
+                p_e = tl.where(valid_e, e // LOCAL_EXPERTS, 0)
+                peer_mask = peer_mask | tl.where(valid_e, 1 << p_e, 0)
+            has_own = ((peer_mask >> rank) & 1) != 0
+            rem_mask = peer_mask & ~(1 << rank)
+            p0 = tl.full((), -1, tl.int32)
+            p1 = tl.full((), -1, tl.int32)
+            p2 = tl.full((), -1, tl.int32)
+            p3 = tl.full((), -1, tl.int32)
+            cnt = tl.zeros((), dtype=tl.int32)
+            for p in tl.static_range(WORLD):
+                if ((rem_mask >> p) & 1) != 0:
+                    p0 = tl.where(cnt == 0, p, p0)
+                    p1 = tl.where(cnt == 1, p, p1)
+                    p2 = tl.where(cnt == 2, p, p2)
+                    p3 = tl.where(cnt == 3, p, p3)
+                    cnt += 1
+
+            cols = t * BLOCK_H + tile_offs
+            live = cols < H
+            slot_row_off = tl.cast(j, tl.int64) * H + cols
+            io_row_off = own_j * H + cols
+            own_v = tl.zeros([BLOCK_H], dtype=tl.float32)
+            if has_own:
+                own_r = tl.cast(own, tl.int64) + own_j
+                own_idx_base = idx_ptr + own_r * TOPK
+                own_wts_base = wts_ptr + own_r * TOPK
+                own_p0 = tl.load(own_idx_base + 0)
+                if own_p0 >= 0:
+                    w0 = tl.load(own_wts_base + 0).to(tl.float32)
+                    x0 = tl.load(
+                        perm_ptr + tl.cast(own_p0, tl.int64) * perm_st + cols,
+                        mask=live,
+                        other=0.0,
+                    )
+                    own_v += w0 * x0.to(tl.float32)
+                if TOPK > 1:
+                    own_p1 = tl.load(own_idx_base + 1)
+                    if own_p1 >= 0:
+                        w1 = tl.load(own_wts_base + 1).to(tl.float32)
+                        x1 = tl.load(
+                            perm_ptr + tl.cast(own_p1, tl.int64) * perm_st + cols,
+                            mask=live,
+                            other=0.0,
+                        )
+                        own_v += w1 * x1.to(tl.float32)
+                if TOPK > 2:
+                    own_p2 = tl.load(own_idx_base + 2)
+                    if own_p2 >= 0:
+                        w2 = tl.load(own_wts_base + 2).to(tl.float32)
+                        x2 = tl.load(
+                            perm_ptr + tl.cast(own_p2, tl.int64) * perm_st + cols,
+                            mask=live,
+                            other=0.0,
+                        )
+                        own_v += w2 * x2.to(tl.float32)
+                if TOPK > 3:
+                    own_p3 = tl.load(own_idx_base + 3)
+                    if own_p3 >= 0:
+                        w3 = tl.load(own_wts_base + 3).to(tl.float32)
+                        x3 = tl.load(
+                            perm_ptr + tl.cast(own_p3, tl.int64) * perm_st + cols,
+                            mask=live,
+                            other=0.0,
+                        )
+                        own_v += w3 * x3.to(tl.float32)
+                own_v = _round_bf16_f32(own_v)
+            acc = _poll_sparse4(
+                buf,
+                slot_base,
+                region,
+                slot_row_off,
+                live,
+                rank,
+                p0,
+                p1,
+                p2,
+                p3,
+                has_own,
+                own_v,
+                BLOCK_H,
+                max_rem,
+            )
+            s = tl.load(shared + io_row_off, mask=live, other=0.0).to(tl.float32)
+            mlp = (acc.to(tl.bfloat16).to(tl.float32) + s).to(tl.bfloat16)
+            tl.store(out + io_row_off, mlp, mask=live)
+            if p0 >= 0:
+                tl.store(
+                    buf + slot_base + tl.cast(p0, tl.int64) * region + slot_row_off,
+                    sentinel,
+                    mask=live,
+                    cache_modifier=".cs",
+                )
+            if p1 >= 0:
+                tl.store(
+                    buf + slot_base + tl.cast(p1, tl.int64) * region + slot_row_off,
+                    sentinel,
+                    mask=live,
+                    cache_modifier=".cs",
+                )
+            if p2 >= 0:
+                tl.store(
+                    buf + slot_base + tl.cast(p2, tl.int64) * region + slot_row_off,
+                    sentinel,
+                    mask=live,
+                    cache_modifier=".cs",
+                )
+            if max_rem > 3:
+                if p3 >= 0:
+                    tl.store(
+                        buf + slot_base + tl.cast(p3, tl.int64) * region + slot_row_off,
+                        sentinel,
+                        mask=live,
+                        cache_modifier=".cs",
+                    )
+
+    if SYNC_ACK:
+        if pid == 0:
+            _ack_recv(buf, slot_base, rank, region, ack_off, WORLD)
     tl.debug_barrier()
     _fence_acq_rel_sys()
     _advance(state, programs)

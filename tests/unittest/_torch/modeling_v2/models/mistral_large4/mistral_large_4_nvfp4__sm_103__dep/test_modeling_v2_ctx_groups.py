@@ -216,12 +216,34 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
     assert use_one_shot((1024,) * 8, comm_dep8)
     assert not use_one_shot((1025, 1, 1, 1, 1, 1, 1, 1), comm_dep8)
 
+    # Tiled Lamport EP4 routes all step sizes through Lamport and keeps A2A lazy.
+    comm_dep4_tiled = MoeCommHandle(
+        lamport=None,
+        a2a=None,
+        dp_group=[0, 1, 2, 3],
+        dp_pg=None,
+        hidden=6144,
+        one_shot_max_rows=2048,
+        tiled_lamport=True,
+    )
+    assert use_one_shot((16384,) * 4, comm_dep4_tiled)
+    assert use_one_shot((16384, 36, 36, 36), comm_dep4_tiled)
+    assert use_one_shot((2049, 2048, 1024, 1), comm_dep4_tiled)
+    assert M._EXPERT_CALL_TOKENS_CHUNKED[4] == 65536
+    assert M._ONE_SHOT_ROWS[4] == 2048
+
 
 @pytest.mark.cpu_only
 def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypatch) -> None:
-    """PrefillTarget._moe runs single-stream with no record_stream, _indexer precedes q_buf,
+    """PrefillTarget._moe runs zero-record_stream (single-stream or event-synced overlap),
+    routes tiled Lamport steps to sparse combine, lazily allocates A2A, _indexer precedes q_buf,
     and moe_combine large-step fallback accumulates shared in place onto routed."""
+    from contextlib import nullcontext
+
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm import (  # noqa: E501
+        _moe_workspace as ws_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm import (
         moe_combine as combine_mod,
     )
 
@@ -233,14 +255,27 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
 
     class _NoSideStreamCore:
         eps = 1e-5
-        moe_comm = object()
+        topk = 4
+        local_experts = 32
+        expert_call_tokens = 65536
+        moe_comm = MoeCommHandle(
+            lamport=None,
+            a2a=None,
+            dp_group=[0, 1, 2, 3],
+            dp_pg=None,
+            hidden=8,
+            one_shot_max_rows=1,
+            tiled_lamport=False,
+        )
 
         @property
         def _side_stream(self):
-            raise AssertionError("PrefillTarget._moe must not access _side_stream")
+            raise AssertionError(
+                "PrefillTarget._moe must not access _side_stream when shared_buf=None"
+            )
 
     def _forbid(*args, **kwargs):
-        raise AssertionError("PrefillTarget._moe must not switch CUDA streams")
+        raise AssertionError("PrefillTarget._moe must not switch CUDA streams when shared_buf=None")
 
     monkeypatch.setattr(torch.cuda, "stream", _forbid)
     monkeypatch.setattr(torch.cuda, "current_stream", _forbid)
@@ -263,11 +298,11 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     def fake_own(core, m, inp):
         calls.append("own")
         assert inp is o
-        return (inp,)
+        return (inp, inp, inp, inp)
 
     def fake_dispatch(*args):
         calls.append("dispatch")
-        return ("gathered",)
+        return ("g_codes", "g_scales", "g_ids", "g_weights")
 
     def fake_payload(counts, comm):
         calls.append("payload")
@@ -275,7 +310,7 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
 
     def fake_routed(core, m, gathered, out):
         calls.append("routed")
-        assert gathered == ("gathered",)
+        assert gathered == ("g_codes", "g_scales", "g_ids", "g_weights")
         return routed_out
 
     def fake_combine(routed_all, shared, res, next_norm, eps, counts, comm):
@@ -295,6 +330,106 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     assert calls == ["dense", "own", "dispatch", "payload", "routed", "combine"]
     assert out_res is residual
     assert torch.equal(out, torch.full((4, 8), 10.0, dtype=torch.bfloat16))
+
+    # Tiled sparse Lamport + zero-record_stream event-synced overlap path.
+    ov_events: list[str] = []
+
+    class _FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def wait_event(self, ev) -> None:
+            ov_events.append(f"{self.name}.wait({ev.name})")
+
+    class _FakeEvent:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def record(self, stream) -> None:
+            ov_events.append(f"{self.name}.record({stream.name})")
+
+    main_s, side_s = _FakeStream("main"), _FakeStream("side")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: main_s)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+    ov_target = M.PrefillTarget.__new__(M.PrefillTarget)
+    ov_target._moe_fork = _FakeEvent("fork")
+    ov_target._moe_join = _FakeEvent("join")
+    lamport_sentinel = object()
+    ov_target.core = SimpleNamespace(
+        eps=1e-5,
+        topk=4,
+        local_experts=32,
+        expert_call_tokens=65536,
+        _side_stream=side_s,
+        moe_comm=MoeCommHandle(
+            lamport=lamport_sentinel,
+            a2a=None,
+            dp_group=[0, 1, 2, 3],
+            dp_pg=None,
+            hidden=8,
+            one_shot_max_rows=2048,
+            tiled_lamport=True,
+        ),
+    )
+
+    def fake_dense_into(inp, L, out_buf):
+        ov_events.append("dense_into")
+        assert inp is o
+        out_buf.fill_(3.0)
+
+    def fake_routed_perm(core, m, gathered):
+        ov_events.append("routed_perm")
+        return ("perm", "idx", "g_weights")
+
+    def fake_sparse_combine(perm, idx, gw, ids_own, sh, res, nn, eps, counts, le, ws):
+        ov_events.append("sparse_combine")
+        assert (perm, idx, gw, ids_own, le, ws) == (
+            "perm",
+            "idx",
+            "g_weights",
+            o,
+            32,
+            lamport_sentinel,
+        )
+        assert sh is shared_buf and res is residual
+        return sh + res
+
+    ov_target._dense_into = fake_dense_into
+    monkeypatch.setattr(M, "_routed_experts_permuted", fake_routed_perm)
+    monkeypatch.setattr(M, "lamport_moe_combine_sparse", fake_sparse_combine)
+    shared_buf = torch.zeros((4, 8), dtype=torch.bfloat16).as_subclass(_NoRecordStreamTensor)
+    ov_out, ov_res = ov_target._moe(o, L_moe, residual, (4, 4, 4, 4), shared_buf=shared_buf)
+    assert ov_events == [
+        "fork.record(main)",
+        "side.wait(fork)",
+        "dense_into",
+        "join.record(side)",
+        "routed_perm",
+        "main.wait(join)",
+        "sparse_combine",
+    ]
+    assert ov_res is residual
+    assert torch.equal(ov_out, torch.full((4, 8), 5.0, dtype=torch.bfloat16))
+
+    # Lazy MoeAlltoAllWorkspace allocation & hybrid tiled-Lamport vs A2A routing crossover.
+    a2a_builds: list[tuple] = []
+    monkeypatch.setattr(ws_mod, "build_moe_comm_workspace", lambda *a: "ws")
+    monkeypatch.setattr(
+        ws_mod,
+        "build_moe_alltoall",
+        lambda *a: (a2a_builds.append(a), "lazy_a2a")[1],
+    )
+    fake_mapping = SimpleNamespace(tp_group=[0, 1, 2, 3], tp_rank=0)
+    h = ws_mod.build_moe_comm_handle(fake_mapping, 6144, 128, 4, 16384, 2048, 4, None)
+    assert h.tiled_lamport is True and h.a2a is None and a2a_builds == []
+    assert ws_mod.use_one_shot((2048,) * 4, h) is True
+    assert ws_mod.use_one_shot((16384, 36, 36, 36), h) is True
+    assert ws_mod.use_one_shot((16384, 16384, 36, 36), h) is True
+    assert ws_mod.use_one_shot((16384,) * 4, h) is False
+    assert ws_mod.use_one_shot((3072,) * 4, h) is False
+    assert ws_mod.get_a2a(h) == "lazy_a2a" and len(a2a_builds) == 1
+    assert ws_mod.get_a2a(h) == "lazy_a2a" and len(a2a_builds) == 1
+    assert M._PREFILL_OVERLAP_MIN_ROWS == 2049 and M._PREFILL_OVERLAP_MAX_ROWS == 16384
 
     # PrefillTarget._attention runs _indexer before allocating q_buf.
     attn_events: list[str] = []
@@ -320,12 +455,21 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     monkeypatch.setattr(torch, "empty", spy_empty)
     monkeypatch.setattr(M, "ssmax_scaling_fused_q", lambda *args, **kwargs: None)
     monkeypatch.setattr(M, "bmm_out", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        M,
+        "fp8_prequantized_swap_ab_gemm",
+        lambda codes, scales, w, ws, dtype, *args: torch.zeros(
+            (codes.shape[0], _HEADS * 128), dtype=dtype
+        ),
+    )
 
     L_attn = SimpleNamespace(
         index=0,
         indexer=object(),
         wq=None,
         wq_s=None,
+        wo=None,
+        wo_s=None,
         ssmax_s=None,
         ssmax_b=None,
         rope=True,

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Gather every attention-DP rank's routed-expert inputs in one-shot Lamport stores."""
+"""Gather every attention-DP rank's routed-expert inputs in one-shot or tiled Lamport stores."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ _MAX_WORLD = 8
 #: A gathered row travels zero-padded to 16 B, eight 16-bit words.
 _ROW_ALIGN = 8
 
-_ML4_DEP4 = dict(world_size=4, hidden=6144, topk=4, max_rows=1024)
+_ML4_DEP4 = dict(world_size=4, hidden=6144, topk=4, max_rows=2048)
 _ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, topk=4, max_rows=1024)
 _MOE_LAYERS = 71
 
@@ -34,7 +34,8 @@ class LamportMoeDispatch(OpWrapper):
     gathered over ``sum(counts)`` rows, the same dtypes, rank ``p``'s rows at
     ``sum(counts[:p])``, freshly allocated. A 16-bit word 0x8000 comes back as 0x0000 in every
     gathered row, the rank's own included. Every rank calls with the same ``counts`` and
-    ``workspace`` geometry.
+    ``workspace`` geometry. When ``max(counts) > workspace.max_rows``, rows are streamed in
+    ``ceil(max(counts) / workspace.max_rows)`` sequential Lamport rounds with in-band acks.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -49,12 +50,28 @@ class LamportMoeDispatch(OpWrapper):
             spec=dict(_ML4_DEP4, counts=(128,) * 4, graph=True, sites=_MOE_LAYERS),
         ),
         Cell(
-            why="dep4 eager ragged counts up to the 1024-row workspace limit",
+            why="dep4 eager ragged counts up to the 2048-row single-round tile limit",
             spec=dict(_ML4_DEP4, counts=(1024, 1, 16, 257)),
         ),
         Cell(
             why="dep4 payload bit patterns including sentinel 0x8000 (-0.0) replacement",
             spec=dict(_ML4_DEP4, counts=(64,) * 4, payload="bits"),
+        ),
+        Cell(
+            why="dep4 tiled multi-round push dispatch at 16384 uniform rows/rank",
+            spec=dict(_ML4_DEP4, counts=(16384,) * 4),
+        ),
+        Cell(
+            why="dep4 tiled multi-round push dispatch at extreme ragged (16384, 36, 36, 36)",
+            spec=dict(_ML4_DEP4, counts=(16384, 36, 36, 36)),
+        ),
+        Cell(
+            why="dep4 tiled multi-round push dispatch at 5755 uniform rows/rank",
+            spec=dict(_ML4_DEP4, counts=(5755,) * 4),
+        ),
+        Cell(
+            why="dep4 tiled multi-round push dispatch at tile-boundary ragged (2049, 2048, 1024, 1)",
+            spec=dict(_ML4_DEP4, counts=(2049, 2048, 1024, 1)),
         ),
         Cell(
             why="dep8 two-node decode graph at 16 rows/rank, captured and replayed",
@@ -75,7 +92,9 @@ class LamportMoeDispatch(OpWrapper):
     - Collective, and the device slot counter pairs calls by position: every rank makes the same
       sequence of ``lamport_moe_dispatch`` and ``lamport_moe_combine`` calls with identical
       ``counts``.
-    - ``max(counts) <= workspace.max_rows``: larger steps use ``a2a_moe_dispatch`` or NCCL.
+    - Multi-round tiling streams ``ceil(max(counts) / workspace.max_rows)`` rounds into the
+      rank-ordered ``[sum(counts)]`` outputs with ``SYNC_ACK=True`` so 3-slot Lamport safety
+      holds even when some ranks hold 0 rows in later rounds.
     - Grid capped at ``workspace.programs`` (device SM count) so every program is resident while
       polling.
     """
@@ -89,39 +108,64 @@ class LamportMoeDispatch(OpWrapper):
         counts: Sequence[int],
         workspace: MoeCommWorkspace,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        n = codes.shape[0]
         total, widest = sum(counts), max(counts)
-        widths = (codes.shape[1] // 2, scales.numel() // n // 2, ids.shape[1] * 2, ids.shape[1])
+        tile_rows = workspace.max_rows
+        scales_words = codes.shape[1] // 16
+        widths = (codes.shape[1] // 2, scales_words, ids.shape[1] * 2, ids.shape[1])
         row = triton.cdiv(sum(widths), _ROW_ALIGN) * _ROW_ALIGN
         out_codes = codes.new_empty((total, codes.shape[1]))
-        out_scales = scales.new_empty((total * widths[1] * 2,))
+        out_scales = scales.new_empty((total * scales_words * 2,))
         out_ids = ids.new_empty((total, ids.shape[1]))
         out_weights = weights.new_empty((total, weights.shape[1]))
         padded = [int(c) for c in counts] + [0] * (_MAX_WORLD - len(counts))
-        _k.dispatch_kernel[(min(workspace.world * widest, workspace.programs),)](
-            codes.view(torch.int16),
-            scales.view(torch.int16),
-            ids.view(torch.int16),
-            weights.view(torch.int16),
-            out_codes.view(torch.int16),
-            out_scales.view(torch.int16),
-            out_ids.view(torch.int16),
-            out_weights.view(torch.int16),
-            workspace.buffer.view(torch.int16),
-            workspace.peers,
-            workspace.state,
-            workspace.rank,
-            *padded,
-            workspace.max_rows * workspace.hidden,
-            CODES=widths[0],
-            SCALES=widths[1],
-            IDS=widths[2],
-            WEIGHTS=widths[3],
-            ROW=row,
-            WORLD=workspace.world,
-            BLOCK=triton.next_power_of_2(row),
-            num_warps=4,
-        )
+        multi_round = widest > tile_rows
+        sync_ack = multi_round or min(counts) == 0
+        block = triton.next_power_of_2(row)
+        region = workspace.region_words
+        ack_off = workspace.ack_off
+        buf_i16 = workspace.buffer.view(torch.int16)
+        rem_peers = workspace.remote_peers(torch.int16)
+        codes_i16 = codes.view(torch.int16)
+        scales_i16 = scales.view(torch.int16)
+        ids_i16 = ids.view(torch.int16)
+        weights_i16 = weights.view(torch.int16)
+        out_codes_i16 = out_codes.view(torch.int16)
+        out_scales_i16 = out_scales.view(torch.int16)
+        out_ids_i16 = out_ids.view(torch.int16)
+        out_weights_i16 = out_weights.view(torch.int16)
+        for row_off in range(0, max(widest, 1), tile_rows):
+            round_widest = max(0, min(tile_rows, widest - row_off))
+            programs = min(max(workspace.world * round_widest, 1), workspace.programs)
+            multi_peer_send = round_widest >= workspace.programs
+            _k.dispatch_kernel[(programs,)](
+                codes_i16,
+                scales_i16,
+                ids_i16,
+                weights_i16,
+                out_codes_i16,
+                out_scales_i16,
+                out_ids_i16,
+                out_weights_i16,
+                buf_i16,
+                *rem_peers,
+                workspace.state,
+                workspace.rank,
+                *padded,
+                region,
+                row_off,
+                tile_rows,
+                ack_off,
+                CODES=widths[0],
+                SCALES=widths[1],
+                IDS=widths[2],
+                WEIGHTS=widths[3],
+                ROW=row,
+                WORLD=workspace.world,
+                BLOCK=block,
+                SYNC_ACK=sync_ack,
+                MULTI_PEER_SEND=multi_peer_send,
+                num_warps=8 if multi_peer_send else 4,
+            )
         return out_codes, out_scales, out_ids, out_weights
 
     def reference(
@@ -160,10 +204,7 @@ class LamportMoeDispatch(OpWrapper):
         assert scales.numel() == n * codes.shape[1] // 8, (
             "scales must be the linear layout, one per 16 inputs, n * hidden / 16 bytes"
         )
-        assert max(counts) <= workspace.max_rows, (
-            f"{max(counts)} rows exceed the workspace's {workspace.max_rows}: the stores would "
-            "run past every peer's slot region"
-        )
+        assert workspace.max_rows > 0 and min(counts) >= 0, (workspace.max_rows, counts)
         assert ids.dtype == torch.int32 and weights.dtype == torch.bfloat16, (
             ids.dtype,
             weights.dtype,

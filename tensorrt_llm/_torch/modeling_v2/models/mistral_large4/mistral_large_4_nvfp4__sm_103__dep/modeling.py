@@ -163,6 +163,8 @@ from . import weights as _weights
 from .ops.activation.silu_and_mul_fp8_quantize import silu_and_mul_fp8_quantize
 from .ops.activation.triton_widen_softcap import triton_widen_softcap
 from .ops.attention.flash_mla_sparse_ctx import flash_mla_sparse_ctx
+from .ops.comm._moe_workspace import use_one_shot
+from .ops.comm.lamport_moe_combine import lamport_moe_combine_sparse
 from .ops.comm.moe_combine import moe_combine
 from .ops.comm.moe_dispatch import build_moe_comm_handle, moe_combine_payload, moe_dispatch
 from .ops.gemm.layer_norm_fp8_block_scale_linear import layer_norm_fp8_block_scale_linear
@@ -179,11 +181,14 @@ _TOPK_VERIFY_COLUMNS = (20480, 1048584)
 _TOPK_VERIFY_ROWS = tuple(range(4, 257, 4))
 # Max gathered tokens per MoE runner call (per world size, eager vs chunked prefill).
 _EXPERT_CALL_TOKENS = {4: 131072, 8: 32768}
-_EXPERT_CALL_TOKENS_CHUNKED = {4: 32768, 8: 32768}
-# One-shot Lamport MoE workspace row ceiling per rank (144 MiB at dep4, 288 MiB at dep8).
-_ONE_SHOT_ROWS = 1024
-# World size that uses MNNVL alltoall above the one-shot crossover (8-rank multi-node keeps NCCL).
+_EXPERT_CALL_TOKENS_CHUNKED = {4: 65536, 8: 32768}
+# Lamport MoE workspace tile rows per rank (288 MiB 3-slot symm ring at both dep4 and dep8).
+_ONE_SHOT_ROWS = {4: 2048, 8: 1024}
+# World size using tiled Lamport (lazy MNNVL alltoall fallback); 8-rank multi-node keeps NCCL.
 _A2A_WORLD = 4
+# Zero-record_stream event-synced side-stream shared-MLP overlap window in PrefillTarget._moe.
+_PREFILL_OVERLAP_MIN_ROWS = 2049
+_PREFILL_OVERLAP_MAX_ROWS = 16384
 # Upper context workspace ceiling (1.125 GiB): holds one 1M-context request whole.
 _CTX_WORKSPACE_MAX_ROWS = 1 << 20
 # 64-head DEP small-delta crossover: above 64K KV, paged-FP8 decode beats dequant-gather + prefill.
@@ -243,6 +248,24 @@ def _own_expert_inputs(core: "MistralLarge4DepModelingV2", m, o: torch.Tensor) -
     ids, weights = _own_routing(core, m, o)
     codes, scales = _own_codes(m, o)
     return codes, scales, ids, weights
+
+
+def _routed_experts_permuted(
+    core: "MistralLarge4DepModelingV2", m, gathered
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run this rank's NVFP4 expert window with ``do_finalize=False`` for fused sparse combine."""
+    g_codes, g_scales, g_ids, g_weights = gathered
+    permuted, _, idx = fp4_block_scale_moe_runner(
+        None, None, g_codes, g_scales.view(torch.float8_e4m3fn),
+        m.fc1_w, m.fc1_s, None, None, None, None, m.fc2_w, m.fc2_s, None,
+        m.out1, m.out1_gate, m.out2, core.num_experts, core.topk, None, None,
+        core.moe_inter, core.expert_offset, core.local_experts, None,
+        _MOE_ROUTING_METHOD, False, _MOE_ACT_SWIGLU,
+        topk_weights=g_weights, topk_ids=g_ids,
+        tune_max_num_tokens=core.expert_tune_tokens,
+        output=None,
+    )  # fmt: skip
+    return permuted, idx, g_weights
 
 
 def _routed_experts(
@@ -450,7 +473,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
                 self.num_experts,
                 self.topk,
                 self.model_config.max_num_tokens,
-                _ONE_SHOT_ROWS,
+                _ONE_SHOT_ROWS.get(len(mapping.tp_group), 1024),
                 _A2A_WORLD,
                 self.dp_pg,
             )
@@ -702,6 +725,8 @@ class PrefillTarget:
         self._embed = core.w["embed"]
         self._norm0 = core.w["l0_attn_norm"]
         self._ws_profiled = False
+        self._moe_fork = torch.cuda.Event()
+        self._moe_join = torch.cuda.Event()
 
     def _check_step_contract(self, md) -> None:
         if not self._contract_pending:
@@ -776,7 +801,7 @@ class PrefillTarget:
             q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
             core.idx_weight_scale, q_fp8, weights,
         )  # fmt: skip
-        del kw, qn, q
+        del kw, q
         if tc and not skip_ctx:
             self._select_ctx(step, k_pool, q_fp8, weights, topk_buf, tc)
         gen = rows - tc
@@ -920,17 +945,71 @@ class PrefillTarget:
     def _dense(self, o, L):
         gu = self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s)
         codes, scale = silu_and_mul_fp8_quantize(gu)
+        del gu
         return fp8_prequantized_swap_ab_gemm(
             codes, scale, L.mlp_dn, L.mlp_dn_s, torch.bfloat16, True
         )
 
-    def _moe(self, o, L, residual, counts: tuple[int, ...]):
+    def _dense_into(self, o, L, out: torch.Tensor) -> None:
+        tmp = self._dense(o, L)
+        out.copy_(tmp)
+        del tmp
+
+    def _moe(
+        self,
+        o,
+        L,
+        residual,
+        counts: tuple[int, ...],
+        shared_buf: torch.Tensor | None = None,
+    ):
         core = self.core
         m = L.moe
-        shared = self._dense(o, L)
-        own = _own_expert_inputs(core, m, o)
-        gathered = moe_dispatch(*own, counts, core.moe_comm)
+        overlap = shared_buf is not None and core._side_stream is not None
+        if overlap:
+            main = torch.cuda.current_stream()
+            side = core._side_stream
+            self._moe_fork.record(main)
+            side.wait_event(self._moe_fork)
+            with torch.cuda.stream(side):
+                self._dense_into(o, L, shared_buf)
+                self._moe_join.record(side)
+            shared = shared_buf
+        else:
+            shared = self._dense(o, L)
+        codes, scales, ids, weights = _own_expert_inputs(core, m, o)
+        gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
+        del codes, scales, weights
+        if (
+            use_one_shot(counts, core.moe_comm)
+            and sum(counts) <= core.expert_call_tokens
+            and core.topk <= 4
+        ):
+            permuted, idx, g_weights = _routed_experts_permuted(core, m, gathered)
+            del gathered
+            if overlap:
+                main.wait_event(self._moe_join)
+            del o
+            x = lamport_moe_combine_sparse(
+                permuted,
+                idx,
+                g_weights,
+                ids,
+                shared,
+                residual,
+                L.next_norm,
+                core.eps,
+                counts,
+                core.local_experts,
+                core.moe_comm.lamport,
+            )
+            del permuted, idx, g_weights, ids
+            return x, residual
         routed_all = _routed_experts(core, m, gathered, moe_combine_payload(counts, core.moe_comm))
+        del gathered, ids
+        if overlap:
+            main.wait_event(self._moe_join)
+        del o
         x = moe_combine(routed_all, shared, residual, L.next_norm, core.eps, counts, core.moe_comm)
         return x, residual
 
@@ -1097,6 +1176,11 @@ class PrefillTarget:
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
         residual = h if inputs_embeds is None else h.clone()
+        shared_buf = (
+            torch.empty([rows, core.hidden], dtype=h.dtype, device=dev)
+            if _PREFILL_OVERLAP_MIN_ROWS <= rows <= _PREFILL_OVERLAP_MAX_ROWS and h.is_cuda
+            else None
+        )
         spec_metadata = kwargs.get("spec_metadata")
         for layer_idx, L in enumerate(self._layers):
             wo_out = self._attention(
@@ -1108,8 +1192,10 @@ class PrefillTarget:
                 x, residual = flashinfer_fused_add_rmsnorm(
                     self._dense(o, L), residual, L.next_norm, core.eps
                 )
+                del o
             else:
-                x, residual = self._moe(o, L, residual, counts)
+                x, residual = self._moe(o, L, residual, counts, shared_buf=shared_buf)
+                del o
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
@@ -1266,6 +1352,29 @@ class DecodeTarget:
             codes.record_stream(main)
             scales.record_stream(main)
         gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
+        if (
+            use_one_shot(counts, core.moe_comm)
+            and sum(counts) <= core.expert_call_tokens
+            and core.topk <= 4
+        ):
+            permuted, idx, g_weights = _routed_experts_permuted(core, m, gathered)
+            main.wait_stream(side)
+            if not capturing:
+                shared.record_stream(main)
+            x = lamport_moe_combine_sparse(
+                permuted,
+                idx,
+                g_weights,
+                ids,
+                shared,
+                residual,
+                L.next_norm,
+                core.eps,
+                counts,
+                core.local_experts,
+                core.moe_comm.lamport,
+            )
+            return x, residual
         routed_all = _routed_experts(
             core, m, gathered, moe_combine_payload(counts, core.moe_comm), finalize=True
         )
