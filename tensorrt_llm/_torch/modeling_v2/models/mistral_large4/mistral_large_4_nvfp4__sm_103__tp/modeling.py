@@ -260,8 +260,8 @@ _ML4_MOE_ENGINE_MAX_TOKENS_TP4 = 4
 _ML4_MOE_TP4_INTER = 1536
 _ML4_MOE_TP16_INTER = 384
 _ML4_MOE_AR_PUSH_MAX_TOKENS_TP16 = 4
-# Maximum decode tokens for fused wq+ssmax epilogue (TP4/TP8/TP16) and tp4_wo 128b AR-push.
-_ML4_WQ_SSMAX_MAX_TOKENS = 24
+# Maximum decode tokens for fused wq+ssmax+rope epilogue (mma_n=8 bucket) and tp4_wo 128b AR-push.
+_ML4_WQ_SSMAX_MAX_TOKENS = 8
 _ML4_WO_AR_PUSH_MAX_TOKENS = 16
 # Upper context workspace ceiling (1.125 GiB): holds one 1M-context request whole and keeps
 # layer 35's shared NoPE latent cached across all 9 sharer layers up to 512K context KV.
@@ -412,15 +412,45 @@ def _precompile_target_gemv(
             precompile_ml4_gemv(moe_layer.mlp_dn, moe_layer.mlp_dn_s_r128c4, m, x_swiglu=False)
         if ix_layer is not None:
             precompile_ml4_gemv(ix_layer.indexer.wq_b, ix_layer.indexer.wq_b_s_r128c4, m)
-    ssmax_buckets = [w for w in (8, 16, _ML4_WQ_SSMAX_MAX_TOKENS) if w <= core.max_num_tokens]
+    ssmax_buckets = [
+        w for w in _ML4_GEMV_MMA_WIDTHS if w <= min(_ML4_WQ_SSMAX_MAX_TOKENS, core.max_num_tokens)
+    ]
     if (
         0 < core.max_num_tokens <= _ML4_WQ_SSMAX_MAX_TOKENS
         and core.max_num_tokens not in ssmax_buckets
     ):
         ssmax_buckets.append(core.max_num_tokens)
     for m in sorted(set(ssmax_buckets)):
-        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=True)
+        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=True, ssmax_apply_rope=True)
         precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=False)
+    if core.max_num_tokens > _ML4_WQ_SSMAX_MAX_TOKENS:
+        dummy_q = torch.zeros(
+            (1, core.heads, core.qk_dim), dtype=L0.attn_norm.dtype, device=L0.wq.device
+        )
+        dummy_pos = torch.zeros((1,), dtype=torch.int32, device=L0.wq.device)
+        dummy_fq = torch.empty(
+            (1, core.heads, core.lat_dim), dtype=L0.attn_norm.dtype, device=L0.wq.device
+        )
+        dummy_rope = torch.zeros((1, core.rope_dim), dtype=torch.float32, device=L0.wq.device)
+        ssmax_scaling_fused_q(
+            dummy_q,
+            dummy_pos,
+            L0.ssmax_s,
+            L0.ssmax_b,
+            dummy_q,
+            dummy_fq[..., core.kv_lora :],
+            True,
+            rope_table=dummy_rope,
+        )
+        ssmax_scaling_fused_q(
+            dummy_q,
+            dummy_pos,
+            L0.ssmax_s,
+            L0.ssmax_b,
+            dummy_q,
+            dummy_fq[..., core.kv_lora :],
+            False,
+        )
     if ix_layer is not None and core.max_num_tokens > 0:
         precompile_ml4_ix_q_fused(
             ix_layer.indexer.wq_b,
@@ -1612,7 +1642,6 @@ class DecodeTarget:
         self._latent_join = torch.cuda.Event()
         self._keys_fork = torch.cuda.Event()
         self._keys_ready = torch.cuda.Event()
-        self._latent_ready = torch.cuda.Event()
         self._wo_ar_push = _wo_ar_push_for_core(core)
         _precompile_target_gemv(core, self._layers)
         self._moe_states, self._moe_layers = _build_moe_engines(
@@ -1865,16 +1894,18 @@ class DecodeTarget:
             else:
                 kw = self._indexer_keys(step, x, pos, L)
 
-        latent = None
         latent_on_main = L.owner and L.indexer is None and capturing
+        rope_table = core._rope.indexer if L.rope else None
 
         def select():
-            nonlocal latent
             if L.indexer is not None and not skip_gen:
                 self._indexer(step, x, pos, L, topk_buf, False, kw=kw, keys_ready=keys_ready)
             if latent_on_main:
-                latent = self._latent(x, L, s.nope_lat)
-                self._latent_ready.record()
+                lat = self._latent(x, L, s.nope_lat)
+                ds_mla_rope_append(
+                    lat, None, pos, core._rope.indexer, req_idx,
+                    step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
+                )  # fmt: skip
 
         def query():
             if rows <= _ML4_WQ_SSMAX_MAX_TOKENS and pos.dtype == torch.int32:
@@ -1883,27 +1914,30 @@ class DecodeTarget:
                     L.wq,
                     L.wq_s_r128c4,
                     weight_scale_dg=L.wq_s,
-                    ssmax=(pos, L.ssmax_s, L.ssmax_b, fq[..., core.kv_lora :], L.rope),
+                    ssmax=(pos, L.ssmax_s, L.ssmax_b, fq[..., core.kv_lora :], L.rope, rope_table),
                 )
                 q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
             else:
                 q = ml4_mx_gemv(x, L.wq, L.wq_s_r128c4, weight_scale_dg=L.wq_s)
                 q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
                 ssmax_scaling_fused_q(
-                    q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
+                    q3,
+                    pos,
+                    L.ssmax_s,
+                    L.ssmax_b,
+                    q3,
+                    fq[..., core.kv_lora :],
+                    L.rope,
+                    rope_table=rope_table,
                 )
             bmm_out(
                 torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
                 torch.transpose(fq[..., : core.kv_lora], 0, 1),
             )  # fmt: skip
-            if L.owner:
-                if latent_on_main:
-                    self._latent_ready.wait()
-                    lat = latent
-                else:
-                    lat = self._latent(x, L, s.nope_lat)
+            if L.owner and not latent_on_main:
+                lat = self._latent(x, L, s.nope_lat)
                 ds_mla_rope_append(
-                    lat, fq, pos, core._rope.indexer, req_idx,
+                    lat, None, pos, core._rope.indexer, req_idx,
                     step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
                 )  # fmt: skip
 

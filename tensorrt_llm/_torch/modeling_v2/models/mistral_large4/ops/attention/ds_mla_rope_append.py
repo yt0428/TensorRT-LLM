@@ -375,7 +375,8 @@ class DsMlaRopeAppend(OpWrapper):
         if tokens == 0:
             return pool
         heads = 0 if q is None else q.shape[1]
-        _rope_append_kernel[(tokens, 6)](
+        grid_parts = 6 if (q is not None and rope) else 5
+        _rope_append_kernel[(tokens, grid_parts)](
             latent, latent.stride(0),
             latent if q is None else q, 0 if q is None else q.stride(0),
             0 if q is None else q.stride(1), heads,

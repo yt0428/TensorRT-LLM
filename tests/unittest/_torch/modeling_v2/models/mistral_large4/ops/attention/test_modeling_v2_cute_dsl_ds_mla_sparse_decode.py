@@ -619,12 +619,18 @@ def test_global_split_row_gate(num_sms, global_fns, global_rows) -> None:
             global_direct_fns={ns: (None, None) for ns in GLOBAL_SPLITS},
         )
         assert _pick_low_row_direct_splits(1, gb300, allow_ns8=True) == 32
-        assert _pick_low_row_direct_splits(3, gb300, allow_ns8=True) == 32
-        assert _pick_low_row_direct_splits(4, gb300, allow_ns8=True) == 16
+        assert _pick_low_row_direct_splits(4, gb300, allow_ns8=True) == 32
+        assert _pick_low_row_direct_splits(5, gb300, allow_ns8=True) == 16
         assert _pick_low_row_direct_splits(8, gb300, allow_ns8=True) == 16
         assert _pick_low_row_direct_splits(12, gb300, allow_ns8=True) == 8
         assert _pick_low_row_direct_splits(19, gb300, allow_ns8=True) == 8
-        assert _pick_low_row_direct_splits(20, gb300, allow_ns8=True) is None
+        assert _pick_low_row_direct_splits(20, gb300, allow_ns8=True) == 4
+        assert _pick_low_row_direct_splits(38, gb300, allow_ns8=True) == 4
+        assert _pick_low_row_direct_splits(39, gb300, allow_ns8=True) is None
+        assert kernel.pick_splits(15, 152) == 8
+        assert kernel.pick_splits(16, 152) == 4
+        assert kernel.pick_splits(38, 152) == 4
+        assert kernel.pick_splits(40, 152) == 2
         assert pick_vup_blocks(1, 16, 152) == 8
         assert pick_vup_blocks(2, 16, 152) == 8
         assert pick_vup_blocks(4, 16, 152) == 4

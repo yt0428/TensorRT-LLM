@@ -2146,7 +2146,7 @@ def compile_global_direct_variant(
     evict_first_kv: bool = False,
 ) -> tuple[Callable, Callable]:
     """Compile cluster-free, zero-atomic split-K decode with inline req-index lookup + combine."""
-    if num_heads not in SUPPORTED_HEADS or num_splits not in (8, 16, 32):
+    if num_heads not in SUPPORTED_HEADS or num_splits not in (4, 8, 16, 32):
         raise ValueError(f"no global-direct variant for {num_heads} heads and {num_splits} splits")
     key = (device_index, num_heads, num_splits, bool(evict_first_kv))
     if key not in _GLOBAL_DIRECT_COMPILED:
@@ -2241,7 +2241,7 @@ def _compile_global_variant(
     num_heads: int, num_splits: int, device_index: int
 ) -> tuple[Callable, Callable]:
     """Compile independent split CTAs and a separate FP32 combine launch."""
-    if num_heads not in SUPPORTED_HEADS or num_splits not in (8, 16, 32):
+    if num_heads not in SUPPORTED_HEADS or num_splits not in (4, 8, 16, 32):
         raise ValueError(f"no global variant for {num_heads} heads and {num_splits} splits")
     key = (device_index, num_heads, num_splits)
     if key not in _GLOBAL_COMPILED:
@@ -2485,10 +2485,10 @@ def _launch_global_combine_vup(
 def compile_combine_vup_variant(
     num_heads: int, num_splits: int, v_blocks: int, device_index: int
 ) -> Callable:
-    """Compile fused split-K combine + V-up kernel for low-row (rows <= 8) decode."""
+    """Compile fused split-K combine + V-up kernel for low/mid-row decode."""
     if (
         num_heads not in SUPPORTED_HEADS
-        or num_splits not in (8, 16, 32)
+        or num_splits not in (4, 8, 16, 32)
         or v_blocks not in VUP_BLOCKS_SUPPORTED
     ):
         raise ValueError(

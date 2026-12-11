@@ -27,13 +27,14 @@ TILE = 128
 HEADS = _kernel.SUPPORTED_HEADS
 #: The split-K counts (CTAs per row) a batch can select.
 SPLITS = _kernel.SUPPORTED_SPLITS
-#: Low-row split-K counts supported on SM103/SM107 (`GLOBAL_SPLITS[0]` is 2-launch global16).
-GLOBAL_SPLITS = (16, 32, 8)
+#: Low/mid-row split-K counts supported on SM103/SM107 (`GLOBAL_SPLITS[0]` is 2-launch global16).
+GLOBAL_SPLITS = (16, 32, 8, 4)
 #: The most rows the non-direct 2-launch global16 variant runs. A CTA holds a whole SM, so a call
 #: also needs its rows x splits CTAs to fit in one wave; past it the cluster split is faster.
 GLOBAL_MAX_ROWS = 8
-#: The most rows direct split-K + fused/coop combine+V-up runs (1..4: ns=32, 5..9: ns=16, 10..19: ns=8).
-GLOBAL_DIRECT_MAX_ROWS = 19
+#: The most rows direct split-K + fused/coop combine+V-up runs (1..4: ns=32, 5..9: ns=16, 10..19: ns=8,
+#: 20..38: ns=4).
+GLOBAL_DIRECT_MAX_ROWS = 38
 #: Optimal V-block parallelism for fused combine+V-up on SM103/SM107.
 VUP_BLOCKS = _kernel.VUP_BLOCKS
 VUP_BLOCKS_SUPPORTED = (2, 4, 8)
@@ -142,7 +143,9 @@ def pick_vup_blocks(rows: int, num_heads: int, num_sms: int) -> int:
     return VUP_BLOCKS_SUPPORTED[0]
 
 
-_FUSED_VUP_MAX_ROW_HEADS = 152
+#: Maximum ``rows * num_heads`` where fused combine+V-up fits one 3-CTA/SM wave (224 * 2 <= 456)
+#: and beats 2-launch global direct + bmm_out on GB300.
+_FUSED_VUP_MAX_ROW_HEADS = 224
 
 
 def _use_evict_first_kv(num_heads: int, num_splits: int) -> bool:
@@ -168,7 +171,7 @@ def _select_low_row_direct_splits(
     max_rows = GLOBAL_DIRECT_MAX_ROWS if allow_ns8 else GLOBAL_MAX_ROWS
     if not (1 <= rows <= max_rows):
         return None
-    splits = (32, 16, 8) if allow_ns8 else (32, 16)
+    splits = (32, 16, 8, 4) if allow_ns8 else (32, 16)
     for ns in splits:
         if ns == 32 and rows > _DIRECT_NS32_MAX_ROWS:
             continue
@@ -1185,7 +1188,7 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
             ),
         ),
         Cell(
-            why="SM103/SM107 tp8 batch 20 (8 heads, >GLOBAL_DIRECT_MAX_ROWS fallback to decode + bmm_out)",
+            why="SM103/SM107 tp8 batch 20 (8 heads, global_direct ns=4 fused combine+V-up)",
             spec=dict(
                 rows=20,
                 heads=8,
@@ -1195,6 +1198,22 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
                 page_size=32,
                 owners=63,
                 pages=768,
+                layers=1,
+                direct=True,
+                captured=True,
+            ),
+        ),
+        Cell(
+            why="SM103/SM107 tp4 batch 40 (16 heads, >GLOBAL_DIRECT_MAX_ROWS fallback to decode + bmm_out)",
+            spec=dict(
+                rows=40,
+                heads=16,
+                h_q=16,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=614,
                 layers=1,
                 direct=True,
                 captured=True,

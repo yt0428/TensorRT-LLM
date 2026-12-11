@@ -257,6 +257,43 @@ def _ld_global_s32(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _ld_global_f32(addr, *, loc=None, ip=None):
+    return cutlass.Float32(
+        _llvm.inline_asm(
+            _T.f32(),
+            [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.f32 $0, [$1];",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _shfl_bfly_pair_f32(val, mask, *, loc=None, ip=None):
+    return cutlass.Float32(
+        _llvm.inline_asm(
+            _T.f32(),
+            [
+                cutlass.Float32(val).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(mask).ir_value(loc=loc, ip=ip),
+            ],
+            "shfl.sync.bfly.b32 $0, $1, 1, 0x1f, $2;",
+            "=f,f,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _ld_global_pos_i64_clamped(addr, *, loc=None, ip=None):
     return cutlass.Int32(
         _llvm.inline_asm(
@@ -563,6 +600,47 @@ def _swiglu_std_bf16x2(gate_word, up_word, *, loc=None, ip=None):
     )
 
 
+def _emit_ssmax_tail(
+    val_scaled,
+    t_idx: int,
+    row,
+    lane,
+    n_tile,
+    ssmax_tail_ptr,
+    ssmax_tail_st,
+    ssmax_tail_sh,
+    ssmax_rope_ptr,
+    s_ss_pos,
+    ssmax_mode: int,
+):
+    """Write the 64-wide fused-query rope tail (zero, unrotated, or GPT-J RoPE-rotated)."""
+    tail_idx = (
+        cutlass.Int64(t_idx) * cutlass.Int64(ssmax_tail_st)
+        + cutlass.Int64(n_tile) * cutlass.Int64(ssmax_tail_sh)
+        + cutlass.Int64(row - cutlass.Int32(64))
+    )
+    if cutlass.const_expr(ssmax_mode == 3):
+        me = _bf16_round(val_scaled)
+        pair_mask = cutlass.Int32(3) << (lane & cutlass.Int32(-2))
+        other = _shfl_bfly_pair_f32(me, pair_mask)
+        safe_pos = s_ss_pos.load(idx=cutlass.Int32(t_idx))
+        pair_idx = (row - cutlass.Int32(64)) >> cutlass.Int32(1)
+        cos_off = cutlass.Int64(safe_pos) * cutlass.Int64(64) + cutlass.Int64(pair_idx)
+        c_val = _ld_global_f32(ssmax_rope_ptr + cos_off * cutlass.Int64(4))
+        s_val = _ld_global_f32(ssmax_rope_ptr + (cos_off + cutlass.Int64(32)) * cutlass.Int64(4))
+        sign = cutlass.select_(
+            (row & cutlass.Int32(1)) == cutlass.Int32(0),
+            cutlass.Float32(-1.0),
+            cutlass.Float32(1.0),
+        )
+        rot_val = _add_rn(_mul_rn(me, c_val), _mul_rn(sign, _mul_rn(other, s_val)))
+        _st_global_b16_from_f32(ssmax_tail_ptr + tail_idx * cutlass.Int64(2), rot_val)
+    elif cutlass.const_expr(ssmax_mode == 2):
+        _st_global_b16_from_f32(ssmax_tail_ptr + tail_idx * cutlass.Int64(2), val_scaled)
+    else:
+        _st_global_b16_zero(ssmax_tail_ptr + tail_idx * cutlass.Int64(2))
+
+
 def _k_tile(rank, i: int, split: int, my_tiles: int, contig: bool):
     if contig:
         return rank * cutlass.Int32(my_tiles) + cutlass.Int32(i)
@@ -605,7 +683,9 @@ def ml4_mx_gemv_kernel(
     ssmax_b_st: cutlass.Int32,
     ssmax_tail_st: cutlass.Int32,
     ssmax_tail_sh: cutlass.Int32,
-    ssmax_mode: cutlass.Constexpr[int],  # 0 = off, 1 = NoPE (zero tail), 2 = RoPE (copy tail)
+    ssmax_rope_ptr: cutlass.Int64,
+    ssmax_rope_max_pos: cutlass.Int32,
+    ssmax_mode: cutlass.Constexpr[int],  # 0 = off, 1 = NoPE, 2 = RoPE copy, 3 = RoPE rotated
     ssmax_pos_i64: cutlass.Constexpr[bool],
 ):
     tx, _, _ = cute.arch.thread_idx()
@@ -655,6 +735,12 @@ def ml4_mx_gemv_kernel(
     s_ss_sc = cutlass.Array(
         cutlass.Float32,
         mma_n if ssmax_mode > 0 else 1,
+        space=cutlass.AddressSpace.smem,
+        alignment=16,
+    )
+    s_ss_pos = cutlass.Array(
+        cutlass.Int32,
+        mma_n if ssmax_mode == 3 else 1,
         space=cutlass.AddressSpace.smem,
         alignment=16,
     )
@@ -1063,6 +1149,11 @@ def ml4_mx_gemv_kernel(
                         _bf16_round(_add_rn(_bf16_round(_mul_rn(lp_pre, s_h)), b_h)),
                         idx=qz_tid,
                     )
+                    if cutlass.const_expr(ssmax_mode == 3):
+                        safe_pos = cutlass.select_(
+                            pos_clamped > ssmax_rope_max_pos, ssmax_rope_max_pos, pos_clamped
+                        )
+                        s_ss_pos.store(safe_pos, idx=qz_tid)
                 prims.barrier_cta_sync(3, thread_count=128)
 
         if cutlass.const_expr(st_async):
@@ -1108,17 +1199,19 @@ def ml4_mx_gemv_kernel(
                             idx=cutlass.Int32(t * n_out) + n,
                         )
                         if row >= cutlass.Int32(64):
-                            tail_idx = (
-                                cutlass.Int64(t) * cutlass.Int64(ssmax_tail_st)
-                                + cutlass.Int64(n_tile) * cutlass.Int64(ssmax_tail_sh)
-                                + cutlass.Int64(row - cutlass.Int32(64))
+                            _emit_ssmax_tail(
+                                val_scaled,
+                                t,
+                                row,
+                                lane,
+                                n_tile,
+                                ssmax_tail_ptr,
+                                ssmax_tail_st,
+                                ssmax_tail_sh,
+                                ssmax_rope_ptr,
+                                s_ss_pos,
+                                ssmax_mode,
                             )
-                            if cutlass.const_expr(ssmax_mode == 2):
-                                _st_global_b16_from_f32(
-                                    ssmax_tail_ptr + tail_idx * cutlass.Int64(2), val_scaled
-                                )
-                            else:
-                                _st_global_b16_zero(ssmax_tail_ptr + tail_idx * cutlass.Int64(2))
                     else:
                         y.store(
                             cutlass.BFloat16(cutlass.Float32(acc[t])),
@@ -1208,20 +1301,19 @@ def ml4_mx_gemv_kernel(
                                     idx=cutlass.Int32(t_idx * n_out) + n,
                                 )
                                 if row >= cutlass.Int32(64):
-                                    tail_idx = (
-                                        cutlass.Int64(t_idx) * cutlass.Int64(ssmax_tail_st)
-                                        + cutlass.Int64(n_tile) * cutlass.Int64(ssmax_tail_sh)
-                                        + cutlass.Int64(row - cutlass.Int32(64))
+                                    _emit_ssmax_tail(
+                                        val_scaled,
+                                        t_idx,
+                                        row,
+                                        lane,
+                                        n_tile,
+                                        ssmax_tail_ptr,
+                                        ssmax_tail_st,
+                                        ssmax_tail_sh,
+                                        ssmax_rope_ptr,
+                                        s_ss_pos,
+                                        ssmax_mode,
                                     )
-                                    if cutlass.const_expr(ssmax_mode == 2):
-                                        _st_global_b16_from_f32(
-                                            ssmax_tail_ptr + tail_idx * cutlass.Int64(2),
-                                            val_scaled,
-                                        )
-                                    else:
-                                        _st_global_b16_zero(
-                                            ssmax_tail_ptr + tail_idx * cutlass.Int64(2)
-                                        )
                             else:
                                 y.store(
                                     cutlass.BFloat16(sums[j]),
@@ -1311,6 +1403,8 @@ def ml4_mx_gemv_jit(
     ssmax_b_st: cutlass.Int32,
     ssmax_tail_st: cutlass.Int32,
     ssmax_tail_sh: cutlass.Int32,
+    ssmax_rope_ptr: cutlass.Int64,
+    ssmax_rope_max_pos: cutlass.Int32,
     ssmax_mode: cutlass.Constexpr[int],
     ssmax_pos_i64: cutlass.Constexpr[bool],
     use_pdl: cutlass.Constexpr[bool],
@@ -1358,6 +1452,8 @@ def ml4_mx_gemv_jit(
         ssmax_b_st,
         ssmax_tail_st,
         ssmax_tail_sh,
+        ssmax_rope_ptr,
+        ssmax_rope_max_pos,
         ssmax_mode,
         ssmax_pos_i64,
     ).launch(

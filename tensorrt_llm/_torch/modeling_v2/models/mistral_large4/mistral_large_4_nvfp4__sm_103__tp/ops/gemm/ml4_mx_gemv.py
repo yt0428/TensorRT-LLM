@@ -57,6 +57,8 @@ MMA_WIDTHS = (8, 16, 32, 48)
 _LOW_M_BOUNDARY = 8
 _MID_M_BOUNDARY = 16
 _MAX_SWIGLU_TOKENS = 8
+_MAX_SWIGLU_TOKENS_SMALL_K = 16
+_SWIGLU_SMALL_K = 768
 _MAX_SWIGLU_K = 1536
 _SMEM_LIMIT = 220 * 1024
 _MAX_QUANT_ROUNDS = 18
@@ -297,14 +299,13 @@ def serves(
     if cfg is None:
         if m > ML4_GEMV_MAX_M.get((n, k), MAX_TOKENS):
             return False
-        if x_swiglu and (m > _MAX_SWIGLU_TOKENS or k > _MAX_SWIGLU_K):
+        max_swiglu_m = _MAX_SWIGLU_TOKENS_SMALL_K if k <= _SWIGLU_SMALL_K else _MAX_SWIGLU_TOKENS
+        if x_swiglu and (m > max_swiglu_m or k > _MAX_SWIGLU_K):
             return False
     if x_swiglu and not x_bf16:
         return False
     tiles = (k // 128) // split
     mma_n = _mma_n(m)
-    if 16 < m <= 32 and k < 1024:
-        return False
     if x_bf16 and cfg is None and tiles * 4 * mma_n > _MAX_QUANT_ROUNDS * 128:
         return False
     return _smem_bytes(min(ring, tiles, 2), tiles, split, mma_n) <= _SMEM_LIMIT
@@ -327,6 +328,18 @@ def _placeholder_scales(k: int, device) -> torch.Tensor:
     if t is None:
         t = _PLACEHOLDERS[key] = torch.zeros((k // 128) * 512, dtype=torch.uint8, device=device)
     return t
+
+
+def _unpack_ssmax(
+    ssmax: tuple,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool, Optional[torch.Tensor]]:
+    if len(ssmax) == 6:
+        positions, ss_s, ss_b, tail, rope, rope_table = ssmax
+        return positions, ss_s, ss_b, tail, bool(rope), rope_table
+    if len(ssmax) == 5:
+        positions, ss_s, ss_b, tail, rope = ssmax
+        return positions, ss_s, ss_b, tail, bool(rope), None
+    raise ValueError(f"ml4_mx_gemv: ssmax must be a 5- or 6-tuple, got length {len(ssmax)}")
 
 
 def ar_push_tuple_from_lamport(
@@ -410,13 +423,15 @@ def _run(
         ssmax_b_st,
         ssmax_tail_st,
         ssmax_tail_sh,
+        ssmax_rope_ptr,
+        ssmax_rope_max_pos,
         ssmax_mode,
         ssmax_pos_i64,
-    ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, False)
+    ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, False)
     if ssmax is not None:
         if ar_push > 0 or x_swiglu:
             raise ValueError("ml4_mx_gemv: ssmax epilogue cannot be combined with ar or x_swiglu")
-        positions, ss_s, ss_b, tail, rope = ssmax
+        positions, ss_s, ss_b, tail, rope, rope_table = _unpack_ssmax(ssmax)
         heads = n // 128
         if (
             positions.dtype not in (torch.int32, torch.int64)
@@ -436,6 +451,19 @@ def _run(
                 f"s={tuple(ss_s.shape)}/{ss_s.dtype}, b={tuple(ss_b.shape)}/{ss_b.dtype}, "
                 f"tail={tuple(tail.shape)}/{tail.stride()})"
             )
+        if rope and rope_table is not None:
+            if (
+                rope_table.dim() != 2
+                or rope_table.shape[1] != 64
+                or rope_table.dtype != torch.float32
+                or not rope_table.is_contiguous()
+            ):
+                raise ValueError("ml4_mx_gemv: rope_table must be contiguous fp32 [positions, 64]")
+            ssmax_rope_ptr = int(rope_table.data_ptr())
+            ssmax_rope_max_pos = int(rope_table.shape[0] - 1)
+            ssmax_mode = 3
+        else:
+            ssmax_mode = 2 if rope else 1
         ssmax_pos_ptr = int(positions.data_ptr())
         ssmax_s_ptr = int(ss_s.data_ptr())
         ssmax_b_ptr = int(ss_b.data_ptr())
@@ -444,7 +472,6 @@ def _run(
         ssmax_b_st = int(ss_b.stride(0))
         ssmax_tail_st = int(tail.stride(0))
         ssmax_tail_sh = int(tail.stride(1))
-        ssmax_mode = 2 if rope else 1
         ssmax_pos_i64 = positions.dtype == torch.int64
 
     if use_pdl is None:
@@ -529,6 +556,8 @@ def _run(
                     ssmax_b_st,
                     ssmax_tail_st,
                     ssmax_tail_sh,
+                    ssmax_rope_ptr,
+                    ssmax_rope_max_pos,
                     ssmax_mode,
                     ssmax_pos_i64,
                     use_pdl,
@@ -549,6 +578,8 @@ def _run(
             ssmax_b_st,
             ssmax_tail_st,
             ssmax_tail_sh,
+            ssmax_rope_ptr,
+            ssmax_rope_max_pos,
             stream,
         )
     return y
@@ -562,6 +593,7 @@ def precompile(
     x_swiglu: bool = False,
     use_pdl: Optional[bool] = None,
     ssmax_rope: Optional[bool] = None,
+    ssmax_apply_rope: bool = False,
     ssmax_pos_dtype: torch.dtype = torch.int32,
     ar: Optional[tuple] = None,
 ) -> bool:
@@ -578,7 +610,11 @@ def precompile(
         ss_s = torch.zeros((heads,), dtype=torch.bfloat16, device=dev)
         ss_b = torch.ones((heads,), dtype=torch.bfloat16, device=dev)
         tail = torch.empty((m, heads, 64), dtype=torch.bfloat16, device=dev)
-        ssmax = (pos, ss_s, ss_b, tail, bool(ssmax_rope))
+        if ssmax_rope and ssmax_apply_rope:
+            rope_table = torch.zeros((1, 64), dtype=torch.float32, device=dev)
+            ssmax = (pos, ss_s, ss_b, tail, True, rope_table)
+        else:
+            ssmax = (pos, ss_s, ss_b, tail, bool(ssmax_rope))
     out = _run(
         x,
         weight,
@@ -653,9 +689,9 @@ class Ml4MxGemv(OpWrapper):
             raise ValueError(f"ml4_mx_gemv: unsupported shape (m={m}, n={n}, k={k})")
         out = _deepgemm_linear(input, weight, weight_scale, weight_scale_dg)
         if ssmax is not None:
-            positions, ss_s, ss_b, tail, rope = ssmax
+            positions, ss_s, ss_b, tail, rope, rope_table = _unpack_ssmax(ssmax)
             q3 = out.view(m, n // 128, 128)
-            _ssmax_fused_q(q3, positions, ss_s, ss_b, q3, tail, rope)
+            _ssmax_fused_q(q3, positions, ss_s, ss_b, q3, tail, rope, rope_table=rope_table)
         return out
 
     def reference(
@@ -668,9 +704,11 @@ class Ml4MxGemv(OpWrapper):
         out = _reference_linear(input, weight, weight_scale)
         ssmax = kwargs.get("ssmax")
         if ssmax is not None:
-            positions, ss_s, ss_b, _tail, rope = ssmax
+            positions, ss_s, ss_b, _tail, rope, rope_table = _unpack_ssmax(ssmax)
             q3 = out.view(input.shape[0], weight.shape[0] // 128, 128)
-            scaled, _ = _ssmax_fused_q.reference(q3, positions, ss_s, ss_b, q3, _tail, rope)
+            scaled, _ = _ssmax_fused_q.reference(
+                q3, positions, ss_s, ss_b, q3, _tail, rope, rope_table=rope_table
+            )
             return scaled.reshape(out.shape)
         return out
 
@@ -701,11 +739,18 @@ class Ml4MxGemv(OpWrapper):
             )
         if ssmax is not None:
             assert ar is None, "ml4_mx_gemv: ssmax and ar are mutually exclusive"
-            positions, ss_s, ss_b, tail, _rope = ssmax
+            positions, ss_s, ss_b, tail, _rope, rope_table = _unpack_ssmax(ssmax)
             heads = n // 128
             assert tuple(positions.shape) == (m,)
             assert tuple(ss_s.shape) == (heads,) and tuple(ss_b.shape) == (heads,)
             assert tuple(tail.shape) == (m, heads, 64) and tail.stride(2) == 1
+            if rope_table is not None:
+                assert (
+                    rope_table.dim() == 2
+                    and rope_table.shape[1] == 64
+                    and rope_table.dtype == torch.float32
+                    and rope_table.is_contiguous()
+                )
 
 
 class Ml4MxGemvSwiglu(OpWrapper):
@@ -769,7 +814,7 @@ class Ml4MxGemvSwiglu(OpWrapper):
         if cfg is not None or ar is not None:
             raise ValueError(f"ml4_mx_gemv_swiglu: unsupported shape (m={m}, n={n}, k={k})")
         # MV2-EXCEPTION(op): shape-boundary fallback past MAX_TOKENS (or unconfigured shape)
-        # executes flashinfer_silu_and_mul followed by ml4_mx_gemv (DeepGEMM) in sequence.
+        # executes flashinfer_silu_and_mul followed by ml4_mx_gemv (or DeepGEMM) in sequence.
         act = _silu_and_mul(gate_up)
         return ml4_mx_gemv(act, weight, weight_scale, weight_scale_dg=weight_scale_dg)
 
