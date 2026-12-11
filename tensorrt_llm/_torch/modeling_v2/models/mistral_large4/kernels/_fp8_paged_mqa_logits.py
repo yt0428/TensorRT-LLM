@@ -237,17 +237,6 @@ def add_f16x2(
     )
 
 
-def _subview(tensor, offset, count):
-    """Load ``count`` contiguous elements of ``tensor`` starting at ``offset``.
-
-    A view over the iterator rather than a reshape into groups: the offset is an
-    element index, so it need not be a multiple of ``count``. Reshaping to
-    ``(count, size // count)`` and selecting a mode would address groups
-    instead, and silently read the wrong one whenever the offset did not divide.
-    """
-    return cute.make_tensor(tensor.iterator + offset, cute.make_layout(count)).load()
-
-
 def _target_is_rubin() -> bool:
     """Whether the JIT target is a Rubin arch.
 
