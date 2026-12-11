@@ -119,6 +119,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark.draft_ops 
     triton_markov_gate,
     triton_markov_input,
     triton_markov_logits,
+    triton_query_rope_tail,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fp8_prequantized_swap_ab_gemm import (  # noqa: E501
     fp8_prequantized_swap_ab_gemm,
@@ -679,24 +680,41 @@ def _dspark_block(
             residual = residual + cublas_mm(activated, layer.down, None, None)
             x = flashinfer_rmsnorm(residual, layer.next_norm, core.eps)
         return x
+    flat_positions = query_positions.reshape(rows)
+    block_kv = torch.empty(
+        batch, block, core.lat_dim, dtype=noise_embedding.dtype, device=noise_embedding.device
+    )
+    draft._ensure_kv_stream(noise_embedding.device)
     for i, layer in enumerate(draft._layers):
-        q = cublas_mm(x, layer.q, None, None).view(batch, block, core.heads, core.qk_dim)
-        bmm_out(
-            q[..., : core.nope].reshape(rows, core.heads, core.nope).transpose(0, 1),
-            layer.k_b,
-            query[..., : core.kv_lora].view(rows, core.heads, core.kv_lora).transpose(0, 1),
-        )
-        kv = cublas_mm(x, layer.kv_a, None, None)
-        block_kv = triton_latent_tail(
-            kv,
-            layer.kv_norm.view(1, core.kv_lora),
-            core.eps,
-            query_positions.reshape(rows),
-            draft._rope.indexer,
-            kv.new_empty((batch, block, core.lat_dim)),
-            q=q.view(rows, core.heads * core.qk_dim),
-            query=query,
-            nope=core.nope,
+
+        def _q_path():
+            q = cublas_mm(x, layer.q, None, None).view(batch, block, core.heads, core.qk_dim)
+            bmm_out(
+                q[..., : core.nope].reshape(rows, core.heads, core.nope).transpose(0, 1),
+                layer.k_b,
+                query[..., : core.kv_lora].view(rows, core.heads, core.kv_lora).transpose(0, 1),
+            )
+            triton_query_rope_tail(
+                q.view(rows, core.heads * core.qk_dim),
+                flat_positions,
+                draft._rope.indexer,
+                query,
+                nope=core.nope,
+            )
+
+        def _kv_path():
+            kv = cublas_mm(x, layer.kv_a, None, None)
+            return triton_latent_tail(
+                kv,
+                layer.kv_norm.view(1, core.kv_lora),
+                core.eps,
+                flat_positions,
+                draft._rope.indexer,
+                block_kv,
+            )
+
+        _run_parallel_in_capture(
+            _q_path, _kv_path, draft._kv_fork, draft._kv_join, draft._kv_stream
         )
         latent = triton_draft_attention(
             query,
@@ -1645,6 +1663,20 @@ class DecodeTarget:
 class DraftModel(_BaseDraftModel):
     """SM103 DEP BF16 DSpark backbone and fused recurrent Markov head."""
 
+    def __init__(self, shell, draft_config, *, cublas_op=None):
+        super().__init__(shell, draft_config, cublas_op=cublas_op)
+        self._fused_kv_a = None
+        self._fused_kv_norm = None
+        self._kv_stream = None
+        self._kv_fork = None
+        self._kv_join = None
+
+    def _ensure_kv_stream(self, device: torch.device) -> None:
+        if self._kv_stream is None or self._kv_stream.device != device:
+            self._kv_stream = torch.cuda.Stream(device=device)
+            self._kv_fork = torch.cuda.Event()
+            self._kv_join = torch.cuda.Event()
+
     def logits_processor(self, hidden, lm_head, attn_metadata, gather):
         if gather and lm_head is getattr(self._shell, "lm_head", None) and callable(lm_head):
             return _capped_logits(self._shell, hidden)
@@ -1656,9 +1688,13 @@ class DraftModel(_BaseDraftModel):
             return
         w, core = self.core.w, self.core
         self._layers = []
+        kv_a_rows = []
+        kv_norms = []
         for i in range(self._num_attn_layers):
             prefix = f"l{i}_draft_"
             kv_b = w[prefix + "wkv_b"].view(core.heads, core.nope + core.v_dim, core.kv_lora)
+            kv_a_rows.append(w[prefix + "wkv_a"])
+            kv_norms.append(w[prefix + "kv_a_norm"])
             self._layers.append(
                 SimpleNamespace(
                     attn_norm=w[prefix + "attn_norm"],
@@ -1678,6 +1714,9 @@ class DraftModel(_BaseDraftModel):
                     ),
                 )
             )
+        if kv_a_rows:
+            self._fused_kv_a = torch.cat(kv_a_rows, dim=0).contiguous().t()
+            self._fused_kv_norm = torch.stack(kv_norms, dim=0).contiguous()
 
     def embed_draft_block(self, anchors, block_size):
         weight = self.core.w["embed"]
@@ -1693,6 +1732,17 @@ class DraftModel(_BaseDraftModel):
         rows = projected_hidden.shape[0]
         out = projected_hidden.new_empty((rows, len(self._layers), 1, core.lat_dim))
         positions = positions.reshape(-1)
+        if self._fused_kv_a is not None and self._fused_kv_norm is not None:
+            kv = cublas_mm(projected_hidden, self._fused_kv_a, None, None)
+            triton_latent_tail(
+                kv,
+                self._fused_kv_norm,
+                core.eps,
+                positions,
+                self._rope.indexer,
+                out,
+            )
+            return out, None
         for i, layer in enumerate(self._layers):
             kv = cublas_mm(projected_hidden, layer.kv_a, None, None)
             triton_latent_tail(

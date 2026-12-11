@@ -44,10 +44,12 @@ _ATTN_64_HEADS = (
 #: so use a 64-key tile with 2 stages for the 32-row 64-head configs on SM103 while keeping the
 #: SM107 table intact.
 _ATTN_64_HEADS_SM103 = (
-    (2, (16, 128, 16, 4, 2)),
-    (4, (32, 64, 8, 8, 2)),
-    (8, (32, 32, 8, 4, 3)),
-    (None, (32, 64, 2, 8, 2)),
+    (4, (16, 128, 16, 4, 2)),
+    (8, (32, 64, 8, 8, 2)),
+    (12, (32, 32, 4, 4, 2)),
+    (16, (32, 32, 8, 4, 3)),
+    (24, (32, 32, 2, 4, 2)),
+    (None, (32, 32, 4, 4, 3)),
 )
 #: SM103 (152 SMs) wave-aligned split tables for TP16 (4H), TP8 (8H), and TP4 (16H) draft
 #: attention: pick splits so `batch * ceil(block * heads / 16) * (nsplit + 1)` fills a single

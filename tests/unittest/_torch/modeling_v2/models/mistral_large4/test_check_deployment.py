@@ -822,3 +822,145 @@ def test_a2a_workspace_nvfp4_sizing_and_timeout_proxy(monkeypatch) -> None:
     ws_mod._A2A_TIMEOUT_PROXY.set_timeout_seconds(1800)
     ws_mod._A2A_TIMEOUT_PROXY.set_timeout_seconds(None)
     assert timeouts == [1800, 0]
+
+
+def test_block_offset_patcher_span_128_and_slot_shadow_reuse() -> None:
+    """`_IncrementalBlockOffsetPatcher` allows spans up to 128 and reuses surviving slot shadows."""
+    import numpy as np
+
+    patcher = rh._IncrementalBlockOffsetPatcher()
+    assert patcher.BLOCK_OFFSET_MAX_SPAN == 128
+
+    src = np.full((1, 4, 1, 256), -1, dtype=np.int32)
+    src[0, 0, 0, :10] = np.arange(10, dtype=np.int32)
+    src[0, 1, 0, :20] = np.arange(20, 40, dtype=np.int32)
+    src[0, 2, 0, :5] = np.arange(50, 55, dtype=np.int32)
+    src[0, 3, 0, :12] = np.arange(70, 82, dtype=np.int32)
+
+    snap0, tails0 = patcher._build_snapshot(src, (0, 1, 2), 1, 3, -1)
+    assert tails0 == [[10, 20, 5]]
+
+    # Replace slot 1 with slot 3 while slots 0 and 2 survive unchanged.
+    snap1, tails1 = patcher._build_snapshot(
+        src, (0, 3, 2), 1, 3, -1, prev_slots=(0, 1, 2), prev_snap=snap0, prev_tails=tails0
+    )
+    assert tails1 == [[10, 12, 5]]
+    assert np.array_equal(snap1[0, 0], src[0, 0, 0])
+    assert np.array_equal(snap1[0, 1], src[0, 3, 0])
+    assert np.array_equal(snap1[0, 2], src[0, 2, 0])
+
+
+def test_steady_dsa_metadata_partial_churn_and_prompt_lens(monkeypatch) -> None:
+    """`MistralLarge4SteadyDSAMetadata` patches partial request-set churn without full `prepare()`."""
+    import numpy as np
+
+    from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+
+    md = object.__new__(rh.MistralLarge4SteadyDSAMetadata)
+    n_cols = 32
+    host_kv = torch.full((1, 6, 1, n_cols), -1, dtype=torch.int32)
+    host_kv[0, 0, 0, :3] = torch.tensor([10, 11, 12], dtype=torch.int32)
+    host_kv[0, 1, 0, :2] = torch.tensor([20, 21], dtype=torch.int32)
+    host_kv[0, 2, 0, :4] = torch.tensor([30, 31, 32, 33], dtype=torch.int32)
+    host_kv[0, 3, 0, :3] = torch.tensor([40, 41, 42], dtype=torch.int32)
+    host_kv[0, 4, 0, :5] = torch.tensor([50, 51, 52, 53, 54], dtype=torch.int32)
+
+    slot_map = {100: 0, 101: 1, 102: 2, 103: 3, 104: 4}
+
+    class _FakeMapper:
+        def get_copy_index(self, req_ids, _num_ctx, _beam):
+            return torch.tensor([slot_map[r] for r in req_ids], dtype=torch.int32)
+
+    kv_copy_reqs: list[list[int]] = []
+
+    class _FakeCacheMgr:
+        host_kv_cache_block_offsets = host_kv
+        index_mapper = _FakeMapper()
+        tokens_per_block = 64
+        max_seq_len = 2048
+        num_blocks = 128
+        indexer_k_cache_page_scale = 2
+
+        def copy_batch_block_offsets(self, _dst, req_ids, *_args, **_kw):
+            kv_copy_reqs.append(list(req_ids))
+
+    raw_init = np.stack(
+        [host_kv.numpy()[0, slot_map[r], 0, :] for r in (100, 101, 102, 103)], axis=0
+    ).copy()
+    md.__dict__.update(
+        _ml4_steady_dsa_snapshot=rh._SteadyDsaSnapshot(
+            request_ids=(100, 101, 102, 103),
+            raw_blocks=raw_init,
+            num_blocks=[3, 2, 4, 3],
+            max_blocks=4,
+            tokens_per_step=4,
+        ),
+        _ml4_bt_stage_ring=[],
+        _ml4_bt_stage_events=[],
+        _ml4_bt_stage_idx=0,
+        _ml4_bt_stage_cap=0,
+        kv_cache_manager=_FakeCacheMgr(),
+        draft_kv_cache_manager=None,
+        _num_contexts=0,
+        _seq_lens=torch.ones(4, dtype=torch.int32),
+        request_ids=[100, 104, 102, 103],
+        kv_cache_params=SimpleNamespace(num_extra_kv_tokens=0),
+        enable_indexer_skip=False,
+        num_sparse_topk=2048,
+        enable_context_mla_with_cached_kv=False,
+        kv_lens=torch.zeros(4, dtype=torch.int32),
+        kv_lens_cuda=torch.zeros(4, dtype=torch.int32),
+        prompt_lens_cpu=torch.zeros(4, dtype=torch.int32),
+        prompt_lens_cuda=torch.zeros(4, dtype=torch.int32),
+        host_total_kv_lens=torch.zeros(2, dtype=torch.int64),
+        host_request_types=torch.zeros(4, dtype=torch.int32),
+        kv_cache_block_offsets=torch.zeros((1, 4, 2, n_cols), dtype=torch.int32),
+        host_indexer_k_cache_block_offsets=torch.zeros((4, n_cols), dtype=torch.int32),
+        indexer_k_cache_block_offsets=torch.zeros((4, n_cols), dtype=torch.int32),
+        block_table=torch.full((4, n_cols), -1, dtype=torch.int32),
+        _steady_block_table_keys=(None, None),
+    )
+    # Pre-populate surviving rows to verify they stay intact while row 0 grows 1 block and row 1 churns.
+    for s, rid in enumerate((100, 101, 102, 103)):
+        row_vals = host_kv[0, slot_map[rid], 0].clamp(0, 127)
+        md.host_indexer_k_cache_block_offsets[s] = row_vals * 2
+        md.indexer_k_cache_block_offsets[s] = row_vals * 2
+        nb = [3, 2, 4, 3][s]
+        md.block_table[s, :nb] = row_vals[:nb]
+
+    # Surviving row 0 grows by 1 block; row 1 replaced by req 104 (5 blocks).
+    host_kv[0, 0, 0, 3] = 13
+
+    monkeypatch.setattr(AttentionMetadata, "prepare", lambda _self: None)
+    monkeypatch.setattr(md, "_invalidate_mla_scheduler_buffers", lambda: None)
+    monkeypatch.setattr(md, "_invalidate_pool_view_cache", lambda: None)
+    monkeypatch.setattr(md, "_bind_runtime_views", lambda **_kw: None)
+    monkeypatch.setattr(rh, "get_model_extra_attrs", lambda: object())
+    monkeypatch.setattr(rh.h2d_cache, "forget", lambda _t: None)
+    monkeypatch.setattr(rh.step_inputs, "is_open", lambda: False)
+    monkeypatch.setattr(rh.step_inputs, "copy_", lambda dst, src: dst.copy_(src))
+    monkeypatch.setattr(rh, "maybe_pin_memory", lambda t: t)
+    monkeypatch.setattr(
+        md,
+        "prepare",
+        lambda: (_ for _ in ()).throw(AssertionError("should not fall back to full prepare()")),
+    )
+
+    md.prepare_steady_decode_step([256, 320, 256, 192], prompt_lens=[200, 300, 210, 150])
+    assert md._ml4_steady_dsa_snapshot.request_ids == (100, 104, 102, 103)
+    assert md._ml4_steady_dsa_snapshot.max_blocks == 5
+    assert md.prompt_lens_cpu.tolist() == [200, 300, 210, 150]
+    assert kv_copy_reqs == [[100, 104, 102, 103]]
+    # Row 0 got its 4th block patched; column 4 padded to -1 because max_blocks grew 4 -> 5.
+    assert md.indexer_k_cache_block_offsets[0, :4].tolist() == [20, 22, 24, 26]
+    assert md.block_table[0, :5].tolist() == [10, 11, 12, 13, -1]
+    # Row 1 got full req 104 blocks [50..54] (scaled x2 for indexer).
+    assert md.indexer_k_cache_block_offsets[1, :5].tolist() == [100, 102, 104, 106, 108]
+    assert md.block_table[1, :5].tolist() == [50, 51, 52, 53, 54]
+    # Surviving rows 2 & 3 kept their blocks and got column 4 padded to -1.
+    assert md.block_table[2, :5].tolist() == [30, 31, 32, 33, -1]
+    assert md.block_table[3, :5].tolist() == [40, 41, 42, -1, -1]
+
+    # Replacing all 4 requests must reject partial churn and return False.
+    md.request_ids = [200, 201, 202, 203]
+    assert md._try_prepare_steady_dsa([128, 128, 128, 128]) is False

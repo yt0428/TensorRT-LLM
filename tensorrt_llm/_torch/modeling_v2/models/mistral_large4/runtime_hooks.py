@@ -456,10 +456,12 @@ class _IncrementalBlockOffsetPatcher:
     stream) or a 4-slot NUMA-local pinned staging ring.
     """
 
-    BLOCK_OFFSET_MAX_SPAN = 64
+    BLOCK_OFFSET_MAX_SPAN = 128
 
     def __init__(self) -> None:
-        self._shadows: dict[int, tuple[object, tuple, np.ndarray, list[list[int]]]] = {}
+        self._shadows: dict[
+            int, tuple[object, tuple, tuple[int, ...], np.ndarray, list[list[int]]]
+        ] = {}
         self._stage_ring: list[torch.Tensor] = []
         self._stage_events: list[Optional[torch.cuda.Event]] = []
         self._stage_idx: int = 0
@@ -496,16 +498,37 @@ class _IncrementalBlockOffsetPatcher:
         num_pools: int,
         num_seqs: int,
         bad_page_index: int,
+        prev_slots: Optional[tuple[int, ...]] = None,
+        prev_snap: Optional[np.ndarray] = None,
+        prev_tails: Optional[list[list[int]]] = None,
     ) -> tuple[np.ndarray, list[list[int]]]:
-        snap = np.stack([src_np[:, slot, 0, :] for slot in slots_tuple], axis=1).copy()
-        tails: list[list[int]] = []
-        for p in range(num_pools):
-            row_tails: list[int] = []
-            for s in range(num_seqs):
-                row = snap[p, s, :]
-                bads = np.flatnonzero(row == bad_page_index)
-                row_tails.append(int(bads[0]) if bads.size > 0 else int(row.size))
-            tails.append(row_tails)
+        prev_pos: dict[int, int] = {}
+        if prev_slots is not None and prev_snap is not None and prev_tails is not None:
+            for s_old, sl in enumerate(prev_slots):
+                prev_pos[sl] = s_old
+        n_cols = src_np.shape[3]
+        snap = np.empty((num_pools, num_seqs, n_cols), dtype=src_np.dtype)
+        tails: list[list[int]] = [[0] * num_seqs for _ in range(num_pools)]
+        row_bytes = n_cols * 4
+        memcmp = _MEMCMP
+        for s, slot in enumerate(slots_tuple):
+            s_old = prev_pos.get(slot)
+            for p in range(num_pools):
+                cur_row = src_np[p, slot, 0, :]
+                if s_old is not None:
+                    old_row = prev_snap[p, s_old, :]
+                    if (
+                        memcmp is not None
+                        and cur_row.flags.c_contiguous
+                        and old_row.flags.c_contiguous
+                        and memcmp(cur_row.ctypes.data, old_row.ctypes.data, row_bytes) == 0
+                    ):
+                        snap[p, s, :] = old_row
+                        tails[p][s] = prev_tails[p][s_old]
+                        continue
+                snap[p, s, :] = cur_row
+                bads = np.flatnonzero(cur_row == bad_page_index)
+                tails[p][s] = int(bads[0]) if bads.size > 0 else int(n_cols)
         return snap, tails
 
     def copy_block_offsets(
@@ -549,29 +572,37 @@ class _IncrementalBlockOffsetPatcher:
         slots_tuple = tuple(int(s) for s in copy_idx_list)
         scales_tuple = tuple(int(v) for v in index_scales[:num_pools])
         offsets_tuple = tuple(int(v) for v in kv_offsets[:num_pools])
-        key = (
+        base_key = (
             cache_key,
             dst_tensor.storage_offset(),
             tuple(dst_tensor.shape),
             tuple(dst_tensor.stride()),
-            num_seqs,
-            slots_tuple,
             scales_tuple,
             offsets_tuple,
         )
         src_np = host_src.numpy()
         entry = self._shadows.get(addr)
-        if entry is None or entry[1] != key:
+        if entry is None or entry[1] != base_key or entry[2] != slots_tuple:
+            prev_slots = entry[2] if (entry is not None and entry[1] == base_key) else None
+            prev_snap = entry[3] if (entry is not None and entry[1] == base_key) else None
+            prev_tails = entry[4] if (entry is not None and entry[1] == base_key) else None
             self._shadows.pop(addr, None)
             fallback_fn()
             snap, tails = self._build_snapshot(
-                src_np, slots_tuple, num_pools, num_seqs, bad_page_index
+                src_np,
+                slots_tuple,
+                num_pools,
+                num_seqs,
+                bad_page_index,
+                prev_slots=prev_slots,
+                prev_snap=prev_snap,
+                prev_tails=prev_tails,
             )
-            self._shadows[addr] = (storage, key, snap, tails)
+            self._shadows[addr] = (storage, base_key, slots_tuple, snap, tails)
             return "full"
 
-        snap = entry[2]
-        tails = entry[3]
+        snap = entry[3]
+        tails = entry[4]
         limit = self.BLOCK_OFFSET_MAX_SPAN if max_span is None else int(max_span)
         patches: list[tuple[int, int, int, int, np.ndarray]] = []
         total_span = 0
@@ -621,9 +652,16 @@ class _IncrementalBlockOffsetPatcher:
                     self._shadows.pop(addr, None)
                     fallback_fn()
                     new_snap, new_tails = self._build_snapshot(
-                        src_np, slots_tuple, num_pools, num_seqs, bad_page_index
+                        src_np,
+                        slots_tuple,
+                        num_pools,
+                        num_seqs,
+                        bad_page_index,
+                        prev_slots=slots_tuple,
+                        prev_snap=snap,
+                        prev_tails=tails,
                     )
-                    self._shadows[addr] = (storage, key, new_snap, new_tails)
+                    self._shadows[addr] = (storage, base_key, slots_tuple, new_snap, new_tails)
                     return "full"
                 tails[p][s] = hi
                 patches.append((p, s, lo, hi, cur_row))
@@ -781,10 +819,11 @@ class _SteadyDsaSnapshot:
 class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
     """``DSAtrtllmAttentionMetadata`` opting into ``prepare_steady_decode_step``.
 
-    On matching pure-decode CUDA-graph steps, skips unchanged indexer block tables
-    and packs small page-boundary spans into ``step_inputs``, deferring derived
-    buffers (``req_idx_per_token``, ``slot_mapping_*``, ``gen_*_indptr``, indexer
-    schedule) that ``on_update_kv_lens()`` recomputes inside the captured graph.
+    On matching pure-decode CUDA-graph steps (including partial request-set churn
+    reusing per-``req_id`` row shadows for surviving slots), skips unchanged indexer
+    block tables and packs small page-boundary spans into ``step_inputs``, deferring
+    derived buffers (``req_idx_per_token``, ``slot_mapping_*``, ``gen_*_indptr``,
+    indexer schedule) that ``on_update_kv_lens()`` recomputes inside the captured graph.
     """
 
     DSA_BLOCK_PATCH_MAX_SPAN = 128
@@ -792,6 +831,29 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
     def __post_init__(self) -> None:
         super().__post_init__()
         self._ml4_steady_dsa_snapshot: Optional[_SteadyDsaSnapshot] = None
+        self._ml4_bt_stage_ring: list[torch.Tensor] = []
+        self._ml4_bt_stage_events: list[Optional[torch.cuda.Event]] = []
+        self._ml4_bt_stage_idx: int = 0
+        self._ml4_bt_stage_cap: int = 0
+
+    def _get_bt_row_stage(self, n_ints: int, device: torch.device) -> tuple[int, torch.Tensor]:
+        if n_ints > self._ml4_bt_stage_cap or not self._ml4_bt_stage_ring:
+            for ev in self._ml4_bt_stage_events:
+                if ev is not None and not ev.query():
+                    ev.synchronize()
+            cap = max(n_ints, 256)
+            self._ml4_bt_stage_ring = [
+                numa_pinned_empty(cap, dtype=torch.int32, device=device) for _ in range(4)
+            ]
+            self._ml4_bt_stage_events = [None] * 4
+            self._ml4_bt_stage_cap = cap
+            self._ml4_bt_stage_idx = 0
+        slot = self._ml4_bt_stage_idx
+        self._ml4_bt_stage_idx = (slot + 1) & 3
+        ev = self._ml4_bt_stage_events[slot]
+        if ev is not None and not ev.query():
+            ev.synchronize()
+        return slot, self._ml4_bt_stage_ring[slot]
 
     @property
     def supports_steady_decode_step(self) -> bool:
@@ -868,11 +930,13 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
         prompt_lens: Optional[List[int]] = None,
     ) -> None:
         """Steady pure-decode prepare; falls back to full ``prepare()`` on drift."""
-        if prompt_lens is not None or not self._try_prepare_steady_dsa(kv_lens):
+        if not self._try_prepare_steady_dsa(kv_lens, prompt_lens):
             self._ml4_steady_dsa_snapshot = None
             self.prepare()
 
-    def _try_prepare_steady_dsa(self, kv_lens: List[int]) -> bool:
+    def _try_prepare_steady_dsa(
+        self, kv_lens: List[int], prompt_lens: Optional[List[int]] = None
+    ) -> bool:
         snap = self._ml4_steady_dsa_snapshot
         cache_mgr = self.kv_cache_manager
         if snap is None or cache_mgr is None or self.num_contexts != 0:
@@ -880,7 +944,13 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
         b = len(kv_lens)
         if b != len(snap.request_ids) or b != self.num_seqs:
             return False
-        if self.request_ids is None or tuple(self.request_ids) != snap.request_ids:
+        if self.request_ids is None or len(self.request_ids) != b:
+            return False
+        if prompt_lens is not None and len(prompt_lens) != b:
+            return False
+        cur_req_ids = tuple(self.request_ids)
+        churned_slots = [s for s in range(b) if cur_req_ids[s] != snap.request_ids[s]]
+        if churned_slots and (len(churned_slots) >= b or len(churned_slots) > max(2, b // 2)):
             return False
         num_extra = self.kv_cache_params.num_extra_kv_tokens
         max_kv_len = max(kv_lens) if b > 0 else 0
@@ -891,7 +961,7 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
 
         # Compute incremental patches before mutating metadata so a span overflow falls
         # back cleanly to full prepare() without partial writes.
-        req_ids = list(snap.request_ids)
+        req_ids = list(cur_req_ids)
         copy_idx = cache_mgr.index_mapper.get_copy_index(req_ids, 0, 1)
         slots = copy_idx.tolist()
         src_np = cache_mgr.host_kv_cache_block_offsets.numpy()
@@ -899,21 +969,52 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
         cur_nb = [max(1, (int(kl) + tpb - 1) // tpb) for kl in kv_lens]
         new_max_nb = max(cur_nb) if cur_nb else 1
         old_max_nb = snap.max_blocks
+        bt_width = max(old_max_nb, new_max_nb)
 
         ix_patches: list[tuple[int, int, int, np.ndarray]] = []
         bt_patches: list[tuple[int, int, int, np.ndarray]] = []
+        churn_rows: list[tuple[int, np.ndarray]] = []
         total_span = 0
+        n_cols = snap.raw_blocks.shape[1]
+        row_bytes = n_cols * 4
+        memcmp = _MEMCMP
+        churned_set = set(churned_slots)
         for s in range(b):
             cur_row = src_np[0, slots[s], 0, :]
+            if s in churned_set:
+                churn_rows.append((s, cur_row))
+                continue
             prev_row = snap.raw_blocks[s, :]
-            changed = not np.array_equal(cur_row, prev_row)
             old_nb_s = snap.num_blocks[s]
             new_nb_s = cur_nb[s]
             lo_chg = hi_chg = -1
+            if memcmp is not None and cur_row.flags.c_contiguous and prev_row.flags.c_contiguous:
+                c_ptr = cur_row.ctypes.data
+                p_ptr = prev_row.ctypes.data
+                if memcmp(c_ptr, p_ptr, row_bytes) == 0:
+                    changed = False
+                else:
+                    changed = True
+                    w_lo = max(0, min(old_nb_s, n_cols) - 1)
+                    w_hi = min(n_cols, max(old_nb_s, new_nb_s) + 8)
+                    pre_ok = (w_lo == 0) or (memcmp(c_ptr, p_ptr, w_lo * 4) == 0)
+                    suf_b = (n_cols - w_hi) * 4
+                    suf_ok = (suf_b == 0) or (
+                        memcmp(c_ptr + w_hi * 4, p_ptr + w_hi * 4, suf_b) == 0
+                    )
+                    if pre_ok and suf_ok:
+                        for idx in range(w_lo, w_hi):
+                            if cur_row[idx] != prev_row[idx]:
+                                if lo_chg < 0:
+                                    lo_chg = idx
+                                hi_chg = idx + 1
+            else:
+                changed = not np.array_equal(cur_row, prev_row)
             if changed:
-                diff = np.flatnonzero(cur_row != prev_row)
-                lo_chg = int(diff[0])
-                hi_chg = int(diff[-1]) + 1
+                if lo_chg < 0:
+                    diff = np.flatnonzero(cur_row != prev_row)
+                    lo_chg = int(diff[0])
+                    hi_chg = int(diff[-1]) + 1
                 total_span += hi_chg - lo_chg
                 if total_span > self.DSA_BLOCK_PATCH_MAX_SPAN:
                     return False
@@ -940,6 +1041,12 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
         self._invalidate_pool_view_cache()
         if get_model_extra_attrs() is None:
             get_global_attrs().attention_metadata = weakref.ref(self)
+
+        if prompt_lens is not None:
+            self.prompt_lens_cpu[:b].copy_(
+                torch.as_tensor(prompt_lens, dtype=torch.int32, device="cpu")
+            )
+            h2d_cache.forget(self.prompt_lens_cuda)
 
         kv_lens_t = torch.tensor(kv_lens, dtype=torch.int32, device="cpu")
         self.kv_lens[:b].copy_(kv_lens_t + num_extra)
@@ -1015,8 +1122,32 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
                 bt_src = maybe_pin_memory(bt_src)
             step_inputs.copy_(self.block_table[s, bt_lo:bt_hi], bt_src)
 
+        for s, cur_row in churn_rows:
+            clamped_all = np.clip(cur_row, 0, max_blk_id).astype(np.int32, copy=False)
+            page_vals = (clamped_all * page_scale).astype(np.int32, copy=False)
+            host_row = self.host_indexer_k_cache_block_offsets[s, :n_cols]
+            host_row.copy_(torch.from_numpy(page_vals))
+            self.indexer_k_cache_block_offsets[s, :n_cols].copy_(host_row, non_blocking=True)
+            cols = np.arange(bt_width, dtype=np.int32)
+            bt_vals = np.where(cols < cur_nb[s], clamped_all[:bt_width], -1).astype(
+                np.int32, copy=False
+            )
+            if self.block_table.is_cuda:
+                stage_slot, stage = self._get_bt_row_stage(bt_width, self.block_table.device)
+                stage[:bt_width].copy_(torch.from_numpy(bt_vals))
+                self.block_table[s, :bt_width].copy_(stage[:bt_width], non_blocking=True)
+                ev = self._ml4_bt_stage_events[stage_slot]
+                if ev is None:
+                    ev = torch.cuda.Event()
+                    self._ml4_bt_stage_events[stage_slot] = ev
+                ev.record(torch.cuda.current_stream(self.block_table.device))
+            else:
+                self.block_table[s, :bt_width].copy_(torch.from_numpy(bt_vals))
+            snap.raw_blocks[s, :] = cur_row
+
+        snap.request_ids = cur_req_ids
         snap.num_blocks = cur_nb
-        snap.max_blocks = max(old_max_nb, new_max_nb)
+        snap.max_blocks = bt_width
         return True
 
 
