@@ -266,8 +266,8 @@ _PREFILL_VUP_FP8_MIN_ROWS = 256
 _ML4_WQ_SSMAX_MAX_TOKENS = 24
 _ML4_WO_AR_PUSH_MAX_TOKENS = 16
 # Zero-record_stream event-synced side-stream shared-MLP overlap window in PrefillTarget._mlp.
-_PREFILL_OVERLAP_MIN_ROWS = 2049
-_PREFILL_OVERLAP_MAX_ROWS = 16384
+_PREFILL_OVERLAP_MIN_ROWS = 2048
+_PREFILL_OVERLAP_MAX_ROWS = 8192
 # Upper context workspace ceiling (1.125 GiB): holds one 1M-context request whole and keeps
 # layer 35's shared NoPE latent cached across all 9 sharer layers up to 512K context KV.
 _CTX_WORKSPACE_MAX_ROWS = 1 << 20
