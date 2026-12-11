@@ -2069,6 +2069,7 @@ def test_multi_site_forwards_disagg_spec_deployment_gpus_and_total_gpus(tmp_path
         helper_extra_args=("--cluster", "site-b"),
         use_gres=False,
         storage_mode="shared_fs",
+        multi_node_mode="multistep",
     )
 
     multi_real = MultiSiteSpoolExecutor(
@@ -4008,3 +4009,221 @@ def test_mount_unreachable_and_maintenance_cooldown_deduplicates_repeated_logs(
             len([r for r in caplog.records if r.name == ms_logger and "site-a" in r.message]) == 1
         )
         assert router._cache["site-a"].maintenance_streak == 2
+
+
+def test_multi_site_auto_refreshes_compute_runtime_after_outage_and_caches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovering from mount EIO or maintenance auto-refreshes _compute/ once and caches O(1)."""
+    from agent_flow.workflows.perf_optimize_v2.execution import multi_site as multi_site_mod
+    from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import (
+        stage_compute_runtime as real_stage_compute_runtime,
+    )
+
+    exec_a, spool_a, remote_spool_a = _make_mounted_executor(tmp_path, "site-a", gpus_per_node=4)
+    exec_b, spool_b, remote_spool_b = _make_mounted_executor(tmp_path, "site-b", gpus_per_node=4)
+
+    # Pre-seed stale _compute/scheduler.py on both sites (simulating 14h-old runtime from before upgrade).
+    for spool_dir in (spool_a, spool_b):
+        compute_dir = spool_dir / "_compute"
+        compute_dir.mkdir(parents=True, exist_ok=True)
+        (compute_dir / "scheduler.py").write_text("# stale scheduler v0\n", encoding="utf-8")
+
+    stage_calls: list[Path] = []
+    stage_fault: dict[str, Exception | None] = {"exc": None, "target": None}
+
+    def _spy_stage_compute_runtime(spool_local_dir: str | Path) -> Path:
+        target = Path(spool_local_dir)
+        stage_calls.append(target)
+        if stage_fault["exc"] is not None and (
+            stage_fault["target"] is None or target == stage_fault["target"]
+        ):
+            raise stage_fault["exc"]
+        return real_stage_compute_runtime(target)
+
+    monkeypatch.setattr(multi_site_mod, "stage_compute_runtime", _spy_stage_compute_runtime)
+
+    site_b_broken = {"enabled": True}
+    spool_b_prefix = str(spool_b)
+    orig_stat = Path.stat
+
+    def _flaky_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if site_b_broken["enabled"] and (
+            str(self) == spool_b_prefix or str(self).startswith(spool_b_prefix + os.sep)
+        ):
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(self))
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _flaky_stat)
+
+    clock_now = [500_000.0]
+    t0 = clock_now[0]
+
+    def _make_broker(site_label: str) -> BrokerLeaseBackend:
+        def _runner(argv: Sequence[str]) -> CommandOutput:
+            cmd = tuple(str(a) for a in argv)
+            if "list" in cmd:
+                return CommandOutput(0, stdout="[]\n")
+            if "submit" in cmd:
+                return CommandOutput(0, stdout='{"job_id": "61001"}\n')
+            return CommandOutput(0, stdout="ok\n")
+
+        return BrokerLeaseBackend(
+            cluster=site_label,
+            broker_cli="/opt/bin/slurm-broker",
+            command_runner=_runner,
+            sleep_fn=lambda _s: None,
+        )
+
+    ep_a = SiteEndpoint(
+        site_id="site-a",
+        spool_executor=exec_a,
+        priority=0,
+        gpus_per_node=4,
+        max_nodes=4,
+        lease_spec=LeaseSpec(
+            cluster="slurm_broker",
+            role="bench",
+            spool=remote_spool_a,
+            nodes=1,
+            gpus_per_node=4,
+            partition="gpu-part",
+            account="perf-acct",
+            wall_time="02:00:00",
+            container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+            helper_extra_args=("--cluster", "site-a"),
+        ),
+        broker_backend=_make_broker("site-a"),
+        queue_probe_fn=lambda: SiteQueueSnapshot("site-a", healthy=True, idle_nodes=4),
+    )
+    ep_b = SiteEndpoint(
+        site_id="site-b",
+        spool_executor=exec_b,
+        priority=1,
+        gpus_per_node=4,
+        max_nodes=4,
+        lease_spec=LeaseSpec(
+            cluster="slurm_broker",
+            role="bench",
+            spool=remote_spool_b,
+            nodes=1,
+            gpus_per_node=4,
+            partition="gpu-part",
+            account="perf-acct",
+            wall_time="02:00:00",
+            container_image="docker://nvcr.io/nvidia/pytorch:26.07-py3",
+            helper_extra_args=("--cluster", "site-b"),
+        ),
+        broker_backend=_make_broker("site-b"),
+        queue_probe_fn=lambda: SiteQueueSnapshot("site-b", healthy=True, idle_nodes=8),
+    )
+    assert ep_a.spool_local_dir == spool_a
+    assert ep_b.spool_local_dir == spool_b
+
+    # 1. Start with site-b experiencing EIO mount outage: site-a stages once; site-b is isolated safely.
+    router = AdaptiveSiteRouter([ep_a, ep_b], clock=lambda: clock_now[0])
+    multi = MultiSiteSpoolExecutor(router)
+    assert router.is_site_unavailable("site-b", now=t0) is True
+    assert multi._compute_staged_sites == set()
+
+    decisions_t0 = multi.ensure_capacity_for_all_sites(now=t0)
+    by_site_t0 = {dec["site_id"]: dec for dec in decisions_t0}
+    assert by_site_t0["site-b"]["action"] == "SITE_UNREACHABLE"
+    assert stage_calls == [spool_a]
+    assert multi._compute_staged_sites == {"site-a"}
+    assert "# stale scheduler v0" not in (spool_a / "_compute" / "scheduler.py").read_text(
+        encoding="utf-8"
+    )
+
+    # Repeated ticks and routing on healthy site-a hit O(1) cache with zero extra stage_compute_runtime calls.
+    clock_now[0] = t0 + 30.0
+    multi.ensure_capacity_for_all_sites(now=clock_now[0])
+    sel_a = multi.select_site(4, 1800, now=clock_now[0])
+    assert sel_a.site_id == "site-a"
+    assert stage_calls == [spool_a]
+
+    # 2. site-b mount recovers after cooldown: first ensure_capacity_for_all_sites auto-refreshes _compute/!
+    site_b_broken["enabled"] = False
+    assert (spool_b / "_compute" / "scheduler.py").read_text(encoding="utf-8") == (
+        "# stale scheduler v0\n"
+    )
+    t1 = t0 + DEFAULT_MOUNT_UNREACHABLE_TTL_S + 1.0
+    clock_now[0] = t1
+    assert router.is_site_unavailable("site-b", now=t1) is False
+
+    multi.ensure_capacity_for_all_sites(now=t1)
+    assert stage_calls == [spool_a, spool_b]
+    assert multi._compute_staged_sites == {"site-a", "site-b"}
+    refreshed_sched = (spool_b / "_compute" / "scheduler.py").read_text(encoding="utf-8")
+    assert "# stale scheduler v0" not in refreshed_sched
+    assert "_base_scheduler" in refreshed_sched
+    for fname in ("scheduler.py", "spoolctl.py", "py_rsh.py", "harness_driver.py"):
+        assert (spool_b / "_compute" / fname).is_file()
+
+    # Subsequent ticks and select_site on site-b hit O(1) cache (no redundant disk staging).
+    clock_now[0] = t1 + 15.0
+    multi.ensure_capacity_for_all_sites(now=clock_now[0])
+    assert multi.select_site(4, 1800, preferred_site="site-b", now=clock_now[0]).site_id == "site-b"
+    assert stage_calls == [spool_a, spool_b]
+
+    # 3. site-b enters maintenance circuit breaker -> evicted from _compute_staged_sites immediately;
+    #    once maintenance clears, first select_site() / submit_* routing auto-refreshes stale _compute/!
+    t2 = t1 + 60.0
+    clock_now[0] = t2
+    router.mark_site_unavailable("site-b", reason="scheduled maintenance", ttl_s=600.0, now=t2)
+    assert "site-b" not in multi._compute_staged_sites
+    assert "site-a" in multi._compute_staged_sites
+
+    # Simulate stale scheduler left on site-b during maintenance window.
+    (spool_b / "_compute" / "scheduler.py").write_text(
+        "# stale scheduler during maintenance\n",
+        encoding="utf-8",
+    )
+    assert multi._ensure_site_compute_runtime_fresh(ep_b, now=t2 + 60.0) is False
+    assert stage_calls == [spool_a, spool_b]
+
+    t3 = t2 + 601.0
+    clock_now[0] = t3
+    assert router.is_site_unavailable("site-b", now=t3) is False
+    runner_dir = _make_runner_dir(tmp_path)
+    meta = multi.submit_bench_candidate(
+        {"id": "cand-after-maint"},
+        commit_sha="deadbeef",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-after-maint",
+        preferred_site="site-b",
+    )
+    assert meta["site_id"] == "site-b"
+    assert stage_calls == [spool_a, spool_b, spool_b]
+    assert multi._compute_staged_sites == {"site-a", "site-b"}
+    assert "# stale scheduler during maintenance" not in (
+        spool_b / "_compute" / "scheduler.py"
+    ).read_text(encoding="utf-8")
+
+    # Second submit to site-b hits O(1) cache without re-staging.
+    meta2 = multi.submit_bench_candidate(
+        {"id": "cand-after-maint-2"},
+        commit_sha="deadbeef",
+        runner_dir=runner_dir,
+        out_dir=tmp_path / "out-after-maint-2",
+        preferred_site="site-b",
+    )
+    assert meta2["site_id"] == "site-b"
+    assert stage_calls == [spool_a, spool_b, spool_b]
+
+    # 4. Non-mount OSError inside stage_compute_runtime is caught safely without crashing main loop
+    #    and leaves site unstaged so a subsequent healthy pass retries cleanly.
+    t4 = t3 + 120.0
+    clock_now[0] = t4
+    multi._invalidate_site_compute_runtime("site-a")
+    stage_fault["exc"] = PermissionError(errno.EACCES, "read-only filesystem")
+    stage_fault["target"] = spool_a
+    assert multi._ensure_site_compute_runtime_fresh(ep_a, now=t4) is False
+    assert "site-a" not in multi._compute_staged_sites
+    assert router.is_site_unavailable("site-a", now=t4) is False
+
+    stage_fault["exc"] = None
+    assert multi._ensure_site_compute_runtime_fresh(ep_a, now=t4 + 5.0) is True
+    assert "site-a" in multi._compute_staged_sites
+    assert stage_calls == [spool_a, spool_b, spool_b, spool_a, spool_a]

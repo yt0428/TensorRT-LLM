@@ -55,6 +55,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
     _DONE_RECEIPT_PY,
     _SLURM_FIRST_HOST_PY,
     DEFAULT_JOB_TIMEOUT_S,
+    DEFAULT_OMPI_TCP_IF_EXCLUDE,
     DEFAULT_ORPHAN_MISSING_GRACE_S,
     DEFAULT_ORPHAN_MISSING_MIN_STRIKES,
     DEFAULT_ORPHAN_REAP_MIN_STRIKES,
@@ -5259,7 +5260,8 @@ def test_gang_script_real_bash_failfast_cleanup_and_routing_modes(tmp_path: Path
         f"#!{sys.executable}\n"
         "import json, os, subprocess, sys\n"
         "from pathlib import Path\n"
-        "bad = [k for k in os.environ if k.startswith(('SLURM_', 'PMIX_', 'PMI_', 'SRUN_'))]\n"
+        "bad = [k for k in os.environ if k.startswith(('SLURM_', 'PMIX_', 'PMI_', 'SRUN_')) "
+        "and k not in ('PMIX_MCA_ptl_base_if_exclude', 'PMIX_MCA_ptl_base_if_include')]\n"
         f"Path({str(stripped_dump)!r}).write_text(json.dumps({{'bad': bad}}), encoding='utf-8')\n"
         "idx = sys.argv.index('bash')\n"
         "shim_cmd = sys.argv[idx : idx + 4]\n"
@@ -7537,3 +7539,285 @@ def test_mounted_spool_poll_job_missing_from_all_three_dirs_self_heals_safely(
     for i in range(6):
         assert empty_exec.poll_job(None, job_id, now=t4 + 2000.0 + i * 100.0).done is False
     assert empty_exec._orphan_missing_strikes == {}
+
+
+def test_gang_multinode_mpirun_excludes_virtual_bridges_and_honors_if_include(
+    tmp_path: Path,
+) -> None:
+    """Verify >=2N Gang Agg/Disagg mpirun excludes host virtual bridges and respects *_if_include."""
+    import socket
+
+    assert DEFAULT_OMPI_TCP_IF_EXCLUDE == "lo,docker0,virbr0,cilium_host,cilium_net,br-,veth"
+
+    # 1. Static script & bash syntax checks for >=2N Agg TP8 and >=2N Disagg 1P1D (1N CTX + 2N GEN).
+    agg_plan = build_gang_job_script(
+        job_id="gang-agg-tp8-if-excl",
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/gang-agg-tp8-if-excl",
+        container_out_dir="/shared/runs/gang-agg-tp8-if-excl/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        python_bin="/opt/venv/bin/python",
+        wall_s=3600,
+    )
+    disagg_1p1d = build_gang_job_script(
+        job_id="gang-disagg-1p1d-if-excl",
+        container_workdir="/workspace/TensorRT-LLM",
+        container_run_dir="/shared/runs/gang-disagg-1p1d-if-excl",
+        container_out_dir="/shared/runs/gang-disagg-1p1d-if-excl/out",
+        container_spool_dir="/shared/spools/main",
+        deployment="disagg",
+        gpus_per_node=4,
+        disagg_spec={
+            "ctx_instances": 1,
+            "ctx_nodes": 1,
+            "gen_instances": 1,
+            "gen_nodes": 2,
+            "ctx_config": {"tensor_parallel_size": 4, "enable_attention_dp": True},
+            "gen_config": {"tensor_parallel_size": 8, "enable_attention_dp": True},
+        },
+        python_bin="/opt/venv/bin/python",
+        wall_s=3600,
+    )
+    _check_shell_syntax(agg_plan.script, tmp_path, "gang_agg_if_excl.sh")
+    _check_shell_syntax(disagg_1p1d.script, tmp_path, "gang_disagg_1p1d_if_excl.sh")
+
+    for script_text in (agg_plan.script, disagg_1p1d.script):
+        for var_name in (
+            "OMPI_MCA_btl_tcp_if_exclude",
+            "OMPI_MCA_oob_tcp_if_exclude",
+            "PMIX_MCA_ptl_base_if_exclude",
+        ):
+            assert f'{var_name}="${{{var_name}:-{DEFAULT_OMPI_TCP_IF_EXCLUDE}}}"' in script_text
+            assert f"-x {var_name}" in script_text
+        assert "-x OMPI_MCA_btl_tcp_if_include" in script_text
+        assert "-x OMPI_MCA_oob_tcp_if_include" in script_text
+        assert "-x PMIX_MCA_ptl_base_if_include" in script_text
+
+    # Direct subshell inspection: verify both subshell body AND embedded rank_shim include the exports.
+    direct_subshell = _render_gang_instance_launch_subshell(
+        inst_name="gen_0",
+        inst_nodes=2,
+        inst_gpus=8,
+        gpus_per_node=4,
+        master_port=29501,
+        serve_cmd="echo serve",
+        triton_tag="gang-if-excl",
+        service_status_dir=str(tmp_path / "svc-status"),
+        gang_done_file=str(tmp_path / "gang_done"),
+        common_env_file=str(tmp_path / "common_env.sh"),
+    )
+    mpirun_part = direct_subshell.split("mpirun --allow-run-as-root", 1)[1]
+    assert "OMPI_MCA_btl_tcp_if_exclude" in mpirun_part
+    assert "OMPI_MCA_oob_tcp_if_exclude" in mpirun_part
+    assert "PMIX_MCA_ptl_base_if_exclude" in mpirun_part
+    assert DEFAULT_OMPI_TCP_IF_EXCLUDE in mpirun_part
+
+    def _run_e2e_gang(
+        tag: str,
+        *,
+        site_env: dict[str, str],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            free_port = int(s.getsockname()[1])
+
+        spool_dir = tmp_path / f"spool-{tag}"
+        stage_compute_runtime(spool_dir)
+        run_dir = tmp_path / f"run-{tag}"
+        out_dir = run_dir / "out"
+        workdir = tmp_path / f"repo-{tag}"
+        workdir.mkdir()
+        local_tmp = tmp_path / f"tmp-{tag}"
+        local_tmp.mkdir()
+        fake_bin = tmp_path / f"fake-bin-{tag}"
+        fake_bin.mkdir()
+        mpirun_capture = tmp_path / f"mpirun-{tag}.json"
+        rank_capture = tmp_path / f"rank-{tag}.json"
+
+        keys = (
+            "OMPI_MCA_pml",
+            "OMPI_MCA_btl_tcp_if_exclude",
+            "OMPI_MCA_btl_tcp_if_include",
+            "OMPI_MCA_oob_tcp_if_exclude",
+            "OMPI_MCA_oob_tcp_if_include",
+            "PMIX_MCA_ptl_base_if_exclude",
+            "PMIX_MCA_ptl_base_if_include",
+            "PMIX_RANK",
+            "SLURM_JOB_ID",
+        )
+        probe_py = (
+            "import json, os; "
+            f"open({str(rank_capture)!r}, 'w', encoding='utf-8').write("
+            f"json.dumps({{k: os.environ.get(k) for k in {keys!r}}}))"
+        )
+        (fake_bin / "mpirun").write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "argv = sys.argv[1:]\n"
+            "x_vars = [argv[i + 1] for i, a in enumerate(argv) if a == '-x' and i + 1 < len(argv)]\n"
+            f"env_snap = {{k: os.environ.get(k) for k in {keys!r}}}\n"
+            f"Path({str(mpirun_capture)!r}).write_text("
+            "json.dumps({'argv': argv, 'x_vars': x_vars, 'env': env_snap}), encoding='utf-8')\n"
+            "idx = argv.index('bash')\n"
+            "shim_cmd = argv[idx : idx + 4]\n"
+            "remote_env = {\n"
+            "    'PATH': os.environ['PATH'],\n"
+            "    'HOME': os.environ['HOME'],\n"
+            "    'TMPDIR': os.environ['TMPDIR'],\n"
+            "    'OMPI_COMM_WORLD_RANK': '4',\n"
+            "    'OMPI_COMM_WORLD_LOCAL_RANK': '0',\n"
+            "    'OMPI_COMM_WORLD_SIZE': '8',\n"
+            "    'PERFOPT_MASTER_ADDR': os.environ['PERFOPT_MASTER_ADDR'],\n"
+            "    'PERFOPT_MASTER_PORT': os.environ['PERFOPT_MASTER_PORT'],\n"
+            "    'PERFOPT_WORLD_SIZE': os.environ['PERFOPT_WORLD_SIZE'],\n"
+            "    'PERFOPT_GPUS_PER_NODE': os.environ['PERFOPT_GPUS_PER_NODE'],\n"
+            "}\n"
+            "for xv in x_vars:\n"
+            "    if xv in os.environ:\n"
+            "        remote_env[xv] = os.environ[xv]\n"
+            f"subprocess.run(shim_cmd + [{sys.executable!r}, '-c', {probe_py!r}], env=remote_env, check=True)\n"
+            "sys.exit(42)\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "mpirun").chmod(0o755)
+
+        plan = build_gang_job_script(
+            job_id=f"gang-{tag}",
+            container_workdir=str(workdir),
+            container_run_dir=str(run_dir),
+            container_out_dir=str(out_dir),
+            container_spool_dir=str(spool_dir),
+            deployment="agg",
+            total_gpus=8,
+            gpus_per_node=4,
+            base_config_yaml=yaml.safe_dump(
+                {"tensor_parallel_size": 8, "pipeline_parallel_size": 1}
+            ),
+            env=site_env,
+            ready_timeout_s=1800,
+            python_bin=sys.executable,
+            token=f"tok-{tag}",
+            py_rsh_port=free_port,
+        )
+        run_dir.mkdir(parents=True, exist_ok=True)
+        tok_file = run_dir / "py_rsh.token"
+        tok_file.write_text(plan.py_rsh_token + "\n", encoding="utf-8")
+        tok_file.chmod(0o600)
+        (run_dir / "gang_ready").mkdir(parents=True, exist_ok=True)
+        (run_dir / "gang_ready" / "node_1.ready").write_text("node-peer-1\n", encoding="utf-8")
+
+        res = subprocess.run(
+            ["bash", "-c", plan.script],
+            env={
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "HOME": str(tmp_path),
+                "TMPDIR": str(local_tmp),
+                "SLURM_JOB_ID": "990001",
+                "PMIX_RANK": "0",
+                "MV2FLOW_JOB_NODE_RANK": "0",
+                "MV2FLOW_JOB_NODES": "2",
+                "MV2FLOW_JOB_HOSTS": "node-lead-0,node-peer-1",
+                "MV2FLOW_JOB_MASTER": "node-lead-0",
+            },
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert res.returncode == 42, res.stderr
+        return (
+            json.loads(mpirun_capture.read_text(encoding="utf-8")),
+            json.loads(rank_capture.read_text(encoding="utf-8")),
+        )
+
+    # 2. Default E2E: virtual bridges excluded across mpirun + -x + remote rank_shim, outer PMIX_RANK stripped.
+    mp_default, rank_default = _run_e2e_gang("default-excl", site_env={})
+    for env_dict in (mp_default["env"], rank_default):
+        assert env_dict["OMPI_MCA_pml"] == "ob1"
+        assert env_dict["OMPI_MCA_btl_tcp_if_exclude"] == DEFAULT_OMPI_TCP_IF_EXCLUDE
+        assert env_dict["OMPI_MCA_oob_tcp_if_exclude"] == DEFAULT_OMPI_TCP_IF_EXCLUDE
+        assert env_dict["PMIX_MCA_ptl_base_if_exclude"] == DEFAULT_OMPI_TCP_IF_EXCLUDE
+        assert env_dict["OMPI_MCA_btl_tcp_if_include"] is None
+        assert env_dict["PMIX_RANK"] is None
+        assert env_dict["SLURM_JOB_ID"] is None
+    x_default = mp_default["x_vars"]
+    assert x_default.count("OMPI_MCA_btl_tcp_if_exclude") == 1
+    assert x_default.count("OMPI_MCA_oob_tcp_if_exclude") == 1
+    assert x_default.count("PMIX_MCA_ptl_base_if_exclude") == 1
+    assert "OMPI_MCA_btl_tcp_if_include" not in x_default
+
+    # 3. Explicit OMPI_MCA_btl_tcp_if_include & custom excludes from site.yaml MUST NOT conflict or be overwritten.
+    mp_inc, rank_inc = _run_e2e_gang(
+        "explicit-inc",
+        site_env={
+            "OMPI_MCA_btl_tcp_if_include": "eth0",
+            "OMPI_MCA_oob_tcp_if_exclude": "lo,docker0,custom_br0",
+            "PMIX_MCA_ptl_base_if_include": "eth0",
+        },
+    )
+    for env_dict in (mp_inc["env"], rank_inc):
+        assert env_dict["OMPI_MCA_btl_tcp_if_include"] == "eth0"
+        assert env_dict["OMPI_MCA_btl_tcp_if_exclude"] is None
+        assert env_dict["OMPI_MCA_oob_tcp_if_exclude"] == "lo,docker0,custom_br0"
+        assert env_dict["PMIX_MCA_ptl_base_if_include"] == "eth0"
+        assert env_dict["PMIX_MCA_ptl_base_if_exclude"] is None
+        assert env_dict["PMIX_RANK"] is None
+        assert env_dict["SLURM_JOB_ID"] is None
+    x_inc = mp_inc["x_vars"]
+    assert x_inc.count("OMPI_MCA_btl_tcp_if_include") == 1
+    assert "OMPI_MCA_btl_tcp_if_exclude" not in x_inc
+    assert x_inc.count("OMPI_MCA_oob_tcp_if_exclude") == 1
+    assert x_inc.count("PMIX_MCA_ptl_base_if_include") == 1
+    assert "PMIX_MCA_ptl_base_if_exclude" not in x_inc
+
+    # 4. Direct 2N Disagg GEN subshell with only OMPI_MCA_btl_tcp_if_include set:
+    #    passes -x OMPI_MCA_btl_tcp_if_include while defaulting OOB and PMIx excludes without conflict.
+    fake_bin_gen = tmp_path / "fake-bin-gen"
+    fake_bin_gen.mkdir()
+    gen_capture = tmp_path / "gen_mpirun_capture.json"
+    (fake_bin_gen / "mpirun").write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "x_vars = [argv[i + 1] for i, a in enumerate(argv) if a == '-x' and i + 1 < len(argv)]\n"
+        "Path("
+        f"{str(gen_capture)!r}"
+        ").write_text(json.dumps({'x_vars': x_vars, 'env': {"
+        "'btl_inc': os.environ.get('OMPI_MCA_btl_tcp_if_include'), "
+        "'btl_exc': os.environ.get('OMPI_MCA_btl_tcp_if_exclude'), "
+        "'oob_exc': os.environ.get('OMPI_MCA_oob_tcp_if_exclude'), "
+        "'pmix_exc': os.environ.get('PMIX_MCA_ptl_base_if_exclude')}}), encoding='utf-8')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    (fake_bin_gen / "mpirun").chmod(0o755)
+    (tmp_path / "gang_done").write_text("0\n", encoding="utf-8")
+    gen_res = subprocess.run(
+        ["bash", "-c", direct_subshell],
+        env={
+            "PATH": f"{fake_bin_gen}:/usr/bin:/bin",
+            "INST_HOSTS": "host0,host1",
+            "INST_MASTER_ADDR": "host0",
+            "OMPI_MCA_btl_tcp_if_include": "ib0",
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert gen_res.returncode == 0, gen_res.stderr
+    gen_seen = json.loads(gen_capture.read_text(encoding="utf-8"))
+    assert gen_seen["env"]["btl_inc"] == "ib0"
+    assert gen_seen["env"]["btl_exc"] is None
+    assert gen_seen["env"]["oob_exc"] == DEFAULT_OMPI_TCP_IF_EXCLUDE
+    assert gen_seen["env"]["pmix_exc"] == DEFAULT_OMPI_TCP_IF_EXCLUDE
+    assert "OMPI_MCA_btl_tcp_if_include" in gen_seen["x_vars"]
+    assert "OMPI_MCA_btl_tcp_if_exclude" not in gen_seen["x_vars"]
+    assert "OMPI_MCA_oob_tcp_if_exclude" in gen_seen["x_vars"]
+    assert "PMIX_MCA_ptl_base_if_exclude" in gen_seen["x_vars"]
