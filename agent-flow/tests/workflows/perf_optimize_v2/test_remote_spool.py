@@ -65,6 +65,7 @@ from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
     _infer_required_gpus,
     _render_env_exports_with_pythonpath,
     _render_gang_instance_launch_subshell,
+    _render_ompi_primary_if_detect_lines,
     _resolve_job_wall_bounds,
     _resolve_job_wall_s,
     assess_wall_time_budget,
@@ -7547,7 +7548,10 @@ def test_gang_multinode_mpirun_excludes_virtual_bridges_and_honors_if_include(
     """Verify >=2N Gang Agg/Disagg mpirun excludes host virtual bridges and respects *_if_include."""
     import socket
 
-    assert DEFAULT_OMPI_TCP_IF_EXCLUDE == "lo,docker0,virbr0,cilium_host,cilium_net,br-,veth"
+    assert (
+        DEFAULT_OMPI_TCP_IF_EXCLUDE
+        == "lo,docker0,virbr0,cilium_host,cilium_net,cni0,flannel.1,kube-ipvs0,dummy0,br-,veth,ib"
+    )
 
     # 1. Static script & bash syntax checks for >=2N Agg TP8 and >=2N Disagg 1P1D (1N CTX + 2N GEN).
     agg_plan = build_gang_job_script(
@@ -7821,3 +7825,412 @@ def test_gang_multinode_mpirun_excludes_virtual_bridges_and_honors_if_include(
     assert "OMPI_MCA_btl_tcp_if_exclude" not in gen_seen["x_vars"]
     assert "OMPI_MCA_oob_tcp_if_exclude" in gen_seen["x_vars"]
     assert "PMIX_MCA_ptl_base_if_exclude" in gen_seen["x_vars"]
+
+
+def test_gang_multinode_ompi_dynamic_kernel_route_whitelist(tmp_path: Path) -> None:
+    """Verify dynamic kernel-route OpenMPI/PMIx interface whitelist detection, fallbacks, and E2E propagation."""
+    import socket
+
+    detect_subshell_script = "\n".join(
+        ["#!/usr/bin/env bash", "set -euo pipefail", *_render_ompi_primary_if_detect_lines()]
+    )
+    detect_shim_script = "\n".join(
+        [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            *_render_ompi_primary_if_detect_lines(is_rank_shim=True),
+        ]
+    )
+    _check_shell_syntax(detect_subshell_script, tmp_path, "ompi_if_detect_subshell.sh")
+    _check_shell_syntax(detect_shim_script, tmp_path, "ompi_if_detect_rank_shim.sh")
+
+    probe_keys = (
+        "OMPI_MCA_btl_tcp_if_include",
+        "OMPI_MCA_btl_tcp_if_exclude",
+        "OMPI_MCA_oob_tcp_if_include",
+        "OMPI_MCA_oob_tcp_if_exclude",
+        "PMIX_MCA_ptl_base_if_include",
+        "PMIX_MCA_ptl_base_if_exclude",
+        "_PERFOPT_OMPI_IF_AUTO",
+    )
+
+    def _run_detect_snippet(
+        script_body: str,
+        *,
+        env: dict[str, str],
+    ) -> dict[str, str | None]:
+        out_file = tmp_path / f"probe-{len(list(tmp_path.glob('probe-*.json')))}.json"
+        dump_cmd = (
+            f"{shlex.quote(sys.executable)} -c "
+            + shlex.quote(
+                "import json, os, sys; "
+                f"keys = {probe_keys!r}; "
+                "open(sys.argv[1], 'w', encoding='utf-8').write("
+                "json.dumps({k: os.environ.get(k) for k in keys}))"
+            )
+            + f" {shlex.quote(str(out_file))}"
+        )
+        full_script = f"{script_body}\n{dump_cmd}\n"
+        proc = subprocess.run(
+            ["bash", "-c", full_script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+        return json.loads(out_file.read_text(encoding="utf-8"))
+
+    # 1. Mock `ip -o route get` returning bond0 -> sets all three *_if_include=bond0,
+    #    unsets all pre-existing *_if_exclude, and takes precedence over stale NCCL_SOCKET_IFNAME.
+    fake_bin_bond = tmp_path / "fake-bin-bond"
+    fake_bin_bond.mkdir()
+    ip_log = tmp_path / "ip_calls_bond.log"
+    (fake_bin_bond / "ip").write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> {shlex.quote(str(ip_log))}\n'
+        'if [[ "$1" == "-o" && "$2" == "route" && "$3" == "get" && "$4" == "10.20.30.40" ]]; then\n'
+        '  echo "10.20.30.40 via 10.20.30.1 dev bond0 src 10.20.30.11 uid 0"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (fake_bin_bond / "ip").chmod(0o755)
+
+    seen_bond = _run_detect_snippet(
+        detect_subshell_script,
+        env={
+            "PATH": f"{fake_bin_bond}:/usr/bin:/bin",
+            "INST_HOSTS": "10.20.30.11:4,10.20.30.40:4",
+            "INST_MASTER_ADDR": "10.20.30.11",
+            "PERFOPT_MASTER_ADDR": "10.20.30.11",
+            "OMPI_MCA_btl_tcp_if_exclude": "lo,docker0",
+            "OMPI_MCA_oob_tcp_if_exclude": "lo,docker0",
+            "PMIX_MCA_ptl_base_if_exclude": "lo,docker0",
+            "NCCL_SOCKET_IFNAME": "eth0",
+        },
+    )
+    assert seen_bond["OMPI_MCA_btl_tcp_if_include"] == "bond0"
+    assert seen_bond["OMPI_MCA_oob_tcp_if_include"] == "bond0"
+    assert seen_bond["PMIX_MCA_ptl_base_if_include"] == "bond0"
+    assert seen_bond["OMPI_MCA_btl_tcp_if_exclude"] is None
+    assert seen_bond["OMPI_MCA_oob_tcp_if_exclude"] is None
+    assert seen_bond["PMIX_MCA_ptl_base_if_exclude"] is None
+    assert seen_bond["_PERFOPT_OMPI_IF_AUTO"] == "1"
+    assert ip_log.read_text(encoding="utf-8").strip() == "-o route get 10.20.30.40"
+
+    # 2. When `ip` returns empty / is unavailable AND Python fallback produces empty,
+    #    gracefully falls back to expanded DEFAULT_OMPI_TCP_IF_EXCLUDE (including cni0, dummy0, ib).
+    fake_bin_empty = tmp_path / "fake-bin-empty"
+    fake_bin_empty.mkdir()
+    (fake_bin_empty / "ip").write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    (fake_bin_empty / "ip").chmod(0o755)
+    (fake_bin_empty / "python3").write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    (fake_bin_empty / "python3").chmod(0o755)
+    (fake_bin_empty / "python").write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    (fake_bin_empty / "python").chmod(0o755)
+
+    seen_fallback = _run_detect_snippet(
+        detect_subshell_script,
+        env={
+            "PATH": f"{fake_bin_empty}:/usr/bin:/bin",
+            "INST_HOSTS": "10.20.30.11:4,10.20.30.40:4",
+            "INST_MASTER_ADDR": "10.20.30.11",
+            "PERFOPT_MASTER_ADDR": "10.20.30.11",
+            "NCCL_SOCKET_IFNAME": "^lo,docker0",
+        },
+    )
+    assert seen_fallback["OMPI_MCA_btl_tcp_if_include"] is None
+    assert seen_fallback["OMPI_MCA_oob_tcp_if_include"] is None
+    assert seen_fallback["PMIX_MCA_ptl_base_if_include"] is None
+    for exc_key in (
+        "OMPI_MCA_btl_tcp_if_exclude",
+        "OMPI_MCA_oob_tcp_if_exclude",
+        "PMIX_MCA_ptl_base_if_exclude",
+    ):
+        assert seen_fallback[exc_key] == DEFAULT_OMPI_TCP_IF_EXCLUDE
+        for tok in ("docker0", "cni0", "flannel.1", "kube-ipvs0", "dummy0", "ib"):
+            assert tok in (seen_fallback[exc_key] or "").split(",")
+
+    # 2b. When `ip` fails but Python UDP/route fallback is available on a host with a non-loopback route,
+    #     pure-Python fallback detects a non-loopback interface name or /32 CIDR without `ip`.
+    can_udp_route = False
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe_sock:
+            probe_sock.connect(("192.0.2.1", 9))
+            local_addr = probe_sock.getsockname()[0]
+            can_udp_route = bool(local_addr) and not local_addr.startswith("127.")
+    except OSError:
+        can_udp_route = False
+
+    if can_udp_route:
+        fake_bin_no_ip = tmp_path / "fake-bin-no-ip"
+        fake_bin_no_ip.mkdir()
+        (fake_bin_no_ip / "ip").write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        (fake_bin_no_ip / "ip").chmod(0o755)
+        (fake_bin_no_ip / "python3").symlink_to(sys.executable)
+
+        seen_py_fallback = _run_detect_snippet(
+            detect_subshell_script,
+            env={
+                "PATH": f"{fake_bin_no_ip}:/usr/bin:/bin",
+                "INST_HOSTS": "10.20.30.11:4,192.0.2.1:4",
+                "INST_MASTER_ADDR": "10.20.30.11",
+                "PERFOPT_MASTER_ADDR": "10.20.30.11",
+            },
+        )
+        detected = seen_py_fallback["OMPI_MCA_btl_tcp_if_include"]
+        assert detected and detected != "lo"
+        assert seen_py_fallback["OMPI_MCA_oob_tcp_if_include"] == detected
+        assert seen_py_fallback["PMIX_MCA_ptl_base_if_include"] == detected
+        assert seen_py_fallback["OMPI_MCA_btl_tcp_if_exclude"] is None
+        assert seen_py_fallback["OMPI_MCA_oob_tcp_if_exclude"] is None
+        assert seen_py_fallback["PMIX_MCA_ptl_base_if_exclude"] is None
+
+    # 2c. When route probes fail, a verified single-interface NCCL_SOCKET_IFNAME is used as fallback
+    #     while multi-interface comma lists are ignored.
+    seen_nccl_multi = _run_detect_snippet(
+        detect_subshell_script,
+        env={
+            "PATH": f"{fake_bin_empty}:/usr/bin:/bin",
+            "INST_HOSTS": "10.20.30.11:4,10.20.30.40:4",
+            "INST_MASTER_ADDR": "10.20.30.11",
+            "PERFOPT_MASTER_ADDR": "10.20.30.11",
+            "NCCL_SOCKET_IFNAME": "eth0,eth1",
+        },
+    )
+    assert seen_nccl_multi["OMPI_MCA_btl_tcp_if_include"] is None
+    assert seen_nccl_multi["OMPI_MCA_btl_tcp_if_exclude"] == DEFAULT_OMPI_TCP_IF_EXCLUDE
+
+    sys_net = Path("/sys/class/net")
+    real_non_lo = (
+        sorted(p.name for p in sys_net.iterdir() if p.name != "lo") if sys_net.is_dir() else []
+    )
+    if real_non_lo:
+        chosen_if = real_non_lo[0]
+        seen_nccl_single = _run_detect_snippet(
+            detect_subshell_script,
+            env={
+                "PATH": f"{fake_bin_empty}:/usr/bin:/bin",
+                "INST_HOSTS": "10.20.30.11:4,10.20.30.40:4",
+                "INST_MASTER_ADDR": "10.20.30.11",
+                "PERFOPT_MASTER_ADDR": "10.20.30.11",
+                "NCCL_SOCKET_IFNAME": f"={chosen_if}",
+            },
+        )
+        assert seen_nccl_single["OMPI_MCA_btl_tcp_if_include"] == chosen_if
+        assert seen_nccl_single["OMPI_MCA_oob_tcp_if_include"] == chosen_if
+        assert seen_nccl_single["PMIX_MCA_ptl_base_if_include"] == chosen_if
+        assert seen_nccl_single["OMPI_MCA_btl_tcp_if_exclude"] is None
+
+    # 3. Explicit user OMPI_MCA_btl_tcp_if_include=eth9 is strictly preserved,
+    #    OMPI_MCA_btl_tcp_if_exclude is unset, and `ip` is not invoked.
+    ip_log_explicit = tmp_path / "ip_calls_explicit.log"
+    fake_bin_explicit = tmp_path / "fake-bin-explicit"
+    fake_bin_explicit.mkdir()
+    (fake_bin_explicit / "ip").write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "%s\\n" "$*" >> {shlex.quote(str(ip_log_explicit))}\n'
+        'echo "10.20.30.40 via 10.20.30.1 dev bond0 src 10.20.30.11 uid 0"\n',
+        encoding="utf-8",
+    )
+    (fake_bin_explicit / "ip").chmod(0o755)
+
+    seen_explicit = _run_detect_snippet(
+        detect_subshell_script,
+        env={
+            "PATH": f"{fake_bin_explicit}:/usr/bin:/bin",
+            "INST_HOSTS": "10.20.30.11:4,10.20.30.40:4",
+            "INST_MASTER_ADDR": "10.20.30.11",
+            "PERFOPT_MASTER_ADDR": "10.20.30.11",
+            "OMPI_MCA_btl_tcp_if_include": "eth9",
+            "OMPI_MCA_btl_tcp_if_exclude": "lo,docker0",
+        },
+    )
+    assert seen_explicit["OMPI_MCA_btl_tcp_if_include"] == "eth9"
+    assert seen_explicit["OMPI_MCA_btl_tcp_if_exclude"] is None
+    assert not ip_log_explicit.exists()
+
+    # 4. Full E2E 2N Gang script with fake `getent` + fake `ip`:
+    #    - Node 0 detects `bond0` toward node-peer-1, wipes stale container exclude, and passes ONLY
+    #      `-x *_if_include` (zero `*_if_exclude`) to mpirun.
+    #    - Remote Node 1 rank_shim (rank 4) re-probes toward PERFOPT_MASTER_ADDR (node-lead-0) after
+    #      sourcing gang_common_env.sh (containing stale exclude) and resolves its own interface `ens1f0`.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = int(s.getsockname()[1])
+
+    spool_dir = tmp_path / "spool-dyn-e2e"
+    stage_compute_runtime(spool_dir)
+    run_dir = tmp_path / "run-dyn-e2e"
+    out_dir = run_dir / "out"
+    workdir = tmp_path / "repo-dyn-e2e"
+    workdir.mkdir()
+    local_tmp = tmp_path / "tmp-dyn-e2e"
+    local_tmp.mkdir()
+    fake_bin_e2e = tmp_path / "fake-bin-dyn-e2e"
+    fake_bin_e2e.mkdir()
+    mpirun_capture = tmp_path / "mpirun-dyn-e2e.json"
+    rank0_capture = tmp_path / "rank0-dyn-e2e.json"
+    rank_capture = tmp_path / "rank-dyn-e2e.json"
+
+    (fake_bin_e2e / "getent").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "ahostsv4" && "$2" == "node-peer-1" ]]; then\n'
+        '  echo "10.20.30.40     STREAM node-peer-1"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "ahostsv4" && "$2" == "node-lead-0" ]]; then\n'
+        '  echo "10.20.30.11     STREAM node-lead-0"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    (fake_bin_e2e / "getent").chmod(0o755)
+    (fake_bin_e2e / "ip").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "-o" && "$2" == "route" && "$3" == "get" ]]; then\n'
+        '  if [[ "$4" == "10.20.30.40" ]]; then\n'
+        '    echo "10.20.30.40 via 10.20.30.1 dev bond0 src 10.20.30.11 uid 0"\n'
+        "    exit 0\n"
+        '  elif [[ "$4" == "10.20.30.11" ]]; then\n'
+        '    echo "10.20.30.11 via 10.20.30.1 dev ens1f0 src 10.20.30.40 uid 0"\n'
+        "    exit 0\n"
+        "  fi\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (fake_bin_e2e / "ip").chmod(0o755)
+
+    e2e_keys = (
+        *probe_keys,
+        "PERFOPT_INST_HOSTS",
+        "PMIX_RANK",
+        "SLURM_JOB_ID",
+    )
+    e2e_probe_py = (
+        "import json, os, sys; "
+        "open(sys.argv[1], 'w', encoding='utf-8').write("
+        f"json.dumps({{k: os.environ.get(k) for k in {e2e_keys!r}}}))"
+    )
+    (fake_bin_e2e / "mpirun").write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "x_vars = [argv[i + 1] for i, a in enumerate(argv) if a == '-x' and i + 1 < len(argv)]\n"
+        f"env_snap = {{k: os.environ.get(k) for k in {e2e_keys!r}}}\n"
+        f"Path({str(mpirun_capture)!r}).write_text("
+        "json.dumps({'argv': argv, 'x_vars': x_vars, 'env': env_snap}), encoding='utf-8')\n"
+        "idx = argv.index('bash')\n"
+        "shim_cmd = argv[idx : idx + 4]\n"
+        "base_rank_env = {\n"
+        "    'PATH': os.environ['PATH'],\n"
+        "    'HOME': os.environ['HOME'],\n"
+        "    'TMPDIR': os.environ['TMPDIR'],\n"
+        "    'OMPI_COMM_WORLD_LOCAL_RANK': '0',\n"
+        "    'OMPI_COMM_WORLD_SIZE': '8',\n"
+        "    'PERFOPT_MASTER_ADDR': os.environ['PERFOPT_MASTER_ADDR'],\n"
+        "    'PERFOPT_MASTER_PORT': os.environ['PERFOPT_MASTER_PORT'],\n"
+        "    'PERFOPT_WORLD_SIZE': os.environ['PERFOPT_WORLD_SIZE'],\n"
+        "    'PERFOPT_GPUS_PER_NODE': os.environ['PERFOPT_GPUS_PER_NODE'],\n"
+        "}\n"
+        "for xv in x_vars:\n"
+        "    if xv in os.environ:\n"
+        "        base_rank_env[xv] = os.environ[xv]\n"
+        f"subprocess.run(shim_cmd + [{sys.executable!r}, '-c', {e2e_probe_py!r}, {str(rank0_capture)!r}], "
+        "env={**base_rank_env, 'OMPI_COMM_WORLD_RANK': '0'}, check=True)\n"
+        f"subprocess.run(shim_cmd + [{sys.executable!r}, '-c', {e2e_probe_py!r}, {str(rank_capture)!r}], "
+        "env={**base_rank_env, 'OMPI_COMM_WORLD_RANK': '4'}, check=True)\n"
+        "sys.exit(42)\n",
+        encoding="utf-8",
+    )
+    (fake_bin_e2e / "mpirun").chmod(0o755)
+
+    e2e_plan = build_gang_job_script(
+        job_id="gang-dyn-whitelist",
+        container_workdir=str(workdir),
+        container_run_dir=str(run_dir),
+        container_out_dir=str(out_dir),
+        container_spool_dir=str(spool_dir),
+        deployment="agg",
+        total_gpus=8,
+        gpus_per_node=4,
+        base_config_yaml=yaml.safe_dump({"tensor_parallel_size": 8, "pipeline_parallel_size": 1}),
+        env={"OMPI_MCA_btl_tcp_if_exclude": "lo,docker0"},
+        ready_timeout_s=1800,
+        python_bin=sys.executable,
+        token="tok-dyn-whitelist",
+        py_rsh_port=free_port,
+    )
+    _check_shell_syntax(e2e_plan.script, tmp_path, "gang_dyn_whitelist.sh")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    tok_file = run_dir / "py_rsh.token"
+    tok_file.write_text(e2e_plan.py_rsh_token + "\n", encoding="utf-8")
+    tok_file.chmod(0o600)
+    (run_dir / "gang_ready").mkdir(parents=True, exist_ok=True)
+    (run_dir / "gang_ready" / "node_1.ready").write_text("node-peer-1\n", encoding="utf-8")
+
+    e2e_res = subprocess.run(
+        ["bash", "-c", e2e_plan.script],
+        env={
+            "PATH": f"{fake_bin_e2e}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "TMPDIR": str(local_tmp),
+            "SLURM_JOB_ID": "990002",
+            "PMIX_RANK": "0",
+            "MV2FLOW_JOB_NODE_RANK": "0",
+            "MV2FLOW_JOB_NODES": "2",
+            "MV2FLOW_JOB_HOSTS": "node-lead-0,node-peer-1",
+            "MV2FLOW_JOB_MASTER": "node-lead-0",
+        },
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert e2e_res.returncode == 42, e2e_res.stderr
+    mp_dyn = json.loads(mpirun_capture.read_text(encoding="utf-8"))
+    rank0_dyn = json.loads(rank0_capture.read_text(encoding="utf-8"))
+    rank_dyn = json.loads(rank_capture.read_text(encoding="utf-8"))
+
+    assert mp_dyn["env"]["OMPI_MCA_btl_tcp_if_include"] == "bond0"
+    assert mp_dyn["env"]["OMPI_MCA_oob_tcp_if_include"] == "bond0"
+    assert mp_dyn["env"]["PMIX_MCA_ptl_base_if_include"] == "bond0"
+    assert mp_dyn["env"]["OMPI_MCA_btl_tcp_if_exclude"] is None
+    assert mp_dyn["env"]["OMPI_MCA_oob_tcp_if_exclude"] is None
+    assert mp_dyn["env"]["PMIX_MCA_ptl_base_if_exclude"] is None
+    assert mp_dyn["env"]["PMIX_RANK"] is None
+    assert mp_dyn["env"]["SLURM_JOB_ID"] is None
+    assert mp_dyn["x_vars"].count("OMPI_MCA_btl_tcp_if_include") == 1
+    assert mp_dyn["x_vars"].count("OMPI_MCA_oob_tcp_if_include") == 1
+    assert mp_dyn["x_vars"].count("PMIX_MCA_ptl_base_if_include") == 1
+    assert "OMPI_MCA_btl_tcp_if_exclude" not in mp_dyn["x_vars"]
+    assert "OMPI_MCA_oob_tcp_if_exclude" not in mp_dyn["x_vars"]
+    assert "PMIX_MCA_ptl_base_if_exclude" not in mp_dyn["x_vars"]
+    assert "PERFOPT_INST_HOSTS" in mp_dyn["x_vars"]
+    assert "_PERFOPT_OMPI_IF_AUTO" in mp_dyn["x_vars"]
+
+    # Local node 0 rank_shim (rank 0) selects peer node-peer-1 -> bond0 and wipes stale exclude.
+    assert rank0_dyn["OMPI_MCA_btl_tcp_if_include"] == "bond0"
+    assert rank0_dyn["OMPI_MCA_oob_tcp_if_include"] == "bond0"
+    assert rank0_dyn["PMIX_MCA_ptl_base_if_include"] == "bond0"
+    assert rank0_dyn["OMPI_MCA_btl_tcp_if_exclude"] is None
+    assert rank0_dyn["OMPI_MCA_oob_tcp_if_exclude"] is None
+    assert rank0_dyn["PMIX_MCA_ptl_base_if_exclude"] is None
+    assert rank0_dyn["_PERFOPT_OMPI_IF_AUTO"] is None
+
+    # Remote node 1 rank_shim (rank 4) selects master node-lead-0 -> ens1f0 and wipes stale exclude.
+    assert rank_dyn["OMPI_MCA_btl_tcp_if_include"] == "ens1f0"
+    assert rank_dyn["OMPI_MCA_oob_tcp_if_include"] == "ens1f0"
+    assert rank_dyn["PMIX_MCA_ptl_base_if_include"] == "ens1f0"
+    assert rank_dyn["OMPI_MCA_btl_tcp_if_exclude"] is None
+    assert rank_dyn["OMPI_MCA_oob_tcp_if_exclude"] is None
+    assert rank_dyn["PMIX_MCA_ptl_base_if_exclude"] is None
+    assert rank_dyn["_PERFOPT_OMPI_IF_AUTO"] is None
+    assert rank_dyn["PMIX_RANK"] is None
+    assert rank_dyn["SLURM_JOB_ID"] is None
