@@ -89,6 +89,7 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
 
     latent_layout = LATENT_LAYOUT
     latent_token_bytes = TOKEN_BYTES
+    _supports_joint_draft_kv_reuse = False
 
     def __init__(
         self,

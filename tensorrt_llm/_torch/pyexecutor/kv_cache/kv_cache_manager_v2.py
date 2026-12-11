@@ -8858,7 +8858,13 @@ class KVCacheManagerV2(BaseResourceManager):
                         # first seen there keeps its history, i.e. pages from 0.
                         history = max(kv_cache.history_length, req.context_current_position)
                 if not kv_cache.resize(capacity, history):
-                    raise self._mirror_resize_error(req, "context", capacity)
+                    if not (
+                        history is not None
+                        and kv_cache.history_length < history <= kv_cache.capacity
+                        and kv_cache.resize(None, history)
+                        and kv_cache.resize(capacity, history)
+                    ):
+                        raise self._mirror_resize_error(req, "context", capacity)
                 self._after_shrink(req.py_request_id, kv_cache)
 
             for req in scheduled_batch.generation_requests:
@@ -11095,6 +11101,9 @@ class KVCacheManagerV2(BaseResourceManager):
         layer_specs: Optional[Sequence[KVCacheLayerSpec]] = None,
         shared_draft_block_width: Optional[int] = None,
         gen_preemption_headroom: int = 0,
+        is_disagg: bool = False,
+        disable_overlap_scheduler: bool = True,
+        use_max_admissible_sequences: bool = False,
         **kwargs,
     ):
         if layer_specs is not None:
@@ -11170,6 +11179,31 @@ class KVCacheManagerV2(BaseResourceManager):
             layer_sizes, attention_windows, tokens_per_block
         )
         if is_draft and fixed_cost > 0:
+            extra_slots = 0
+            if use_max_admissible_sequences:
+                if isinstance(mapping, Mapping):
+                    resident_capacity = _max_admissible_sequences(
+                        max_batch_size,
+                        mapping,
+                        is_disagg=is_disagg,
+                        disable_overlap_scheduler=disable_overlap_scheduler,
+                        gen_preemption_headroom=gen_preemption_headroom,
+                    )
+                else:
+                    raw_pp_size = getattr(mapping, "pp_size", None)
+                    pp_size = raw_pp_size if isinstance(raw_pp_size, int) and raw_pp_size > 0 else 1
+                    needs_extra_slots = is_disagg or (
+                        not disable_overlap_scheduler and pp_size <= 1
+                    )
+                    resident_capacity = (
+                        max_batch_size * pp_size * (2 if needs_extra_slots else 1)
+                        + gen_preemption_headroom
+                    )
+                fixed_cost = (
+                    swa_size_per_request * resident_capacity
+                    + (context_size_per_token - cache_size_per_token) * max_num_tokens
+                )
+                extra_slots = 1 + min(max_batch_size, math.ceil(max_num_tokens / tokens_per_block))
             costs = [(fixed_cost, bytes_per_slot)]
             if layer_specs is not None:
                 # Explicit lifecycles can have different slot counts. Normalize
@@ -11203,7 +11237,8 @@ class KVCacheManagerV2(BaseResourceManager):
             fixed_cost = sum(
                 cost
                 if slot_bytes is None
-                else math.ceil(math.ceil(cost / slot_bytes) / resume_util) * slot_bytes
+                else math.ceil((math.ceil(cost / slot_bytes) + extra_slots) / resume_util)
+                * slot_bytes
                 for cost, slot_bytes in costs
             )
         return (
@@ -11556,7 +11591,14 @@ class KVCacheManagerV2(BaseResourceManager):
             should_commit = is_all_reusable or is_branch_point or req.context_remaining_length == 0
 
             if should_advance_history:
-                self._resize_context_history(req, kv_cache, req.context_current_position)
+                target_history = req.context_current_position
+                if self.is_draft and not self._can_publish_block_reuse:
+                    if target_history > kv_cache.history_length:
+                        self._resize_context_history(
+                            req, kv_cache, min(target_history, kv_cache.capacity)
+                        )
+                else:
+                    self._resize_context_history(req, kv_cache, target_history)
             if should_commit:
                 self.try_commit_blocks(req)
             if req.context_remaining_length == 0:

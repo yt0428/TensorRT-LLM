@@ -2122,6 +2122,9 @@ class ModelingV2MistralLarge4Nvfp4Sm103Tep(
                 intermediate_size=cfg.intermediate_size,
                 vocab_size=cfg.vocab_size,
                 max_position_embeddings=cfg.max_position_embeddings,
+                sliding_window=int(
+                    self.spec_config._draft_model_config["ragged_attention"].split(",")[0]
+                ),
                 torch_dtype=torch.bfloat16,
             )
             self.draft_config = replace(

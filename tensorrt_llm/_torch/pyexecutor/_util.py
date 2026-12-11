@@ -1565,6 +1565,7 @@ class KvCacheCreator:
                                 mapping=None,
                                 tokens_per_block: Optional[int] = None,
                                 include_request_cost: bool = False,
+                                use_max_admissible_sequences: bool = False,
                                 **extra_kwargs) -> CacheCost:
         kv_cache_config = (kv_cache_config if kv_cache_config is not None else
                            self._kv_cache_config)
@@ -1605,6 +1606,7 @@ class KvCacheCreator:
                 is_draft=is_draft,
                 is_disagg=self._is_disagg,
                 disable_overlap_scheduler=self._disable_overlap_scheduler,
+                use_max_admissible_sequences=use_max_admissible_sequences,
                 model=model,
                 **extra_kwargs))
         if include_request_cost:
@@ -1725,6 +1727,7 @@ class KvCacheCreator:
         *,
         use_separate_draft_kv_cache: bool,
         include_request_cost: bool = False,
+        use_max_admissible_sequences: bool = False,
     ) -> Optional[CacheCost]:
         """Return the draft manager's standalone cache cost, if it has one.
 
@@ -1785,7 +1788,10 @@ class KvCacheCreator:
                         mapping=draft_mapping,
                         tokens_per_block=draft_tokens_per_block,
                         is_draft=True,
-                        include_request_cost=include_request_cost))
+                        include_request_cost=include_request_cost,
+                        use_max_admissible_sequences=
+                        use_max_admissible_sequences,
+                    ))
             elif self._mapping.is_last_pp_rank():
                 # EAGLE3/MTP: draft layers only on last PP rank
                 return scaled(
@@ -1797,7 +1803,10 @@ class KvCacheCreator:
                         tokens_per_block=draft_tokens_per_block,
                         num_layers=self._get_num_draft_layers(),
                         is_draft=True,
-                        include_request_cost=include_request_cost))
+                        include_request_cost=include_request_cost,
+                        use_max_admissible_sequences=
+                        use_max_admissible_sequences,
+                    ))
         return None
 
     def _cal_max_memory(self, peak_memory, total_gpu_memory, fraction,
@@ -3453,6 +3462,9 @@ class KvCacheCreator:
         """
         if not self._is_kv_cache_manager_v2:
             return False
+        if not getattr(self._kv_cache_manager_cls,
+                       "_supports_joint_draft_kv_reuse", True):
+            return False
         lookahead = draft_prompt_lookahead(self._speculative_config)
         if lookahead is None:
             return False
@@ -3854,6 +3866,7 @@ class KvCacheCreator:
         kv_cache_config: Optional[KvCacheConfig] = None,
         *,
         include_request_cost: bool = False,
+        use_max_admissible_sequences_for_draft: bool = False,
     ) -> Optional[tuple[CacheCost, CacheCost]]:
         """Per-manager KV cache costs for target and draft layers.
 
@@ -3878,6 +3891,7 @@ class KvCacheCreator:
             target_kv_cache_config,
             use_separate_draft_kv_cache=use_separate_draft_kv_cache,
             include_request_cost=include_request_cost,
+            use_max_admissible_sequences=use_max_admissible_sequences_for_draft,
         )
         if draft_kv is None:
             return None
@@ -4109,7 +4123,11 @@ class KvCacheCreator:
             return target_kv_cache_config, draft_kv_cache_config
 
         cache_costs = self._get_target_and_draft_cache_costs(
-            target_kv_cache_config, include_request_cost=True)
+            target_kv_cache_config,
+            include_request_cost=True,
+            use_max_admissible_sequences_for_draft=(
+                budget_attr == "max_gpu_total_bytes"),
+        )
         if cache_costs is None:
             if budget_attr == "max_gpu_total_bytes":
                 draft_kv_cache_config = self._bound_unsplit_v2_draft_by_tokens(
