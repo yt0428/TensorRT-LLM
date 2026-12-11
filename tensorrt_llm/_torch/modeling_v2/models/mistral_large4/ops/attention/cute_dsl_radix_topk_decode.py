@@ -528,6 +528,10 @@ DEFAULT_VERIFY_CLUSTERS = (8, 16, 32)
 #: DSMEM histogram reduction: C=8 through 64K, C=16 above 64K, and C=32 from 256K upward when
 #: supported by the device.
 _CLUSTER_MIN_WIDTH = {8: 20480, 16: 65537, 32: 262144}
+#: Wide 32-CTA clusters are reserved for high-SM devices (>=192 SMs, e.g. SM107's 212 SMs);
+#: on 152-SM SM103 GPUs capping at C=16 avoids 32-CTA DSMEM and wave overhead.
+_WIDE_CLUSTER_MIN_SMS = 192
+_COMPACT_SM_MAX_CLUSTER = 16
 
 
 def select_cluster_size(
@@ -547,9 +551,14 @@ def select_cluster_size(
         raise ValueError("available_clusters must contain at least one valid cluster size")
     if rows <= 0:
         return candidates[0]
+    max_cluster = _COMPACT_SM_MAX_CLUSTER if sm_count < _WIDE_CLUSTER_MIN_SMS else max(candidates)
     best = candidates[0]
     for cluster in candidates:
-        if rows * cluster <= sm_count and width >= _CLUSTER_MIN_WIDTH.get(cluster, 0):
+        if (
+            cluster <= max_cluster
+            and rows * cluster <= sm_count
+            and width >= _CLUSTER_MIN_WIDTH.get(cluster, 0)
+        ):
             best = cluster
     return best
 

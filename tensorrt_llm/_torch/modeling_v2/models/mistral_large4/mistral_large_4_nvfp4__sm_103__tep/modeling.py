@@ -1787,7 +1787,12 @@ class DecodeTarget:
                     step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
                 )  # fmt: skip
 
-        _run_parallel_in_capture(select, query, self._latent_fork, self._latent_join, side)
+        if (L.indexer is not None and not skip_gen) or latent_on_main:
+            _run_parallel_in_capture(select, query, self._latent_fork, self._latent_join, side)
+        else:
+            query()
+            if L.indexer is not None and capturing:
+                self._keys_ready.wait()
         cute_dsl_ds_mla_sparse_decode_vup(
             s.fused_q,
             step["latent_kv"],

@@ -38,13 +38,15 @@ def test_cluster_size_policy_and_resolution() -> None:
     """Cluster-size selection, reachability, mapping resolution and non-portable fallback."""
     cases = [
         (4, 1048584, 212, (8, 16, 32), 32),
+        (4, 1048584, 152, (8, 16, 32), 16),
+        (8, 1048584, 152, (8, 16, 32), 16),
+        (16, 1048584, 152, (8, 16, 32), 8),
         (4, 131072, 212, (8, 16, 32), 16),
         (4, 32768, 212, (8, 16, 32), 8),
         (8, 780000, 212, (8, 16, 32), 16),
         (16, 1048584, 212, (8, 16, 32), 8),
         (4, 780000, 212, (8, 16), 16),
         (0, 1048584, 212, (8, 16, 32), 8),
-        (16, 1048584, 152, (8, 16, 32), 8),
         (20, 1048584, 152, (8, 16, 32), 8),
         (80, 1048584, 152, (8, 16, 32), 8),
         (256, 1048584, 152, (8, 16, 32), 8),
@@ -55,11 +57,9 @@ def test_cluster_size_policy_and_resolution() -> None:
     assert reachable_cluster_sizes((4, 8, 16, 32, 64), 32768, 212, (8, 16, 32)) == (8,)
     assert reachable_cluster_sizes((4, 8, 16, 32, 64), 131072, 212, (8, 16, 32)) == (8, 16)
     assert reachable_cluster_sizes((4, 8, 16, 32, 64), 1048584, 212, (8, 16, 32)) == (8, 16, 32)
-    assert reachable_cluster_sizes(tuple(range(4, 257, 4)), 1048584, 152, (8, 16, 32)) == (
-        8,
-        16,
-        32,
-    )
+    assert reachable_cluster_sizes((4, 8, 16, 32, 64), 1048584, 152, (8, 16, 32)) == (8, 16)
+    assert reachable_cluster_sizes(tuple(range(4, 81, 4)), 1048584, 152, (8, 16, 32)) == (8, 16)
+    assert reachable_cluster_sizes(tuple(range(4, 257, 4)), 1048584, 152, (8, 16, 32)) == (8, 16)
 
     def _fake(cluster: int) -> CompiledClusterRadixTopkDecode:
         return CompiledClusterRadixTopkDecode(
