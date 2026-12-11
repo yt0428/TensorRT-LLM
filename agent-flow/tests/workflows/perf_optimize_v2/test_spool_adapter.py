@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -2094,3 +2095,420 @@ def test_staged_scheduler_idle_hot_reload_via_execv(
     with pytest.raises(_ExecvInvoked):
         idle_base_sched.serve()  # type: ignore[attr-defined]
     assert execv_calls == [(sys.executable, [sys.executable, *fake_argv])]
+
+
+def test_staged_scheduler_elastic_recover_orphans_cross_lease_and_legacy_fallback(
+    tmp_path: Path,
+) -> None:
+    """Elastic pool isolates _recover_orphans per slurm_job; PERFOPT_ELASTIC_POOL=0 falls back."""
+    spool = tmp_path / "spool-cross-lease-orphan"
+    mod = _load_staged_scheduler_module(spool, "perfopt_staged_cross_lease_orphan_test")
+    now = 800_000.0
+
+    # Lease A (1001) has a running job whose watcher heartbeat is aged 500s (clock skew / FS glitch)
+    # and a freshly-started running script without running/<name>.json metadata.
+    run_sh = spool / "running" / "job-a.sh"
+    run_json = spool / "running" / "job-a.json"
+    run_sh.write_text("#!/bin/bash\n#spool: gpus=all wall=3600\nexit 0\n", encoding="utf-8")
+    run_json.write_text(
+        json.dumps(
+            {
+                "name": "job-a",
+                "watcher": "node0-1001",
+                "host": "node0",
+                "slurm_job": "1001",
+                "started": "2026-01-01T00:00:00Z",
+                "started_epoch": now - 900.0,
+                "token": "tok-a",
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(run_sh, (now - 900.0, now - 900.0))
+    os.utime(run_json, (now - 900.0, now - 900.0))
+
+    stale_watcher_a = spool / "watchers" / "node0-1001.json"
+    stale_watcher_a.write_text(
+        json.dumps(
+            {
+                "watcher": "node0-1001",
+                "host": "node0",
+                "slurm_job": "1001",
+                "alive_epoch": now - 500.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": [],
+                "running": [{"name": "job-a", "gpus": "all"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(stale_watcher_a, (now - 500.0, now - 500.0))
+
+    no_meta_sh = spool / "running" / "job-no-meta.sh"
+    no_meta_sh.write_text("#!/bin/bash\n#spool: gpus=all wall=3600\nexit 0\n", encoding="utf-8")
+    os.utime(no_meta_sh, (now - 500.0, now - 500.0))
+
+    # Lease B (1002) ticks under default PERFOPT_ELASTIC_POOL=1 -> MUST NOT touch Lease A's jobs!
+    lease_b = mod.PerfOptScheduler(
+        spool,
+        mod.SchedulerConfig(
+            devices=("0", "1", "2", "3"),
+            session="bench",
+            ends_at=now + 60.0,
+            handover_lead_s=900.0,
+        ),
+        clock=lambda: now,
+        environ={
+            "SLURM_JOB_ID": "1002",
+            "SLURM_JOB_NUM_NODES": "1",
+            "PERFOPT_IDLE_EXIT_S": "0",
+        },
+        watcher_id="node0-1002",
+    )
+    lease_b.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    lease_b.tick()
+
+    assert run_sh.is_file()
+    assert run_json.is_file()
+    assert not (spool / "pending" / "job-a.sh").exists()
+    assert not (spool / "done" / "job-a.rc").exists()
+    assert mod.reruns_of(run_sh.read_text(encoding="utf-8")) == 0
+    assert no_meta_sh.is_file()
+    assert not (spool / "done" / "job-no-meta.rc").exists()
+
+    # PERFOPT_ELASTIC_POOL=0 falls back to _base_scheduler single-lease orphan recovery.
+    spool_legacy = tmp_path / "spool-legacy-orphan"
+    stage_compute_runtime(spool_legacy)
+    legacy_sh = spool_legacy / "running" / "job-legacy.sh"
+    legacy_json = spool_legacy / "running" / "job-legacy.json"
+    legacy_sh.write_text("#!/bin/bash\n#spool: gpus=all wall=3600\nexit 0\n", encoding="utf-8")
+    legacy_json.write_text(
+        json.dumps(
+            {
+                "name": "job-legacy",
+                "watcher": "node0-1001",
+                "host": "node0",
+                "slurm_job": "1001",
+                "started": "2026-01-01T00:00:00Z",
+                "started_epoch": now - 900.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_watcher_a = spool_legacy / "watchers" / "node0-1001.json"
+    legacy_watcher_a.write_text(
+        json.dumps(
+            {
+                "watcher": "node0-1001",
+                "host": "node0",
+                "slurm_job": "1001",
+                "alive_epoch": now - 500.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": [],
+                "running": [{"name": "job-legacy", "gpus": "all"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(legacy_watcher_a, (now - 500.0, now - 500.0))
+
+    lease_b_legacy = mod.PerfOptScheduler(
+        spool_legacy,
+        mod.SchedulerConfig(
+            devices=("0", "1", "2", "3"),
+            session="bench",
+            ends_at=now + 60.0,
+            handover_lead_s=900.0,
+        ),
+        clock=lambda: now,
+        environ={
+            "SLURM_JOB_ID": "1002",
+            "SLURM_JOB_NUM_NODES": "1",
+            "PERFOPT_ELASTIC_POOL": "0",
+            "PERFOPT_IDLE_EXIT_S": "0",
+        },
+        watcher_id="node0-1002",
+    )
+    lease_b_legacy.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    lease_b_legacy.tick()
+
+    assert not legacy_sh.exists()
+    requeued_sh = spool_legacy / "pending" / "job-legacy.sh"
+    assert requeued_sh.is_file()
+    assert mod.reruns_of(requeued_sh.read_text(encoding="utf-8")) == 1
+
+
+def test_staged_scheduler_same_lease_live_log_and_owner_watcher_protection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same-lease and non-Slurm recovery guard fresh logs, fresh owner mtime, and read errors."""
+    spool = tmp_path / "spool-same-lease-live-log"
+    mod = _load_staged_scheduler_module(spool, "perfopt_staged_same_lease_log_test")
+    now = 850_000.0
+
+    # 1. Same slurm_job="1001" with expired owner watcher, BUT logs/job-live.log is fresh (<600s).
+    run_sh = spool / "running" / "job-live.sh"
+    run_json = spool / "running" / "job-live.json"
+    log_file = spool / "logs" / "job-live.log"
+    owner_file = spool / "watchers" / "node0-1001.json"
+
+    run_sh.write_text("#!/bin/bash\n#spool: gpus=all wall=3600\nexit 0\n", encoding="utf-8")
+    run_json.write_text(
+        json.dumps(
+            {
+                "name": "job-live",
+                "watcher": "node0-1001",
+                "host": "node0",
+                "slurm_job": "1001",
+                "started": "2026-01-01T00:00:00Z",
+                "started_epoch": now - 900.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    log_file.write_text("iteration 12/100 running\n", encoding="utf-8")
+    os.utime(log_file, (now - 30.0, now - 30.0))
+
+    def _write_owner_watcher(alive_epoch: float, mtime: float) -> None:
+        owner_file.write_text(
+            json.dumps(
+                {
+                    "watcher": "node0-1001",
+                    "host": "node0",
+                    "slurm_job": "1001",
+                    "alive_epoch": alive_epoch,
+                    "devices": ["0", "1", "2", "3"],
+                    "free": [],
+                    "running": [{"name": "job-live", "gpus": "all"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.utime(owner_file, (mtime, mtime))
+
+    _write_owner_watcher(alive_epoch=now - 500.0, mtime=now - 500.0)
+
+    peer = mod.PerfOptScheduler(
+        spool,
+        mod.SchedulerConfig(
+            devices=("0", "1", "2", "3"),
+            session="bench",
+            ends_at=now + 60.0,
+            handover_lead_s=900.0,
+        ),
+        clock=lambda: now,
+        environ={
+            "SLURM_JOB_ID": "1001",
+            "SLURM_JOB_NUM_NODES": "2",
+            "SLURM_NODEID": "1",
+            "PERFOPT_IDLE_EXIT_S": "0",
+        },
+        watcher_id="node1-1001",
+    )
+    peer.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    peer.tick()
+
+    assert run_sh.is_file()
+    assert not (spool / "pending" / "job-live.sh").exists()
+    assert not (spool / "done" / "job-live.rc").exists()
+
+    # 2. Age log beyond 600s, but owner watcher file mtime is fresh despite skewed alive_epoch.
+    os.utime(log_file, (now - 700.0, now - 700.0))
+    _write_owner_watcher(alive_epoch=now - 500.0, mtime=now - 15.0)
+    peer.tick()
+    assert run_sh.is_file()
+    assert not (spool / "pending" / "job-live.sh").exists()
+
+    # 3. Corrupted owner watcher JSON (ValueError) -> conservatively skip recovery.
+    owner_file.write_text("{truncated json", encoding="utf-8")
+    os.utime(owner_file, (now - 500.0, now - 500.0))
+    peer.tick()
+    assert run_sh.is_file()
+    assert not (spool / "pending" / "job-live.sh").exists()
+
+    # 4. Transient OSError reading owner watcher JSON -> conservatively skip recovery.
+    _write_owner_watcher(alive_epoch=now - 500.0, mtime=now - 500.0)
+    orig_read_text = Path.read_text
+
+    def _flaky_read_text(self_path: Path, *args: object, **kwargs: object) -> str:
+        if self_path == owner_file:
+            raise OSError(errno.EIO, "transient shared-fs error")
+        return orig_read_text(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", _flaky_read_text)
+    peer.tick()
+    assert run_sh.is_file()
+    assert not (spool / "pending" / "job-live.sh").exists()
+    monkeypatch.undo()
+
+    # 5. Control: once log >= 600s AND owner watcher is genuinely expired & readable, same-lease recovers.
+    peer.tick()
+    assert not run_sh.exists()
+    requeued = spool / "pending" / "job-live.sh"
+    assert requeued.is_file()
+    assert mod.reruns_of(requeued.read_text(encoding="utf-8")) == 1
+
+    # 6. Non-Slurm watcher (no SLURM_JOB_ID) also respects live-log protection (<600s).
+    spool_noslurm = tmp_path / "spool-noslurm-live-log"
+    stage_compute_runtime(spool_noslurm)
+    ns_sh = spool_noslurm / "running" / "job-ns-live.sh"
+    ns_json = spool_noslurm / "running" / "job-ns-live.json"
+    ns_log = spool_noslurm / "logs" / "job-ns-live.log"
+    ns_sh.write_text("#!/bin/bash\n#spool: gpus=all wall=3600\nexit 0\n", encoding="utf-8")
+    ns_json.write_text(
+        json.dumps(
+            {
+                "name": "job-ns-live",
+                "watcher": "local-dead",
+                "host": "local0",
+                "slurm_job": "unknown",
+                "started": "2026-01-01T00:00:00Z",
+                "started_epoch": now - 900.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ns_log.write_text("still progressing\n", encoding="utf-8")
+    os.utime(ns_log, (now - 10.0, now - 10.0))
+
+    local_sched = mod.PerfOptScheduler(
+        spool_noslurm,
+        mod.SchedulerConfig(devices=("0", "1", "2", "3"), session="dev"),
+        clock=lambda: now,
+        environ={"PERFOPT_IDLE_EXIT_S": "0"},
+        watcher_id="local-peer",
+    )
+    local_sched.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    local_sched.tick()
+
+    assert ns_sh.is_file()
+    assert not (spool_noslurm / "pending" / "job-ns-live.sh").exists()
+    assert not (spool_noslurm / "done" / "job-ns-live.rc").exists()
+
+
+def test_staged_scheduler_duplicate_running_job_admission_guard(tmp_path: Path) -> None:
+    """Refuses to launch 1N or gang job when any live watcher already reports it in running[]."""
+    spool = tmp_path / "spool-dup-running-guard"
+    mod = _load_staged_scheduler_module(spool, "perfopt_staged_dup_running_guard_test")
+    now = time.time()
+
+    # 1. 1N job dup-job is already running on live watcher node0-1001 -> Watcher B refuses it,
+    #    while still admitting unrelated job other-job without head-of-line blocking.
+    live_a = spool / "watchers" / "node0-1001.json"
+    live_a.write_text(
+        json.dumps(
+            {
+                "watcher": "node0-1001",
+                "host": "node0",
+                "slurm_job": "1001",
+                "alive_epoch": now - 5.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": [],
+                "running": [{"name": "dup-job", "gpus": "all", "state": "running"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    dup_pending = spool / "pending" / "dup-job.sh"
+    dup_pending.write_text("#!/bin/bash\n#spool: gpus=all wall=60\nexit 0\n", encoding="utf-8")
+    other_pending = spool / "pending" / "other-job.sh"
+    other_pending.write_text("#!/bin/bash\n#spool: gpus=all wall=60\nexit 0\n", encoding="utf-8")
+
+    watcher_b = mod.PerfOptScheduler(
+        spool,
+        mod.SchedulerConfig(
+            devices=("0", "1", "2", "3"),
+            session="bench",
+            leftover_grace_s=0.0,
+        ),
+        clock=lambda: now,
+        environ={
+            "SLURM_JOB_ID": "1002",
+            "SLURM_JOB_NUM_NODES": "1",
+            "PERFOPT_IDLE_EXIT_S": "0",
+        },
+        watcher_id="node0-1002",
+    )
+    watcher_b.device_memory_mib = lambda: None  # type: ignore[method-assign]
+    try:
+        watcher_b.tick()
+        assert "dup-job" not in watcher_b.jobs
+        assert dup_pending.is_file()
+        assert not (spool / "running" / "dup-job.sh").exists()
+        assert (
+            "job dup-job is already running on another live watcher"
+            in watcher_b.pending_reasons.get("dup-job", "")
+        )
+
+        # Unrelated other-job was not head-of-line blocked and completes rc=0.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            watcher_b.tick()
+            if (spool / "done" / "other-job.rc").is_file() and not watcher_b.jobs:
+                break
+            time.sleep(0.02)
+        assert (spool / "done" / "other-job.rc").read_text(encoding="utf-8").strip() == "0"
+        assert dup_pending.is_file()
+
+        # Once node0-1001 clears dup-job from running[], Watcher B admits and finishes dup-job.
+        live_a.write_text(
+            json.dumps(
+                {
+                    "watcher": "node0-1001",
+                    "host": "node0",
+                    "slurm_job": "1001",
+                    "alive_epoch": now - 2.0,
+                    "devices": ["0", "1", "2", "3"],
+                    "free": ["0", "1", "2", "3"],
+                    "running": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            watcher_b.tick()
+            if (spool / "done" / "dup-job.rc").is_file() and not watcher_b.jobs:
+                break
+            time.sleep(0.02)
+        assert (spool / "done" / "dup-job.rc").read_text(encoding="utf-8").strip() == "0"
+    finally:
+        for job in list(watcher_b.jobs.values()):
+            if job.proc.poll() is None:
+                job.proc.kill()
+
+    # 2. Multi-node Gang job dup-gang is already running as dup-gang.node1 on another live watcher
+    #    -> 2N Lease B refuses to form or start dup-gang!
+    spool_gang = tmp_path / "spool-dup-gang-guard"
+    stage_compute_runtime(spool_gang)
+    lease_b_2n = _make_multinode_lease_watchers(
+        mod, spool_gang, slurm_job="2002", hosts=("h3", "h4")
+    )
+    (spool_gang / "watchers" / "h2-2001.json").write_text(
+        json.dumps(
+            {
+                "watcher": "h2-2001",
+                "host": "h2",
+                "slurm_job": "2001",
+                "alive_epoch": time.time() - 3.0,
+                "devices": ["0", "1", "2", "3"],
+                "free": [],
+                "running": [{"name": "dup-gang.node1", "gpus": "all", "state": "running"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    dup_gang_pending = spool_gang / "pending" / "dup-gang.sh"
+    dup_gang_pending.write_text("#!/bin/bash\n#spool: nodes=2 wall=60\nexit 0\n", encoding="utf-8")
+
+    for _ in range(3):
+        for watcher in lease_b_2n:
+            watcher.tick()  # type: ignore[attr-defined]
+    assert not (spool_gang / "gangs" / "dup-gang").exists()
+    assert dup_gang_pending.is_file()
+    assert all(not w.jobs for w in lease_b_2n)  # type: ignore[attr-defined]
+    assert (
+        "job dup-gang is already running on another live watcher"
+        in lease_b_2n[0].pending_reasons.get("dup-gang", "")  # type: ignore[attr-defined]
+    )
