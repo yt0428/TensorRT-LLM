@@ -769,6 +769,7 @@ class PrefillTarget:
             q, pos, ix.ssmax_s, ix.ssmax_b, table, kw[:, core.idx_dim :],
             core.idx_weight_scale, q_fp8, weights,
         )  # fmt: skip
+        del kw, qn, q
         if tc and not skip_ctx:
             self._select_ctx(step, k_pool, q_fp8, weights, topk_buf, tc)
         gen = rows - tc
@@ -920,20 +921,10 @@ class PrefillTarget:
     def _moe(self, o, L, residual, counts: tuple[int, ...]):
         core = self.core
         m = L.moe
-        side = core._side_stream
-        main = torch.cuda.current_stream()
-        capturing = torch.cuda.is_current_stream_capturing()
-        if not capturing:
-            o.record_stream(side)
-        side.wait_stream(main)
-        with torch.cuda.stream(side):
-            shared = self._dense(o, L)
+        shared = self._dense(o, L)
         own = _own_expert_inputs(core, m, o)
         gathered = moe_dispatch(*own, counts, core.moe_comm)
         routed_all = _routed_experts(core, m, gathered, moe_combine_payload(counts, core.moe_comm))
-        main.wait_stream(side)
-        if not capturing:
-            shared.record_stream(main)
         x = moe_combine(routed_all, shared, residual, L.next_norm, core.eps, counts, core.moe_comm)
         return x, residual
 
@@ -1013,14 +1004,14 @@ class PrefillTarget:
     def _attention(self, step, L, x, pos, req_idx, topk_buf, s, ctx, tc, skip_ctx, skip_gen):
         core = self.core
         rows = x.shape[0]
+        if L.indexer is not None:
+            self._indexer(step, x, pos, L, topk_buf, tc, skip_ctx, skip_gen)
         q_size = rows * _FLASH_MLA_HEADS * core.lat_dim
         q_buf = torch.empty([q_size], dtype=torch.bfloat16, device=x.device)
         fq = q_buf.view(rows, _FLASH_MLA_HEADS, core.lat_dim)
         q = self._linear_fp8(x, L.wq, L.wq_s)
         q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
         ssmax_scaling_fused_q(q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope)
-        if L.indexer is not None:
-            self._indexer(step, x, pos, L, topk_buf, tc, skip_ctx, skip_gen)
         bmm_out(
             torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
             torch.transpose(fq[..., : core.kv_lora], 0, 1),

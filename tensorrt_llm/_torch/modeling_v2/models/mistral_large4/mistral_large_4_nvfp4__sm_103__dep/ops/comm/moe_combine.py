@@ -76,7 +76,8 @@ class MoeCombine(OpWrapper):
         else:
             sizes = None if len(set(counts)) == 1 else list(counts)
             routed = reducescatter(partial, sizes, comm.dp_group, comm.dp_pg)
-        mlp = torch.add(routed, shared)
+        routed.add_(shared)
+        mlp = routed
         if residual is None:
             return mlp
         out, _ = flashinfer_fused_add_rmsnorm(mlp, residual, norm_weight, eps)

@@ -222,6 +222,176 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
     assert not use_one_shot((1025, 1, 1, 1, 1, 1, 1, 1), comm_dep8)
 
 
+@pytest.mark.cpu_only
+def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypatch) -> None:
+    """PrefillTarget._moe runs single-stream with no record_stream, _indexer precedes q_buf,
+    and moe_combine large-step fallback accumulates shared in place onto routed."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm import (  # noqa: E501
+        moe_combine as combine_mod,
+    )
+
+    class _NoRecordStreamTensor(torch.Tensor):
+        def record_stream(self, stream) -> None:
+            raise AssertionError(
+                f"record_stream must not be called in PrefillTarget._moe: {stream}"
+            )
+
+    class _NoSideStreamCore:
+        eps = 1e-5
+        moe_comm = object()
+
+        @property
+        def _side_stream(self):
+            raise AssertionError("PrefillTarget._moe must not access _side_stream")
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError("PrefillTarget._moe must not switch CUDA streams")
+
+    monkeypatch.setattr(torch.cuda, "stream", _forbid)
+    monkeypatch.setattr(torch.cuda, "current_stream", _forbid)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", _forbid)
+
+    calls: list[str] = []
+    target = M.PrefillTarget.__new__(M.PrefillTarget)
+    target.core = _NoSideStreamCore()
+
+    o = torch.ones((4, 8), dtype=torch.bfloat16).as_subclass(_NoRecordStreamTensor)
+    residual = torch.full((4, 8), 2.0, dtype=torch.bfloat16)
+    shared_out = torch.full((4, 8), 3.0, dtype=torch.bfloat16).as_subclass(_NoRecordStreamTensor)
+    routed_out = torch.full((4, 8), 5.0, dtype=torch.bfloat16)
+
+    def fake_dense(inp, L):
+        calls.append("dense")
+        assert inp is o
+        return shared_out
+
+    def fake_own(core, m, inp):
+        calls.append("own")
+        assert inp is o
+        return (inp,)
+
+    def fake_dispatch(*args):
+        calls.append("dispatch")
+        return ("gathered",)
+
+    def fake_payload(counts, comm):
+        calls.append("payload")
+        return None
+
+    def fake_routed(core, m, gathered, out):
+        calls.append("routed")
+        assert gathered == ("gathered",)
+        return routed_out
+
+    def fake_combine(routed_all, shared, res, next_norm, eps, counts, comm):
+        calls.append("combine")
+        assert routed_all is routed_out and shared is shared_out and res is residual
+        return routed_all + shared + res
+
+    target._dense = fake_dense
+    monkeypatch.setattr(M, "_own_expert_inputs", fake_own)
+    monkeypatch.setattr(M, "moe_dispatch", fake_dispatch)
+    monkeypatch.setattr(M, "moe_combine_payload", fake_payload)
+    monkeypatch.setattr(M, "_routed_experts", fake_routed)
+    monkeypatch.setattr(M, "moe_combine", fake_combine)
+
+    L_moe = SimpleNamespace(moe=object(), next_norm=object())
+    out, out_res = target._moe(o, L_moe, residual, (4, 4, 4, 4))
+    assert calls == ["dense", "own", "dispatch", "payload", "routed", "combine"]
+    assert out_res is residual
+    assert torch.equal(out, torch.full((4, 8), 10.0, dtype=torch.bfloat16))
+
+    # PrefillTarget._attention runs _indexer before allocating q_buf.
+    attn_events: list[str] = []
+    attn_target = _target(1024)
+    attn_target.core.qk_dim = 128
+    attn_target.core.nope = 64
+    attn_target.core.shared_source = [False] * _LAYERS
+    attn_target._ws_profiled = True
+    rows = 2
+    q_size = rows * M._FLASH_MLA_HEADS * _LAT_DIM
+    real_empty = torch.empty
+
+    def spy_empty(*args, **kwargs):
+        if args and args[0] == [q_size]:
+            attn_events.append("q_buf")
+        return real_empty(*args, **kwargs)
+
+    attn_target._indexer = lambda *args, **kwargs: attn_events.append("indexer")
+    attn_target._linear_fp8 = lambda x, w, ws: torch.zeros(
+        (x.shape[0], _HEADS * 128), dtype=torch.bfloat16
+    )
+    attn_target._attn_ctx = lambda *args, **kwargs: attn_events.append("attn_ctx")
+    monkeypatch.setattr(torch, "empty", spy_empty)
+    monkeypatch.setattr(M, "ssmax_scaling_fused_q", lambda *args, **kwargs: None)
+    monkeypatch.setattr(M, "bmm_out", lambda *args, **kwargs: None)
+
+    L_attn = SimpleNamespace(
+        index=0,
+        indexer=object(),
+        wq=None,
+        wq_s=None,
+        ssmax_s=None,
+        ssmax_b=None,
+        rope=True,
+        nope=64,
+        k_b=None,
+        owner=False,
+        kv_source=0,
+    )
+    ctx_ns = SimpleNamespace(can_keep_shared=False, ws_rows_needed=0)
+    attn_out = attn_target._attention(
+        {},
+        L_attn,
+        torch.zeros((rows, 8), dtype=torch.bfloat16),
+        torch.arange(rows, dtype=torch.int32),
+        torch.zeros(rows, dtype=torch.int32),
+        torch.zeros((rows, 4), dtype=torch.int32),
+        SimpleNamespace(nope_lat=None, sched=None),
+        ctx_ns,
+        tc=rows,
+        skip_ctx=False,
+        skip_gen=True,
+    )
+    assert attn_events == ["indexer", "q_buf", "attn_ctx"]
+    assert attn_out.shape == (rows, _HEADS * 128)
+
+    # moe_combine large-step fallback updates routed in place on both A2A and NCCL paths.
+    monkeypatch.setattr(combine_mod, "use_one_shot", lambda counts, comm: False)
+    for use_a2a in (True, False):
+        routed_src = torch.tensor([[1.0, -2.0], [3.5, 4.0]], dtype=torch.bfloat16)
+        routed_copy = routed_src.clone()
+        shared_in = torch.tensor([[0.5, 1.5], [-1.0, 2.0]], dtype=torch.bfloat16)
+        shared_orig = shared_in.clone()
+        expected = routed_src + shared_in
+        if use_a2a:
+            monkeypatch.setattr(combine_mod, "a2a_moe_combine", lambda partial, a2a: routed_copy)
+        else:
+            monkeypatch.setattr(
+                combine_mod, "reducescatter", lambda partial, sizes, group, pg: routed_copy
+            )
+        comm = MoeCommHandle(
+            lamport=None,
+            a2a=object() if use_a2a else None,
+            dp_group=[0, 1, 2, 3],
+            dp_pg=None,
+            hidden=2,
+            one_shot_max_rows=1,
+        )
+        result = combine_mod.moe_combine(
+            torch.zeros((8, 2), dtype=torch.bfloat16),
+            shared_in,
+            None,
+            None,
+            1e-5,
+            (2, 2, 2, 2),
+            comm,
+        )
+        assert result.data_ptr() == routed_copy.data_ptr()
+        assert torch.equal(result, expected)
+        assert torch.equal(shared_in, shared_orig)
+
+
 def _dev_rows(n: int, g: torch.Generator, nope: bool) -> torch.Tensor:
     dev = g.device
     codes = ((torch.rand(n, _NOPE, generator=g, device=dev) * 2 - 1) * 448).to(torch.float8_e4m3fn)
