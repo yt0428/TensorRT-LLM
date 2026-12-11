@@ -337,6 +337,11 @@ def self_attn_indexer_k_norm_rope_fp8_cache_update(
         )
 
         position = (position_ids.iterator + token_idx).load()
+        max_pos = cutlass.Int32(cute.size(rotary_cos_sin, mode=[0])) - cutlass.Int32(1)
+        if position < cutlass.Int32(0):
+            position = cutlass.Int32(0)
+        if position > max_pos:
+            position = max_pos
         table_base = cutlass.Int64(position) * cutlass.Int64(_FUSED_CAT_PE_DIM)
         cos_sin_ptr = rotary_cos_sin.iterator
         if cutlass.const_expr(IS_NEOX):

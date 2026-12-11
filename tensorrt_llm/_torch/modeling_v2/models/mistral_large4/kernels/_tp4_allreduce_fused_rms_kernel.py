@@ -1607,6 +1607,8 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
             )
     if IKET_PHASES:
         cute.experimental.iket.range_push("ar_entry")
+    if cutlass.const_expr(ALL_TO_ALL_CLUSTER_REDUCTION):
+        prims.barrier_cluster_arrive_relaxed()
     if cutlass.const_expr(USE_PDL):
         cute.arch.griddepcontrol_wait()
     # Issue local input/residual loads alongside the signal-state acquire load so
@@ -2372,6 +2374,8 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
         warp_sums[warp_id] = warp_sum
 
     prims.barrier_cta_sync(0)
+    if cutlass.const_expr(ALL_TO_ALL_CLUSTER_REDUCTION):
+        prims.barrier_cluster_wait()
 
     cta_sum = cutlass.Float32(0.0)
     if tidx == 0:
@@ -2718,6 +2722,8 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
             )
     if IKET_PHASES:
         cute.experimental.iket.range_push("ar_entry")
+    if cutlass.const_expr(ALL_TO_ALL_CLUSTER_REDUCTION):
+        prims.barrier_cluster_arrive_relaxed()
     if cutlass.const_expr(USE_PDL):
         cute.arch.griddepcontrol_wait()
     # The NVFP4 global scale is a per-layer constant; issuing its load here lets
@@ -3313,6 +3319,8 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
         warp_sums[warp_id] = warp_sum
 
     prims.barrier_cta_sync(0)
+    if cutlass.const_expr(ALL_TO_ALL_CLUSTER_REDUCTION):
+        prims.barrier_cluster_wait()
 
     cta_sum = cutlass.Float32(0.0)
     if tidx == 0:

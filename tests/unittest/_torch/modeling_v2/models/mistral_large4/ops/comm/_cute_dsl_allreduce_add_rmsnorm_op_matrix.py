@@ -875,6 +875,49 @@ def check_nvfp4_and_add2_cells() -> None:
             _assert_same_on_every_rank(g_out, f"{cell.why} (graph)")
 
 
+def check_cluster_dsmem_sync_under_side_stream_contention() -> None:
+    """Exercise multi-wave ALL_TO_ALL_CLUSTER_REDUCTION DSMEM publishes under side-stream
+    contention and inter-rank skew to guard against CTA-Not-Present (Xid 13) faults."""
+    ws, mirror = WORKSPACES[max(WORKSPACES)]
+    rows = min(256, ws.max_rows)
+    dev = torch.device("cuda", torch.cuda.current_device())
+    seed = _seed("cluster_dsmem_sync", str(WORLD))
+    p1 = _partials(rows, seed)
+    p2 = _partials(rows, seed + 17)
+    residual_init = _residual(rows, seed)
+    weight = _weight(seed)
+    gscale = torch.tensor([134.4], dtype=torch.float32, device=dev)
+    out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=dev)
+
+    host_src = torch.ones((1 << 20,), dtype=torch.int32, pin_memory=True)
+    dev_dst = torch.empty_like(host_src, device=dev)
+    side_stream = torch.cuda.Stream(device=dev)
+
+    for step in range(48):
+        if step % 16 == 0:
+            dist.barrier()
+            if RANK == WORLD - 1:
+                time.sleep(0.005)
+        with torch.cuda.stream(side_stream):
+            dev_dst.copy_(host_src, non_blocking=True)
+        residual = residual_init.clone()
+        op(p1[RANK], residual, weight, out, ws)
+        mirror.launched(rows)
+        if step % 3 == 1:
+            residual_q = residual_init.clone()
+            nvfp4_op(p1[RANK], residual_q, weight, gscale, ws)
+            mirror.launched(rows)
+        elif step % 3 == 2 and ws.fused_add2 is not None:
+            residual_a2 = residual_init.clone()
+            add2_op(p1[RANK], p2[RANK], residual_a2, weight, out, ws)
+            mirror.launched(rows)
+    side_stream.synchronize()
+    torch.cuda.synchronize()
+    with _rank_local("cluster_dsmem_sync_under_side_stream_contention"):
+        mirror.check("cluster_dsmem_sync_under_side_stream_contention")
+    _assert_same_on_every_rank(out, "cluster_dsmem_sync_under_side_stream_contention")
+
+
 CHECKS = (
     check_every_cell_names_this_configuration,
     check_the_workspaces_agreed_and_launched_nothing,
@@ -883,6 +926,7 @@ CHECKS = (
     check_peer_buffer_offsets_past_2_31_land_in_place,
     check_the_workspace_eps_reaches_the_kernel,
     check_guards_refuse_a_row_count_above_the_budget,
+    check_cluster_dsmem_sync_under_side_stream_contention,
 )
 
 

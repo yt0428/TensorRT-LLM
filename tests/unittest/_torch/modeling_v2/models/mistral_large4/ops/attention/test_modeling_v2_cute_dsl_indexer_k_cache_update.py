@@ -839,6 +839,26 @@ def test_guard_refuses_a_position_past_the_rope_table() -> None:
             op(*args, is_neox=False, compiled=_compiled(False, False))
 
 
+@pytest.mark.parametrize("is_neox", [False, True], ids=["interleaved", "neox"])
+def test_out_of_range_positions_clamp_in_device_kernel(is_neox: bool) -> None:
+    """With validate=False, negative and past-end positions clamp to [0, max_pos] without OOB."""
+    spec = dict(_SMALL, is_neox=is_neox)
+    args, pool, _ = _build(spec, seed=47)
+    ref_args, ref_pool, _ = _build(spec, seed=47)
+    max_pos = int(args[4].shape[0]) - 1
+    args[3] = args[3].clone()
+    ref_args[3] = ref_args[3].clone()
+    args[3][0] = -7
+    ref_args[3][0] = 0
+    args[3][1] = max_pos + 13
+    ref_args[3][1] = max_pos
+    compiled = _compiled(is_neox, False)
+    op(*args, is_neox=is_neox, compiled=compiled, validate=False)
+    op(*ref_args, is_neox=is_neox, compiled=compiled, validate=False)
+    torch.cuda.synchronize()
+    assert torch.equal(pool, ref_pool)
+
+
 def test_guard_refuses_a_misaligned_slot() -> None:
     # Unguarded, the kernel stores a 32-bit word at an unaligned byte: not driven here.
     args, _, _ = _small()
