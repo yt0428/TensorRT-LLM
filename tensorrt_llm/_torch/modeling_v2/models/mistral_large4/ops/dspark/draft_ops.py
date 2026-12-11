@@ -207,8 +207,9 @@ class TritonDraftAttention(OpWrapper):
         launch = {} if stages is None else dict(num_stages=stages)
         _kernels.draft_attention_partial_kernel[grid](
             query, pool, pool.stride(0), pool.stride(1), page_table, page_table.stride(0),
+            page_table.shape[0], pool.shape[0],
             table_rows, lengths, block_kv, partial_max, partial_sum, partial_out, float(scale),
-            page_table.shape[1] * page - 1, page_table.shape[0], pool.shape[0],
+            page_table.shape[1] * page - 1,
             PAGE=page, WINDOW=window, BLOCK=block, QROWS=qrows, NSPLIT=nsplit,
             BLOCK_T=block_t, ROWS=rows_per, LAT=LAT, PE=PE, num_warps=warps,
             enable_fp_fusion=False, **launch,

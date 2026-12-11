@@ -16,6 +16,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
     SHARED_CTAS,
     Ml4MoeState,
     ar_push_desc,
+    default_shared_ctas,
     expand_fp8_128x128_scale_to_ue8m0_r128c4,
     is_exact_power_of_two_ue8m0,
     make_phase_plan_host,
@@ -41,14 +42,21 @@ def test_sm103_moe_phase_plan_scales_and_ar_desc() -> None:
 
     for i_tp in (384, 768, 1536):
         for m_max in range(1, 9):
-            plan, nb_cap = make_phase_plan_host(routed_ctas, m_max, i_tp=i_tp)
+            nsh = default_shared_ctas(i_tp, m_max)
+            r_ctas = 152 - nsh
+            plan, nb_cap = make_phase_plan_host(r_ctas, m_max, i_tp=i_tp)
             assert nb_cap == 2
             covered = []
-            for c in range(routed_ctas):
+            for c in range(r_ctas):
                 w = plan[4][c][m_max]
                 b0, nb = w & 0xFFFF, w >> 16
                 covered.extend(range(b0, b0 + nb))
             assert covered == list(range(HIDDEN // 32))
+    assert default_shared_ctas(1536, 4) == 24
+    assert default_shared_ctas(1536, 8) == 12
+    assert default_shared_ctas(768, 4) == 24
+    assert default_shared_ctas(768, 8) == 12
+    assert default_shared_ctas(384, 8) == 24
 
     # Lossless FP8_PB_WO -> R128c4 and packed MN-major int32 -> R128c4 round-trips.
     gen = torch.Generator().manual_seed(2026)
@@ -179,7 +187,8 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
     ops = _make_operands(inter, seed=1000 + inter + m)
     st = _state(m, inter)
     assert st.locality_mode == "none"
-    assert st.num_ctas + SHARED_CTAS <= torch.cuda.get_device_properties(0).multi_processor_count
+    assert st.nsh == default_shared_ctas(inter, m)
+    assert st.num_ctas + st.nsh <= torch.cuda.get_device_properties(0).multi_processor_count
     layer = st.layer(
         ops["fc1_w"],
         ops["fc1_s"],

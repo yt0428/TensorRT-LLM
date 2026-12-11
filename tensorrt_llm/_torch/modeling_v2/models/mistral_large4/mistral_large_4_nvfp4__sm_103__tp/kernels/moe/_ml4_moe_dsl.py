@@ -79,7 +79,7 @@ if LOCALITY_MODE > 0:
     assert NCTA % 2 == 0, f"die-aware locality requires even num_ctas, got {NCTA}"
 
 SHARED = bool(_cfg("shared", 1))
-NSH = 24 if SHARED else 0
+NSH = _cfg("nsh", 24) if SHARED else 0
 GRID_CTAS = _cfg("grid_ctas", NCTA + NSH)
 assert GRID_CTAS >= NCTA + NSH, (GRID_CTAS, NCTA, NSH)
 
@@ -102,19 +102,29 @@ AR_PRE = bool(_cfg("ar_pre", 1))
 XSTAGE = bool(_cfg("xstage", 1)) and FUSED_ROUTER
 
 SH_I = _cfg("sh_i", I_TP)
-SH_ROWS = SH_I // 24
-SH_SPLIT = 128 // (2 * SH_ROWS)
+_NSH_EFF = NSH if SHARED else 24
+SH_DN_JT = (H // 128) // _NSH_EFF
+SH_ROWS = SH_I // _NSH_EFF
+SH_GU_PASSES = 1 if 2 * SH_ROWS <= 128 else (SH_ROWS + 63) // 64
+SH_PASS_ROWS = SH_ROWS // SH_GU_PASSES
+SH_GU_ROW_STRIDE = SH_PASS_ROWS if SH_GU_PASSES == 1 else 64
+SH_SPLIT = 128 // (2 * SH_PASS_ROWS) if SH_GU_PASSES == 1 else 1
 SH_NB = 8 * SH_SPLIT
 SH_KB = H // 32
 SH_DKB = SH_I // 32
 SH_DKT = SH_I // 128
 SH_GT = SH_KB // 4 // SH_SPLIT
-SH_STAGES = SH_GT + 2 * SH_DKT
+SH_GU_TOTAL = SH_GU_PASSES * SH_GT
+SH_STAGES = SH_GU_TOTAL + SH_DN_JT * SH_DKT
 SHX_BAR = 6
 # Pre-tiled shared weights unify TP4/TP8/TP16 into one fast bulk-copy path.
 SH_PRETILE = bool(_cfg("sh_pretile", 1))
 if SHARED:
     assert SH_I in (384, 768, 1536), SH_I
+    assert NSH > 0 and (H // 128) % NSH == 0 and SH_I % NSH == 0, (NSH, SH_I)
+    assert SH_ROWS % SH_GU_PASSES == 0 and SH_PASS_ROWS <= 64, (SH_ROWS, SH_GU_PASSES)
+    if SH_GU_PASSES == 1:
+        assert 128 % (2 * SH_PASS_ROWS) == 0, (NSH, SH_I, SH_PASS_ROWS)
     assert SH_PRETILE, "ml4_moe_kernel uses pre-tiled shared weights for all TP widths"
 SH_STAGE_BYTES = 16384 + 512
 
@@ -243,14 +253,14 @@ _OFF_SFB2 = _OFF_B2 + 2 * KT2 * NUM_BYTES_B2
 BIG = _OFF_SFB2 + 2 * KT2 * NUM_KB * 512
 
 # Shared CTA SMEM overlay inside BIG.
-_SH_XCH_BYTES = (SH_SPLIT - 1) * 2 * SH_ROWS * 8 * 4
+_SH_XCH_BYTES = (SH_SPLIT - 1) * 2 * SH_GU_ROW_STRIDE * 8 * 4
 _SH_FIX = (
     SH_GT * SH_NB * 128
     + SH_DKT * 8 * 128
     + M_MAX * SH_KB
     + M_MAX * SH_DKB
     + _SH_XCH_BYTES
-    + 2 * SH_ROWS * 8 * 4
+    + 2 * SH_GU_ROW_STRIDE * 8 * 4
     + 1024
 )
 SH_NST = min(8, (BIG - _SH_FIX) // (NUM_BYTES_A + 512)) if SHARED else 1
@@ -261,11 +271,11 @@ _SB_XC = _SB_BH + SH_DKT * 8 * 128
 _SB_HC = _SB_XC + M_MAX * SH_KB
 _SB_XCH = (_SB_HC + M_MAX * SH_DKB + 15) // 16 * 16
 _SB_GU = _SB_XCH + _SH_XCH_BYTES
-_SB_END = _SB_GU + 2 * SH_ROWS * 8 * 4
+_SB_END = _SB_GU + 2 * SH_GU_ROW_STRIDE * 8 * 4
 
 SH_ACC_GU = 0
-SH_ACC_DN = SH_NB
-SH_SFA = SH_ACC_DN + 16
+SH_ACC_DN = SH_NB * SH_GU_PASSES
+SH_SFA = SH_ACC_DN + SH_DN_JT * 8
 SH_SFB_GU = SH_SFA + 4 * 8
 SH_SFB_DN = SH_SFB_GU + 4 * SH_GT
 SH_PF = max(2, (SH_STAGES - SH_NST + 31) // 32) if SHARED else 2
@@ -304,8 +314,8 @@ def _ld_volatile_s32(addr, *, loc=None, ip=None):
         _asm(
             _T.i32(),
             [cutlass.Int64(addr)],
-            "ld.volatile.global.s32 $0, [$1];",
-            "=r,l",
+            "ld.acquire.gpu.global.s32 $0, [$1];",
+            "=r,l,~{memory}",
             True,
             loc,
             ip,
@@ -318,8 +328,8 @@ def _st_global_b32_if(addr, value, pred, *, loc=None, ip=None):
     _asm(
         None,
         [cutlass.Int64(addr), cutlass.Int32(value), cutlass.Int32(pred)],
-        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t@p st.global.b32 [$0], $1;\n\t}",
-        "l,r,r",
+        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t@p st.relaxed.sys.global.b32 [$0], $1;\n\t}",
+        "l,r,r,~{memory}",
         True,
         loc,
         ip,
@@ -1453,7 +1463,7 @@ def _shared_cta(
         prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         for g in cutlass.range(SH_STAGES, unroll=1):
             st = g % cutlass.Int32(SH_NST)
-            if g == cutlass.Int32(SH_GT):
+            if g == cutlass.Int32(SH_GU_TOTAL):
                 _wait(b_dn_rdy, 0)
                 prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             _wait(sh_full.subview(st), (g // cutlass.Int32(SH_NST)) & cutlass.Int32(1))
@@ -1475,29 +1485,37 @@ def _shared_cta(
                     multicast=s2t_mc,
                 )
                 da = desc_a0 + cutlass.Int64(st * cutlass.Int32(NUM_BYTES_A >> 4))
-                if g < cutlass.Int32(SH_GT):
-                    db = desc_bx + cutlass.Int64(g * cutlass.Int32(SH_NB * 128 >> 4))
+                if g < cutlass.Int32(SH_GU_TOTAL):
+                    if cutlass.const_expr(SH_GU_PASSES == 1):
+                        gp = cutlass.Int32(0)
+                        gg = g
+                    else:
+                        gp = g // cutlass.Int32(SH_GT)
+                        gg = g - gp * cutlass.Int32(SH_GT)
+                    db = desc_bx + cutlass.Int64(gg * cutlass.Int32(SH_NB * 128 >> 4))
                     for kb in cutlass.range_constexpr(4):
                         prims.tcgen05_mma_block_scale(
                             prims.MMABlockScaleKind.MXF8F6F4,
                             prims.CTAGroup.CTA_1,
-                            cutlass.inttoptr(tcol + SH_ACC_GU, 6, cutlass.Float32),
+                            cutlass.inttoptr(
+                                tcol + SH_ACC_GU + gp * cutlass.Int32(8), 6, cutlass.Float32
+                            ),
                             da + 2 * kb,
                             db + 2 * kb,
                             idesc_gu.set_sf_ids(a_sf_id=kb, b_sf_id=kb),
-                            (g > cutlass.Int32(0)) | cutlass.Boolean(kb > 0),
+                            (gg > cutlass.Int32(0)) | cutlass.Boolean(kb > 0),
                             cutlass.inttoptr(
                                 tcol + SH_SFA + st * cutlass.Int32(4), 6, cutlass.Int32
                             ),
                             cutlass.inttoptr(
-                                tcol + SH_SFB_GU + g * cutlass.Int32(4), 6, cutlass.Int32
+                                tcol + SH_SFB_GU + gg * cutlass.Int32(4), 6, cutlass.Int32
                             ),
                         )
                     prims.tcgen05_commit(sh_empty.subview(st))
-                    if g == cutlass.Int32(SH_GT - 1):
+                    if g == cutlass.Int32(SH_GU_TOTAL - 1):
                         prims.tcgen05_commit(acc_gu)
                 else:
-                    gd = g - cutlass.Int32(SH_GT)
+                    gd = g - cutlass.Int32(SH_GU_TOTAL)
                     jt = gd // cutlass.Int32(SH_DKT)
                     kt = gd - jt * cutlass.Int32(SH_DKT)
                     db = desc_bh + cutlass.Int64(kt * cutlass.Int32(1024 >> 4))
@@ -1618,128 +1636,145 @@ def _shared_cta(
 
             _wait(acc_gu, 0)
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-            if cutlass.const_expr(SH_SPLIT == 1):
-                av = prims.tcgen05_ld(
-                    "32x32b",
-                    _tptr(base_row + qd * cutlass.Int32(32), base_col + SH_ACC_GU, cutlass.Float32),
-                    num=8,
-                )
-                prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
-                for tt in cutlass.range_constexpr(8):
-                    tot = _add_rn(cutlass.Float32(0.0), cutlass.Float32(av[tt]))
-                    bigf.store(
-                        _bf16_round(tot),
-                        idx=cutlass.Int32(_SB_GU // 4)
-                        + (qd * cutlass.Int32(32) + lane) * cutlass.Int32(8)
-                        + cutlass.Int32(tt),
+            for gp in cutlass.range_constexpr(SH_GU_PASSES):
+                if cutlass.const_expr(SH_SPLIT == 1):
+                    av = prims.tcgen05_ld(
+                        "32x32b",
+                        _tptr(
+                            base_row + qd * cutlass.Int32(32),
+                            base_col + SH_ACC_GU + gp * 8,
+                            cutlass.Float32,
+                        ),
+                        num=8,
                     )
-                cute.arch.sync_warp()
-                cute.arch.barrier(barrier_id=SHX_BAR + 1, number_of_threads=128)
-            elif cutlass.const_expr(SH_SPLIT == 2):
-                av = prims.tcgen05_ld(
-                    "32x32b",
-                    _tptr(base_row + qd * cutlass.Int32(32), base_col + SH_ACC_GU, cutlass.Float32),
-                    num=16,
-                )
-                prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
-                if qd >= cutlass.Int32(2):
-                    for tt in cutlass.range_constexpr(8):
-                        bigf.store(
-                            cutlass.Float32(av[8 + tt]),
-                            idx=cutlass.Int32(_SB_XCH // 4)
-                            + ((qd - cutlass.Int32(2)) * cutlass.Int32(32) + lane)
-                            * cutlass.Int32(8)
-                            + cutlass.Int32(tt),
-                        )
-                cute.arch.sync_warp()
-                cute.arch.barrier(barrier_id=SHX_BAR + 1, number_of_threads=128)
-                if qd < cutlass.Int32(2):
+                    prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
                     for tt in cutlass.range_constexpr(8):
                         tot = _add_rn(cutlass.Float32(0.0), cutlass.Float32(av[tt]))
-                        tot = _add_rn(
-                            tot,
-                            bigf.load(
-                                idx=cutlass.Int32(_SB_XCH // 4)
-                                + (qd * cutlass.Int32(32) + lane) * cutlass.Int32(8)
-                                + cutlass.Int32(tt)
-                            ),
-                        )
                         bigf.store(
                             _bf16_round(tot),
                             idx=cutlass.Int32(_SB_GU // 4)
                             + (qd * cutlass.Int32(32) + lane) * cutlass.Int32(8)
                             + cutlass.Int32(tt),
                         )
-                cute.arch.sync_warp()
-                cute.arch.barrier(barrier_id=SHX_BAR + 1, number_of_threads=128)
-            else:
-                av = prims.tcgen05_ld(
-                    "32x32b",
-                    _tptr(
-                        base_row + qd * cutlass.Int32(32),
-                        base_col + SH_ACC_GU + qd * cutlass.Int32(8),
-                        cutlass.Float32,
-                    ),
-                    num=8,
-                )
-                prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
-                if qd >= cutlass.Int32(1):
-                    for tt in cutlass.range_constexpr(8):
-                        bigf.store(
-                            cutlass.Float32(av[tt]),
-                            idx=cutlass.Int32(_SB_XCH // 4)
-                            + ((qd - cutlass.Int32(1)) * cutlass.Int32(32) + lane)
-                            * cutlass.Int32(8)
-                            + cutlass.Int32(tt),
-                        )
-                cute.arch.sync_warp()
-                cute.arch.barrier(barrier_id=SHX_BAR + 1, number_of_threads=128)
-                if qd == cutlass.Int32(0):
-                    for tt in cutlass.range_constexpr(8):
-                        tot = _add_rn(cutlass.Float32(0.0), cutlass.Float32(av[tt]))
-                        for s_ in cutlass.range_constexpr(1, SH_SPLIT):
+                    cute.arch.sync_warp()
+                    cute.arch.barrier(barrier_id=SHX_BAR + 1, number_of_threads=128)
+                elif cutlass.const_expr(SH_SPLIT == 2):
+                    av = prims.tcgen05_ld(
+                        "32x32b",
+                        _tptr(
+                            base_row + qd * cutlass.Int32(32),
+                            base_col + SH_ACC_GU,
+                            cutlass.Float32,
+                        ),
+                        num=16,
+                    )
+                    prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
+                    if qd >= cutlass.Int32(2):
+                        for tt in cutlass.range_constexpr(8):
+                            bigf.store(
+                                cutlass.Float32(av[8 + tt]),
+                                idx=cutlass.Int32(_SB_XCH // 4)
+                                + ((qd - cutlass.Int32(2)) * cutlass.Int32(32) + lane)
+                                * cutlass.Int32(8)
+                                + cutlass.Int32(tt),
+                            )
+                    cute.arch.sync_warp()
+                    cute.arch.barrier(barrier_id=SHX_BAR + 1, number_of_threads=128)
+                    if qd < cutlass.Int32(2):
+                        for tt in cutlass.range_constexpr(8):
+                            tot = _add_rn(cutlass.Float32(0.0), cutlass.Float32(av[tt]))
                             tot = _add_rn(
                                 tot,
                                 bigf.load(
                                     idx=cutlass.Int32(_SB_XCH // 4)
-                                    + (cutlass.Int32((s_ - 1) * 32) + lane) * cutlass.Int32(8)
+                                    + (qd * cutlass.Int32(32) + lane) * cutlass.Int32(8)
                                     + cutlass.Int32(tt)
                                 ),
                             )
-                        bigf.store(
-                            _bf16_round(tot),
-                            idx=cutlass.Int32(_SB_GU // 4)
-                            + lane * cutlass.Int32(8)
-                            + cutlass.Int32(tt),
-                        )
-                cute.arch.sync_warp()
-                cute.arch.barrier(barrier_id=SHX_BAR + 1, number_of_threads=128)
+                            bigf.store(
+                                _bf16_round(tot),
+                                idx=cutlass.Int32(_SB_GU // 4)
+                                + (qd * cutlass.Int32(32) + lane) * cutlass.Int32(8)
+                                + cutlass.Int32(tt),
+                            )
+                    cute.arch.sync_warp()
+                    cute.arch.barrier(barrier_id=SHX_BAR + 1, number_of_threads=128)
+                else:
+                    av = prims.tcgen05_ld(
+                        "32x32b",
+                        _tptr(
+                            base_row + qd * cutlass.Int32(32),
+                            base_col + SH_ACC_GU + qd * cutlass.Int32(8),
+                            cutlass.Float32,
+                        ),
+                        num=8,
+                    )
+                    prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
+                    if qd >= cutlass.Int32(1):
+                        for tt in cutlass.range_constexpr(8):
+                            bigf.store(
+                                cutlass.Float32(av[tt]),
+                                idx=cutlass.Int32(_SB_XCH // 4)
+                                + ((qd - cutlass.Int32(1)) * cutlass.Int32(32) + lane)
+                                * cutlass.Int32(8)
+                                + cutlass.Int32(tt),
+                            )
+                    cute.arch.sync_warp()
+                    cute.arch.barrier(barrier_id=SHX_BAR + 1, number_of_threads=128)
+                    if qd == cutlass.Int32(0):
+                        for tt in cutlass.range_constexpr(8):
+                            tot = _add_rn(cutlass.Float32(0.0), cutlass.Float32(av[tt]))
+                            for s_ in cutlass.range_constexpr(1, SH_SPLIT):
+                                tot = _add_rn(
+                                    tot,
+                                    bigf.load(
+                                        idx=cutlass.Int32(_SB_XCH // 4)
+                                        + (cutlass.Int32((s_ - 1) * 32) + lane) * cutlass.Int32(8)
+                                        + cutlass.Int32(tt)
+                                    ),
+                                )
+                            bigf.store(
+                                _bf16_round(tot),
+                                idx=cutlass.Int32(_SB_GU // 4)
+                                + lane * cutlass.Int32(8)
+                                + cutlass.Int32(tt),
+                            )
+                    cute.arch.sync_warp()
+                    cute.arch.barrier(barrier_id=SHX_BAR + 1, number_of_threads=128)
 
-            # Standard SwiGLU: h = silu(gate) * up = (ga / (1 + exp(-ga))) * up
-            for r in cutlass.range_constexpr((SH_ROWS * M_MAX + 127) // 128):
-                pq = et + cutlass.Int32(r * 128)
-                if pq < cutlass.Int32(SH_ROWS * M_MAX):
-                    p = pq // cutlass.Int32(M_MAX)
-                    tt = pq - p * cutlass.Int32(M_MAX)
-                    ga = cutlass.Float32(
-                        bigf.load(idx=cutlass.Int32(_SB_GU // 4) + p * cutlass.Int32(8) + tt)
-                    )
-                    up = cutlass.Float32(
-                        bigf.load(
-                            idx=cutlass.Int32(_SB_GU // 4)
-                            + (cutlass.Int32(SH_ROWS) + p) * cutlass.Int32(8)
-                            + tt
+                # Standard SwiGLU: h = silu(gate) * up = (ga / (1 + exp(-ga))) * up
+                for r in cutlass.range_constexpr((SH_PASS_ROWS * M_MAX + 127) // 128):
+                    pq = et + cutlass.Int32(r * 128)
+                    if pq < cutlass.Int32(SH_PASS_ROWS * M_MAX):
+                        p = pq // cutlass.Int32(M_MAX)
+                        tt = pq - p * cutlass.Int32(M_MAX)
+                        ga = cutlass.Float32(
+                            bigf.load(idx=cutlass.Int32(_SB_GU // 4) + p * cutlass.Int32(8) + tt)
                         )
-                    )
-                    q_e2 = _ex2_full(_mul_rn(-ga, cutlass.Float32(_LOG2E)))
-                    q_sg = _div_full(cutlass.Float32(1.0), _add_rn(q_e2, cutlass.Float32(1.0)))
-                    q_h = _mul_rn(up, _mul_rn(q_sg, ga))
-                    _st_relaxed_u32(
-                        hx.subview(tt * cutlass.Int32(SH_I) + sid * cutlass.Int32(SH_ROWS) + p)
-                        .data_ptr()
-                        .toint(),
-                        (tag16 << cutlass.Int32(16)) | _bf16_bits(q_h),
-                    )
+                        up = cutlass.Float32(
+                            bigf.load(
+                                idx=cutlass.Int32(_SB_GU // 4)
+                                + (cutlass.Int32(SH_GU_ROW_STRIDE) + p) * cutlass.Int32(8)
+                                + tt
+                            )
+                        )
+                        q_e2 = _ex2_full(_mul_rn(-ga, cutlass.Float32(_LOG2E)))
+                        q_sg = _div_full(cutlass.Float32(1.0), _add_rn(q_e2, cutlass.Float32(1.0)))
+                        q_h = _mul_rn(up, _mul_rn(q_sg, ga))
+                        _st_relaxed_u32(
+                            hx.subview(
+                                tt * cutlass.Int32(SH_I)
+                                + sid * cutlass.Int32(SH_ROWS)
+                                + cutlass.Int32(gp * SH_PASS_ROWS)
+                                + p
+                            )
+                            .data_ptr()
+                            .toint(),
+                            (tag16 << cutlass.Int32(16)) | _bf16_bits(q_h),
+                        )
+                if cutlass.const_expr(SH_GU_PASSES > 1 and gp < SH_GU_PASSES - 1):
+                    cute.arch.sync_warp()
+                    cute.arch.barrier(barrier_id=SHX_BAR + 1, number_of_threads=128)
 
             # Gather shared h across all 24 shared CTAs and quantize exact 1x128 FP8 for down.
             for rr in cutlass.range_constexpr((M_MAX * SH_DKB + 127) // 128):
@@ -1826,7 +1861,7 @@ def _shared_cta(
 
             _wait(acc_dn, 0)
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-            for jt in cutlass.range_constexpr(2):
+            for jt in cutlass.range_constexpr(SH_DN_JT):
                 dv = prims.tcgen05_ld(
                     "32x32b",
                     _tptr(
@@ -1838,7 +1873,7 @@ def _shared_cta(
                 )
                 prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
                 rowo = (
-                    sid * cutlass.Int32(256)
+                    sid * cutlass.Int32(128 * SH_DN_JT)
                     + cutlass.Int32(128 * jt)
                     + qd * cutlass.Int32(32)
                     + lane

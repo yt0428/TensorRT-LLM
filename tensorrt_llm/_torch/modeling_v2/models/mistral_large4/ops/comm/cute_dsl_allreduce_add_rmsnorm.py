@@ -369,11 +369,21 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         workspace: LamportWorkspace,
         *,
         residual_out: torch.Tensor | None = None,
+        skip_publish: bool = False,
     ) -> torch.Tensor:
         rows = int(partial.shape[0])
         if rows > workspace.max_rows and not torch.cuda.is_current_stream_capturing():
             raise ValueError(f"{rows} rows exceed the collective's budget of {workspace.max_rows}")
-        compiled = workspace.fused_twoshot if rows > TWOSHOT_ABOVE else workspace.fused
+        if skip_publish:
+            if rows > TWOSHOT_ABOVE:
+                raise ValueError(f"skip_publish is one-shot only ({rows} rows > {TWOSHOT_ABOVE})")
+            if workspace.fused_skip_publish is None:
+                raise ValueError("the workspace was built without skip_publish support")
+            compiled = workspace.fused_skip_publish
+        elif rows > TWOSHOT_ABOVE:
+            compiled = workspace.fused_twoshot
+        else:
+            compiled = workspace.fused
         res_out = residual if residual_out is None else residual_out
         compiled(partial, residual, weight, out, res_out, *tail(workspace, fused=True))
         return out
@@ -405,14 +415,23 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         workspace: LamportWorkspace,
         *,
         residual_out: torch.Tensor | None = None,
+        skip_publish: bool = False,
     ) -> None:
-        check_rows(int(partial.shape[0]), workspace)
+        rows = int(partial.shape[0])
+        check_rows(rows, workspace)
         if residual_out is not None and (
             residual_out.shape != residual.shape
             or residual_out.dtype != residual.dtype
             or residual_out.device != residual.device
         ):
             raise ValueError("residual_out must match residual shape, dtype, and device")
+        if skip_publish:
+            assert rows <= TWOSHOT_ABOVE, (
+                f"skip_publish is one-shot only ({rows} rows > {TWOSHOT_ABOVE})"
+            )
+            assert workspace.fused_skip_publish is not None, (
+                "the workspace was built without skip_publish support"
+            )
 
 
 class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):

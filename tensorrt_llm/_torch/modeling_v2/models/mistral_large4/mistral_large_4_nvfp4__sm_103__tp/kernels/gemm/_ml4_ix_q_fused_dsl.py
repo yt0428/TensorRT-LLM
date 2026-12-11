@@ -413,6 +413,10 @@ def build_dsl():
             )
         )
 
+    def _clamp_pos(pos_i32, max_pos_i32):
+        clamped_lo = cutlass.select_(pos_i32 < cutlass.Int32(0), cutlass.Int32(0), pos_i32)
+        return cutlass.select_(clamped_lo > max_pos_i32, max_pos_i32, clamped_lo)
+
     def _exact_log_f32(pos_i32):
         x = _add_rn(_i32_to_f32(pos_i32), cutlass.Float32(1.0))
         bits = x.bitcast(cutlass.Int32)
@@ -514,6 +518,7 @@ def build_dsl():
         l2_wp_partials: cutlass.Array,  # fp32 [32 * split * 8] when not use_cluster and inline_wp
         l2_counters: cutlass.Array,  # int32 [32] when not use_cluster
         num_tokens: cutlass.Int32,
+        max_pos: cutlass.Int32,
         split: cutlass.Constexpr[int],
         ring: cutlass.Constexpr[int],
         contig: cutlass.Constexpr[bool],
@@ -1068,7 +1073,8 @@ def build_dsl():
                     (b_pair & cutlass.Int32(-65536)).bitcast(cutlass.Float32),
                 )
                 t_pre = cutlass.select_(qz_tid < num_tokens, qz_tid, cutlass.Int32(0))
-                lp_pre = _bf16_round(_exact_log_f32(positions.load(idx=t_pre)))
+                pos_pre = _clamp_pos(positions.load(idx=t_pre), max_pos)
+                lp_pre = _bf16_round(_exact_log_f32(pos_pre))
                 s_ss_sc.store(
                     _bf16_round(_add_rn(_bf16_round(_mul_rn(lp_pre, s_h)), b_h)), idx=qz_tid
                 )
@@ -1137,7 +1143,7 @@ def build_dsl():
                         t_ld = cutlass.select_(
                             cutlass.Int32(t) < num_tokens, cutlass.Int32(t), cutlass.Int32(0)
                         )
-                        pos_t = positions.load(idx=t_ld)
+                        pos_t = _clamp_pos(positions.load(idx=t_ld), max_pos)
                         ss_sc = s_ss_sc.load(idx=cutlass.Int32(t))
                         y_t = _ssmax_rope_elem(totals[t], row, pos_t, ss_sc, cos_sin)
                         y_vals.append(y_t)
@@ -1255,7 +1261,7 @@ def build_dsl():
                             mailbox.load(idx=local * cutlass.Int32(mb_stride) + cutlass.Int32(t)),
                             cutlass.Float32(0.0),
                         )
-                        pos_t = positions.load(idx=t_ld)
+                        pos_t = _clamp_pos(positions.load(idx=t_ld), max_pos)
                         ss_sc = s_ss_sc.load(idx=cutlass.Int32(t))
                         y_t = _ssmax_rope_elem(tot_t, row, pos_t, ss_sc, cos_sin)
                         y_vals.append(y_t)
@@ -1382,7 +1388,7 @@ def build_dsl():
                                 + t_ld * cutlass.Int32(CTA_M)
                                 + row
                             )
-                        pos_t = positions.load(idx=t_ld)
+                        pos_t = _clamp_pos(positions.load(idx=t_ld), max_pos)
                         ss_sc = s_ss_sc.load(idx=cutlass.Int32(t))
                         y_t = _ssmax_rope_elem(tot, row, pos_t, ss_sc, cos_sin)
                         y_vals.append(y_t)
@@ -1496,6 +1502,7 @@ def build_dsl():
         l2_wp_partials: cute.Tensor,
         l2_counters: cute.Tensor,
         num_tokens: cutlass.Int32,
+        max_pos: cutlass.Int32,
         split: cutlass.Constexpr[int],
         ring: cutlass.Constexpr[int],
         contig: cutlass.Constexpr[bool],
@@ -1531,6 +1538,7 @@ def build_dsl():
             l2_wp_partials,
             l2_counters,
             num_tokens,
+            max_pos,
             split,
             ring,
             contig,

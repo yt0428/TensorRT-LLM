@@ -56,6 +56,8 @@ def draft_attention_partial_kernel(
     pool_s_slot,
     table_ptr,
     table_s_row,
+    num_table_rows,
+    num_pages,
     row_ptr,
     len_ptr,
     blk_ptr,
@@ -64,8 +66,6 @@ def draft_attention_partial_kernel(
     acc_ptr,
     scale,
     max_pos,
-    num_table_rows,
-    num_pages,
     PAGE: tl.constexpr,
     WINDOW: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -114,7 +114,8 @@ def draft_attention_partial_kernel(
             )
             page_valid = in_bounds & (page >= 0) & (page < num_pages)
             safe_page = tl.where(page_valid, page, 0).to(tl.int64)
-            k_ptrs = pool_ptr + safe_page * pool_s_page + (safe % PAGE) * pool_s_slot
+            safe_slot = tl.where(page_valid, safe % PAGE, 0).to(tl.int64)
+            k_ptrs = pool_ptr + safe_page * pool_s_page + safe_slot * pool_s_slot
             m_i, l_i, acc = _attend(q_lat, q_pe, k_ptrs, page_valid, m_i, l_i, acc, scale, LAT, PE)
     else:
         valid = t < BLOCK

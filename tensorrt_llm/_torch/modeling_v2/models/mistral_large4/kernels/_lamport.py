@@ -172,6 +172,8 @@ class LamportWorkspace:
     fused_twoshot: object
     #: The one-shot fused kernel over `input + input2`, or None when not built.
     fused_add2: object = None
+    #: The one-shot fused kernel whose caller already pushed into the Lamport multicast slot.
+    fused_skip_publish: object = None
 
 
 def build_workspace(
@@ -182,6 +184,7 @@ def build_workspace(
     world: int,
     add_second_input: bool = False,
     parallel_poll_peers: bool | None = None,
+    skip_publish: bool = False,
 ) -> LamportWorkspace:
     """Bring up the group, pin the peer buffers, agree multicast, compile the kernels.
 
@@ -240,7 +243,13 @@ def build_workspace(
     else:
         parallel_poll_kw = {"parallel_poll_peers": False}
     pure = _ar.compile_pure_for_rank(
-        rank, world, dev.index, hidden, pdl_release_policy=_PDL_POLICY, **common
+        rank,
+        world,
+        dev.index,
+        hidden,
+        pure_elide_self_rank=True,
+        pdl_release_policy=_PDL_POLICY,
+        **common,
     )
     fused = _ar.compile_fused_for_rank(
         rank,
@@ -288,6 +297,22 @@ def build_workspace(
             **_FUSED_OPTIONS,
             **common,
         )
+    fused_skip_publish = None
+    if skip_publish and use_mc:
+        fused_skip_publish = _ar.compile_fused_for_rank(
+            rank,
+            world,
+            dev.index,
+            hidden,
+            eps=eps,
+            pdl_release_policy=_FUSED_PDL_POLICY,
+            prefetch_fused_inputs=True,
+            multicast_publish=True,
+            skip_publish=True,
+            **parallel_poll_kw,
+            **{**_FUSED_OPTIONS, "elide_self_rank": False},
+            **common,
+        )
     fused_twoshot = _ar.compile_fused_twoshot_for_rank(
         rank,
         world,
@@ -314,6 +339,7 @@ def build_workspace(
         fused_quant=fused_quant,
         fused_twoshot=fused_twoshot,
         fused_add2=fused_add2,
+        fused_skip_publish=fused_skip_publish,
     )
 
 

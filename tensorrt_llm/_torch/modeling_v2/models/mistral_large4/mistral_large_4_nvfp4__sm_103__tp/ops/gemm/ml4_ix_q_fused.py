@@ -351,6 +351,7 @@ def _run(
         or not ssmax_b.is_contiguous()
         or cos_sin.dtype != torch.float32
         or cos_sin.dim() != 2
+        or cos_sin.shape[0] <= 0
         or cos_sin.shape[1] != ROPE_DIM
         or not cos_sin.is_contiguous()
         or q_fp8_out.dtype != torch.float8_e4m3fn
@@ -447,6 +448,7 @@ def _run(
         _arg(l2_wp, align=4),
         _arg(l2_ctr, align=4),
     )
+    max_pos = int(cos_sin.shape[0] - 1)
     stream = cuda_driver.CUstream(torch.cuda.current_stream(dev).cuda_stream)
 
     fn = _COMPILED.get(key)
@@ -463,6 +465,7 @@ def _run(
                     jit_fn,
                     *tensor_args,
                     m,
+                    max_pos,
                     resolved.split,
                     resolved.ring,
                     resolved.contig,
@@ -474,7 +477,7 @@ def _run(
                     use_pdl,
                     stream,
                 )
-    fn(*tensor_args, m, stream)
+    fn(*tensor_args, m, max_pos, stream)
     return True
 
 
@@ -524,14 +527,24 @@ def precompile(
 
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper  # noqa: E402
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E402, E501
+    layer_norm_fp8_quantize_dg as _layer_norm_fp8_quantize_dg,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_indexer_q_side_fused import (  # noqa: E402, E501
     ssmax_indexer_q_side_fused as _ssmax_q_side,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fp8_prequantized_swap_ab_gemm import (  # noqa: E402, E501
+    fp8_prequantized_swap_ab_gemm as _deepgemm_swap_ab,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.norm.layer_norm import (  # noqa: E402
     layer_norm as _layer_norm,
 )
 
 from .ml4_mx_gemv import ml4_mx_gemv as _ml4_mx_gemv  # noqa: E402
+from .ml4_mx_gemv import r128c4_to_deepgemm_weight_scale as _r128c4_to_dg  # noqa: E402
+
+#: Row-count crossover above which fused Triton LayerNorm+FP8 quant + DeepGEMM beats LN + GEMV.
+TRITON_LN_MIN_TOKENS = 24
 
 
 class Ml4IxQFused(OpWrapper):
@@ -621,14 +634,29 @@ class Ml4IxQFused(OpWrapper):
             return True
         if cfg is not None:
             return False
-        # MV2-EXCEPTION(op): shape-boundary fallback past MAX_TOKENS (8) runs layer_norm +
-        # ml4_mx_gemv (or DeepGEMM past M=48) + ssmax_indexer_q_side_fused while preserving
+        # MV2-EXCEPTION(op): shape-boundary fallback past DEFAULT_MAX_TOKENS runs fused Triton
+        # LayerNorm+FP8 quant + DeepGEMM for M >= TRITON_LN_MIN_TOKENS, or layer_norm +
+        # ml4_mx_gemv for 5..23, followed by ssmax_indexer_q_side_fused while preserving
         # side-stream keys_ready overlap.
-        qn = _layer_norm(x, norm_weight, norm_bias, eps)
-        q = torch.reshape(
-            _ml4_mx_gemv(qn, weight, weight_scale, weight_scale_dg=weight_scale_dg),
-            [rows, HEADS, -1],
-        )
+        if x.is_cuda and rows >= TRITON_LN_MIN_TOKENS:
+            dg_sf = (
+                weight_scale_dg
+                if weight_scale_dg is not None
+                else _r128c4_to_dg(weight_scale, N_OUT, K_IN)
+            )
+            codes, scale = _layer_norm_fp8_quantize_dg(
+                x, norm_weight, norm_bias, eps, use_pdl=use_pdl
+            )
+            q = torch.reshape(
+                _deepgemm_swap_ab(codes, scale, weight, dg_sf, torch.bfloat16, True),
+                [rows, HEADS, -1],
+            )
+        else:
+            qn = _layer_norm(x, norm_weight, norm_bias, eps)
+            q = torch.reshape(
+                _ml4_mx_gemv(qn, weight, weight_scale, weight_scale_dg=weight_scale_dg),
+                [rows, HEADS, -1],
+            )
         if keys_ready is not None:
             keys_ready.wait()
         wq = kw_w if kw_w is not None else (x.float() @ wp.float().t()).to(x.dtype)
@@ -721,7 +749,10 @@ class Ml4IxQFused(OpWrapper):
         assert positions.dtype == torch.int32 and positions.shape == (m,)
         assert ssmax_s.shape == (HEADS,) and ssmax_b.shape == (HEADS,)
         assert (
-            cos_sin.dtype == torch.float32 and cos_sin.dim() == 2 and cos_sin.shape[1] == ROPE_DIM
+            cos_sin.dtype == torch.float32
+            and cos_sin.dim() == 2
+            and cos_sin.shape[0] > 0
+            and cos_sin.shape[1] == ROPE_DIM
         )
         assert q_fp8_out.dtype == torch.float8_e4m3fn and tuple(q_fp8_out.shape) == (
             m,

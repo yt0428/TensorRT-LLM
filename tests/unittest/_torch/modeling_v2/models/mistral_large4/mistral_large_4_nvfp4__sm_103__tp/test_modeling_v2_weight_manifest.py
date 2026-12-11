@@ -1431,3 +1431,17 @@ def test_sm103_tp_shared_expert_r128c4_scale_roundtrip():
             assert recovered.stride() == (1, n)
             assert torch.equal(recovered, dg_view)
             assert torch.equal(packed_ue8m0_to_r128c4(recovered, k), r128c4)
+
+
+def test_sm103_tp_low_m_moe_cap_and_logits_gather():
+    """TP4 caps ml4_moe_engine at 4 tokens while TP8/TP16 keep 8; verify_rows=4..80 (C>=8), logits_gather=80."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tp import (
+        modeling as tp_mod,
+    )
+
+    assert tp_mod._ml4_moe_engine_max_tokens(1536) == 4
+    assert tp_mod._ml4_moe_engine_max_tokens(768) == 8
+    assert tp_mod._ml4_moe_engine_max_tokens(384) == 8
+    assert tp_mod._TOPK_VERIFY_ROWS == tuple(range(4, 81, 4))
+    assert not hasattr(tp_mod, "_TOPK_VERIFY_CLUSTERS")
+    assert tp_mod._LOGITS_GATHER_ROWS == 80

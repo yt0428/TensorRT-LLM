@@ -96,7 +96,7 @@ def _ssmax_fused_q_kernel(
         gdc_wait()
     # The chain of `ssmax_scaling`, one rounding per torch op: the position to fp32, + 1,
     # logf, rounded to bf16; then * s and + b, each rounded to bf16; then q * scale.
-    pos = tl.load(pos_ptr + t).to(tl.float32)
+    pos = tl.maximum(tl.load(pos_ptr + t), 0).to(tl.float32)
     lp = _round_bf16(libdevice.log(pos + 1.0))
     s = _round_bf16(tl.load(s_ptr + h * s_st, mask=hmask, other=0.0).to(tl.float32))
     b = _round_bf16(tl.load(b_ptr + h * b_st, mask=hmask, other=0.0).to(tl.float32))

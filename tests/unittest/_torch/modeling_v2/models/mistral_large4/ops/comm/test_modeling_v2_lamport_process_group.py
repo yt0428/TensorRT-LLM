@@ -188,7 +188,12 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
 
     def _rec(name: str):
         def _fn(*_a, **kw):
-            key = f"{name}_add2" if kw.get("add_second_input") else name
+            if kw.get("add_second_input"):
+                key = f"{name}_add2"
+            elif kw.get("skip_publish"):
+                key = f"{name}_skip_publish"
+            else:
+                key = name
             recorded[key] = dict(kw)
             return key
 
@@ -209,18 +214,56 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert tuple(ws.flags.shape) == (3, 2, 8192)
     assert ws.flags.numel() * ws.flags.element_size() == 192 * 1024
     assert all(tuple(pf.shape) == (3, 2, 8192) for pf in ws.peer_flags)
+    assert ws.fused_skip_publish is None
+    assert recorded["pure"]["pure_elide_self_rank"] is True
     # SM107 leaves parallel_poll_peers unset so SM107 TP8/TP16 uses its tuned heuristic.
     for key in ("pure", "fused", "fused_add2", "quant", "twoshot"):
         assert "parallel_poll_peers" not in recorded[key]
 
-    # Non-SM107 (e.g. SM103 GB300) explicitly disables parallel_poll_peers on fused compiles only.
+    # SM103 (GB300) explicitly enables parallel_poll_peers on fused compiles; skip_publish
+    # compiles only when multicast is available.
     cap[0] = (10, 3)
+    recorded.clear()
+    ws_no_mc = _lamport.build_workspace(
+        hidden=8,
+        eps=1e-5,
+        max_rows=32768,
+        rank=0,
+        world=8,
+        add_second_input=True,
+        skip_publish=True,
+    )
+    assert ws_no_mc.fused_skip_publish is None
+    assert "parallel_poll_peers" not in recorded["pure"]
+    assert "parallel_poll_peers" not in recorded["twoshot"]
+    for key in ("fused", "fused_add2", "quant"):
+        assert recorded[key]["parallel_poll_peers"] is True
+
+    class _FakeMcHandle(_FakeHandle):
+        multicast_ptr = 0x10000
+
+    monkeypatch.setattr(symm_mem, "rendezvous", lambda tensor, group: _FakeMcHandle(tensor))
+    recorded.clear()
+    ws_mc = _lamport.build_workspace(
+        hidden=8,
+        eps=1e-5,
+        max_rows=32768,
+        rank=0,
+        world=4,
+        add_second_input=True,
+        skip_publish=True,
+    )
+    assert ws_mc.fused_skip_publish == "fused_skip_publish"
+    assert recorded["fused_skip_publish"]["skip_publish"] is True
+    assert recorded["fused_skip_publish"]["multicast_publish"] is True
+    assert recorded["fused_skip_publish"]["elide_self_rank"] is False
+
+    # Other capabilities explicitly disable parallel_poll_peers on fused compiles.
+    cap[0] = (10, 0)
     recorded.clear()
     _lamport.build_workspace(
         hidden=8, eps=1e-5, max_rows=32768, rank=0, world=8, add_second_input=True
     )
-    assert "parallel_poll_peers" not in recorded["pure"]
-    assert "parallel_poll_peers" not in recorded["twoshot"]
     for key in ("fused", "fused_add2", "quant"):
         assert recorded[key]["parallel_poll_peers"] is False
 

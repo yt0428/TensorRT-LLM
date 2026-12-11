@@ -51,13 +51,24 @@ def test_gemv_shapes_and_dual_scale_roundtrip() -> None:
             continue
         cfg = get_config(n, k, m=4)
         assert cfg is not None, f"missing config for {name}"
-        for m in (1, 4, 8):
-            assert serves(n, k, m, x_bf16=True), (name, m)
+        for m in (1, 4, 8, 16, 32):
+            cfg_m = get_config(n, k, m=m)
+            assert cfg_m is not None, (name, m)
+            if m <= 8:
+                assert serves(n, k, m, x_bf16=True), (name, m)
         max_m = ML4_GEMV_MAX_M[(n, k)]
         assert not serves(n, k, max_m + 1, x_bf16=True), (name, max_m)
     assert serves(6144, 1536, 8, x_bf16=True, x_swiglu=True)
     assert not serves(6144, 1536, 16, x_bf16=True, x_swiglu=True)
     assert not serves(6144, 6144, 4, x_bf16=True, x_swiglu=True)
+    assert get_config(6144, 1536, m=8) == (4, 3, 0)
+    assert get_config(6144, 1536, m=16) == (2, 6, 0)
+    assert get_config(6144, 1536, m=32) == (2, 6, 0)
+    assert get_config(6144, 2048, m=16) == (4, 4, 0)
+    assert get_config(6144, 2048, m=32) == (2, 4, 0)
+    for m in (12, 16, 20, 24, 28, 32):
+        assert serves(6144, 1536, m, x_bf16=True)
+        assert serves(6144, 2048, m, x_bf16=True)
 
     gen = torch.Generator().manual_seed(42)
     for n, k in ((512, 6144), (2048, 6144), (6144, 2048), (6144, 768), (6144, 384)):

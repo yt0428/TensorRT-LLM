@@ -218,3 +218,150 @@ def test_external_kw_w_and_cuda_graph_replay() -> None:
         torch.cuda.synchronize()
         rq, rw = ml4_ix_q_fused.reference(*args, kw_w=inp["kw_w"])
         _assert_parity(q_out, w_out, rq, rw)
+
+
+@_requires_sm103
+def test_out_of_range_and_negative_positions_clamped() -> None:
+    """Negative and out-of-range positions clamp to [0, cos_sin.shape[0] - 1] without NaN/OOB."""
+    max_pos = 128
+    inp = _make_inputs(4, seed=1401, rope=True, max_pos=max_pos)
+    raw_pos = torch.tensor([-1, -4096, max_pos, max_pos + 10000], dtype=torch.int32, device="cuda")
+    clamped_pos = raw_pos.clamp(0, max_pos - 1)
+    q_out = torch.empty((4, HEADS, HEAD_DIM), dtype=torch.float8_e4m3fn, device="cuda")
+    w_out = torch.empty((4, HEADS), dtype=torch.float32, device="cuda")
+    ref_args = (
+        inp["x"],
+        inp["ln_w"],
+        inp["ln_b"],
+        inp["eps"],
+        inp["w"],
+        inp["ws"],
+        clamped_pos,
+        inp["ssmax_s"],
+        inp["ssmax_b"],
+        inp["cos_sin"],
+        inp["weight_scale"],
+        q_out,
+        w_out,
+    )
+    ref_q, ref_w = ml4_ix_q_fused.reference(*ref_args, wp=inp["wp"])
+
+    raw_args = (
+        inp["x"],
+        inp["ln_w"],
+        inp["ln_b"],
+        inp["eps"],
+        inp["w"],
+        inp["ws"],
+        raw_pos,
+        inp["ssmax_s"],
+        inp["ssmax_b"],
+        inp["cos_sin"],
+        inp["weight_scale"],
+        q_out,
+        w_out,
+    )
+    assert ml4_ix_q_fused(*raw_args, wp=inp["wp"])
+    torch.cuda.synchronize()
+    assert not torch.isnan(q_out.float()).any() and not torch.isnan(w_out).any()
+    _assert_parity(q_out, w_out, ref_q, ref_w)
+
+    l2_cfg = IxQFusedConfig("l2", 6, 4, False, True, False)
+    assert ml4_ix_q_fused(*raw_args, kw_w=inp["kw_w"], cfg=l2_cfg)
+    torch.cuda.synchronize()
+    assert not torch.isnan(q_out.float()).any() and not torch.isnan(w_out).any()
+    _assert_parity(q_out, w_out, ref_q, ref_w)
+
+
+@_requires_sm103
+def test_triton_fp8_dg_prologues_and_midm_graph_replay() -> None:
+    """Fused Triton LN/V-up FP8 DeepGEMM prologues match reference and capture cleanly at M=24."""
+    from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
+        layer_norm_fp8_quantize_dg,
+        v_up_fp8_quantize_dg,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.norm.layer_norm import layer_norm
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
+        fp8_quantize_1x128_packed_ue8m0,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(2026)
+    shifts = torch.tensor((0, 8, 16, 24), dtype=torch.int32, device="cuda")
+    for m in (24, 43, 80, 256, 512):
+        x = torch.randn((m, K_IN), dtype=torch.bfloat16, device="cuda", generator=gen)
+        w = torch.ones((K_IN,), dtype=torch.bfloat16, device="cuda")
+        b = torch.zeros((K_IN,), dtype=torch.bfloat16, device="cuda")
+        ref_c, ref_s = fp8_quantize_1x128_packed_ue8m0(layer_norm(x, w, b, 1e-6))
+        tri_c, tri_s = layer_norm_fp8_quantize_dg(x, w, b, 1e-6)
+        if m <= 152:
+            assert torch.equal(ref_s, tri_s), f"LN scale mismatch at M={m}"
+            assert torch.equal(ref_c.view(torch.uint8), tri_c.view(torch.uint8)), (
+                f"LN code mismatch at M={m}"
+            )
+        else:
+            ours = ((tri_s.unsqueeze(-1) >> shifts) & 0xFF).reshape(m, -1)[:, : K_IN // 128]
+            theirs = ((ref_s.unsqueeze(-1) >> shifts) & 0xFF).reshape(m, -1)[:, : K_IN // 128]
+            scale_mismatch = (ours != theirs).float().mean().item()
+            assert scale_mismatch <= 1e-3, f"LN scale mismatch {scale_mismatch:.6f} at M={m}"
+            same_scale = (ours == theirs).repeat_interleave(128, dim=1)
+            code_mismatch = (
+                ((tri_c.view(torch.uint8) != ref_c.view(torch.uint8)) & same_scale)
+                .float()
+                .mean()
+                .item()
+            )
+            assert code_mismatch <= 1e-3, f"LN code mismatch {code_mismatch:.6f} at M={m}"
+            cos = torch.nn.functional.cosine_similarity(
+                tri_c.float().reshape(1, -1), ref_c.float().reshape(1, -1)
+            ).item()
+            assert cos > 0.99999, f"LN cos_sim {cos:.7f} too low at M={m}"
+
+    for rows in (64, 259):
+        for heads in (4, 8, 16):
+            lat = (
+                torch.randn((rows, heads, 512), dtype=torch.bfloat16, device="cuda", generator=gen)
+                * 0.2
+            )
+            v_b_t = (
+                torch.randn((heads, 512, 128), dtype=torch.bfloat16, device="cuda", generator=gen)
+                * 0.05
+            )
+            out_ref = torch.empty((rows, heads, 128), dtype=torch.bfloat16, device="cuda")
+            bmm_out(lat.transpose(0, 1), v_b_t, out_ref.transpose(0, 1))
+            ref_c, ref_s = fp8_quantize_1x128_packed_ue8m0(out_ref.reshape(rows, heads * 128))
+            tri_c, tri_s = v_up_fp8_quantize_dg(lat, v_b_t)
+            assert torch.equal(ref_s, tri_s), f"V-up scale mismatch at rows={rows}, heads={heads}"
+            match_rate = (ref_c.view(torch.uint8) == tri_c.view(torch.uint8)).float().mean().item()
+            assert match_rate > 0.995, f"V-up code match too low: {match_rate:.6f}"
+
+    inp = _make_inputs(24, seed=924, rope=True)
+    q_out = torch.empty((24, HEADS, HEAD_DIM), dtype=torch.float8_e4m3fn, device="cuda")
+    w_out = torch.empty((24, HEADS), dtype=torch.float32, device="cuda")
+    args = (
+        inp["x"],
+        inp["ln_w"],
+        inp["ln_b"],
+        inp["eps"],
+        inp["w"],
+        inp["ws"],
+        inp["pos"],
+        inp["ssmax_s"],
+        inp["ssmax_b"],
+        inp["cos_sin"],
+        inp["weight_scale"],
+        q_out,
+        w_out,
+    )
+    ml4_ix_q_fused(*args, kw_w=inp["kw_w"], weight_scale_dg=inp["ws_dg"])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ml4_ix_q_fused(*args, kw_w=inp["kw_w"], weight_scale_dg=inp["ws_dg"])
+    fresh = _make_inputs(24, seed=999, rope=True)
+    inp["x"].copy_(fresh["x"])
+    inp["pos"].copy_(fresh["pos"])
+    inp["kw_w"].copy_(fresh["kw_w"])
+    graph.replay()
+    torch.cuda.synchronize()
+    rq, rw = ml4_ix_q_fused.reference(*args, kw_w=inp["kw_w"])
+    _assert_parity(q_out, w_out, rq, rw)

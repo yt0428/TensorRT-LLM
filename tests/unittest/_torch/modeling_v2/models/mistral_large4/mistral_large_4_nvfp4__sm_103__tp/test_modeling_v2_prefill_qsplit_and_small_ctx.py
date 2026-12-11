@@ -200,3 +200,58 @@ def test_engine_q_split_uniform_vs_ragged() -> None:
     step_r = dict(indexer_prefill_q_split=(2049, 4097, [2049, 2048, 2048, 2048]), indexer_blocks=[])
     qs_r = target._ctx_q_split(step_r, 8193)
     assert qs_r is not None and not qs_r.local_split and qs_r.q_sizes == [2049, 2048, 2048, 2048]
+
+
+def test_wave3_midm_routing_and_kcache_triton_guards() -> None:
+    """Verify mid-M VUp splits, 80-row C>=8 verify/gather bounds, and K-cache gather guards."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._indexer_k_cache_gather_kernel import (  # noqa: E501
+        TRITON_MIN_TOKENS,
+        can_use_triton_kcache_gather,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
+        CompiledDsMlaSparseDecode,
+        _pick_low_row_direct_splits,
+        supports_fused_vup,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_radix_topk_decode import (  # noqa: E501
+        DEFAULT_VERIFY_CLUSTERS,
+        select_cluster_size,
+    )
+
+    assert M._TOPK_VERIFY_ROWS == tuple(range(4, 81, 4))
+    assert M._LOGITS_GATHER_ROWS == 80
+    assert DEFAULT_VERIFY_CLUSTERS == (8, 16, 32)
+    assert select_cluster_size(20, 1048584, 152, DEFAULT_VERIFY_CLUSTERS) == 8
+    assert select_cluster_size(80, 1048584, 152, DEFAULT_VERIFY_CLUSTERS) == 8
+
+    compiled = CompiledDsMlaSparseDecode(
+        device_index=0,
+        num_heads=16,
+        num_sms=152,
+        fns={},
+        global_direct_fns={8: (None, None), 16: (None, None), 32: (None, None)},
+        combine_vup_fns={(8, 2): None, (16, 4): None, (32, 8): None},
+    )
+    assert _pick_low_row_direct_splits(3, compiled, allow_ns8=True) == 32
+    assert _pick_low_row_direct_splits(4, compiled, allow_ns8=True) == 16
+    assert _pick_low_row_direct_splits(9, compiled, allow_ns8=True) == 16
+    assert _pick_low_row_direct_splits(16, compiled, allow_ns8=True) == 8
+    assert _pick_low_row_direct_splits(19, compiled, allow_ns8=True) == 8
+    assert _pick_low_row_direct_splits(20, compiled, allow_ns8=True) is None
+    assert _pick_low_row_direct_splits(16, compiled, allow_ns8=False) is None
+    assert supports_fused_vup(16, compiled, direct=True)
+    assert not supports_fused_vup(20, compiled, direct=True)
+    assert not supports_fused_vup(16, compiled, direct=False)
+
+    # CPU tensor and below-threshold calls cleanly reject the Triton gather path.
+    kc = torch.zeros((4, 32, 1, 132), dtype=torch.uint8)
+    sm = torch.zeros((TRITON_MIN_TOKENS,), dtype=torch.int64)
+    assert not can_use_triton_kcache_gather(kc, sm, sm, 0, TRITON_MIN_TOKENS, 128)
+    assert not can_use_triton_kcache_gather(kc, sm, sm, 0, TRITON_MIN_TOKENS - 1, 128)
+
+    # Prefill scratch skips attn_out when fused V-up+FP8 quant runs.
+    target = _make_target()
+    s_fused = target._scratch(
+        256, torch.bfloat16, torch.device("cpu"), pad_heads=False, alloc_attn_out=False
+    )
+    assert s_fused.attn_out is None and s_fused.lat_out.shape == (256, 16, 512)

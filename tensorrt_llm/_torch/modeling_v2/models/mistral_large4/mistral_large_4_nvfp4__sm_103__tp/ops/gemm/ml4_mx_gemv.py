@@ -51,6 +51,7 @@ __all__ = [
 MAX_TOKENS = 48
 MMA_WIDTHS = (8, 16, 32, 48)
 _LOW_M_BOUNDARY = 8
+_MID_M_BOUNDARY = 16
 _MAX_SWIGLU_TOKENS = 8
 _MAX_SWIGLU_K = 1536
 _SMEM_LIMIT = 220 * 1024
@@ -88,32 +89,42 @@ ML4_PROJECTIONS: dict[str, tuple[int, int]] = {
 # TP4 dense0_gu (12288, 6144) is omitted so it stays on DeepGEMM (faster for M >= 4).
 ML4_GEMV_CONFIGS: dict[tuple[int, int], tuple] = {
     # TP16
-    (512, 6144): (8, 6, 1),
+    (512, 6144): (16, 3, 1),
     (6144, 512): (1, 4, 1),
-    (768, 6144): (8, 6, 1),
+    (768, 6144): (8, 6, 0),
     (6144, 384): (1, 3, 0),
     (3072, 6144): (4, 12, 0),
     (6144, 1536): (4, 3, 0),
     # TP8
-    (1024, 6144): (8, 6, 1),
+    (1024, 6144): (8, 4, 0),
     (6144, 1024): (2, 4, 0),
-    (1536, 6144): (4, 6, 1),
+    (1536, 6144): (8, 4, 0),
     (6144, 768): (2, 3, 0),
     (6144, 6144): (2, 12, 0, 1, 0, 1),
     (6144, 3072): (2, 12, 0),
     # Replicated indexer wq_b
-    (4096, 6144): (4, 6, 1),
+    (4096, 6144): (4, 8, 1),
     # TP4
     (2048, 6144): (4, 12, 0),
-    (6144, 2048): (4, 4, 1),
+    (6144, 2048): (4, 4, 0),
 }
 
 # GB300 mid-M overrides for M > 8 (aligned with MMA_WIDTHS buckets 16/32/48).
 _MID_M_CONFIGS: dict[tuple[int, int], tuple] = {
-    (1536, 6144): (8, 6, 1),
+    (512, 6144): (8, 6, 1),
+    (768, 6144): (8, 4, 0),
+    (1024, 6144): (8, 6, 0),
     (2048, 6144): (4, 6, 1),
     (3072, 6144): (4, 6, 1),
-    (6144, 3072): (2, 6, 1),
+    (4096, 6144): (4, 6, 1),
+    (6144, 1536): (2, 6, 0),
+    (6144, 3072): (2, 6, 0),
+}
+
+# GB300 high-M overrides for M > 16 (MMA_WIDTHS buckets 32/48).
+_HIGH_M_CONFIGS: dict[tuple[int, int], tuple] = {
+    (1536, 6144): (8, 6, 0),
+    (6144, 2048): (2, 4, 0),
 }
 
 # Per-shape GB300 M cutoffs where tcgen05 GEMV strictly beats DeepGEMM.
@@ -252,7 +263,9 @@ def _smem_bytes(ring: int, tiles: int, split: int, mma_n: int) -> int:
 
 def get_config(n: int, k: int, m: Optional[int] = None) -> Optional[tuple]:
     """Return ``(split, ring[, contig, ...])`` for an ML4 FP8 linear shape, or None."""
-    if m is not None and m > _LOW_M_BOUNDARY and (n, k) in _MID_M_CONFIGS:
+    if m is not None and m > _MID_M_BOUNDARY and (n, k) in _HIGH_M_CONFIGS:
+        cfg = _HIGH_M_CONFIGS[(n, k)]
+    elif m is not None and m > _LOW_M_BOUNDARY and (n, k) in _MID_M_CONFIGS:
         cfg = _MID_M_CONFIGS[(n, k)]
     else:
         cfg = ML4_GEMV_CONFIGS.get((n, k))

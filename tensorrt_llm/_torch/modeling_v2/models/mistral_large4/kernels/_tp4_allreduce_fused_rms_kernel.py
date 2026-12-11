@@ -92,7 +92,6 @@ _SIGNAL_VALUE_INDEX = 1
 _SIGNAL_SLOT_COUNTS_INDEX = 2
 _SIGNAL_RELEASE_EPOCH_INDEX = _SIGNAL_SLOT_COUNTS_INDEX + _PING_PONG_SIZE
 _SIGNAL_STATE_SIZE = _SIGNAL_RELEASE_EPOCH_INDEX + 1
-_ONE_SHOT_CLEAR_FENCE_GRID_THRESHOLD = 384
 
 
 def _validate_multicast_publish(
@@ -471,6 +470,89 @@ if _dsl_user_op is not None:
         )
 
     @_dsl_user_op
+    def _multimem_st_relaxed_sys_v4_b32(mc_addr, word0, word1, word2, word3, *, loc=None, ip=None):
+        """``multimem.st.relaxed.sys.global.v4`` of four b32 words to a multicast address."""
+        mc_ptr_int = mc_addr.ir_value(loc=loc, ip=ip)
+        _llvm.inline_asm(
+            None,
+            [
+                mc_ptr_int,
+                word0.ir_value(loc=loc, ip=ip),
+                word1.ir_value(loc=loc, ip=ip),
+                word2.ir_value(loc=loc, ip=ip),
+                word3.ir_value(loc=loc, ip=ip),
+            ],
+            "multimem.st.relaxed.sys.global.v4.f32 [$0], {$1, $2, $3, $4};",
+            "l,r,r,r,r,~{memory}",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+
+    @_dsl_user_op
+    def _st_relaxed_sys_v4_b32(addr, w0, w1, w2, w3, *, loc=None, ip=None):
+        """System-scope relaxed 16 B global store of four Int32 words."""
+        _llvm.inline_asm(
+            None,
+            [
+                cutlass.Int64(addr).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(w0).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(w1).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(w2).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(w3).ir_value(loc=loc, ip=ip),
+            ],
+            "st.relaxed.sys.global.v4.b32 [$0], {$1, $2, $3, $4};",
+            "l,r,r,r,r,~{memory}",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+
+    @_dsl_user_op
+    def _ld_relaxed_sys_v4_u32(addr, *, loc=None, ip=None):
+        """System-scope relaxed 16 B global load returning four Int32 words."""
+        ret = _llvm.inline_asm(
+            _ir.Type.parse("!llvm.struct<(i32,i32,i32,i32)>"),
+            [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.sys.global.v4.u32 {$0, $1, $2, $3}, [$4];",
+            "=r,=r,=r,=r,l,~{memory}",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+        return tuple(
+            cutlass.Int32(_llvm.extractvalue(_T.i32(), ret, [i], loc=loc, ip=ip)) for i in range(4)
+        )
+
+    @_dsl_user_op
+    def _ld_relaxed_sys_v4_u32_if(addr, pred, w0, w1, w2, w3, *, loc=None, ip=None):
+        """Branchless predicated system-scope relaxed 16 B load."""
+        ret = _llvm.inline_asm(
+            _ir.Type.parse("!llvm.struct<(i32,i32,i32,i32)>"),
+            [
+                cutlass.Int64(addr).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(pred).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(w0).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(w1).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(w2).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(w3).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n\t.reg .pred p;\n\tsetp.ne.u32 p, $5, 0;\n\t"
+            "@p ld.relaxed.sys.global.v4.u32 {$0, $1, $2, $3}, [$4];\n\t}",
+            "=r,=r,=r,=r,l,r,0,1,2,3,~{memory}",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+        return tuple(
+            cutlass.Int32(_llvm.extractvalue(_T.i32(), ret, [i], loc=loc, ip=ip)) for i in range(4)
+        )
+
+    @_dsl_user_op
     def _fence_acq_rel_sys(*, loc=None, ip=None):
         """System-scope acquire-release memory fence."""
         _llvm.inline_asm(
@@ -584,6 +666,18 @@ else:  # pragma: no cover - older DSL packages
     def _st_evict_first_v4_b32(*args, **kwargs):
         raise RuntimeError("evict_first store requires cutlass._mlir.dialects.llvm")
 
+    def _multimem_st_relaxed_sys_v4_b32(*args, **kwargs):
+        raise RuntimeError("multimem relaxed sys store requires cutlass._mlir.dialects.llvm")
+
+    def _st_relaxed_sys_v4_b32(*args, **kwargs):
+        raise RuntimeError("relaxed sys store requires cutlass._mlir.dialects.llvm")
+
+    def _ld_relaxed_sys_v4_u32(*args, **kwargs):
+        raise RuntimeError("relaxed sys load requires cutlass._mlir.dialects.llvm")
+
+    def _ld_relaxed_sys_v4_u32_if(*args, **kwargs):
+        raise RuntimeError("predicated relaxed sys load requires cutlass._mlir.dialects.llvm")
+
     def _fence_acq_rel_sys(*args, **kwargs):
         raise RuntimeError("system fence requires cutlass._mlir.dialects.llvm")
 
@@ -644,7 +738,7 @@ def _parallel_wave_poll_and_accumulate_f32(
                 elem_off = ping_base + cutlass.Int64(r) * numel_i64 + base_idx_i64
                 addr_r = local_buf_base + elem_off * cutlass.Int64(2)
                 addrs[wi] = addr_r
-                w0_r, w1_r, w2_r, w3_r = _ld_volatile_v4_u32(addr_r)
+                w0_r, w1_r, w2_r, w3_r = _ld_relaxed_sys_v4_u32(addr_r)
                 w0_l[wi] = w0_r
                 w1_l[wi] = w1_r
                 w2_l[wi] = w2_r
@@ -660,7 +754,7 @@ def _parallel_wave_poll_and_accumulate_f32(
             for wi in cutlass.range_constexpr(wave_len):
                 r = wave_start + wi
                 if cutlass.const_expr((not ELIDE_SELF_RANK) or r != LOCAL_RANK):
-                    w0_r, w1_r, w2_r, w3_r = _ld_volatile_v4_u32_if(
+                    w0_r, w1_r, w2_r, w3_r = _ld_relaxed_sys_v4_u32_if(
                         addrs[wi], nr_l[wi], w0_l[wi], w1_l[wi], w2_l[wi], w3_l[wi]
                     )
                     w0_l[wi] = w0_r
@@ -710,14 +804,41 @@ def _parallel_wave_poll_and_accumulate_f32(
 
 @cute.jit
 def _multicast_publish_bf16x8(mc_addr, values):
-    """Pack eight BF16 lanes into four b32 words and multicast-store them."""
+    """Pack eight BF16 lanes into four b32 words and multicast-store them with relaxed.sys scope."""
     mask = cutlass.Int32(0xFFFF)
     words = [cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)]
     for pair in cutlass.range_constexpr(_BF16_VEC_SIZE // 2):
         low = values[2 * pair].bitcast(cutlass.Int16).to(cutlass.Int32) & mask
         high = values[2 * pair + 1].bitcast(cutlass.Int16).to(cutlass.Int32) & mask
         words[pair] = low | (high << cutlass.Int32(16))
-    _multimem_st_v4_b32(mc_addr, words[0], words[1], words[2], words[3])
+    _multimem_st_relaxed_sys_v4_b32(mc_addr, words[0], words[1], words[2], words[3])
+
+
+@cute.jit
+def _st_relaxed_sys_bf16x8(addr, values):
+    """Pack eight BF16 lanes into four b32 words and store them with relaxed.sys scope."""
+    mask = cutlass.Int32(0xFFFF)
+    words = [cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)]
+    for pair in cutlass.range_constexpr(_BF16_VEC_SIZE // 2):
+        low = values[2 * pair].bitcast(cutlass.Int16).to(cutlass.Int32) & mask
+        high = values[2 * pair + 1].bitcast(cutlass.Int16).to(cutlass.Int32) & mask
+        words[pair] = low | (high << cutlass.Int32(16))
+    _st_relaxed_sys_v4_b32(addr, words[0], words[1], words[2], words[3])
+
+
+@cute.jit
+def _ld_relaxed_sys_bf16x8(addr):
+    """Load eight BF16 lanes with relaxed.sys scope."""
+    w0, w1, w2, w3 = _ld_relaxed_sys_v4_u32(addr)
+    words = [w0, w1, w2, w3]
+    out = cutlass.Array(cutlass.BFloat16, _BF16_VEC_SIZE, alignment=_ALIGNMENT_BYTES)
+    for pair in cutlass.range_constexpr(_BF16_VEC_SIZE // 2):
+        w = words[pair]
+        low_bits = (w << cutlass.Int32(16)) >> cutlass.Int32(16)
+        high_bits = w >> cutlass.Int32(16)
+        out[2 * pair] = cutlass.Int16(low_bits).bitcast(cutlass.BFloat16)
+        out[2 * pair + 1] = cutlass.Int16(high_bits).bitcast(cutlass.BFloat16)
+    return out[0:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)]
 
 
 @cute.jit
@@ -811,11 +932,13 @@ def _tp_allreduce_bf16_oneshot_lamport_serving_kernel(
         signal_i64 = cutlass.Int64(signal_i32)
 
     ping_slot = signal_i64 % _PING_PONG_SIZE
-    clear_slot = (signal_i64 + cutlass.Int64(1)) % _PING_PONG_SIZE
+    clear_slot = (signal_i64 + cutlass.Int64(2)) % _PING_PONG_SIZE
     ping_base = cutlass.Int64(ping_slot) * cutlass.Int64(WORLD_SIZE) * workspace_numel_i64
     clear_base = cutlass.Int64(clear_slot) * cutlass.Int64(WORLD_SIZE) * workspace_numel_i64
     ping_ready_base = cutlass.Int64(ping_slot) * cutlass.Int64(WORLD_SIZE) * num_vectors_i64
     clear_ready_base = cutlass.Int64(clear_slot) * cutlass.Int64(WORLD_SIZE) * num_vectors_i64
+    local_buf_base = buffers[LOCAL_RANK].iterator.toint()
+    neg_zero_u32 = cutlass.Int32(-2147450880)  # 0x80008000 (two bf16 -0.0)
 
     neg_zero_vec = cutlass.Array(
         cutlass.BFloat16,
@@ -867,21 +990,14 @@ def _tp_allreduce_bf16_oneshot_lamport_serving_kernel(
                                 + cutlass.Int64(source_rank) * workspace_numel_i64
                                 + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
                             )
-                            local_buffer.store(
-                                neg_zero_vec[
-                                    0:_BF16_VEC_SIZE,
-                                    cutlass.align(_ALIGNMENT_BYTES),
-                                ],
-                                clear_offset,
-                                _BF16_VEC_SIZE,
-                                alignment=_ALIGNMENT_BYTES,
-                                is_volatile=True,
+                            _st_relaxed_sys_v4_b32(
+                                local_buf_base + clear_offset * cutlass.Int64(2),
+                                neg_zero_u32,
+                                neg_zero_u32,
+                                neg_zero_u32,
+                                neg_zero_u32,
                             )
                 clear_vector_idx = clear_vector_idx + clear_stride
-            if grid_x > cutlass.Int32(_ONE_SHOT_CLEAR_FENCE_GRID_THRESHOLD):
-                _fence_acq_rel_sys()
-            elif clear_vectors > clear_stride:
-                _fence_acq_rel_sys()
         prims.barrier_cta_sync(0)
 
     base_idx = (bidx * bdim + tidx) * _BF16_VEC_SIZE
@@ -969,15 +1085,12 @@ def _tp_allreduce_bf16_oneshot_lamport_serving_kernel(
                         mem_scope=prims.MemScope.SYS,
                     )
                 else:
-                    buffer_arrays[target_rank].store(
+                    _st_relaxed_sys_bf16x8(
+                        buffers[target_rank].iterator.toint() + write_offset * cutlass.Int64(2),
                         sanitized_input_values[
                             0:_BF16_VEC_SIZE,
                             cutlass.align(_ALIGNMENT_BYTES),
                         ],
-                        write_offset,
-                        _BF16_VEC_SIZE,
-                        alignment=_ALIGNMENT_BYTES,
-                        is_volatile=True,
                     )
 
         # Counter atomic is issued after publication so its round trip
@@ -1016,11 +1129,8 @@ def _tp_allreduce_bf16_oneshot_lamport_serving_kernel(
                             + cutlass.Int64(source_rank) * workspace_numel_i64
                             + base_idx_i64
                         )
-                        polled_values = local_buffer.load(
-                            read_offset,
-                            _BF16_VEC_SIZE,
-                            alignment=_ALIGNMENT_BYTES,
-                            is_volatile=True,
+                        polled_values = _ld_relaxed_sys_bf16x8(
+                            local_buf_base + read_offset * cutlass.Int64(2)
                         )
                         peer_base = source_rank * _BF16_VEC_SIZE
                         peer_values_all[
@@ -1084,18 +1194,12 @@ def _tp_allreduce_bf16_oneshot_lamport_serving_kernel(
                             is_volatile=True,
                         )
                     else:
-                        peer_values = local_buffer.load(
-                            read_offset,
-                            _BF16_VEC_SIZE,
-                            alignment=_ALIGNMENT_BYTES,
-                            is_volatile=True,
+                        peer_values = _ld_relaxed_sys_bf16x8(
+                            local_buf_base + read_offset * cutlass.Int64(2)
                         )
                         while not _all_bf16x8_lanes_ready(peer_values):
-                            peer_values = local_buffer.load(
-                                read_offset,
-                                _BF16_VEC_SIZE,
-                                alignment=_ALIGNMENT_BYTES,
-                                is_volatile=True,
+                            peer_values = _ld_relaxed_sys_bf16x8(
+                                local_buf_base + read_offset * cutlass.Int64(2)
                             )
 
                     if FP32_ACCUMULATION:
@@ -1120,6 +1224,10 @@ def _tp_allreduce_bf16_oneshot_lamport_serving_kernel(
             _BF16_VEC_SIZE,
             alignment=_ALIGNMENT_BYTES,
         )
+
+    prims.barrier_cta_sync(0)
+    if tidx == 0:
+        _fence_acq_rel_sys()
 
     # A successor can launch here, but its entry wait precedes its signal-state
     # load, so it cannot select a Lamport slot until this grid has published it.
@@ -1519,6 +1627,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
     PARALLEL_POLL_PEERS: cutlass.Constexpr[bool],
     POLL_WAVE_SIZE: cutlass.Constexpr[int],
     FAST_CLEAR: cutlass.Constexpr[bool],
+    SKIP_PUBLISH: cutlass.Constexpr[bool],
 ):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -1701,7 +1810,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
             if tidx == 0:
                 cute.arch.griddepcontrol_launch_dependents()
     ping_slot = signal_i64 % _PING_PONG_SIZE
-    clear_slot = (signal_i64 + cutlass.Int64(1)) % _PING_PONG_SIZE
+    clear_slot = (signal_i64 + cutlass.Int64(2)) % _PING_PONG_SIZE
     numel_i64 = cutlass.Int64(numel)
     ping_base = cutlass.Int64(ping_slot) * cutlass.Int64(WORLD_SIZE) * numel_i64
     clear_base = cutlass.Int64(clear_slot) * cutlass.Int64(WORLD_SIZE) * numel_i64
@@ -1721,6 +1830,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
     ready_zero = cutlass.full((1,), 0, dtype=cutlass.Int32)
     local_sum_sq = cutlass.Float32(0.0)
     local_buf_base = buffers[LOCAL_RANK].iterator.toint()
+    neg_zero_u32 = cutlass.Int32(-2147450880)  # 0x80008000 (two bf16 -0.0)
 
     if IKET_PHASES:
         cute.experimental.iket.range_pop()
@@ -1733,14 +1843,13 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                 cutlass.select_(clear_slot == cutlass.Int64(1), fast_cnt1, fast_cnt2),
             )
             evict_policy = _create_evict_first_policy()
-            neg_zero_u32 = cutlass.Int32(-2147450880)  # 0x80008000 (two bf16 -0.0)
             clear_vector_idx = bidx * THREADS_PER_BLOCK + tidx
             clear_stride = grid_x * THREADS_PER_BLOCK
             if clear_vector_idx < clear_vectors:
                 while clear_vector_idx < clear_vectors:
                     clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
-                    # Clear all WORLD_SIZE rank slots with L2::evict_first so multicast-written
-                    # self slots are also reset to -0.0 sentinels.
+                    # Clear all WORLD_SIZE rank slots with L2::evict_first so two-shot/pure
+                    # slots are reset to -0.0 sentinels.
                     for source_rank in cutlass.range_constexpr(WORLD_SIZE):
                         clear_offset = (
                             clear_base
@@ -1756,10 +1865,6 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                             evict_policy,
                         )
                     clear_vector_idx = clear_vector_idx + clear_stride
-                if grid_x > cutlass.Int32(_ONE_SHOT_CLEAR_FENCE_GRID_THRESHOLD):
-                    _fence_acq_rel_sys()
-                elif clear_vectors > clear_stride:
-                    _fence_acq_rel_sys()
         else:
             clear_count_ptr = (
                 signal_state.iterator
@@ -1794,27 +1899,19 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                                 )
                     else:
                         for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-                            if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
-                                clear_offset = (
-                                    clear_base
-                                    + cutlass.Int64(source_rank) * numel_i64
-                                    + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
-                                )
-                                local_buffer.store(
-                                    neg_zero_vec[
-                                        0:_BF16_VEC_SIZE,
-                                        cutlass.align(_ALIGNMENT_BYTES),
-                                    ],
-                                    clear_offset,
-                                    _BF16_VEC_SIZE,
-                                    alignment=_ALIGNMENT_BYTES,
-                                    is_volatile=True,
-                                )
+                            clear_offset = (
+                                clear_base
+                                + cutlass.Int64(source_rank) * numel_i64
+                                + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
+                            )
+                            _st_relaxed_sys_v4_b32(
+                                local_buf_base + clear_offset * cutlass.Int64(2),
+                                neg_zero_u32,
+                                neg_zero_u32,
+                                neg_zero_u32,
+                                neg_zero_u32,
+                            )
                     clear_vector_idx = clear_vector_idx + clear_stride
-                if grid_x > cutlass.Int32(_ONE_SHOT_CLEAR_FENCE_GRID_THRESHOLD):
-                    _fence_acq_rel_sys()
-                elif clear_vectors > clear_stride:
-                    _fence_acq_rel_sys()
         prims.barrier_cta_sync(0)
 
     if IKET_PHASES:
@@ -1891,31 +1988,32 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                         in_w1 = _add_bf16x2_word_to_u32(in_w1, in2_w1)
                         in_w2 = _add_bf16x2_word_to_u32(in_w2, in2_w2)
                         in_w3 = _add_bf16x2_word_to_u32(in_w3, in2_w3)
-                san_w0 = _sanitize_bf16x2_u32(in_w0)
-                san_w1 = _sanitize_bf16x2_u32(in_w1)
-                san_w2 = _sanitize_bf16x2_u32(in_w2)
-                san_w3 = _sanitize_bf16x2_u32(in_w3)
-                pub_offset = ping_base + cutlass.Int64(LOCAL_RANK) * numel_i64 + base_idx_i64
-                if MULTICAST_PUBLISH:
-                    _multimem_st_v4_b32(
-                        multicast_base + pub_offset * cutlass.Int64(2),
-                        san_w0,
-                        san_w1,
-                        san_w2,
-                        san_w3,
-                    )
-                else:
-                    for peer_ordinal in cutlass.range_constexpr(WORLD_SIZE):
-                        target_rank = PEER_ORDER[peer_ordinal]
-                        if (not ELIDE_SELF_RANK) or target_rank != LOCAL_RANK:
-                            _st_volatile_v4_b32(
-                                buffers[target_rank].iterator.toint()
-                                + pub_offset * cutlass.Int64(2),
-                                san_w0,
-                                san_w1,
-                                san_w2,
-                                san_w3,
-                            )
+                if cutlass.const_expr(not SKIP_PUBLISH):
+                    san_w0 = _sanitize_bf16x2_u32(in_w0)
+                    san_w1 = _sanitize_bf16x2_u32(in_w1)
+                    san_w2 = _sanitize_bf16x2_u32(in_w2)
+                    san_w3 = _sanitize_bf16x2_u32(in_w3)
+                    pub_offset = ping_base + cutlass.Int64(LOCAL_RANK) * numel_i64 + base_idx_i64
+                    if MULTICAST_PUBLISH:
+                        _multimem_st_relaxed_sys_v4_b32(
+                            multicast_base + pub_offset * cutlass.Int64(2),
+                            san_w0,
+                            san_w1,
+                            san_w2,
+                            san_w3,
+                        )
+                    else:
+                        for peer_ordinal in cutlass.range_constexpr(WORLD_SIZE):
+                            target_rank = PEER_ORDER[peer_ordinal]
+                            if (not ELIDE_SELF_RANK) or target_rank != LOCAL_RANK:
+                                _st_relaxed_sys_v4_b32(
+                                    buffers[target_rank].iterator.toint()
+                                    + pub_offset * cutlass.Int64(2),
+                                    san_w0,
+                                    san_w1,
+                                    san_w2,
+                                    san_w3,
+                                )
 
                 if IKET_PHASES:
                     cute.experimental.iket.range_pop()
@@ -2028,61 +2126,60 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                             lane_value = cutlass.BFloat16(0.0)
                         sanitized_input_values[lane] = lane_value
 
-                if MULTICAST_PUBLISH:
-                    # One NVLS multicast store lands in slot[LOCAL_RANK] of every
-                    # rank (including this one); the fabric does the replication,
-                    # so egress bytes drop from (WORLD_SIZE-1)x to 1x. Sentinel
-                    # polling on the receiving side is unchanged.
-                    multicast_offset = (
-                        ping_base + cutlass.Int64(LOCAL_RANK) * numel_i64 + base_idx_i64
-                    )
-                    _multicast_publish_bf16x8(
-                        multicast_base + multicast_offset * cutlass.Int64(2),
-                        sanitized_input_values[
-                            0:_BF16_VEC_SIZE,
-                            cutlass.align(_ALIGNMENT_BYTES),
-                        ],
-                    )
-                for peer_ordinal in cutlass.range_constexpr(WORLD_SIZE):
-                    target_rank = PEER_ORDER[peer_ordinal]
-                    if (not MULTICAST_PUBLISH) and (
-                        (not ELIDE_SELF_RANK) or target_rank != LOCAL_RANK
-                    ):
-                        write_offset = (
+                if cutlass.const_expr(not SKIP_PUBLISH):
+                    if MULTICAST_PUBLISH:
+                        # One NVLS multicast store lands in slot[LOCAL_RANK] of every
+                        # rank (including this one); the fabric does the replication,
+                        # so egress bytes drop from (WORLD_SIZE-1)x to 1x. Sentinel
+                        # polling on the receiving side is unchanged.
+                        multicast_offset = (
                             ping_base + cutlass.Int64(LOCAL_RANK) * numel_i64 + base_idx_i64
                         )
-                        if USE_READY_FLAGS:
-                            ready_offset = (
-                                ping_ready_base
-                                + cutlass.Int64(LOCAL_RANK) * num_vectors_i64
-                                + vector_idx_i64
+                        _multicast_publish_bf16x8(
+                            multicast_base + multicast_offset * cutlass.Int64(2),
+                            sanitized_input_values[
+                                0:_BF16_VEC_SIZE,
+                                cutlass.align(_ALIGNMENT_BYTES),
+                            ],
+                        )
+                    for peer_ordinal in cutlass.range_constexpr(WORLD_SIZE):
+                        target_rank = PEER_ORDER[peer_ordinal]
+                        if (not MULTICAST_PUBLISH) and (
+                            (not ELIDE_SELF_RANK) or target_rank != LOCAL_RANK
+                        ):
+                            write_offset = (
+                                ping_base + cutlass.Int64(LOCAL_RANK) * numel_i64 + base_idx_i64
                             )
-                            buffer_arrays[target_rank].store(
-                                input_values,
-                                write_offset,
-                                _BF16_VEC_SIZE,
-                                alignment=_ALIGNMENT_BYTES,
-                                is_volatile=True,
-                            )
-                            prims.red(
-                                prims.ReductionOp.ADD,
-                                prims.ReductionType.S32,
-                                (ready_flags[target_rank].iterator + ready_offset).llvm_ptr,
-                                cutlass.Int32(1),
-                                mem_order=prims.MemOrder.RELEASE,
-                                mem_scope=prims.MemScope.SYS,
-                            )
-                        else:
-                            buffer_arrays[target_rank].store(
-                                sanitized_input_values[
-                                    0:_BF16_VEC_SIZE,
-                                    cutlass.align(_ALIGNMENT_BYTES),
-                                ],
-                                write_offset,
-                                _BF16_VEC_SIZE,
-                                alignment=_ALIGNMENT_BYTES,
-                                is_volatile=True,
-                            )
+                            if USE_READY_FLAGS:
+                                ready_offset = (
+                                    ping_ready_base
+                                    + cutlass.Int64(LOCAL_RANK) * num_vectors_i64
+                                    + vector_idx_i64
+                                )
+                                buffer_arrays[target_rank].store(
+                                    input_values,
+                                    write_offset,
+                                    _BF16_VEC_SIZE,
+                                    alignment=_ALIGNMENT_BYTES,
+                                    is_volatile=True,
+                                )
+                                prims.red(
+                                    prims.ReductionOp.ADD,
+                                    prims.ReductionType.S32,
+                                    (ready_flags[target_rank].iterator + ready_offset).llvm_ptr,
+                                    cutlass.Int32(1),
+                                    mem_order=prims.MemOrder.RELEASE,
+                                    mem_scope=prims.MemScope.SYS,
+                                )
+                            else:
+                                _st_relaxed_sys_bf16x8(
+                                    buffers[target_rank].iterator.toint()
+                                    + write_offset * cutlass.Int64(2),
+                                    sanitized_input_values[
+                                        0:_BF16_VEC_SIZE,
+                                        cutlass.align(_ALIGNMENT_BYTES),
+                                    ],
+                                )
 
                 if IKET_PHASES:
                     cute.experimental.iket.range_pop()
@@ -2150,11 +2247,8 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                                         + cutlass.Int64(source_rank) * numel_i64
                                         + base_idx_i64
                                     )
-                                    polled_values = local_buffer.load(
-                                        read_offset,
-                                        _BF16_VEC_SIZE,
-                                        alignment=_ALIGNMENT_BYTES,
-                                        is_volatile=True,
+                                    polled_values = _ld_relaxed_sys_bf16x8(
+                                        local_buf_base + read_offset * cutlass.Int64(2)
                                     )
                                     if _all_bf16x8_lanes_ready(polled_values):
                                         peer_base = source_rank * _BF16_VEC_SIZE
@@ -2198,11 +2292,8 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                                     + cutlass.Int64(source_rank) * numel_i64
                                     + base_idx_i64
                                 )
-                                polled_values = local_buffer.load(
-                                    read_offset,
-                                    _BF16_VEC_SIZE,
-                                    alignment=_ALIGNMENT_BYTES,
-                                    is_volatile=True,
+                                polled_values = _ld_relaxed_sys_bf16x8(
+                                    local_buf_base + read_offset * cutlass.Int64(2)
                                 )
                                 peer_base = source_rank * _BF16_VEC_SIZE
                                 peer_values_all[
@@ -2278,18 +2369,12 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                                     is_volatile=True,
                                 )
                             else:
-                                peer_values = local_buffer.load(
-                                    read_offset,
-                                    _BF16_VEC_SIZE,
-                                    alignment=_ALIGNMENT_BYTES,
-                                    is_volatile=True,
+                                peer_values = _ld_relaxed_sys_bf16x8(
+                                    local_buf_base + read_offset * cutlass.Int64(2)
                                 )
                                 while not _all_bf16x8_lanes_ready(peer_values):
-                                    peer_values = local_buffer.load(
-                                        read_offset,
-                                        _BF16_VEC_SIZE,
-                                        alignment=_ALIGNMENT_BYTES,
-                                        is_volatile=True,
+                                    peer_values = _ld_relaxed_sys_bf16x8(
+                                        local_buf_base + read_offset * cutlass.Int64(2)
                                     )
 
                             if ROTATED_POLL_ORDER:
@@ -2488,6 +2573,9 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
     if POST_NORM_CLUSTER_BARRIER and not ALL_TO_ALL_CLUSTER_REDUCTION:
         prims.barrier_cluster_arrive_relaxed()
         prims.barrier_cluster_wait()
+
+    if tidx == 0:
+        _fence_acq_rel_sys()
 
     # A successor can launch here, but its entry wait precedes its signal-state
     # load, so it cannot select a Lamport slot until this grid has published it.
@@ -2815,7 +2903,7 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
             if tidx == 0:
                 cute.arch.griddepcontrol_launch_dependents()
     ping_slot = signal_i64 % _PING_PONG_SIZE
-    clear_slot = (signal_i64 + cutlass.Int64(1)) % _PING_PONG_SIZE
+    clear_slot = (signal_i64 + cutlass.Int64(2)) % _PING_PONG_SIZE
     numel_i64 = cutlass.Int64(numel)
     ping_base = cutlass.Int64(ping_slot) * cutlass.Int64(WORLD_SIZE) * numel_i64
     clear_base = cutlass.Int64(clear_slot) * cutlass.Int64(WORLD_SIZE) * numel_i64
@@ -2835,6 +2923,7 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
     ready_zero = cutlass.full((1,), 0, dtype=cutlass.Int32)
     local_sum_sq = cutlass.Float32(0.0)
     local_buf_base = buffers[LOCAL_RANK].iterator.toint()
+    neg_zero_u32 = cutlass.Int32(-2147450880)
 
     if IKET_PHASES:
         cute.experimental.iket.range_pop()
@@ -2847,7 +2936,6 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                 cutlass.select_(clear_slot == cutlass.Int64(1), fast_cnt1, fast_cnt2),
             )
             evict_policy = _create_evict_first_policy()
-            neg_zero_u32 = cutlass.Int32(-2147450880)
             clear_vector_idx = bidx * THREADS_PER_BLOCK + tidx
             clear_stride = grid_x * THREADS_PER_BLOCK
             if clear_vector_idx < clear_vectors:
@@ -2868,10 +2956,6 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                             evict_policy,
                         )
                     clear_vector_idx = clear_vector_idx + clear_stride
-                if grid_x > cutlass.Int32(_ONE_SHOT_CLEAR_FENCE_GRID_THRESHOLD):
-                    _fence_acq_rel_sys()
-                elif clear_vectors > clear_stride:
-                    _fence_acq_rel_sys()
         else:
             clear_count_ptr = (
                 signal_state.iterator
@@ -2906,27 +2990,19 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                                 )
                     else:
                         for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-                            if (not ELIDE_SELF_RANK) or source_rank != LOCAL_RANK:
-                                clear_offset = (
-                                    clear_base
-                                    + cutlass.Int64(source_rank) * numel_i64
-                                    + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
-                                )
-                                local_buffer.store(
-                                    neg_zero_vec[
-                                        0:_BF16_VEC_SIZE,
-                                        cutlass.align(_ALIGNMENT_BYTES),
-                                    ],
-                                    clear_offset,
-                                    _BF16_VEC_SIZE,
-                                    alignment=_ALIGNMENT_BYTES,
-                                    is_volatile=True,
-                                )
+                            clear_offset = (
+                                clear_base
+                                + cutlass.Int64(source_rank) * numel_i64
+                                + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
+                            )
+                            _st_relaxed_sys_v4_b32(
+                                local_buf_base + clear_offset * cutlass.Int64(2),
+                                neg_zero_u32,
+                                neg_zero_u32,
+                                neg_zero_u32,
+                                neg_zero_u32,
+                            )
                     clear_vector_idx = clear_vector_idx + clear_stride
-                if grid_x > cutlass.Int32(_ONE_SHOT_CLEAR_FENCE_GRID_THRESHOLD):
-                    _fence_acq_rel_sys()
-                elif clear_vectors > clear_stride:
-                    _fence_acq_rel_sys()
         prims.barrier_cta_sync(0)
 
     if IKET_PHASES:
@@ -2995,7 +3071,7 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                 san_w3 = _sanitize_bf16x2_u32(in_w3)
                 pub_offset = ping_base + cutlass.Int64(LOCAL_RANK) * numel_i64 + base_idx_i64
                 if MULTICAST_PUBLISH:
-                    _multimem_st_v4_b32(
+                    _multimem_st_relaxed_sys_v4_b32(
                         multicast_base + pub_offset * cutlass.Int64(2),
                         san_w0,
                         san_w1,
@@ -3006,7 +3082,7 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                     for peer_ordinal in cutlass.range_constexpr(WORLD_SIZE):
                         target_rank = PEER_ORDER[peer_ordinal]
                         if (not ELIDE_SELF_RANK) or target_rank != LOCAL_RANK:
-                            _st_volatile_v4_b32(
+                            _st_relaxed_sys_v4_b32(
                                 buffers[target_rank].iterator.toint()
                                 + pub_offset * cutlass.Int64(2),
                                 san_w0,
@@ -3153,15 +3229,13 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                                 mem_scope=prims.MemScope.SYS,
                             )
                         else:
-                            buffer_arrays[target_rank].store(
+                            _st_relaxed_sys_bf16x8(
+                                buffers[target_rank].iterator.toint()
+                                + write_offset * cutlass.Int64(2),
                                 sanitized_input_values[
                                     0:_BF16_VEC_SIZE,
                                     cutlass.align(_ALIGNMENT_BYTES),
                                 ],
-                                write_offset,
-                                _BF16_VEC_SIZE,
-                                alignment=_ALIGNMENT_BYTES,
-                                is_volatile=True,
                             )
 
                 # Defined before the constexpr branches so the value survives staged
@@ -3246,18 +3320,12 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                                 is_volatile=True,
                             )
                         else:
-                            peer_values = local_buffer.load(
-                                read_offset,
-                                _BF16_VEC_SIZE,
-                                alignment=_ALIGNMENT_BYTES,
-                                is_volatile=True,
+                            peer_values = _ld_relaxed_sys_bf16x8(
+                                local_buf_base + read_offset * cutlass.Int64(2)
                             )
                             while not _all_bf16x8_lanes_ready(peer_values):
-                                peer_values = local_buffer.load(
-                                    read_offset,
-                                    _BF16_VEC_SIZE,
-                                    alignment=_ALIGNMENT_BYTES,
-                                    is_volatile=True,
+                                peer_values = _ld_relaxed_sys_bf16x8(
+                                    local_buf_base + read_offset * cutlass.Int64(2)
                                 )
 
                         if ROTATED_POLL_ORDER:
@@ -3473,6 +3541,9 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
         prims.barrier_cluster_arrive_relaxed()
         prims.barrier_cluster_wait()
 
+    if tidx == 0:
+        _fence_acq_rel_sys()
+
     # A successor can launch here, but its entry wait precedes its signal-state
     # load, so it cannot select a Lamport slot until this grid has published it.
     if cutlass.const_expr(USE_PDL):
@@ -3644,6 +3715,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row(
     PARALLEL_POLL_PEERS: cutlass.Constexpr[bool],
     POLL_WAVE_SIZE: cutlass.Constexpr[int],
     FAST_CLEAR: cutlass.Constexpr[bool],
+    SKIP_PUBLISH: cutlass.Constexpr[bool],
 ) -> None:
     M = input_tensor.shape[0]
     # The second input operand is unread with ADD_SECOND_INPUT off.
@@ -3690,6 +3762,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row(
         PARALLEL_POLL_PEERS,
         POLL_WAVE_SIZE,
         FAST_CLEAR,
+        SKIP_PUBLISH,
     ).launch(
         grid=(M * CTAS_PER_ROW, 1, 1),
         block=(THREADS_PER_BLOCK, 1, 1),
@@ -3743,6 +3816,7 @@ def _tp_allreduce_add2_residual_rms_norm_bf16_oneshot_lamport_split_row(
     PARALLEL_POLL_PEERS: cutlass.Constexpr[bool],
     POLL_WAVE_SIZE: cutlass.Constexpr[int],
     FAST_CLEAR: cutlass.Constexpr[bool],
+    SKIP_PUBLISH: cutlass.Constexpr[bool],
 ) -> None:
     """The split-row fused launch whose partial is `input_tensor + input2_tensor`."""
     M = input_tensor.shape[0]
@@ -3789,6 +3863,7 @@ def _tp_allreduce_add2_residual_rms_norm_bf16_oneshot_lamport_split_row(
         PARALLEL_POLL_PEERS,
         POLL_WAVE_SIZE,
         FAST_CLEAR,
+        SKIP_PUBLISH,
     ).launch(
         grid=(M * CTAS_PER_ROW, 1, 1),
         block=(THREADS_PER_BLOCK, 1, 1),
@@ -4257,7 +4332,7 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
         )
         signal_i64 = cutlass.Int64(signal_i32)
     ping_slot = signal_i64 % _PING_PONG_SIZE
-    clear_slot = (signal_i64 + cutlass.Int64(1)) % _PING_PONG_SIZE
+    clear_slot = (signal_i64 + cutlass.Int64(2)) % _PING_PONG_SIZE
     ping_base = cutlass.Int64(ping_slot) * cutlass.Int64(WORLD_SIZE) * numel_i64
     clear_base = cutlass.Int64(clear_slot) * cutlass.Int64(WORLD_SIZE) * numel_i64
     input_region_base = ping_base + cutlass.Int64(_TWOSHOT_INPUT_REGION) * numel_i64
@@ -4292,14 +4367,8 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
         if cutlass.const_expr(_TWOSHOT_CONSUMER_CTAS == 0)
         else grid_x - cutlass.Int32(_TWOSHOT_CONSUMER_CTAS)
     )
-    neg_zero_vec = cutlass.Array(
-        cutlass.BFloat16,
-        _BF16_VEC_SIZE,
-        alignment=_ALIGNMENT_BYTES,
-    )
-    neg_zero_bits = cutlass.Int16(_NEGATIVE_ZERO_BF16_BITS)
-    for lane in cutlass.range_constexpr(_BF16_VEC_SIZE):
-        neg_zero_vec[lane] = neg_zero_bits.bitcast(cutlass.BFloat16)
+    local_buf_base = buffers[LOCAL_RANK].iterator.toint()
+    neg_zero_u32 = cutlass.Int32(-2147450880)
     if cutlass.const_expr(_TWOSHOT_DEBUG_PHASE != 3):
         if USE_DEVICE_SIGNAL_STATE and bidx < num_producers:
             clear_count_ptr = (
@@ -4324,12 +4393,12 @@ def _tp_allreduce_residual_rms_norm_twoshot_nvls_kernel(
                             + cutlass.Int64(source_rank) * numel_i64
                             + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
                         )
-                        local_buffer.store(
-                            neg_zero_vec[0:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)],
-                            clear_offset,
-                            _BF16_VEC_SIZE,
-                            alignment=_ALIGNMENT_BYTES,
-                            is_volatile=True,
+                        _st_relaxed_sys_v4_b32(
+                            local_buf_base + clear_offset * cutlass.Int64(2),
+                            neg_zero_u32,
+                            neg_zero_u32,
+                            neg_zero_u32,
+                            neg_zero_u32,
                         )
                     clear_vector_idx = clear_vector_idx + clear_stride
                 _fence_acq_rel_sys()
@@ -5240,6 +5309,7 @@ def compile_fused_for_rank(
     parallel_poll_peers: bool | None = None,
     parallel_poll_wave_size: int | None = None,
     fast_clear: bool | None = None,
+    skip_publish: bool = False,
 ):
     """`add_second_input` compiles the split-row launch that takes a second bf16 `[M, n]`
     operand after the first and all-reduces their sum, `torch.add`'s bits, as this rank's
@@ -5308,6 +5378,10 @@ def compile_fused_for_rank(
         raise ValueError("PDL is implemented only for split-row fused")
     if add_second_input and not split_rows:
         raise ValueError("the second input is implemented only for split-row fused")
+    if skip_publish and (not split_rows or use_ready_flags or add_second_input):
+        raise ValueError(
+            "skip_publish requires split-row single-input fused launch with sentinel readiness"
+        )
     _validate_multicast_publish(multicast_publish, use_ready_flags, split_rows)
 
     sym_m = cute.sym_int32()
@@ -5436,6 +5510,7 @@ def compile_fused_for_rank(
         compile_args.append(parallel_poll_peers)
         compile_args.append(parallel_poll_wave_size)
         compile_args.append(fast_clear)
+        compile_args.append(skip_publish)
 
     return cute.compile(
         fused_host,

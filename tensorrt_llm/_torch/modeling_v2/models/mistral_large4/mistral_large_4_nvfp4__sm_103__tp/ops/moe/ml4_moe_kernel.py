@@ -45,6 +45,7 @@ __all__ = [
     "ar_push_desc",
     "ar_push_desc_from_lamport",
     "build",
+    "default_shared_ctas",
     "expand_fp8_128x128_scale_to_ue8m0_r128c4",
     "fine_ranges",
     "is_exact_power_of_two_ue8m0",
@@ -66,11 +67,25 @@ HIDDEN = 6144
 NUM_EXPERTS = 128
 TOP_K = 4
 SHARED_CTAS = 24
+_DEFAULT_SHARED_CTAS_BY_INTER: dict[int, int] = {
+    384: 24,
+    768: 24,
+    1536: 24,
+}
 MIN_CTAS = 64
 SUPPORTED_INTER = (384, 768, 1536)
 SUPPORTED_WORLD_SIZES = (4, 8, 16)
 _S1 = 6
 _LAG = 2
+
+
+def default_shared_ctas(inter: int, num_tokens: int = 1) -> int:
+    """Default shared-expert CTA count for per-rank intermediate width ``inter`` and token count."""
+    tbl = _TUNING_TABLES.get(inter)
+    if tbl is not None and 1 <= num_tokens <= len(tbl["nsh"]):
+        return int(tbl["nsh"][num_tokens - 1])
+    return _DEFAULT_SHARED_CTAS_BY_INTER.get(inter, SHARED_CTAS)
+
 
 # All-reduce push descriptor wire modes (arp[6]).
 AR_PUSH_M3_MC = 0  # 2-slot parity multicast exchange
@@ -79,31 +94,34 @@ AR_PUSH_MCAST_HOP = 2  # 3-slot McastGPUBuffer ([3][t][rank][H])
 
 LocalityModeStr = Literal["none"]
 
-# Per-token-count GB300 (SM103, 152 SMs: 128 routed + 24 shared) tuning tables for
+# Per-token-count GB300 (SM103, 152 SMs: routed = 152 - nsh, shared = nsh) tuning tables for
 # TP4 (I=1536), TP8 (I=768), and TP16 (I=384).
+_TP4_NSH_BY_M = (24, 24, 24, 24, 24, 24, 24, 12)
 _TP4_B2IMG_BY_M = (0, 0, 1, 0, 1, 0, 0, 1)
 _TP4_AR_PRE_BY_M = (1, 1, 1, 1, 1, 1, 1, 1)
 _TP4_STAGES_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 _TP4_HB_REPL_BY_M = (1, 1, 1, 1, 1, 1, 1, 1)
 _TP4_HEAVY_FC2_ONLY_BY_M = (1, 0, 0, 0, 0, 0, 0, 0)
-_TP4_EARLY0_BY_M = (1, 1, 1, 1, 1, 1, 1, 0)
-_TP4_LATE_TRIGGER_BY_M = (1, 1, 1, 1, 0, 0, 0, 1)
-_TP4_LG_REPL_BY_M = (16, 16, 16, 16, 32, 32, 32, 32)
+_TP4_EARLY0_BY_M = (1, 0, 0, 0, 1, 1, 1, 0)
+_TP4_LATE_TRIGGER_BY_M = (1, 1, 1, 1, 0, 0, 0, 0)
+_TP4_LG_REPL_BY_M = (16, 16, 16, 16, 32, 32, 32, 16)
 _TP4_B2_POLL_NS_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 
-_TP8_B2IMG_BY_M = (0, 1, 1, 1, 0, 0, 0, 0)
+_TP8_NSH_BY_M = (24, 24, 24, 24, 24, 24, 24, 12)
+_TP8_B2IMG_BY_M = (0, 0, 1, 1, 0, 0, 0, 1)
 _TP8_AR_PRE_BY_M = (1, 1, 1, 1, 1, 1, 1, 1)
-_TP8_STAGES_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
+_TP8_STAGES_BY_M = (0, 0, 0, 0, 0, 0, 0, 6)
 _TP8_HB_REPL_BY_M = (32, 1, 1, 1, 1, 1, 1, 1)
-_TP8_HEAVY_FC2_ONLY_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
-_TP8_EARLY0_BY_M = (1, 1, 1, 1, 1, 1, 1, 1)
-_TP8_LATE_TRIGGER_BY_M = (1, 0, 1, 1, 0, 1, 0, 0)
+_TP8_HEAVY_FC2_ONLY_BY_M = (1, 0, 0, 0, 0, 0, 0, 0)
+_TP8_EARLY0_BY_M = (0, 1, 1, 1, 1, 1, 1, 1)
+_TP8_LATE_TRIGGER_BY_M = (0, 1, 1, 1, 0, 1, 0, 0)
 _TP8_LG_REPL_BY_M = (32, 16, 16, 16, 32, 32, 32, 32)
 _TP8_B2_POLL_NS_BY_M = (0, 0, 0, 0, 0, 50, 0, 0)
 
+_TP16_NSH_BY_M = (24, 24, 24, 24, 24, 24, 24, 24)
 _TP16_B2IMG_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 _TP16_AR_PRE_BY_M = (1, 1, 1, 1, 1, 1, 1, 1)
-_TP16_STAGES_BY_M = (0, 0, 0, 0, 0, 5, 0, 5)
+_TP16_STAGES_BY_M = (0, 0, 0, 0, 0, 5, 0, 6)
 _TP16_HB_REPL_BY_M = (32, 32, 8, 8, 1, 1, 1, 1)
 _TP16_HEAVY_FC2_ONLY_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 _TP16_EARLY0_BY_M = (1, 1, 1, 1, 1, 1, 1, 1)
@@ -113,6 +131,7 @@ _TP16_B2_POLL_NS_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 
 _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
     1536: {
+        "nsh": _TP4_NSH_BY_M,
         "b2img": _TP4_B2IMG_BY_M,
         "ar_pre": _TP4_AR_PRE_BY_M,
         "stages": _TP4_STAGES_BY_M,
@@ -124,6 +143,7 @@ _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
         "b2_poll_ns": _TP4_B2_POLL_NS_BY_M,
     },
     768: {
+        "nsh": _TP8_NSH_BY_M,
         "b2img": _TP8_B2IMG_BY_M,
         "ar_pre": _TP8_AR_PRE_BY_M,
         "stages": _TP8_STAGES_BY_M,
@@ -135,6 +155,7 @@ _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
         "b2_poll_ns": _TP8_B2_POLL_NS_BY_M,
     },
     384: {
+        "nsh": _TP16_NSH_BY_M,
         "b2img": _TP16_B2IMG_BY_M,
         "ar_pre": _TP16_AR_PRE_BY_M,
         "stages": _TP16_STAGES_BY_M,
@@ -559,13 +580,26 @@ def pretile_shared(
     shared_inter: int,
 ) -> torch.Tensor:
     """Pre-tile ML4 shared-expert FP8 weights and R128c4 UE8M0 scales into the exact 16 KB +
-    512 B SMEM stage images streamed by the 24 shared CTAs."""
+    512 B SMEM stage images streamed by the ``n_cta`` shared CTAs."""
     if shared_inter not in SUPPORTED_INTER:
         raise ValueError(f"pretile_shared: unsupported shared_inter={shared_inter}")
-    dev = gu8.device
     h_, i_ = HIDDEN, shared_inter
+    if n_cta <= 0 or (h_ // 128) % n_cta != 0 or i_ % n_cta != 0:
+        raise ValueError(
+            f"pretile_shared: n_cta={n_cta} must divide H//128={h_ // 128} and shared_inter={i_}"
+        )
+    dev = gu8.device
+    dn_jt = (h_ // 128) // n_cta
     p = i_ // n_cta
-    split = 128 // (2 * p)
+    gu_passes = 1 if 2 * p <= 128 else (p + 63) // 64
+    if p % gu_passes != 0:
+        raise ValueError(f"pretile_shared: p={p} must be divisible by gu_passes={gu_passes}")
+    pass_rows = p // gu_passes
+    if gu_passes == 1 and 128 % (2 * pass_rows) != 0:
+        raise ValueError(
+            f"pretile_shared: 2 * pass_rows={2 * pass_rows} must divide 128 for n_cta={n_cta}"
+        )
+    split = 128 // (2 * pass_rows) if gu_passes == 1 else 1
     gt = h_ // 128 // split
     dkt = i_ // 128
     gu = gu8.view(torch.uint8).reshape(2 * i_, h_)
@@ -582,31 +616,52 @@ def pretile_shared(
     r = torch.arange(128, device=dev)
     q = r >> 5
     ri = r & 31
-    octant = r // p
     chunk = torch.arange(8, device=dev)
     swz = chunk[None, :] ^ (r[:, None] & 7)
-    out = torch.empty(n_cta, gt + 2 * dkt, 16384 + 512, dtype=torch.uint8, device=dev)
+    kb = torch.arange(4, device=dev)
+    k128 = torch.arange(128, device=dev)
+    atom_idx = (ri[:, None] * 16 + q[:, None] * 4 + kb[None, :]).reshape(-1)
+    out = torch.empty(
+        n_cta, gu_passes * gt + dn_jt * dkt, 16384 + 512, dtype=torch.uint8, device=dev
+    )
     for s in range(n_cta):
-        nrow = (octant & 1) * i_ + p * s + r % p
-        sl = octant >> 1
-        for g in range(gt):
-            kt = sl * gt + g
-            tile = gu[nrow[:, None], kt[:, None] * 128 + torch.arange(128, device=dev)[None, :]]
-            img = tile.view(128, 8, 16)[r[:, None], swz]
-            out[s, g, :16384] = img.reshape(-1)
-            kb = torch.arange(4, device=dev)
-            codes = sf_bytes(gusf, nrow[:, None], kt[:, None] * 4 + kb[None, :], gkb)
-            atom = torch.empty(512, dtype=torch.uint8, device=dev)
-            atom[(ri[:, None] * 16 + q[:, None] * 4 + kb[None, :]).reshape(-1)] = codes.reshape(-1)
-            out[s, g, 16384:] = atom
-        for gd in range(2 * dkt):
+        if gu_passes == 1:
+            octant = r // p
+            nrow = (octant & 1) * i_ + p * s + r % p
+            sl = octant >> 1
+            for g in range(gt):
+                kt = sl * gt + g
+                tile = gu[nrow[:, None], kt[:, None] * 128 + k128[None, :]]
+                img = tile.view(128, 8, 16)[r[:, None], swz]
+                out[s, g, :16384] = img.reshape(-1)
+                codes = sf_bytes(gusf, nrow[:, None], kt[:, None] * 4 + kb[None, :], gkb)
+                atom = torch.empty(512, dtype=torch.uint8, device=dev)
+                atom[atom_idx] = codes.reshape(-1)
+                out[s, g, 16384:] = atom
+        else:
+            half = r // 64
+            local = r % 64
+            valid = local < pass_rows
+            for gp in range(gu_passes):
+                nrow = half * i_ + p * s + gp * pass_rows + local.clamp(max=pass_rows - 1)
+                for g in range(gt):
+                    tile = gu[nrow[:, None], g * 128 + k128[None, :]]
+                    tile = torch.where(valid[:, None], tile, 0)
+                    img = tile.view(128, 8, 16)[r[:, None], swz]
+                    out[s, gp * gt + g, :16384] = img.reshape(-1)
+                    codes = sf_bytes(gusf, nrow[:, None], g * 4 + kb[None, :], gkb)
+                    codes = torch.where(valid[:, None], codes, 127)
+                    atom = torch.empty(512, dtype=torch.uint8, device=dev)
+                    atom[atom_idx] = codes.reshape(-1)
+                    out[s, gp * gt + g, 16384:] = atom
+        for gd in range(dn_jt * dkt):
             jt, kt = gd // dkt, gd % dkt
-            row0 = 256 * s + 128 * jt
+            row0 = (128 * dn_jt) * s + 128 * jt
             tile = dn[row0 : row0 + 128, kt * 128 : (kt + 1) * 128]
             img = tile.reshape(128, 8, 16)[r[:, None], swz]
-            out[s, gt + gd, :16384] = img.reshape(-1)
+            out[s, gu_passes * gt + gd, :16384] = img.reshape(-1)
             atom_off = ((row0 >> 7) * (dkb // 4) + kt) * 512
-            out[s, gt + gd, 16384:] = dnsf[atom_off : atom_off + 512]
+            out[s, gu_passes * gt + gd, 16384:] = dnsf[atom_off : atom_off + 512]
     return out.view(-1)
 
 
@@ -657,6 +712,7 @@ class Ml4MoeState:
         inter: int = 1536,
         shared_inter: Optional[int] = None,
         num_ctas: Optional[int] = None,
+        shared_ctas: Optional[int] = None,
         shared: bool = True,
         locality_mode: Literal["none", "auto"] = "none",
         early_ar_release: bool = False,
@@ -686,9 +742,20 @@ class Ml4MoeState:
         self.shared = bool(shared)
         self.m = num_tokens
 
+        ovr = dict(tune_overrides) if tune_overrides else {}
         sms_all = torch.cuda.get_device_properties(self.device).multi_processor_count
         max_routed = HIDDEN // 32  # 192
-        nsh = SHARED_CTAS if self.shared else 0
+        nsh_ovr = ovr.pop("nsh", None)
+        if self.shared:
+            if nsh_ovr is not None:
+                nsh = int(nsh_ovr)
+            elif shared_ctas is not None:
+                nsh = int(shared_ctas)
+            else:
+                nsh = default_shared_ctas(self.shared_inter, num_tokens)
+        else:
+            nsh = 0
+        self.nsh = nsh
         default_ctas = min(max_routed, sms_all - nsh)
         resolved_ctas = default_ctas if num_ctas is None else num_ctas
         if not (MIN_CTAS <= resolved_ctas <= max_routed):
@@ -706,7 +773,6 @@ class Ml4MoeState:
 
         tbl = _TUNING_TABLES[inter]
         m_idx = num_tokens - 1
-        ovr = dict(tune_overrides) if tune_overrides else {}
         heavy_fc2 = bool(ovr.pop("heavy_fc2_only", tbl["heavy_fc2_only"][m_idx]))
         early0 = bool(ovr.pop("early0", tbl["early0"][m_idx]))
 
@@ -733,6 +799,7 @@ class Ml4MoeState:
             "early_ar": int(bool(early_ar_release)),
             "sh_pretile": 1,
             "shared": int(self.shared),
+            "nsh": self.nsh,
             "sh_i": self.shared_inter,
             "b2img": int(tbl["b2img"][m_idx]),
             "ar_pre": int(tbl["ar_pre"][m_idx]),
@@ -786,6 +853,7 @@ class Ml4MoeState:
     ) -> torch.Tensor:
         key = (
             self.shared_inter,
+            self.nsh,
             gu_w.data_ptr(),
             gu_sf.data_ptr(),
             dn_w.data_ptr(),
@@ -794,7 +862,7 @@ class Ml4MoeState:
         pt = self._pretiled.get(key)
         if pt is None:
             pt = self._pretiled[key] = pretile_shared(
-                gu_w, gu_sf, dn_w, dn_sf, shared_inter=self.shared_inter
+                gu_w, gu_sf, dn_w, dn_sf, n_cta=self.nsh, shared_inter=self.shared_inter
             )
         return pt
 
@@ -1061,6 +1129,7 @@ def build(
     inter: int = 1536,
     shared_inter: Optional[int] = None,
     num_ctas: Optional[int] = None,
+    shared_ctas: Optional[int] = None,
     shared: bool = True,
     locality_mode: Literal["none", "auto"] = "none",
     early_ar_release: bool = False,
@@ -1072,6 +1141,7 @@ def build(
         inter=inter,
         shared_inter=shared_inter,
         num_ctas=num_ctas,
+        shared_ctas=shared_ctas,
         shared=shared,
         locality_mode=locality_mode,
         early_ar_release=early_ar_release,

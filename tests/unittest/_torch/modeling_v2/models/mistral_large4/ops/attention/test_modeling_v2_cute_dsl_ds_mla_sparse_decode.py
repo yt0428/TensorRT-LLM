@@ -33,7 +33,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_ds
     GLOBAL_SPLITS,
     SPLITS,
     CompiledDsMlaSparseDecode,
+    _pick_low_row_direct_splits,
     build,
+    pick_vup_blocks,
     splits_for,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
@@ -608,6 +610,29 @@ def test_global_split_row_gate(num_sms, global_fns, global_rows) -> None:
     for rows in range(33):
         expected = GLOBAL_SPLITS[0] if rows in global_rows else kernel.pick_splits(rows, num_sms)
         assert splits_for(rows, compiled) == expected
+    if num_sms == 212 and global_fns is not None:
+        gb300 = CompiledDsMlaSparseDecode(
+            device_index=0,
+            num_heads=16,
+            num_sms=152,
+            fns={},
+            global_direct_fns={ns: (None, None) for ns in GLOBAL_SPLITS},
+        )
+        assert _pick_low_row_direct_splits(1, gb300, allow_ns8=True) == 32
+        assert _pick_low_row_direct_splits(3, gb300, allow_ns8=True) == 32
+        assert _pick_low_row_direct_splits(4, gb300, allow_ns8=True) == 16
+        assert _pick_low_row_direct_splits(8, gb300, allow_ns8=True) == 16
+        assert _pick_low_row_direct_splits(12, gb300, allow_ns8=True) == 8
+        assert _pick_low_row_direct_splits(19, gb300, allow_ns8=True) == 8
+        assert _pick_low_row_direct_splits(20, gb300, allow_ns8=True) is None
+        assert pick_vup_blocks(1, 16, 152) == 8
+        assert pick_vup_blocks(2, 16, 152) == 8
+        assert pick_vup_blocks(4, 16, 152) == 4
+        assert pick_vup_blocks(8, 16, 152) == 2
+        assert pick_vup_blocks(12, 16, 152) == 2
+        assert pick_vup_blocks(4, 8, 152) == 8
+        assert pick_vup_blocks(8, 8, 152) == 4
+        assert pick_vup_blocks(16, 8, 152) == 2
 
 
 @pytest.mark.parametrize("heads", [8, 16])
