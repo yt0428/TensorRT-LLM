@@ -137,7 +137,9 @@ DEFAULT_CPM_CACHE_NFS = ""
 DEFAULT_CPM_CACHE_MD5 = ""
 DEFAULT_WARM_CACHE_NFS = ""
 DEFAULT_NCCL_LD_PRELOAD = ""
-DEFAULT_OMPI_TCP_IF_EXCLUDE: str = "lo,docker0,virbr0,cilium_host,cilium_net,br-,veth"
+DEFAULT_OMPI_TCP_IF_EXCLUDE: str = (
+    "lo,docker0,virbr0,cilium_host,cilium_net,cni0,flannel.1,kube-ipvs0,dummy0,br-,veth,ib"
+)
 DEFAULT_REMOTE_WORKDIR = "/workspace/TensorRT-LLM"
 DEFAULT_GPUS_PER_NODE = 4
 DEFAULT_EXPECTED_MODEL_SHARDS = 0
@@ -5349,19 +5351,316 @@ def _render_gang_common_env_dump_lines(
     ]
 
 
+_OMPI_RESOLVE_IPV4_PY: str = (
+    "import socket, sys\n"
+    "try:\n"
+    "    print(socket.gethostbyname(sys.argv[1]))\n"
+    "except OSError:\n"
+    "    pass\n"
+)
+
+_OMPI_PRIMARY_IF_FALLBACK_PY: str = (
+    "import fcntl, socket, struct, sys\n"
+    "peer = sys.argv[1]\n"
+    'local_ip = ""\n'
+    "try:\n"
+    "    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+    "    try:\n"
+    "        s.connect((peer, 9))\n"
+    "        local_ip = s.getsockname()[0]\n"
+    "    finally:\n"
+    "        s.close()\n"
+    "except OSError:\n"
+    "    sys.exit(0)\n"
+    'if not local_ip or local_ip == peer or local_ip.startswith("127."):\n'
+    "    sys.exit(0)\n"
+    "try:\n"
+    "    s2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+    "    try:\n"
+    "        for _, name in socket.if_nameindex():\n"
+    '            if not name or name == "lo":\n'
+    "                continue\n"
+    "            try:\n"
+    '                req = struct.pack("256s", name.encode("utf-8")[:15])\n'
+    "                addr = socket.inet_ntoa(fcntl.ioctl(s2.fileno(), 0x8915, req)[20:24])\n"
+    "            except OSError:\n"
+    "                continue\n"
+    "            if addr == local_ip:\n"
+    "                print(name)\n"
+    "                sys.exit(0)\n"
+    "    finally:\n"
+    "        s2.close()\n"
+    "except OSError:\n"
+    "    pass\n"
+    "try:\n"
+    '    dst = struct.unpack("=I", socket.inet_aton(peer))[0]\n'
+    "    best = None\n"
+    '    with open("/proc/net/route", encoding="utf-8") as fh:\n'
+    "        next(fh, None)\n"
+    "        for line in fh:\n"
+    "            cols = line.split()\n"
+    "            if len(cols) < 8:\n"
+    "                continue\n"
+    "            iface = cols[0]\n"
+    '            if not iface or iface == "lo":\n'
+    "                continue\n"
+    "            flags = int(cols[3], 16)\n"
+    "            if not (flags & 1):\n"
+    "                continue\n"
+    "            dest = int(cols[1], 16)\n"
+    "            mask = int(cols[7], 16)\n"
+    "            metric = int(cols[6], 10)\n"
+    "            if (dst & mask) == (dest & mask):\n"
+    '                cand = (bin(mask).count("1"), -metric, iface)\n'
+    "                if best is None or cand > best:\n"
+    "                    best = cand\n"
+    "    if best is not None:\n"
+    "        print(best[2])\n"
+    "        sys.exit(0)\n"
+    "except (OSError, ValueError):\n"
+    "    pass\n"
+    'print(f"{local_ip}/32")\n'
+)
+
+
 def _render_ompi_tcp_if_lines() -> list[str]:
     """Render default OpenMPI/PMIx TCP interface exclusions while honoring explicit ``*_if_include``."""
     return [
-        'if [[ -z "${OMPI_MCA_btl_tcp_if_include:-}" ]]; then',
+        'if [[ -n "${OMPI_MCA_btl_tcp_if_include:-}" ]]; then',
+        "  unset OMPI_MCA_btl_tcp_if_exclude",
+        "else",
         f'  export OMPI_MCA_btl_tcp_if_exclude="${{OMPI_MCA_btl_tcp_if_exclude:-{DEFAULT_OMPI_TCP_IF_EXCLUDE}}}"',
         "fi",
-        'if [[ -z "${OMPI_MCA_oob_tcp_if_include:-}" ]]; then',
+        'if [[ -n "${OMPI_MCA_oob_tcp_if_include:-}" ]]; then',
+        "  unset OMPI_MCA_oob_tcp_if_exclude",
+        "else",
         f'  export OMPI_MCA_oob_tcp_if_exclude="${{OMPI_MCA_oob_tcp_if_exclude:-{DEFAULT_OMPI_TCP_IF_EXCLUDE}}}"',
         "fi",
-        'if [[ -z "${PMIX_MCA_ptl_base_if_include:-}" ]]; then',
+        'if [[ -n "${PMIX_MCA_ptl_base_if_include:-}" ]]; then',
+        "  unset PMIX_MCA_ptl_base_if_exclude",
+        "else",
         f'  export PMIX_MCA_ptl_base_if_exclude="${{PMIX_MCA_ptl_base_if_exclude:-{DEFAULT_OMPI_TCP_IF_EXCLUDE}}}"',
         "fi",
     ]
+
+
+def _render_ompi_primary_if_detect_lines(*, is_rank_shim: bool = False) -> list[str]:
+    """Render dynamic kernel-route OpenMPI/PMIx TCP interface whitelist detection lines."""
+    fallback_lines = [f"    {line}" for line in _render_ompi_tcp_if_lines()]
+    explicit_oob_pmix_lines = [
+        '  if [[ -n "${OMPI_MCA_oob_tcp_if_include:-}" ]]; then',
+        "    unset OMPI_MCA_oob_tcp_if_exclude",
+        "  else",
+        f'    export OMPI_MCA_oob_tcp_if_exclude="${{OMPI_MCA_oob_tcp_if_exclude:-{DEFAULT_OMPI_TCP_IF_EXCLUDE}}}"',
+        "  fi",
+        '  if [[ -n "${PMIX_MCA_ptl_base_if_include:-}" ]]; then',
+        "    unset PMIX_MCA_ptl_base_if_exclude",
+        "  else",
+        f'    export PMIX_MCA_ptl_base_if_exclude="${{PMIX_MCA_ptl_base_if_exclude:-{DEFAULT_OMPI_TCP_IF_EXCLUDE}}}"',
+        "  fi",
+    ]
+    hosts_expr = "${PERFOPT_INST_HOSTS:-${INST_HOSTS:-}}" if is_rank_shim else "${INST_HOSTS:-}"
+
+    if is_rank_shim:
+        cand_build_lines = [
+            '  _perfopt_master_cand=""',
+            '  if [[ -n "$_perfopt_master" && "$_perfopt_master" != "127.0.0.1" '
+            '&& "$_perfopt_master" != "localhost" && "$_perfopt_master" != "::1" ]]; then',
+            "    _perfopt_is_self=0",
+            '    if [[ "$_perfopt_master" == "$_perfopt_self_h" '
+            '|| "$_perfopt_master" == "$_perfopt_self_short" ]]; then',
+            "      _perfopt_is_self=1",
+            '    elif [[ ! "$_perfopt_master" =~ ^([0-9]{1,3}\\.){3}[0-9]{1,3}$ '
+            '&& -n "$_perfopt_self_short" '
+            '&& "${_perfopt_master%%.*}" == "$_perfopt_self_short" ]]; then',
+            "      _perfopt_is_self=1",
+            "    fi",
+            '    if [[ "$_perfopt_is_self" -eq 0 ]]; then',
+            '      _perfopt_master_cand="$_perfopt_master"',
+            "    fi",
+            "  fi",
+            "  _perfopt_other_cands=()",
+            f'  _perfopt_hosts_raw="{hosts_expr}"',
+            '  if [[ -n "$_perfopt_hosts_raw" ]]; then',
+            '    IFS="," read -r -a _perfopt_host_arr <<< "$_perfopt_hosts_raw" || true',
+            '    for _perfopt_entry in "${_perfopt_host_arr[@]}"; do',
+            '      _perfopt_h="${_perfopt_entry%%:*}"',
+            '      _perfopt_h="${_perfopt_h//[[:space:]]/}"',
+            '      if [[ -z "$_perfopt_h" || "$_perfopt_h" == "127.0.0.1" '
+            '|| "$_perfopt_h" == "localhost" || "$_perfopt_h" == "::1" ]]; then continue; fi',
+            '      if [[ "$_perfopt_h" == "$_perfopt_master" ]]; then continue; fi',
+            '      if [[ "$_perfopt_h" == "$_perfopt_self_h" '
+            '|| "$_perfopt_h" == "$_perfopt_self_short" ]]; then continue; fi',
+            '      if [[ ! "$_perfopt_h" =~ ^([0-9]{1,3}\\.){3}[0-9]{1,3}$ '
+            '&& -n "$_perfopt_self_short" '
+            '&& "${_perfopt_h%%.*}" == "$_perfopt_self_short" ]]; then continue; fi',
+            '      _perfopt_other_cands+=("$_perfopt_h")',
+            "    done",
+            "  fi",
+            "  _perfopt_peer_cands=()",
+            '  _perfopt_rank_num="${_RANK:-0}"',
+            '  if ! [[ "$_perfopt_rank_num" =~ ^[0-9]+$ ]]; then _perfopt_rank_num=0; fi',
+            "  if (( _perfopt_rank_num >= ${_GPN:-1} )); then",
+            '    if [[ -n "$_perfopt_master_cand" ]]; then '
+            '_perfopt_peer_cands+=("$_perfopt_master_cand"); fi',
+            "    if (( ${#_perfopt_other_cands[@]} > 0 )); then",
+            '      _perfopt_peer_cands+=("${_perfopt_other_cands[@]}")',
+            "    fi",
+            "  else",
+            "    if (( ${#_perfopt_other_cands[@]} > 0 )); then",
+            '      _perfopt_peer_cands+=("${_perfopt_other_cands[@]}")',
+            "    fi",
+            '    if [[ -n "$_perfopt_master_cand" ]]; then '
+            '_perfopt_peer_cands+=("$_perfopt_master_cand"); fi',
+            "  fi",
+        ]
+    else:
+        cand_build_lines = [
+            "  _perfopt_peer_cands=()",
+            f'  _perfopt_hosts_raw="{hosts_expr}"',
+            '  _perfopt_master_short="${_perfopt_master%%.*}"',
+            '  _perfopt_self_env="${SELF_HOST:-}"',
+            '  _perfopt_self_env_short="${_perfopt_self_env%%.*}"',
+            '  if [[ -n "$_perfopt_hosts_raw" ]]; then',
+            '    IFS="," read -r -a _perfopt_host_arr <<< "$_perfopt_hosts_raw" || true',
+            '    for _perfopt_entry in "${_perfopt_host_arr[@]}"; do',
+            '      _perfopt_h="${_perfopt_entry%%:*}"',
+            '      _perfopt_h="${_perfopt_h//[[:space:]]/}"',
+            '      if [[ -z "$_perfopt_h" || "$_perfopt_h" == "127.0.0.1" '
+            '|| "$_perfopt_h" == "localhost" || "$_perfopt_h" == "::1" ]]; then continue; fi',
+            '      if [[ "$_perfopt_h" == "$_perfopt_self_h" '
+            '|| "$_perfopt_h" == "$_perfopt_self_short" '
+            '|| "$_perfopt_h" == "$_perfopt_master" '
+            '|| "$_perfopt_h" == "$_perfopt_self_env" ]]; then continue; fi',
+            '      if [[ ! "$_perfopt_h" =~ ^([0-9]{1,3}\\.){3}[0-9]{1,3}$ ]]; then',
+            '        _perfopt_hs="${_perfopt_h%%.*}"',
+            '        if [[ -n "$_perfopt_self_short" '
+            '&& "$_perfopt_hs" == "$_perfopt_self_short" ]]; then continue; fi',
+            '        if [[ -n "$_perfopt_master_short" '
+            '&& ! "$_perfopt_master" =~ ^([0-9]{1,3}\\.){3}[0-9]{1,3}$ '
+            '&& "$_perfopt_hs" == "$_perfopt_master_short" ]]; then continue; fi',
+            '        if [[ -n "$_perfopt_self_env_short" '
+            '&& ! "$_perfopt_self_env" =~ ^([0-9]{1,3}\\.){3}[0-9]{1,3}$ '
+            '&& "$_perfopt_hs" == "$_perfopt_self_env_short" ]]; then continue; fi',
+            "      fi",
+            '      _perfopt_peer_cands+=("$_perfopt_h")',
+            "    done",
+            "  fi",
+        ]
+
+    lines = [
+        'if [[ -n "${OMPI_MCA_btl_tcp_if_include:-}" && "${_PERFOPT_OMPI_IF_AUTO:-0}" != "1" ]]; then',
+        "  export OMPI_MCA_btl_tcp_if_include",
+        "  unset OMPI_MCA_btl_tcp_if_exclude _PERFOPT_OMPI_IF_AUTO",
+        *explicit_oob_pmix_lines,
+        "else",
+        '  _PERFOPT_PRIMARY_IF=""',
+        '  _PERFOPT_PEER_HOST=""',
+        '  _PERFOPT_PEER_IP=""',
+        '  _perfopt_nccl_if=""',
+        '  _perfopt_nccl_raw="${NCCL_SOCKET_IFNAME:-}"',
+        '  _perfopt_nccl_raw="${_perfopt_nccl_raw#=}"',
+        '  if [[ -n "$_perfopt_nccl_raw" && "$_perfopt_nccl_raw" != "^"* '
+        '&& "$_perfopt_nccl_raw" != *,* && "$_perfopt_nccl_raw" != "lo" ]]; then',
+        '    if [[ "$_perfopt_nccl_raw" =~ ^[A-Za-z0-9._-]+$ ]]; then',
+        '      _perfopt_nccl_if="$_perfopt_nccl_raw"',
+        "    fi",
+        "  fi",
+        '  _perfopt_self_h="$(hostname 2>/dev/null || true)"',
+        '  _perfopt_self_short="${_perfopt_self_h%%.*}"',
+        '  _perfopt_master="${PERFOPT_MASTER_ADDR:-${INST_MASTER_ADDR:-}}"',
+        '  _perfopt_py=""',
+        "  if command -v python3 >/dev/null 2>&1; then",
+        '    _perfopt_py="python3"',
+        "  elif command -v python >/dev/null 2>&1; then",
+        '    _perfopt_py="python"',
+        "  fi",
+        *cand_build_lines,
+        "  if (( ${#_perfopt_peer_cands[@]} > 0 )); then",
+        '    for _perfopt_cand in "${_perfopt_peer_cands[@]}"; do',
+        '      if [[ -z "$_perfopt_cand" ]]; then continue; fi',
+        '      _PERFOPT_PEER_HOST="$_perfopt_cand"',
+        '      _PERFOPT_PEER_IP=""',
+        '      if [[ "$_PERFOPT_PEER_HOST" =~ ^([0-9]{1,3}\\.){3}[0-9]{1,3}$ ]]; then',
+        '        _PERFOPT_PEER_IP="$_PERFOPT_PEER_HOST"',
+        "      else",
+        "        if command -v getent >/dev/null 2>&1; then",
+        "          read -r _PERFOPT_PEER_IP _ <<< "
+        '"$(getent ahostsv4 "$_PERFOPT_PEER_HOST" 2>/dev/null || true)" || true',
+        "        fi",
+        '        if [[ -z "$_PERFOPT_PEER_IP" && -n "$_perfopt_py" ]]; then',
+        f'          _PERFOPT_PEER_IP="$("$_perfopt_py" -c {shlex.quote(_OMPI_RESOLVE_IPV4_PY)} '
+        '"$_PERFOPT_PEER_HOST" 2>/dev/null || true)"',
+        "        fi",
+        "      fi",
+        '      if [[ ! "$_PERFOPT_PEER_IP" =~ ^([0-9]{1,3}\\.){3}[0-9]{1,3}$ '
+        '|| "$_PERFOPT_PEER_IP" == 127.* ]]; then',
+        "        continue",
+        "      fi",
+        '      _perfopt_cand_if=""',
+        '      _perfopt_route_out=""',
+        '      _perfopt_ip_bin=""',
+        "      if command -v ip >/dev/null 2>&1; then",
+        '        _perfopt_ip_bin="$(command -v ip)"',
+        "      elif [[ -x /sbin/ip ]]; then",
+        '        _perfopt_ip_bin="/sbin/ip"',
+        "      elif [[ -x /usr/sbin/ip ]]; then",
+        '        _perfopt_ip_bin="/usr/sbin/ip"',
+        "      fi",
+        '      if [[ -n "$_perfopt_ip_bin" ]]; then',
+        '        _perfopt_route_out="$("$_perfopt_ip_bin" -o route get "$_PERFOPT_PEER_IP" 2>/dev/null || true)"',
+        '        if [[ "$_perfopt_route_out" == "local "* ]]; then',
+        "          continue",
+        "        fi",
+        '        if [[ "$_perfopt_route_out" =~ (^|[[:space:]])dev[[:space:]]+([^[:space:]]+) ]]; then',
+        '          _perfopt_cand_if="${BASH_REMATCH[2]%%@*}"',
+        "        fi",
+        "      fi",
+        '      if [[ -z "$_perfopt_cand_if" && -n "$_perfopt_py" ]]; then',
+        f'        _perfopt_cand_if="$("$_perfopt_py" -c {shlex.quote(_OMPI_PRIMARY_IF_FALLBACK_PY)} '
+        '"$_PERFOPT_PEER_IP" 2>/dev/null || true)"',
+        "      fi",
+        '      if [[ -n "$_perfopt_cand_if" && "$_perfopt_cand_if" != "lo" ]]; then',
+        '        _PERFOPT_PRIMARY_IF="$_perfopt_cand_if"',
+        "        break",
+        "      fi",
+        "    done",
+        "  fi",
+        '  if [[ -z "$_PERFOPT_PRIMARY_IF" && -n "$_perfopt_nccl_if" ]]; then',
+        '    if [[ ! -d /sys/class/net || -e "/sys/class/net/${_perfopt_nccl_if}" ]]; then',
+        '      _PERFOPT_PRIMARY_IF="$_perfopt_nccl_if"',
+        "    fi",
+        "  fi",
+        '  if [[ -n "$_PERFOPT_PRIMARY_IF" && "$_PERFOPT_PRIMARY_IF" != "lo" ]]; then',
+        '    export OMPI_MCA_btl_tcp_if_include="$_PERFOPT_PRIMARY_IF"',
+        '    export OMPI_MCA_oob_tcp_if_include="$_PERFOPT_PRIMARY_IF"',
+        '    export PMIX_MCA_ptl_base_if_include="$_PERFOPT_PRIMARY_IF"',
+        "    unset OMPI_MCA_btl_tcp_if_exclude OMPI_MCA_oob_tcp_if_exclude PMIX_MCA_ptl_base_if_exclude",
+        "    export _PERFOPT_OMPI_IF_AUTO=1",
+        '  elif [[ "${_PERFOPT_OMPI_IF_AUTO:-0}" == "1" && -n "${OMPI_MCA_btl_tcp_if_include:-}" '
+        '&& "${OMPI_MCA_btl_tcp_if_include:-}" != */* ]]; then',
+        "    export OMPI_MCA_btl_tcp_if_include",
+        '    export OMPI_MCA_oob_tcp_if_include="${OMPI_MCA_oob_tcp_if_include:-$OMPI_MCA_btl_tcp_if_include}"',
+        '    export PMIX_MCA_ptl_base_if_include="${PMIX_MCA_ptl_base_if_include:-$OMPI_MCA_btl_tcp_if_include}"',
+        "    unset OMPI_MCA_btl_tcp_if_exclude OMPI_MCA_oob_tcp_if_exclude PMIX_MCA_ptl_base_if_exclude",
+        "  else",
+        '    if [[ "${_PERFOPT_OMPI_IF_AUTO:-0}" == "1" ]]; then',
+        "      unset OMPI_MCA_btl_tcp_if_include OMPI_MCA_oob_tcp_if_include "
+        "PMIX_MCA_ptl_base_if_include _PERFOPT_OMPI_IF_AUTO",
+        "    fi",
+        *fallback_lines,
+        "  fi",
+        "  unset _PERFOPT_PRIMARY_IF _PERFOPT_PEER_HOST _PERFOPT_PEER_IP "
+        "_perfopt_nccl_raw _perfopt_nccl_if _perfopt_self_h _perfopt_self_short "
+        "_perfopt_master _perfopt_master_short _perfopt_self_env _perfopt_self_env_short "
+        "_perfopt_master_cand _perfopt_is_self _perfopt_other_cands _perfopt_peer_cands "
+        "_perfopt_hosts_raw _perfopt_host_arr _perfopt_entry _perfopt_h _perfopt_hs "
+        "_perfopt_rank_num _perfopt_py _perfopt_ip_bin _perfopt_cand _perfopt_cand_if _perfopt_route_out",
+        "fi",
+    ]
+    if is_rank_shim:
+        lines.append("unset _PERFOPT_OMPI_IF_AUTO")
+    return lines
 
 
 def _render_gang_rank_cache_shim(
@@ -5370,6 +5669,7 @@ def _render_gang_rank_cache_shim(
     gpus_per_node: int,
     role_env_lines: Sequence[str] = (),
     common_env_file: str = "",
+    multi_node: bool = False,
 ) -> str:
     """Render per-MPI-rank bash wrapper setting RANK/LOCAL_RANK/WORLD_SIZE, env, and caches."""
     default_gpn = max(1, int(gpus_per_node))
@@ -5384,10 +5684,15 @@ def _render_gang_rank_cache_shim(
     if common_env_file.strip():
         quoted_common = shlex.quote(common_env_file.strip())
         lines.append(f"if [[ -f {quoted_common} ]]; then source {quoted_common}; fi")
+    ompi_if_lines = (
+        _render_ompi_primary_if_detect_lines(is_rank_shim=True)
+        if multi_node
+        else _render_ompi_tcp_if_lines()
+    )
     lines.extend(
         [
             *role_env_lines,
-            *_render_ompi_tcp_if_lines(),
+            *ompi_if_lines,
             'export MASTER_ADDR="${PERFOPT_MASTER_ADDR:-127.0.0.1}"',
             'export MASTER_PORT="${PERFOPT_MASTER_PORT:-29500}"',
             'export RANK="$_RANK"',
@@ -5418,17 +5723,24 @@ def _render_gang_instance_launch_subshell(
     common_env_file: str = "",
 ) -> str:
     """Render the ``setsid bash -c`` command launching one Agg or Disagg instance via ``mpirun``."""
+    is_multi_node = int(inst_nodes) > 1
     rank_shim = _render_gang_rank_cache_shim(
         triton_tag=triton_tag,
         gpus_per_node=gpus_per_node,
         role_env_lines=role_env_lines,
         common_env_file=common_env_file,
+        multi_node=is_multi_node,
     )
     status_file = f"{service_status_dir.rstrip('/')}/{inst_name}.rc"
     device_lines = (
         _render_subnode_cuda_visible_devices_lines(devices)
         if devices is not None and 0 < len(devices) < max(1, int(gpus_per_node))
         else []
+    )
+    ompi_if_lines = (
+        _render_ompi_primary_if_detect_lines(is_rank_shim=False)
+        if is_multi_node
+        else _render_ompi_tcp_if_lines()
     )
     lines: list[str] = [
         "set -uo pipefail",
@@ -5449,11 +5761,12 @@ def _render_gang_instance_launch_subshell(
         f"export PERFOPT_MASTER_PORT={int(master_port)}",
         f"export PERFOPT_WORLD_SIZE={int(inst_gpus)}",
         f"export PERFOPT_GPUS_PER_NODE={max(1, int(gpus_per_node))}",
+        *(['export PERFOPT_INST_HOSTS="${INST_HOSTS:-}"'] if is_multi_node else []),
         'export OMPI_MCA_pml="${OMPI_MCA_pml:-ob1}"',
-        *_render_ompi_tcp_if_lines(),
+        *ompi_if_lines,
         "set +e",
     ]
-    if inst_nodes <= 1:
+    if not is_multi_node:
         lines.append(
             f"mpirun --allow-run-as-root --oversubscribe -np {int(inst_gpus)} "
             f"bash -c {shlex.quote(rank_shim)} _ {serve_cmd}"
@@ -5476,20 +5789,23 @@ def _render_gang_instance_launch_subshell(
                 "done",
                 "_MPIRUN_X_ARGS=("
                 "-x PATH -x PYTHONPATH -x PERFOPT_MASTER_ADDR -x PERFOPT_MASTER_PORT "
-                "-x PERFOPT_WORLD_SIZE -x PERFOPT_GPUS_PER_NODE)",
+                "-x PERFOPT_WORLD_SIZE -x PERFOPT_GPUS_PER_NODE -x PERFOPT_INST_HOSTS)",
+                'if [[ -n "${_PERFOPT_OMPI_IF_AUTO:-}" ]]; then',
+                "  _MPIRUN_X_ARGS+=(-x _PERFOPT_OMPI_IF_AUTO)",
+                "fi",
                 'if [[ -n "${OMPI_MCA_btl_tcp_if_include:-}" ]]; then',
                 "  _MPIRUN_X_ARGS+=(-x OMPI_MCA_btl_tcp_if_include)",
-                "else",
+                'elif [[ -n "${OMPI_MCA_btl_tcp_if_exclude:-}" ]]; then',
                 "  _MPIRUN_X_ARGS+=(-x OMPI_MCA_btl_tcp_if_exclude)",
                 "fi",
                 'if [[ -n "${OMPI_MCA_oob_tcp_if_include:-}" ]]; then',
                 "  _MPIRUN_X_ARGS+=(-x OMPI_MCA_oob_tcp_if_include)",
-                "else",
+                'elif [[ -n "${OMPI_MCA_oob_tcp_if_exclude:-}" ]]; then',
                 "  _MPIRUN_X_ARGS+=(-x OMPI_MCA_oob_tcp_if_exclude)",
                 "fi",
                 'if [[ -n "${PMIX_MCA_ptl_base_if_include:-}" ]]; then',
                 "  _MPIRUN_X_ARGS+=(-x PMIX_MCA_ptl_base_if_include)",
-                "else",
+                'elif [[ -n "${PMIX_MCA_ptl_base_if_exclude:-}" ]]; then',
                 "  _MPIRUN_X_ARGS+=(-x PMIX_MCA_ptl_base_if_exclude)",
                 "fi",
                 "while IFS= read -r _ev; do",
@@ -5498,7 +5814,7 @@ def _render_gang_instance_launch_subshell(
                 '  case "$_ev" in',
                 "    CUDA_VISIBLE_DEVICES|TRITON_CACHE_DIR|PATH|PYTHONPATH|"
                 "PERFOPT_MASTER_ADDR|PERFOPT_MASTER_PORT|PERFOPT_WORLD_SIZE|"
-                "PERFOPT_GPUS_PER_NODE|"
+                "PERFOPT_GPUS_PER_NODE|PERFOPT_INST_HOSTS|_PERFOPT_OMPI_IF_AUTO|"
                 "OMPI_MCA_btl_tcp_if_include|OMPI_MCA_btl_tcp_if_exclude|"
                 "OMPI_MCA_oob_tcp_if_include|OMPI_MCA_oob_tcp_if_exclude|"
                 "PMIX_MCA_ptl_base_if_include|PMIX_MCA_ptl_base_if_exclude)",
