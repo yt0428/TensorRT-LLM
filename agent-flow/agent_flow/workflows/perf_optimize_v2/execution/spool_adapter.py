@@ -100,7 +100,7 @@ _PERFOPT_SCHEDULER_WRAPPER = r'''#!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Self-contained perf_optimize_v2 spool scheduler wrapper over ``_base_scheduler``.
 
-Adds five multi-lease pool guards on top of the stdlib compute scheduler:
+Adds seven multi-lease pool guards on top of the stdlib compute scheduler:
 1. Elastic multi-lease handover guard (``PERFOPT_ELASTIC_POOL``, default ``1``): disables
    peer-triggered ``handover.successor`` preemption/self-exit when parallel leases share one
    spool, only setting ``handover={"since": ...}`` (without ``successor``) once this lease is
@@ -125,11 +125,21 @@ Adds five multi-lease pool guards on top of the stdlib compute scheduler:
    after each ``tick()`` in ``serve()``, when idle (``not self.jobs`` and
    ``not self._reserved_for``) and updated disk files pass Python syntax validation,
    re-executes in place via ``os.execv(sys.executable, [sys.executable, *sys.argv])``.
+6. Per-lease orphan recovery isolation (under ``PERFOPT_ELASTIC_POOL=1``): scopes
+   ``_recover_orphans()`` strictly to the watcher's own ``slurm_job`` (skipping other leases'
+   running jobs and missing metadata), protects jobs with fresh logs (``< 600s``) or
+   unreadable/fresh owner watcher snapshots (``max(alive_epoch, file_mtime)`` within
+   ``WATCHER_STALE_S``), and delegates to ``_base_scheduler`` only when
+   ``PERFOPT_ELASTIC_POOL=0``.
+7. Duplicate-job admission guard: refuses to admit or launch any 1N or multi-node gang job
+   whose name (or ``<name>.node*`` gang member) is already running on a live watcher.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import os
 import shutil
 import signal
@@ -167,6 +177,7 @@ ENV_ELASTIC_POOL = "PERFOPT_ELASTIC_POOL"
 ENV_DISABLE_SELF_RELOAD = "PERFOPT_DISABLE_SELF_RELOAD"
 DEFAULT_IDLE_EXIT_MULTINODE_S = 420.0
 DEFAULT_IDLE_EXIT_SINGLENODE_S = 720.0
+ORPHAN_LIVE_LOG_S = 600.0
 _IDLE_EXIT_DISABLE_TOKENS = frozenset({"0", "0s", "off", "false", "no", "none", "disabled"})
 _ELASTIC_POOL_DISABLE_TOKENS = frozenset({"0", "off", "false", "no", "none", "disabled"})
 _SELF_RELOAD_DISABLE_TOKENS = frozenset({"1", "true", "yes", "on", "y"})
@@ -175,6 +186,15 @@ _SELF_RELOAD_DISABLE_TOKENS = frozenset({"1", "true", "yes", "on", "y"})
 def _normalize_slurm_job(value: object) -> str:
     text = str(value or "").strip()
     return "" if text in ("", "unknown") else text
+
+
+def _running_entry_matches_job(running_name: str, job_name: str) -> bool:
+    if not running_name or not job_name:
+        return False
+    if running_name == job_name:
+        return True
+    gang_prefix = f"{job_name}.node"
+    return running_name.startswith(gang_prefix) and running_name[len(gang_prefix) :].isdigit()
 
 
 def _has_deferred_stage_artifact(tree_path: Path) -> bool:
@@ -372,14 +392,231 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                 return int(raw)
         return 1
 
+    def _scan_live_watchers(self, now: float) -> list[dict[str, Any]] | None:
+        try:
+            if not self.paths.watchers.is_dir():
+                return []
+            paths = sorted(self.paths.watchers.glob("*.json"))
+        except OSError:
+            return None
+        out: list[dict[str, Any]] = []
+        for path in paths:
+            if path.name.startswith("."):
+                continue
+            record = read_json(path)
+            if not isinstance(record, dict):
+                continue
+            raw_alive = record.get("alive_epoch")
+            if raw_alive is None or isinstance(raw_alive, bool):
+                continue
+            try:
+                alive_epoch = float(raw_alive)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(alive_epoch) and (now - alive_epoch) <= WATCHER_STALE_S:
+                out.append(record)
+        return out
+
     def _live_watchers_with_self(self, now: float) -> list[dict[str, Any]]:
+        scanned = self._scan_live_watchers(now)
         records = [
-            w
-            for w in self.paths.live_watchers(WATCHER_STALE_S, now)
-            if str(w.get("watcher") or "") != self.watcher_id
+            w for w in (scanned or []) if str(w.get("watcher") or "") != self.watcher_id
         ]
         records.append(self.snapshot(now))
         return records
+
+    def _owner_watcher_alive(self, owner: str, now: float) -> bool:
+        if not owner or "/" in owner or "\\" in owner or owner in (".", ".."):
+            return False
+        wpath = self.paths.watchers / f"{owner}.json"
+        try:
+            wstat = wpath.stat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        try:
+            loaded = json.loads(wpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return True
+        if not isinstance(loaded, dict):
+            return True
+        timestamps: list[float] = []
+        raw_mtime = float(wstat.st_mtime)
+        if math.isfinite(raw_mtime):
+            timestamps.append(raw_mtime)
+        raw_alive = loaded.get("alive_epoch")
+        if raw_alive is not None and not isinstance(raw_alive, bool):
+            try:
+                alive_epoch = float(raw_alive)
+            except (TypeError, ValueError):
+                alive_epoch = float("nan")
+            if math.isfinite(alive_epoch):
+                timestamps.append(alive_epoch)
+        if not timestamps:
+            return True
+        return (now - max(timestamps)) <= WATCHER_STALE_S
+
+    def _has_live_log(self, name: str, now: float) -> bool:
+        log_paths: list[Path] = [self.paths.log(name)]
+        node_prefix = f"{name}.node"
+        try:
+            if self.paths.logs.is_dir():
+                for candidate in sorted(self.paths.logs.glob(f"{node_prefix}*.log")):
+                    suffix = candidate.name[len(node_prefix) : -len(".log")]
+                    if suffix.isdigit():
+                        log_paths.append(candidate)
+        except OSError:
+            return True
+        for log_path in log_paths:
+            try:
+                lstat = log_path.stat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            log_mtime = float(lstat.st_mtime)
+            if math.isfinite(log_mtime) and (now - log_mtime) < ORPHAN_LIVE_LOG_S:
+                return True
+        return False
+
+    def _find_live_watcher_running_job(
+        self,
+        job_name: str,
+        now: float,
+        *,
+        live_watchers: list[dict[str, Any]] | None = None,
+    ) -> str | None:
+        for local_name, local_job in self.jobs.items():
+            if _running_entry_matches_job(local_name, job_name):
+                return self.watcher_id
+            if local_job.gang and str(local_job.gang.get("name") or "") == job_name:
+                return self.watcher_id
+        watchers = (
+            self._live_watchers_with_self(now) if live_watchers is None else live_watchers
+        )
+        for watcher in watchers:
+            wid = str(watcher.get("watcher") or "").strip()
+            raw_running = watcher.get("running")
+            if not isinstance(raw_running, list):
+                continue
+            for item in raw_running:
+                if isinstance(item, Mapping):
+                    rname = str(item.get("name") or item.get("job_id") or "").strip()
+                elif isinstance(item, str):
+                    rname = item.strip()
+                else:
+                    rname = ""
+                if rname and _running_entry_matches_job(rname, job_name):
+                    return wid or "unknown"
+        return None
+
+    def _running_on_live_watcher_hold(
+        self,
+        spec: JobSpec,
+        now: float,
+        *,
+        live_watchers: list[dict[str, Any]] | None = None,
+    ) -> Hold | None:
+        owner_wid = self._find_live_watcher_running_job(
+            spec.name,
+            now,
+            live_watchers=live_watchers,
+        )
+        if owner_wid is None:
+            return None
+        if owner_wid == self.watcher_id:
+            return Hold(f"job {spec.name} is already running on live watcher {owner_wid}")
+        return Hold(f"job {spec.name} is already running on another live watcher ({owner_wid})")
+
+    def _recover_orphans(self, now: float, table: Mapping[int, Any]) -> None:
+        if not self._is_elastic_pool_enabled():
+            super()._recover_orphans(now, table)
+            return
+
+        scanned_watchers = self._scan_live_watchers(now)
+        if scanned_watchers is None:
+            return
+        live_watchers = [
+            w for w in scanned_watchers if str(w.get("watcher") or "") != self.watcher_id
+        ]
+        live_watchers.append(self.snapshot(now))
+        fresh = {str(w.get("watcher") or "") for w in live_watchers if w.get("watcher")}
+        fresh.add(self.watcher_id)
+
+        try:
+            if not self.paths.running.is_dir():
+                return
+            scripts = sorted(self.paths.running.glob("*.sh"))
+        except OSError:
+            return
+
+        self_job = _normalize_slurm_job(self.slurm_job)
+        for script in scripts:
+            if script.name.startswith("."):
+                continue
+            name = script.name[: -len(".sh")]
+            if name in self.jobs or any(
+                job.gang and str(job.gang.get("name") or "") == name
+                for job in self.jobs.values()
+            ):
+                continue
+
+            meta = read_json(self.paths.running / f"{name}.json")
+            if meta is None:
+                continue
+
+            owner_job = _normalize_slurm_job(meta.get("slurm_job"))
+            if self_job:
+                if owner_job != self_job:
+                    continue
+            elif owner_job:
+                continue
+
+            owner = str(meta.get("watcher") or "").strip()
+            requeued = self._earlier_start(meta)
+            if not requeued and (owner in fresh or self._owner_watcher_alive(owner, now)):
+                continue
+
+            closed = read_json(self.paths.record(name))
+            try:
+                has_receipt = self.paths.receipt(name).exists()
+            except OSError:
+                continue
+            if closed and closed.get("watcher") == owner and has_receipt:
+                meta_token = str(meta.get("token") or "").strip()
+                closed_token = str(closed.get("token") or "").strip()
+                if not meta_token or not closed_token or meta_token == closed_token:
+                    try:
+                        os.replace(script, self.paths.done / f"{name}.sh")
+                        (self.paths.running / f"{name}.json").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+
+            if self._has_live_log(name, now):
+                continue
+
+            if (
+                self._find_live_watcher_running_job(name, now, live_watchers=live_watchers)
+                is not None
+            ):
+                continue
+
+            alive = (
+                _base_scheduler.processes_with_marker(table, str(self.paths.root), name, owner)
+                if owner
+                else []
+            )
+            if alive:
+                detail = (
+                    f"watcher {owner} stopped heart-beating; the job it started at "
+                    f"{meta.get('started')} still runs here, unattended "
+                    f"(pid {', '.join(map(str, alive))})"
+                )
+                self._orphan(name, script, meta, detail)
+                continue
+            self._lost(name, script, meta, requeued or self._gone(meta), now)
 
     def _running_watchers_for_job(self, slurm_job: str, live_ids: set[str]) -> set[str]:
         busy: set[str] = set()
@@ -719,6 +956,11 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
         ]
         if waiting:
             return Hold(f"waiting for {', '.join(waiting)} to drain for it")
+        dup_hold = self._running_on_live_watcher_hold(spec, now, live_watchers=live_watchers)
+        if dup_hold is not None:
+            if not (root / GANG_GO).exists():
+                shutil.rmtree(root, ignore_errors=True)
+            return dup_hold
         pending = self.paths.pending / f"{spec.name}.sh"
         running = self.paths.running / f"{spec.name}.sh"
         try:
@@ -742,7 +984,10 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
         active_names = {spec.name for spec in self._current_pending}
         self._yielded_1n &= active_names
         self._yielded_gang &= active_names
-        super()._admit(now)
+        try:
+            super()._admit(now)
+        finally:
+            self._live_watchers_cache = []
 
     def _admission_hold(self, spec: JobSpec, now: float) -> Hold | None:
         if (
@@ -750,6 +995,10 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
             and (self.paths.root / f"lease.stop.{self.slurm_job}").is_file()
         ):
             return Hold(f"lease {self.slurm_job} is stopping")
+        live_watchers = self._live_watchers_cache or None
+        dup_hold = self._running_on_live_watcher_hold(spec, now, live_watchers=live_watchers)
+        if dup_hold is not None:
+            return dup_hold
         base_hold = super()._admission_hold(spec, now)
         if base_hold is not None:
             return base_hold
@@ -757,7 +1006,7 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
             other_gang_hold = self._gang_claimed_by_other_lease_hold(
                 spec,
                 now,
-                live_watchers=self._live_watchers_cache or None,
+                live_watchers=live_watchers,
             )
             if other_gang_hold is not None:
                 return other_gang_hold
@@ -772,8 +1021,9 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
         ):
             return None
 
+        live_watchers = self._live_watchers_cache or self._live_watchers_with_self(now)
         by_job: dict[str, list[dict[str, Any]]] = {}
-        for watcher in self._live_watchers_cache:
+        for watcher in live_watchers:
             if watcher.get("lead"):
                 continue
             jid = str(watcher.get("slurm_job") or "").strip()
@@ -841,6 +1091,8 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                 s.errors
                 or (self.paths.cancel / s.name).exists()
                 or (self.paths.running / f"{s.name}.sh").exists()
+                or self._running_on_live_watcher_hold(s, now, live_watchers=live_watchers)
+                is not None
             ):
                 continue
             if (
@@ -854,7 +1106,7 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                 if (
                     self._is_elastic_pool_enabled()
                     and self._gang_claimed_by_other_lease_hold(
-                        s, now, live_watchers=self._live_watchers_cache
+                        s, now, live_watchers=live_watchers
                     )
                     is not None
                 ):
@@ -869,7 +1121,7 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                 continue
             eligible_pending_1n_jobs += 1
 
-        live_ids = {str(w.get("watcher") or "") for w in self._live_watchers_cache}
+        live_ids = {str(w.get("watcher") or "") for w in live_watchers}
         busy_watchers = self._running_watchers_for_job(self.slurm_job, live_ids)
         for watcher in own_gpu:
             if watcher.get("running") or len(watcher.get("free") or []) < len(
