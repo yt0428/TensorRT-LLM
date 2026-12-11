@@ -200,12 +200,52 @@ def _e4m3x4(v0, v1, v2, v3, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _ld_volatile_s32(addr, *, loc=None, ip=None):
+def _ld_acquire_gpu_s32(addr, *, loc=None, ip=None):
     return cutlass.Int32(
         _llvm.inline_asm(
             _T.i32(),
             [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
-            "ld.volatile.global.s32 $0, [$1];",
+            "ld.acquire.gpu.global.s32 $0, [$1];",
+            "=r,l,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _multimem_st_relaxed_sys_v4_f32_if(addr, w0, w1, w2, w3, pred, *, loc=None, ip=None):
+    _llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(addr).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(w0).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(w1).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(w2).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(w3).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(pred).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $5, 0;\n\t"
+        "@p multimem.st.relaxed.sys.global.v4.f32 [$0], {$1, $2, $3, $4};\n\t}",
+        "l,r,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_global_s32(addr, *, loc=None, ip=None):
+    return cutlass.Int32(
+        _llvm.inline_asm(
+            _T.i32(),
+            [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.s32 $0, [$1];",
             "=r,l",
             has_side_effects=True,
             is_align_stack=False,
@@ -217,21 +257,258 @@ def _ld_volatile_s32(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _st_global_b32(addr, value, *, loc=None, ip=None):
+def _ld_global_pos_i64_clamped(addr, *, loc=None, ip=None):
+    return cutlass.Int32(
+        _llvm.inline_asm(
+            _T.i32(),
+            [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .s64 p;\n\tld.global.s64 p, [$1];\n\tmax.s64 p, p, 0;\n\t"
+            "cvt.s32.s64 $0, p;\n\t}",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_bf16_as_f32(addr, *, loc=None, ip=None):
+    return cutlass.Float32(
+        _llvm.inline_asm(
+            _T.f32(),
+            [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .b16 h, z;\n\tld.global.b16 h, [$1];\n\t"
+            "mov.b16 z, 0;\n\tmov.b32 $0, {z, h};\n\t}",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_global_b16_from_f32(addr, val, *, loc=None, ip=None):
     _llvm.inline_asm(
         None,
         [
             cutlass.Int64(addr).ir_value(loc=loc, ip=ip),
-            cutlass.Int32(value).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(val).ir_value(loc=loc, ip=ip),
         ],
-        "st.global.b32 [$0], $1;",
-        "l,r",
+        "{\n\t.reg .b16 h;\n\tcvt.rn.bf16.f32 h, $1;\n\tst.global.b16 [$0], h;\n\t}",
+        "l,f",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=_llvm.AsmDialect.AD_ATT,
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def _st_global_b16_zero(addr, *, loc=None, ip=None):
+    _llvm.inline_asm(
+        None,
+        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .b16 z;\n\tmov.b16 z, 0;\n\tst.global.b16 [$0], z;\n\t}",
+        "l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _mul_rn(a, b, *, loc=None, ip=None):
+    return cutlass.Float32(
+        _llvm.inline_asm(
+            _T.f32(),
+            [
+                cutlass.Float32(a).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "mul.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _add_rn(a, b, *, loc=None, ip=None):
+    return cutlass.Float32(
+        _llvm.inline_asm(
+            _T.f32(),
+            [
+                cutlass.Float32(a).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "add.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _div_rn(a, b, *, loc=None, ip=None):
+    return cutlass.Float32(
+        _llvm.inline_asm(
+            _T.f32(),
+            [
+                cutlass.Float32(a).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(b).ir_value(loc=loc, ip=ip),
+            ],
+            "div.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _i32_to_f32(x, *, loc=None, ip=None):
+    return cutlass.Float32(
+        _llvm.inline_asm(
+            _T.f32(),
+            [cutlass.Int32(x).ir_value(loc=loc, ip=ip)],
+            "cvt.rn.f32.s32 $0, $1;",
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _bf16_round(x, *, loc=None, ip=None):
+    return cutlass.Float32(
+        _llvm.inline_asm(
+            _T.f32(),
+            [cutlass.Float32(x).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .b16 h, z;\n\tcvt.rn.bf16.f32 h, $1;\n\t"
+            "mov.b16 z, 0;\n\tmov.b32 $0, {z, h};\n\t}",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+def _exact_log_f32(pos_i32):
+    x = _add_rn(_i32_to_f32(pos_i32), cutlass.Float32(1.0))
+    bits = x.bitcast(cutlass.Int32)
+    adj = bits + cutlass.Int32(0x004AFB0D)
+    exp_i = (adj >> cutlass.Int32(23)) - cutlass.Int32(127)
+    m = ((adj & cutlass.Int32(0x007FFFFF)) + cutlass.Int32(0x3F3504F3)).bitcast(cutlass.Float32)
+    u = _div_rn(
+        _add_rn(m, cutlass.Float32(-1.0)),
+        _add_rn(m, cutlass.Float32(1.0)),
+    )
+    s = _mul_rn(u, u)
+    poly = cutlass.Float32(1.0 / 9.0)
+    poly = _add_rn(_mul_rn(s, poly), cutlass.Float32(1.0 / 7.0))
+    poly = _add_rn(_mul_rn(s, poly), cutlass.Float32(1.0 / 5.0))
+    poly = _add_rn(_mul_rn(s, poly), cutlass.Float32(1.0 / 3.0))
+    ef = _i32_to_f32(exp_i)
+    two_u = _mul_rn(cutlass.Float32(2.0), u)
+    rem = _add_rn(
+        _mul_rn(two_u, _mul_rn(s, poly)),
+        _mul_rn(ef, cutlass.Float32(1.428606765330187e-6)),
+    )
+    return _add_rn(
+        _mul_rn(ef, cutlass.Float32(0.693145751953125)),
+        _add_rn(two_u, rem),
+    )
+
+
+def _emit_ar_push_v4(
+    vals,
+    lane,
+    n,
+    num_tokens,
+    n_out: int,
+    mma_n: int,
+    ar_ws,
+    ar_flags,
+    ar_rank,
+    ar_mode: int,
+    ar_world: int,
+    ar_maxt: int,
+):
+    """Shuffle-pack 4 consecutive bf16x2 words across 8 warp lanes and emit 128-bit
+    ``multimem.st.relaxed.sys.global.v4.f32`` from lanes ``{0, 8, 16, 24}``."""
+    prims.griddepcontrol(prims.GridDepAction.WAIT)
+    lane_ok = (lane & cutlass.Int32(7)) == cutlass.Int32(0)
+    n_safe = cutlass.select_(lane_ok, n, cutlass.Int32(0))
+    n_half = cutlass.Int64(n_safe) // cutlass.Int64(2)
+    slot_l3 = (
+        _ld_acquire_gpu_s32(ar_flags + cutlass.Int64(4)) % cutlass.Int32(3)
+        if ar_mode != 0
+        else cutlass.Int32(0)
+    )
+    for t in range(mma_n):
+        ar_v = cutlass.Float32(vals[t])
+        ar_hi = cute.arch.shuffle_sync_bfly(ar_v, offset=1)
+        w0 = _bf16x2_word(ar_v, ar_hi)
+        w1 = cute.arch.shuffle_sync_bfly(w0, offset=2)
+        w2 = cute.arch.shuffle_sync_bfly(w0, offset=4)
+        w3 = cute.arch.shuffle_sync_bfly(w1, offset=4)
+        t_i32 = cutlass.Int32(t)
+        in_m = t_i32 < num_tokens
+        t_safe = cutlass.select_(in_m, t_i32, cutlass.Int32(0))
+        pred = cutlass.select_(
+            lane_ok,
+            cutlass.select_(in_m, cutlass.Int32(1), cutlass.Int32(0)),
+            cutlass.Int32(0),
+        )
+        if ar_mode == 0:
+            par_t = _ld_acquire_gpu_s32(
+                ar_flags
+                + cutlass.Int64(4)
+                * (
+                    cutlass.Int64(t_safe) * cutlass.Int64(8)
+                    + cutlass.Int64(n_safe // cutlass.Int32(n_out // 8))
+                )
+            ) & cutlass.Int32(1)
+            ar_off = (
+                cutlass.Int64(par_t) * cutlass.Int64(ar_maxt * ar_world * (n_out // 2))
+                + (cutlass.Int64(t_safe) * cutlass.Int64(ar_world) + cutlass.Int64(ar_rank))
+                * cutlass.Int64(n_out // 2)
+                + n_half
+            )
+        else:
+            ar_off = (
+                (cutlass.Int64(slot_l3) * cutlass.Int64(ar_world) + cutlass.Int64(ar_rank))
+                * cutlass.Int64(ar_maxt)
+                + cutlass.Int64(t_safe)
+            ) * cutlass.Int64(n_out // 2) + n_half
+        _multimem_st_relaxed_sys_v4_f32_if(ar_ws + ar_off * cutlass.Int64(4), w0, w1, w2, w3, pred)
 
 
 @dsl_user_op
@@ -315,11 +592,21 @@ def ml4_mx_gemv_kernel(
     ar_ws: cutlass.Int64,
     ar_flags: cutlass.Int64,
     ar_rank: cutlass.Int32,
-    ar_mode: cutlass.Int32,  # 0 = 2-slot MC, 1 = 3-slot LamportWorkspace
+    ar_mode: cutlass.Constexpr[int],  # 0 = 2-slot MC, 1 = 3-slot LamportWorkspace
     ar_push: cutlass.Constexpr[int],
     ar_world: cutlass.Constexpr[int],
     ar_maxt: cutlass.Constexpr[int],
     mma_n: cutlass.Constexpr[int],
+    ssmax_pos_ptr: cutlass.Int64,
+    ssmax_s_ptr: cutlass.Int64,
+    ssmax_b_ptr: cutlass.Int64,
+    ssmax_tail_ptr: cutlass.Int64,
+    ssmax_s_st: cutlass.Int32,
+    ssmax_b_st: cutlass.Int32,
+    ssmax_tail_st: cutlass.Int32,
+    ssmax_tail_sh: cutlass.Int32,
+    ssmax_mode: cutlass.Constexpr[int],  # 0 = off, 1 = NoPE (zero tail), 2 = RoPE (copy tail)
+    ssmax_pos_i64: cutlass.Constexpr[bool],
 ):
     tx, _, _ = cute.arch.thread_idx()
     bx, _, _ = cute.arch.block_idx()
@@ -365,6 +652,12 @@ def ml4_mx_gemv_kernel(
         alignment=16,
     )
     reduce_ready = cutlass.Array(cutlass.Int64, 1, space=cutlass.AddressSpace.smem, alignment=8)
+    s_ss_sc = cutlass.Array(
+        cutlass.Float32,
+        mma_n if ssmax_mode > 0 else 1,
+        space=cutlass.AddressSpace.smem,
+        alignment=16,
+    )
 
     if warp_id == 0:
         prims.prefetch_tensormap(tma_ptr_w0)
@@ -743,6 +1036,34 @@ def ml4_mx_gemv_kernel(
             prims.barrier_cta_sync(2, thread_count=128)
             if qz_tid == cutlass.Int32(0):
                 prims.mbarrier_arrive(act_full)
+            if cutlass.const_expr(ssmax_mode > 0):
+                if qz_tid < cutlass.Int32(mma_n):
+                    s_h = _ld_global_bf16_as_f32(
+                        ssmax_s_ptr
+                        + cutlass.Int64(n_tile) * cutlass.Int64(ssmax_s_st) * cutlass.Int64(2)
+                    )
+                    b_h = _ld_global_bf16_as_f32(
+                        ssmax_b_ptr
+                        + cutlass.Int64(n_tile) * cutlass.Int64(ssmax_b_st) * cutlass.Int64(2)
+                    )
+                    t_pre = cutlass.select_(qz_tid < num_tokens, qz_tid, cutlass.Int32(0))
+                    if cutlass.const_expr(ssmax_pos_i64):
+                        pos_clamped = _ld_global_pos_i64_clamped(
+                            ssmax_pos_ptr + cutlass.Int64(t_pre) * cutlass.Int64(8)
+                        )
+                    else:
+                        pos_raw = _ld_global_s32(
+                            ssmax_pos_ptr + cutlass.Int64(t_pre) * cutlass.Int64(4)
+                        )
+                        pos_clamped = cutlass.select_(
+                            pos_raw < cutlass.Int32(0), cutlass.Int32(0), pos_raw
+                        )
+                    lp_pre = _bf16_round(_exact_log_f32(pos_clamped))
+                    s_ss_sc.store(
+                        _bf16_round(_add_rn(_bf16_round(_mul_rn(lp_pre, s_h)), b_h)),
+                        idx=qz_tid,
+                    )
+                prims.barrier_cta_sync(3, thread_count=128)
 
         if cutlass.const_expr(st_async):
             while not cute.arch.mbarrier_test_wait(acc_done.data_ptr(), 0):
@@ -777,46 +1098,47 @@ def ml4_mx_gemv_kernel(
         if cutlass.const_expr(split == 1):
             for t in cutlass.range_constexpr(mma_n):
                 if cutlass.Int32(t) < num_tokens:
-                    y.store(
-                        cutlass.BFloat16(cutlass.Float32(acc[t])),
-                        idx=cutlass.Int32(t * n_out) + n,
-                    )
-            if cutlass.const_expr(ar_push > 0):
-                prims.griddepcontrol(prims.GridDepAction.WAIT)
-                slot_l3 = _ld_volatile_s32(ar_flags + cutlass.Int64(4)) % cutlass.Int32(3)
-                ar_par = [
-                    _ld_volatile_s32(
-                        ar_flags
-                        + cutlass.Int64(4)
-                        * (cutlass.Int64(t * 8) + cutlass.Int64(n // cutlass.Int32(n_out // 8)))
-                    )
-                    & cutlass.Int32(1)
-                    for t in range(mma_n)
-                ]
-                for t in cutlass.range_constexpr(mma_n):
-                    ar_v = cutlass.Float32(acc[t])
-                    ar_hi = cute.arch.shuffle_sync_bfly(ar_v, offset=1)
-                    if (lane % cutlass.Int32(2)) == cutlass.Int32(0):
-                        if cutlass.Int32(t) < num_tokens:
-                            off0 = (
-                                cutlass.Int64(ar_par[t])
-                                * cutlass.Int64(ar_maxt * ar_world * (n_out // 2))
-                                + (cutlass.Int64(t * ar_world) + cutlass.Int64(ar_rank))
-                                * cutlass.Int64(n_out // 2)
-                                + (cutlass.Int64(n) // cutlass.Int64(2))
+                    if cutlass.const_expr(ssmax_mode > 0):
+                        val_scaled = _mul_rn(
+                            _bf16_round(cutlass.Float32(acc[t])),
+                            s_ss_sc.load(idx=cutlass.Int32(t)),
+                        )
+                        y.store(
+                            cutlass.BFloat16(val_scaled),
+                            idx=cutlass.Int32(t * n_out) + n,
+                        )
+                        if row >= cutlass.Int32(64):
+                            tail_idx = (
+                                cutlass.Int64(t) * cutlass.Int64(ssmax_tail_st)
+                                + cutlass.Int64(n_tile) * cutlass.Int64(ssmax_tail_sh)
+                                + cutlass.Int64(row - cutlass.Int32(64))
                             )
-                            off1 = (
-                                (
-                                    cutlass.Int64(slot_l3) * cutlass.Int64(ar_world)
-                                    + cutlass.Int64(ar_rank)
+                            if cutlass.const_expr(ssmax_mode == 2):
+                                _st_global_b16_from_f32(
+                                    ssmax_tail_ptr + tail_idx * cutlass.Int64(2), val_scaled
                                 )
-                                * cutlass.Int64(ar_maxt)
-                                + cutlass.Int64(t)
-                            ) * cutlass.Int64(n_out // 2) + (cutlass.Int64(n) // cutlass.Int64(2))
-                            ar_off = cutlass.select_(ar_mode == cutlass.Int32(0), off0, off1)
-                            _st_global_b32(
-                                ar_ws + ar_off * cutlass.Int64(4), _bf16x2_word(ar_v, ar_hi)
-                            )
+                            else:
+                                _st_global_b16_zero(ssmax_tail_ptr + tail_idx * cutlass.Int64(2))
+                    else:
+                        y.store(
+                            cutlass.BFloat16(cutlass.Float32(acc[t])),
+                            idx=cutlass.Int32(t * n_out) + n,
+                        )
+            if cutlass.const_expr(ar_push > 0):
+                _emit_ar_push_v4(
+                    acc,
+                    lane,
+                    n,
+                    num_tokens,
+                    n_out,
+                    mma_n,
+                    ar_ws,
+                    ar_flags,
+                    ar_rank,
+                    ar_mode,
+                    ar_world,
+                    ar_maxt,
+                )
         else:
             owner = row // cutlass.Int32(rows_per_rank)
             local = row % cutlass.Int32(rows_per_rank)
@@ -874,49 +1196,52 @@ def ml4_mx_gemv_kernel(
                         ]
                     for j in cutlass.range_constexpr(4):
                         totals.append(sums[j])
-                        if cutlass.Int32(4 * g + j) < num_tokens:
-                            y.store(
-                                cutlass.BFloat16(sums[j]),
-                                idx=cutlass.Int32((4 * g + j) * n_out) + n,
-                            )
-                if cutlass.const_expr(ar_push > 0):
-                    prims.griddepcontrol(prims.GridDepAction.WAIT)
-                    slot_l3 = _ld_volatile_s32(ar_flags + cutlass.Int64(4)) % cutlass.Int32(3)
-                    ar_par = [
-                        _ld_volatile_s32(
-                            ar_flags
-                            + cutlass.Int64(4)
-                            * (cutlass.Int64(t * 8) + cutlass.Int64(n // cutlass.Int32(n_out // 8)))
-                        )
-                        & cutlass.Int32(1)
-                        for t in range(mma_n)
-                    ]
-                    for t in cutlass.range_constexpr(mma_n):
-                        ar_hi = cute.arch.shuffle_sync_bfly(totals[t], offset=1)
-                        if (lane % cutlass.Int32(2)) == cutlass.Int32(0):
-                            if cutlass.Int32(t) < num_tokens:
-                                off0 = (
-                                    cutlass.Int64(ar_par[t])
-                                    * cutlass.Int64(ar_maxt * ar_world * (n_out // 2))
-                                    + (cutlass.Int64(t * ar_world) + cutlass.Int64(ar_rank))
-                                    * cutlass.Int64(n_out // 2)
-                                    + (cutlass.Int64(n) // cutlass.Int64(2))
+                        t_idx = 4 * g + j
+                        if cutlass.Int32(t_idx) < num_tokens:
+                            if cutlass.const_expr(ssmax_mode > 0):
+                                val_scaled = _mul_rn(
+                                    _bf16_round(sums[j]),
+                                    s_ss_sc.load(idx=cutlass.Int32(t_idx)),
                                 )
-                                off1 = (
-                                    (
-                                        cutlass.Int64(slot_l3) * cutlass.Int64(ar_world)
-                                        + cutlass.Int64(ar_rank)
+                                y.store(
+                                    cutlass.BFloat16(val_scaled),
+                                    idx=cutlass.Int32(t_idx * n_out) + n,
+                                )
+                                if row >= cutlass.Int32(64):
+                                    tail_idx = (
+                                        cutlass.Int64(t_idx) * cutlass.Int64(ssmax_tail_st)
+                                        + cutlass.Int64(n_tile) * cutlass.Int64(ssmax_tail_sh)
+                                        + cutlass.Int64(row - cutlass.Int32(64))
                                     )
-                                    * cutlass.Int64(ar_maxt)
-                                    + cutlass.Int64(t)
-                                ) * cutlass.Int64(n_out // 2) + (
-                                    cutlass.Int64(n) // cutlass.Int64(2)
+                                    if cutlass.const_expr(ssmax_mode == 2):
+                                        _st_global_b16_from_f32(
+                                            ssmax_tail_ptr + tail_idx * cutlass.Int64(2),
+                                            val_scaled,
+                                        )
+                                    else:
+                                        _st_global_b16_zero(
+                                            ssmax_tail_ptr + tail_idx * cutlass.Int64(2)
+                                        )
+                            else:
+                                y.store(
+                                    cutlass.BFloat16(sums[j]),
+                                    idx=cutlass.Int32(t_idx * n_out) + n,
                                 )
-                                ar_off = cutlass.select_(ar_mode == cutlass.Int32(0), off0, off1)
-                                _st_global_b32(
-                                    ar_ws + ar_off * cutlass.Int64(4),
-                                    _bf16x2_word(totals[t], ar_hi),
-                                )
+                if cutlass.const_expr(ar_push > 0):
+                    _emit_ar_push_v4(
+                        totals,
+                        lane,
+                        n,
+                        num_tokens,
+                        n_out,
+                        mma_n,
+                        ar_ws,
+                        ar_flags,
+                        ar_rank,
+                        ar_mode,
+                        ar_world,
+                        ar_maxt,
+                    )
         prims.barrier_cta_sync(1, thread_count=128)
         if tx == 128:
             if cutlass.const_expr(ar_push == 2):
@@ -973,15 +1298,26 @@ def ml4_mx_gemv_jit(
     ar_ws: cutlass.Int64,
     ar_flags: cutlass.Int64,
     ar_rank: cutlass.Int32,
-    ar_mode: cutlass.Int32,
+    ar_mode: cutlass.Constexpr[int],
     ar_push: cutlass.Constexpr[int],
     ar_world: cutlass.Constexpr[int],
     ar_maxt: cutlass.Constexpr[int],
     mma_n: cutlass.Constexpr[int],
+    ssmax_pos_ptr: cutlass.Int64,
+    ssmax_s_ptr: cutlass.Int64,
+    ssmax_b_ptr: cutlass.Int64,
+    ssmax_tail_ptr: cutlass.Int64,
+    ssmax_s_st: cutlass.Int32,
+    ssmax_b_st: cutlass.Int32,
+    ssmax_tail_st: cutlass.Int32,
+    ssmax_tail_sh: cutlass.Int32,
+    ssmax_mode: cutlass.Constexpr[int],
+    ssmax_pos_i64: cutlass.Constexpr[bool],
     use_pdl: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
 ) -> None:
     assert x_bf16 or not x_swiglu, "x_swiglu requires x_bf16"
+    assert not (ssmax_mode > 0 and ar_push > 0), "ssmax epilogue and ar_push are mutually exclusive"
     k_tiles = num_k_tiles(k_in)
     tma_desc_w0 = _bytes_map(w0, k_in, n_out, CTA_M, cuda.TensorMapSwizzle.s128b)
     tma_desc_wsf0 = _atom_map(wsf0, (n_out // CTA_M) * k_tiles)
@@ -1014,6 +1350,16 @@ def ml4_mx_gemv_jit(
         ar_world,
         ar_maxt,
         mma_n,
+        ssmax_pos_ptr,
+        ssmax_s_ptr,
+        ssmax_b_ptr,
+        ssmax_tail_ptr,
+        ssmax_s_st,
+        ssmax_b_st,
+        ssmax_tail_st,
+        ssmax_tail_sh,
+        ssmax_mode,
+        ssmax_pos_i64,
     ).launch(
         grid=((n_out // CTA_M) * split, 1, 1),
         block=(THREADS, 1, 1),

@@ -239,9 +239,22 @@ def test_wave3_midm_routing_and_kcache_triton_guards() -> None:
     assert _pick_low_row_direct_splits(19, compiled, allow_ns8=True) == 8
     assert _pick_low_row_direct_splits(20, compiled, allow_ns8=True) is None
     assert _pick_low_row_direct_splits(16, compiled, allow_ns8=False) is None
-    assert supports_fused_vup(16, compiled, direct=True)
+    assert supports_fused_vup(8, compiled, direct=True)
+    assert supports_fused_vup(10, compiled, direct=True)
+    assert not supports_fused_vup(12, compiled, direct=True)
+    assert not supports_fused_vup(16, compiled, direct=True)
     assert not supports_fused_vup(20, compiled, direct=True)
     assert not supports_fused_vup(16, compiled, direct=False)
+    compiled_tp8 = CompiledDsMlaSparseDecode(
+        device_index=0,
+        num_heads=8,
+        num_sms=152,
+        fns={},
+        global_direct_fns={8: (None, None), 16: (None, None), 32: (None, None)},
+        combine_vup_fns={(8, 2): None, (8, 4): None, (16, 4): None, (32, 8): None},
+    )
+    assert supports_fused_vup(16, compiled_tp8, direct=True)
+    assert not supports_fused_vup(20, compiled_tp8, direct=True)
 
     # CPU tensor and below-threshold calls cleanly reject the Triton gather path.
     kc = torch.zeros((4, 32, 1, 132), dtype=torch.uint8)

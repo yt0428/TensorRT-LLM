@@ -234,6 +234,7 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
         skip_publish=True,
     )
     assert ws_no_mc.fused_skip_publish is None
+    assert ws_no_mc.fused_quant_skip_publish is None
     assert "parallel_poll_peers" not in recorded["pure"]
     assert "parallel_poll_peers" not in recorded["twoshot"]
     for key in ("fused", "fused_add2", "quant"):
@@ -257,6 +258,10 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert recorded["fused_skip_publish"]["skip_publish"] is True
     assert recorded["fused_skip_publish"]["multicast_publish"] is True
     assert recorded["fused_skip_publish"]["elide_self_rank"] is False
+    assert ws_mc.fused_quant_skip_publish == "quant_skip_publish"
+    assert recorded["quant_skip_publish"]["skip_publish"] is True
+    assert recorded["quant_skip_publish"]["multicast_publish"] is True
+    assert recorded["quant_skip_publish"]["elide_self_rank"] is False
 
     # Other capabilities explicitly disable parallel_poll_peers on fused compiles.
     cap[0] = (10, 0)

@@ -92,6 +92,7 @@ _SIGNAL_VALUE_INDEX = 1
 _SIGNAL_SLOT_COUNTS_INDEX = 2
 _SIGNAL_RELEASE_EPOCH_INDEX = _SIGNAL_SLOT_COUNTS_INDEX + _PING_PONG_SIZE
 _SIGNAL_STATE_SIZE = _SIGNAL_RELEASE_EPOCH_INDEX + 1
+_TAIL_FENCE_LAST_CTA_MIN_GRID_X = 192
 
 
 def _validate_multicast_publish(
@@ -273,6 +274,47 @@ def _advance_signal_if_last_cta(
             sem="release",
             scope="gpu",
         )
+
+
+@cute.jit
+def _tail_fence_sys(
+    release_epoch_ptr,
+    grid_x,
+    USE_DEVICE_SIGNAL_STATE: cutlass.Constexpr[bool],
+    PDL_RELEASE_STRICT: cutlass.Constexpr[bool],
+    TAIL_FENCE_LAST_CTA_MIN_GRID_X: cutlass.Constexpr[int],
+):
+    """Order prior CTA-synchronized Lamport clears/polls at `.sys` scope before kernel exit.
+
+    For small grids (`grid_x < TAIL_FENCE_LAST_CTA_MIN_GRID_X`) each CTA issues
+    `fence.acq_rel.sys` directly (overlaps in parallel with negligible cost).
+    For larger grids every CTA arrives on `release_epoch_ptr` with `atom.add.acq_rel.gpu`
+    so the last arriving CTA resets the counter and issues a single cumulative
+    `fence.acq_rel.sys` covering all prior CTAs' Lamport operations.
+    """
+    if cutlass.const_expr(
+        USE_DEVICE_SIGNAL_STATE and (not PDL_RELEASE_STRICT) and TAIL_FENCE_LAST_CTA_MIN_GRID_X > 0
+    ):
+        if grid_x >= cutlass.Int32(TAIL_FENCE_LAST_CTA_MIN_GRID_X):
+            done_before = prims.atomicrmw(
+                prims.AtomicOp.ADD,
+                release_epoch_ptr,
+                cutlass.Int32(1),
+                mem_order=prims.MemOrder.ACQ_REL,
+                syncscope=prims.MemScope.GPU,
+            )
+            if done_before == grid_x - cutlass.Int32(1):
+                cute.arch.store(
+                    release_epoch_ptr,
+                    cutlass.Int32(0),
+                    sem="release",
+                    scope="gpu",
+                )
+                _fence_acq_rel_sys()
+        else:
+            _fence_acq_rel_sys()
+    else:
+        _fence_acq_rel_sys()
 
 
 @cute.jit
@@ -885,6 +927,7 @@ def _tp_allreduce_bf16_oneshot_lamport_serving_kernel(
     USE_PDL: cutlass.Constexpr[bool],
     PDL_RELEASE_STRICT: cutlass.Constexpr[bool],
     LAST_CTA_SIGNAL_ADVANCE: cutlass.Constexpr[bool],
+    TAIL_FENCE_LAST_CTA_MIN_GRID_X: cutlass.Constexpr[int],
 ):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -1227,7 +1270,13 @@ def _tp_allreduce_bf16_oneshot_lamport_serving_kernel(
 
     prims.barrier_cta_sync(0)
     if tidx == 0:
-        _fence_acq_rel_sys()
+        _tail_fence_sys(
+            release_epoch_ptr,
+            grid_x,
+            USE_DEVICE_SIGNAL_STATE,
+            PDL_RELEASE_STRICT,
+            TAIL_FENCE_LAST_CTA_MIN_GRID_X,
+        )
 
     # A successor can launch here, but its entry wait precedes its signal-state
     # load, so it cannot select a Lamport slot until this grid has published it.
@@ -1340,6 +1389,7 @@ def _tp_allreduce_bf16_oneshot_lamport_serving(
     USE_PDL: cutlass.Constexpr[bool],
     PDL_RELEASE_STRICT: cutlass.Constexpr[bool],
     LAST_CTA_SIGNAL_ADVANCE: cutlass.Constexpr[bool],
+    TAIL_FENCE_LAST_CTA_MIN_GRID_X: cutlass.Constexpr[int],
 ) -> None:
     M = input_tensor.shape[0]
     active_numel = M * N
@@ -1365,6 +1415,7 @@ def _tp_allreduce_bf16_oneshot_lamport_serving(
         USE_PDL,
         PDL_RELEASE_STRICT,
         LAST_CTA_SIGNAL_ADVANCE,
+        TAIL_FENCE_LAST_CTA_MIN_GRID_X,
     ).launch(
         grid=(num_blocks, 1, 1),
         block=(THREADS_PER_BLOCK, 1, 1),
@@ -1628,6 +1679,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
     POLL_WAVE_SIZE: cutlass.Constexpr[int],
     FAST_CLEAR: cutlass.Constexpr[bool],
     SKIP_PUBLISH: cutlass.Constexpr[bool],
+    TAIL_FENCE_LAST_CTA_MIN_GRID_X: cutlass.Constexpr[int],
 ):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -2575,7 +2627,13 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
         prims.barrier_cluster_wait()
 
     if tidx == 0:
-        _fence_acq_rel_sys()
+        _tail_fence_sys(
+            release_epoch_ptr,
+            grid_x,
+            USE_DEVICE_SIGNAL_STATE,
+            PDL_RELEASE_STRICT,
+            TAIL_FENCE_LAST_CTA_MIN_GRID_X,
+        )
 
     # A successor can launch here, but its entry wait precedes its signal-state
     # load, so it cannot select a Lamport slot until this grid has published it.
@@ -2724,6 +2782,8 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
     PARALLEL_POLL_PEERS: cutlass.Constexpr[bool],
     POLL_WAVE_SIZE: cutlass.Constexpr[int],
     FAST_CLEAR: cutlass.Constexpr[bool],
+    SKIP_PUBLISH: cutlass.Constexpr[bool],
+    TAIL_FENCE_LAST_CTA_MIN_GRID_X: cutlass.Constexpr[int],
 ):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -3065,31 +3125,32 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                     in_w0, in_w1, in_w2, in_w3 = _ld_global_v4_u32(
                         input_tensor.iterator.toint() + base_idx_i64 * cutlass.Int64(2)
                     )
-                san_w0 = _sanitize_bf16x2_u32(in_w0)
-                san_w1 = _sanitize_bf16x2_u32(in_w1)
-                san_w2 = _sanitize_bf16x2_u32(in_w2)
-                san_w3 = _sanitize_bf16x2_u32(in_w3)
-                pub_offset = ping_base + cutlass.Int64(LOCAL_RANK) * numel_i64 + base_idx_i64
-                if MULTICAST_PUBLISH:
-                    _multimem_st_relaxed_sys_v4_b32(
-                        multicast_base + pub_offset * cutlass.Int64(2),
-                        san_w0,
-                        san_w1,
-                        san_w2,
-                        san_w3,
-                    )
-                else:
-                    for peer_ordinal in cutlass.range_constexpr(WORLD_SIZE):
-                        target_rank = PEER_ORDER[peer_ordinal]
-                        if (not ELIDE_SELF_RANK) or target_rank != LOCAL_RANK:
-                            _st_relaxed_sys_v4_b32(
-                                buffers[target_rank].iterator.toint()
-                                + pub_offset * cutlass.Int64(2),
-                                san_w0,
-                                san_w1,
-                                san_w2,
-                                san_w3,
-                            )
+                if cutlass.const_expr(not SKIP_PUBLISH):
+                    san_w0 = _sanitize_bf16x2_u32(in_w0)
+                    san_w1 = _sanitize_bf16x2_u32(in_w1)
+                    san_w2 = _sanitize_bf16x2_u32(in_w2)
+                    san_w3 = _sanitize_bf16x2_u32(in_w3)
+                    pub_offset = ping_base + cutlass.Int64(LOCAL_RANK) * numel_i64 + base_idx_i64
+                    if MULTICAST_PUBLISH:
+                        _multimem_st_relaxed_sys_v4_b32(
+                            multicast_base + pub_offset * cutlass.Int64(2),
+                            san_w0,
+                            san_w1,
+                            san_w2,
+                            san_w3,
+                        )
+                    else:
+                        for peer_ordinal in cutlass.range_constexpr(WORLD_SIZE):
+                            target_rank = PEER_ORDER[peer_ordinal]
+                            if (not ELIDE_SELF_RANK) or target_rank != LOCAL_RANK:
+                                _st_relaxed_sys_v4_b32(
+                                    buffers[target_rank].iterator.toint()
+                                    + pub_offset * cutlass.Int64(2),
+                                    san_w0,
+                                    san_w1,
+                                    san_w2,
+                                    san_w3,
+                                )
                 if IKET_PHASES:
                     cute.experimental.iket.range_pop()
                     cute.experimental.iket.range_push("ar_poll")
@@ -3184,59 +3245,60 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                             lane_value = cutlass.BFloat16(0.0)
                         sanitized_input_values[lane] = lane_value
 
-                if MULTICAST_PUBLISH:
-                    # One NVLS multicast store lands in slot[LOCAL_RANK] of every
-                    # rank (including this one); the fabric does the replication,
-                    # so egress bytes drop from (WORLD_SIZE-1)x to 1x. Sentinel
-                    # polling on the receiving side is unchanged.
-                    multicast_offset = (
-                        ping_base + cutlass.Int64(LOCAL_RANK) * numel_i64 + base_idx_i64
-                    )
-                    _multicast_publish_bf16x8(
-                        multicast_base + multicast_offset * cutlass.Int64(2),
-                        sanitized_input_values[
-                            0:_BF16_VEC_SIZE,
-                            cutlass.align(_ALIGNMENT_BYTES),
-                        ],
-                    )
-                for peer_ordinal in cutlass.range_constexpr(WORLD_SIZE):
-                    target_rank = PEER_ORDER[peer_ordinal]
-                    if (not MULTICAST_PUBLISH) and (
-                        (not ELIDE_SELF_RANK) or target_rank != LOCAL_RANK
-                    ):
-                        write_offset = (
+                if cutlass.const_expr(not SKIP_PUBLISH):
+                    if MULTICAST_PUBLISH:
+                        # One NVLS multicast store lands in slot[LOCAL_RANK] of every
+                        # rank (including this one); the fabric does the replication,
+                        # so egress bytes drop from (WORLD_SIZE-1)x to 1x. Sentinel
+                        # polling on the receiving side is unchanged.
+                        multicast_offset = (
                             ping_base + cutlass.Int64(LOCAL_RANK) * numel_i64 + base_idx_i64
                         )
-                        if USE_READY_FLAGS:
-                            ready_offset = (
-                                ping_ready_base
-                                + cutlass.Int64(LOCAL_RANK) * num_vectors_i64
-                                + vector_idx_i64
+                        _multicast_publish_bf16x8(
+                            multicast_base + multicast_offset * cutlass.Int64(2),
+                            sanitized_input_values[
+                                0:_BF16_VEC_SIZE,
+                                cutlass.align(_ALIGNMENT_BYTES),
+                            ],
+                        )
+                    for peer_ordinal in cutlass.range_constexpr(WORLD_SIZE):
+                        target_rank = PEER_ORDER[peer_ordinal]
+                        if (not MULTICAST_PUBLISH) and (
+                            (not ELIDE_SELF_RANK) or target_rank != LOCAL_RANK
+                        ):
+                            write_offset = (
+                                ping_base + cutlass.Int64(LOCAL_RANK) * numel_i64 + base_idx_i64
                             )
-                            buffer_arrays[target_rank].store(
-                                input_values,
-                                write_offset,
-                                _BF16_VEC_SIZE,
-                                alignment=_ALIGNMENT_BYTES,
-                                is_volatile=True,
-                            )
-                            prims.red(
-                                prims.ReductionOp.ADD,
-                                prims.ReductionType.S32,
-                                (ready_flags[target_rank].iterator + ready_offset).llvm_ptr,
-                                cutlass.Int32(1),
-                                mem_order=prims.MemOrder.RELEASE,
-                                mem_scope=prims.MemScope.SYS,
-                            )
-                        else:
-                            _st_relaxed_sys_bf16x8(
-                                buffers[target_rank].iterator.toint()
-                                + write_offset * cutlass.Int64(2),
-                                sanitized_input_values[
-                                    0:_BF16_VEC_SIZE,
-                                    cutlass.align(_ALIGNMENT_BYTES),
-                                ],
-                            )
+                            if USE_READY_FLAGS:
+                                ready_offset = (
+                                    ping_ready_base
+                                    + cutlass.Int64(LOCAL_RANK) * num_vectors_i64
+                                    + vector_idx_i64
+                                )
+                                buffer_arrays[target_rank].store(
+                                    input_values,
+                                    write_offset,
+                                    _BF16_VEC_SIZE,
+                                    alignment=_ALIGNMENT_BYTES,
+                                    is_volatile=True,
+                                )
+                                prims.red(
+                                    prims.ReductionOp.ADD,
+                                    prims.ReductionType.S32,
+                                    (ready_flags[target_rank].iterator + ready_offset).llvm_ptr,
+                                    cutlass.Int32(1),
+                                    mem_order=prims.MemOrder.RELEASE,
+                                    mem_scope=prims.MemScope.SYS,
+                                )
+                            else:
+                                _st_relaxed_sys_bf16x8(
+                                    buffers[target_rank].iterator.toint()
+                                    + write_offset * cutlass.Int64(2),
+                                    sanitized_input_values[
+                                        0:_BF16_VEC_SIZE,
+                                        cutlass.align(_ALIGNMENT_BYTES),
+                                    ],
+                                )
 
                 # Defined before the constexpr branches so the value survives staged
                 # control flow (DSL requirement, as in the fused RMSNorm kernel).
@@ -3542,7 +3604,13 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
         prims.barrier_cluster_wait()
 
     if tidx == 0:
-        _fence_acq_rel_sys()
+        _tail_fence_sys(
+            release_epoch_ptr,
+            grid_x,
+            USE_DEVICE_SIGNAL_STATE,
+            PDL_RELEASE_STRICT,
+            TAIL_FENCE_LAST_CTA_MIN_GRID_X,
+        )
 
     # A successor can launch here, but its entry wait precedes its signal-state
     # load, so it cannot select a Lamport slot until this grid has published it.
@@ -3716,6 +3784,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row(
     POLL_WAVE_SIZE: cutlass.Constexpr[int],
     FAST_CLEAR: cutlass.Constexpr[bool],
     SKIP_PUBLISH: cutlass.Constexpr[bool],
+    TAIL_FENCE_LAST_CTA_MIN_GRID_X: cutlass.Constexpr[int],
 ) -> None:
     M = input_tensor.shape[0]
     # The second input operand is unread with ADD_SECOND_INPUT off.
@@ -3763,6 +3832,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row(
         POLL_WAVE_SIZE,
         FAST_CLEAR,
         SKIP_PUBLISH,
+        TAIL_FENCE_LAST_CTA_MIN_GRID_X,
     ).launch(
         grid=(M * CTAS_PER_ROW, 1, 1),
         block=(THREADS_PER_BLOCK, 1, 1),
@@ -3817,6 +3887,7 @@ def _tp_allreduce_add2_residual_rms_norm_bf16_oneshot_lamport_split_row(
     POLL_WAVE_SIZE: cutlass.Constexpr[int],
     FAST_CLEAR: cutlass.Constexpr[bool],
     SKIP_PUBLISH: cutlass.Constexpr[bool],
+    TAIL_FENCE_LAST_CTA_MIN_GRID_X: cutlass.Constexpr[int],
 ) -> None:
     """The split-row fused launch whose partial is `input_tensor + input2_tensor`."""
     M = input_tensor.shape[0]
@@ -3864,6 +3935,7 @@ def _tp_allreduce_add2_residual_rms_norm_bf16_oneshot_lamport_split_row(
         POLL_WAVE_SIZE,
         FAST_CLEAR,
         SKIP_PUBLISH,
+        TAIL_FENCE_LAST_CTA_MIN_GRID_X,
     ).launch(
         grid=(M * CTAS_PER_ROW, 1, 1),
         block=(THREADS_PER_BLOCK, 1, 1),
@@ -3914,6 +3986,8 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row(
     PARALLEL_POLL_PEERS: cutlass.Constexpr[bool],
     POLL_WAVE_SIZE: cutlass.Constexpr[int],
     FAST_CLEAR: cutlass.Constexpr[bool],
+    SKIP_PUBLISH: cutlass.Constexpr[bool],
+    TAIL_FENCE_LAST_CTA_MIN_GRID_X: cutlass.Constexpr[int],
 ) -> None:
     M = input_tensor.shape[0]
     _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_kernel(
@@ -3955,6 +4029,8 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row(
         PARALLEL_POLL_PEERS,
         POLL_WAVE_SIZE,
         FAST_CLEAR,
+        SKIP_PUBLISH,
+        TAIL_FENCE_LAST_CTA_MIN_GRID_X,
     ).launch(
         grid=(M * CTAS_PER_ROW, 1, 1),
         block=(THREADS_PER_BLOCK, 1, 1),
@@ -5182,6 +5258,7 @@ def compile_pure_for_rank(
     use_pdl: bool = False,
     pdl_release_policy: str = "strict",
     last_cta_signal_advance: bool = False,
+    tail_fence_last_cta_min_grid_x: int = _TAIL_FENCE_LAST_CTA_MIN_GRID_X,
 ):
     cutlass.cuda.initialize_cuda_context(device_id)
     _validate_signal_advance_flags(
@@ -5273,6 +5350,7 @@ def compile_pure_for_rank(
         use_pdl,
         pdl_release_policy == "strict",
         last_cta_signal_advance,
+        tail_fence_last_cta_min_grid_x,
         options="--enable-tvm-ffi",
     )
 
@@ -5310,6 +5388,7 @@ def compile_fused_for_rank(
     parallel_poll_wave_size: int | None = None,
     fast_clear: bool | None = None,
     skip_publish: bool = False,
+    tail_fence_last_cta_min_grid_x: int = _TAIL_FENCE_LAST_CTA_MIN_GRID_X,
 ):
     """`add_second_input` compiles the split-row launch that takes a second bf16 `[M, n]`
     operand after the first and all-reduces their sum, `torch.add`'s bits, as this rank's
@@ -5511,6 +5590,7 @@ def compile_fused_for_rank(
         compile_args.append(parallel_poll_wave_size)
         compile_args.append(fast_clear)
         compile_args.append(skip_publish)
+        compile_args.append(tail_fence_last_cta_min_grid_x)
 
     return cute.compile(
         fused_host,
@@ -5545,10 +5625,14 @@ def compile_fused_out_quant_for_rank(
     parallel_poll_peers: bool | None = None,
     parallel_poll_wave_size: int | None = None,
     fast_clear: bool | None = None,
+    skip_publish: bool = False,
+    tail_fence_last_cta_min_grid_x: int = _TAIL_FENCE_LAST_CTA_MIN_GRID_X,
 ):
     cutlass.cuda.initialize_cuda_context(device_id)
     if n % _SCALE_BLOCK != 0:
         raise ValueError(f"n must be divisible by {_SCALE_BLOCK}, got {n}")
+    if skip_publish and (not split_rows or use_ready_flags):
+        raise ValueError("skip_publish requires split-row out-quant launch with sentinel readiness")
     _validate_ctas_per_row(ctas_per_row)
     if threads_per_block not in _OUT_QUANT_THREADS_PER_BLOCK_CHOICES:
         raise ValueError(
@@ -5718,6 +5802,8 @@ def compile_fused_out_quant_for_rank(
         parallel_poll_peers,
         parallel_poll_wave_size,
         fast_clear,
+        skip_publish,
+        tail_fence_last_cta_min_grid_x,
         options="--enable-tvm-ffi",
     )
 

@@ -74,7 +74,7 @@ def test_low_m_fixed_tactic_graph_and_offsets(cell, seed, certifying) -> None:  
 
 @pytest.mark.parametrize(
     "m,n",
-    [(m, 160) for m in (3, 32, 64, 128, 256, 2048, 16384)]
+    [(m, 160) for m in (3, 12, 16, 32, 64, 128, 256, 2048, 16384)]
     + [(16, 512), (16, 576), (24, 576), (32, 576)],
 )
 def test_low_m_protection_fallback(m, n) -> None:

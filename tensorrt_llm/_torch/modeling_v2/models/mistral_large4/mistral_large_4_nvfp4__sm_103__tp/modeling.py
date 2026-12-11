@@ -222,7 +222,12 @@ from .ops.gemm.ml4_ix_q_fused import ml4_ix_q_fused
 from .ops.gemm.ml4_ix_q_fused import precompile as precompile_ml4_ix_q_fused
 from .ops.gemm.ml4_mx_gemv import MAX_TOKENS as _ML4_GEMV_MAX_TOKENS
 from .ops.gemm.ml4_mx_gemv import MMA_WIDTHS as _ML4_GEMV_MMA_WIDTHS
-from .ops.gemm.ml4_mx_gemv import ml4_mx_gemv, ml4_mx_gemv_swiglu, prepare_r128c4_weight_scale
+from .ops.gemm.ml4_mx_gemv import (
+    ar_push_tuple_from_lamport,
+    ml4_mx_gemv,
+    ml4_mx_gemv_swiglu,
+    prepare_r128c4_weight_scale,
+)
 from .ops.gemm.ml4_mx_gemv import precompile as precompile_ml4_gemv
 from .ops.moe.ml4_moe_kernel import HIDDEN as _ML4_MOE_HIDDEN
 from .ops.moe.ml4_moe_kernel import SUPPORTED_INTER as _ML4_MOE_SUPPORTED_INTER
@@ -253,6 +258,11 @@ _PREFILL_VUP_FP8_MIN_ROWS = 256
 _ML4_MOE_ENGINE_MAX_TOKENS = 8
 _ML4_MOE_ENGINE_MAX_TOKENS_TP4 = 4
 _ML4_MOE_TP4_INTER = 1536
+_ML4_MOE_TP16_INTER = 384
+_ML4_MOE_AR_PUSH_MAX_TOKENS_TP16 = 4
+# Maximum decode tokens for fused wq+ssmax epilogue (TP4/TP8/TP16) and tp4_wo 128b AR-push.
+_ML4_WQ_SSMAX_MAX_TOKENS = 24
+_ML4_WO_AR_PUSH_MAX_TOKENS = 16
 # Upper context workspace ceiling (1.125 GiB): holds one 1M-context request whole and keeps
 # layer 35's shared NoPE latent cached across all 9 sharer layers up to 512K context KV.
 _CTX_WORKSPACE_MAX_ROWS = 1 << 20
@@ -360,6 +370,19 @@ def _run_parallel_in_capture(
     return r0, r1
 
 
+def _wo_ar_push_for_core(core: "MistralLarge4TpModelingV2") -> tuple | None:
+    """Return TP4 ``wo`` 128-bit multicast AR-push tuple when Lamport skip-publish is available."""
+    lamport = getattr(core, "_lamport", None)
+    if (
+        core.tp_size == 4
+        and lamport is not None
+        and getattr(lamport, "fused_skip_publish", None) is not None
+        and getattr(lamport, "fused_quant_skip_publish", None) is not None
+    ):
+        return ar_push_tuple_from_lamport(lamport, ar_push=2)
+    return None
+
+
 def _precompile_target_gemv(
     core: "MistralLarge4TpModelingV2", layers: list[SimpleNamespace]
 ) -> None:
@@ -367,6 +390,7 @@ def _precompile_target_gemv(
     if not layers or not layers[0].wq.is_cuda or torch.cuda.is_current_stream_capturing():
         return
     L0 = layers[0]
+    wo_ar = _wo_ar_push_for_core(core)
     dense_layer = next((L for L in layers if L.moe is None), None)
     moe_layer = next((L for L in layers if L.moe is not None), None)
     ix_layer = next((L for L in layers if L.indexer is not None), None)
@@ -376,6 +400,8 @@ def _precompile_target_gemv(
     for m in sorted(set(m_buckets)):
         precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m)
         precompile_ml4_gemv(L0.wo, L0.wo_s_r128c4, m)
+        if wo_ar is not None and m <= _ML4_WO_AR_PUSH_MAX_TOKENS:
+            precompile_ml4_gemv(L0.wo, L0.wo_s_r128c4, m, ar=wo_ar)
         if dense_layer is not None:
             precompile_ml4_gemv(dense_layer.mlp_gu, dense_layer.mlp_gu_s_r128c4, m)
             precompile_ml4_gemv(dense_layer.mlp_dn, dense_layer.mlp_dn_s_r128c4, m, x_swiglu=True)
@@ -386,6 +412,15 @@ def _precompile_target_gemv(
             precompile_ml4_gemv(moe_layer.mlp_dn, moe_layer.mlp_dn_s_r128c4, m, x_swiglu=False)
         if ix_layer is not None:
             precompile_ml4_gemv(ix_layer.indexer.wq_b, ix_layer.indexer.wq_b_s_r128c4, m)
+    ssmax_buckets = [w for w in (8, 16, _ML4_WQ_SSMAX_MAX_TOKENS) if w <= core.max_num_tokens]
+    if (
+        0 < core.max_num_tokens <= _ML4_WQ_SSMAX_MAX_TOKENS
+        and core.max_num_tokens not in ssmax_buckets
+    ):
+        ssmax_buckets.append(core.max_num_tokens)
+    for m in sorted(set(ssmax_buckets)):
+        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=True)
+        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=False)
     if ix_layer is not None and core.max_num_tokens > 0:
         precompile_ml4_ix_q_fused(
             ix_layer.indexer.wq_b,
@@ -623,7 +658,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
             self.tp_rank,
             self.tp_size,
             add_second_input=True,
-            skip_publish=(self.tp_size >= 8),
+            skip_publish=True,
         )
         # The selection gather's communicator flavor, as the engine's own collectives pick it:
         # the MPI session's, or the TP process group's when MPI is disabled.
@@ -1578,6 +1613,7 @@ class DecodeTarget:
         self._keys_fork = torch.cuda.Event()
         self._keys_ready = torch.cuda.Event()
         self._latent_ready = torch.cuda.Event()
+        self._wo_ar_push = _wo_ar_push_for_core(core)
         _precompile_target_gemv(core, self._layers)
         self._moe_states, self._moe_layers = _build_moe_engines(
             core, self._layers, self._norm0.device
@@ -1757,12 +1793,18 @@ class DecodeTarget:
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
         residual = h
         spec_metadata = kwargs.get("spec_metadata")
+        wo_ar = self._wo_ar_push if rows <= _ML4_WO_AR_PUSH_MAX_TOKENS else None
         for layer_idx, L in enumerate(self._layers):
             attn_out = self._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen)
-            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s)
+            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s, ar=wo_ar)
             if L.moe is None:
                 o = cute_dsl_allreduce_add_rmsnorm(
-                    partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
+                    partial,
+                    residual,
+                    L.ffn_norm,
+                    torch.empty_like(partial),
+                    core._lamport,
+                    skip_publish=(wo_ar is not None),
                 )
                 mlp = self._shared_mlp(o, L)
                 x = cute_dsl_allreduce_add_rmsnorm(
@@ -1770,7 +1812,12 @@ class DecodeTarget:
                 )
             else:
                 o, xq, xs = allreduce_add_rmsnorm_nvfp4(
-                    partial, residual, L.ffn_norm, L.moe.gscale, core._lamport
+                    partial,
+                    residual,
+                    L.ffn_norm,
+                    L.moe.gscale,
+                    core._lamport,
+                    skip_publish=(wo_ar is not None),
                 )
                 routed, shared = self._routed_and_shared_mlp(o, L, xq, xs)
                 x = allreduce_add2_rmsnorm(
@@ -1830,11 +1877,21 @@ class DecodeTarget:
                 self._latent_ready.record()
 
         def query():
-            q = ml4_mx_gemv(x, L.wq, L.wq_s_r128c4, weight_scale_dg=L.wq_s)
-            q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
-            ssmax_scaling_fused_q(
-                q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
-            )
+            if rows <= _ML4_WQ_SSMAX_MAX_TOKENS and pos.dtype == torch.int32:
+                q = ml4_mx_gemv(
+                    x,
+                    L.wq,
+                    L.wq_s_r128c4,
+                    weight_scale_dg=L.wq_s,
+                    ssmax=(pos, L.ssmax_s, L.ssmax_b, fq[..., core.kv_lora :], L.rope),
+                )
+                q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
+            else:
+                q = ml4_mx_gemv(x, L.wq, L.wq_s_r128c4, weight_scale_dg=L.wq_s)
+                q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
+                ssmax_scaling_fused_q(
+                    q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
+                )
             bmm_out(
                 torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
                 torch.transpose(fq[..., : core.kv_lora], 0, 1),
@@ -2226,11 +2283,16 @@ class LowMDecodeTarget:
         self._ar_push = (
             ar_push_desc_from_lamport(lamport)
             if (
-                core.tp_size >= 8
+                core.tp_size in (4, 8, 16)
                 and lamport is not None
                 and getattr(lamport, "fused_skip_publish", None) is not None
             )
             else None
+        )
+        self._ar_push_max_tokens = (
+            _ML4_MOE_AR_PUSH_MAX_TOKENS_TP16
+            if core.moe_inter == _ML4_MOE_TP16_INTER
+            else _ML4_MOE_ENGINE_MAX_TOKENS
         )
 
     def forward(
@@ -2272,11 +2334,18 @@ class LowMDecodeTarget:
         x = flashinfer_rmsnorm(h, decode._norm0, core.eps)
         residual = h
         spec_metadata = kwargs.get("spec_metadata")
+        wo_ar = decode._wo_ar_push if rows <= _ML4_WO_AR_PUSH_MAX_TOKENS else None
+        ar_push = self._ar_push if rows <= self._ar_push_max_tokens else None
         for layer_idx, L in enumerate(decode._layers):
             attn_out = decode._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen)
-            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s)
+            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s, ar=wo_ar)
             o = cute_dsl_allreduce_add_rmsnorm(
-                partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
+                partial,
+                residual,
+                L.ffn_norm,
+                torch.empty_like(partial),
+                core._lamport,
+                skip_publish=(wo_ar is not None),
             )
             if L.moe is None:
                 mlp = decode._shared_mlp(o, L)
@@ -2284,7 +2353,6 @@ class LowMDecodeTarget:
                     mlp, residual, L.next_norm, torch.empty_like(mlp), core._lamport
                 )
             else:
-                ar_push = self._ar_push
                 mlp = ml4_moe_engine(o, moe_handles[L.index], arp=ar_push)
                 x = cute_dsl_allreduce_add_rmsnorm(
                     mlp,

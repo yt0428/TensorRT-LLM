@@ -480,17 +480,29 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
         weight: torch.Tensor,
         global_scale: torch.Tensor,
         workspace: LamportWorkspace,
+        *,
+        skip_publish: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
         norm = torch.empty_like(partial)
-        if rows <= ONE_SHOT_ROWS:
+        if skip_publish:
+            if rows > ONE_SHOT_ROWS:
+                raise ValueError(f"skip_publish is one-shot only ({rows} rows > {ONE_SHOT_ROWS})")
+            if workspace.fused_quant_skip_publish is None:
+                raise ValueError("the workspace was built without skip_publish support")
+            compiled = workspace.fused_quant_skip_publish
+        elif rows <= ONE_SHOT_ROWS:
+            compiled = workspace.fused_quant
+        else:
+            compiled = None
+        if compiled is not None:
             hidden = partial.shape[1]
             codes = torch.empty(
                 (rows, hidden // _E2M1_PER_BYTE), dtype=torch.int8, device=partial.device
             )
             scales = torch.empty((rows, hidden // _SF_VEC), dtype=torch.int8, device=partial.device)
-            workspace.fused_quant(
+            compiled(
                 partial, residual, weight, global_scale, norm, codes, scales, residual,
                 *tail(workspace, fused=True),
             )  # fmt: skip
@@ -532,9 +544,18 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
         weight: torch.Tensor,
         global_scale: torch.Tensor,
         workspace: LamportWorkspace,
+        *,
+        skip_publish: bool = False,
     ) -> None:
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
+        if skip_publish:
+            assert rows <= ONE_SHOT_ROWS, (
+                f"skip_publish is one-shot only ({rows} rows > {ONE_SHOT_ROWS})"
+            )
+            assert workspace.fused_quant_skip_publish is not None, (
+                "the workspace was built without skip_publish support"
+            )
         assert global_scale.numel() == 1 and global_scale.dtype == torch.float32, (
             "global_scale must be a 1-element fp32 tensor"
         )

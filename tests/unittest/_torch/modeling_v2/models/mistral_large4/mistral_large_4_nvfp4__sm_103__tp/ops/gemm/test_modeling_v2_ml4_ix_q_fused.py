@@ -288,7 +288,7 @@ def test_triton_fp8_dg_prologues_and_midm_graph_replay() -> None:
 
     gen = torch.Generator(device="cuda").manual_seed(2026)
     shifts = torch.tensor((0, 8, 16, 24), dtype=torch.int32, device="cuda")
-    for m in (24, 43, 80, 256, 512):
+    for m in (17, 20, 24, 43, 80, 256, 512):
         x = torch.randn((m, K_IN), dtype=torch.bfloat16, device="cuda", generator=gen)
         w = torch.ones((K_IN,), dtype=torch.bfloat16, device="cuda")
         b = torch.zeros((K_IN,), dtype=torch.bfloat16, device="cuda")

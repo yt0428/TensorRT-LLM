@@ -324,12 +324,20 @@ def _ld_volatile_s32(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _st_global_b32_if(addr, value, pred, *, loc=None, ip=None):
+def _multimem_st_v4_f32_if(addr, w0, w1, w2, w3, pred, *, loc=None, ip=None):
     _asm(
         None,
-        [cutlass.Int64(addr), cutlass.Int32(value), cutlass.Int32(pred)],
-        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t@p st.relaxed.sys.global.b32 [$0], $1;\n\t}",
-        "l,r,r,~{memory}",
+        [
+            cutlass.Int64(addr),
+            cutlass.Int32(w0),
+            cutlass.Int32(w1),
+            cutlass.Int32(w2),
+            cutlass.Int32(w3),
+            cutlass.Int32(pred),
+        ],
+        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $5, 0;\n\t"
+        "@p multimem.st.relaxed.sys.global.v4.f32 [$0], {$1, $2, $3, $4};\n\t}",
+        "l,r,r,r,r,r,~{memory}",
         True,
         loc,
         ip,
@@ -375,8 +383,12 @@ def _ar_slot_word(arp, mode, t, cl):
     return _ld_volatile_s32(addr)
 
 
-def _ar_push_pre(ard, slot_raw, v, low, t, cl):
-    """Push bf16 channel pair (cl, cl + 1) to multicast all-reduce exchange (64-bit offsets).
+def _ar_push_pre(ard, slot_raw, v, lane, t, cl):
+    """Push 8 contiguous bf16 channels via 128-bit ``multimem.st.relaxed.sys.global.v4.f32``.
+
+    ``cl = (blk0 + bb) * 32 + 4 * (lane & 7) + (lane >> 3)`` maps 32 warp lanes onto 32
+    contiguous channels: 3 butterfly shuffles pack 4 consecutive bf16x2 words onto lanes
+    ``{0, 2, 4, 6}`` (``(lane & 25) == 0``), each holding a 16-byte aligned vector at ``cl``.
 
     ``ard = (mc, rank, world, maxt, mode, stride_bytes)`` supports:
     * ``mode == 0``: 2-slot parity exchange (``world`` in {4, 8, 16})
@@ -384,8 +396,13 @@ def _ar_push_pre(ard, slot_raw, v, low, t, cl):
     * ``mode == 2``: 3-slot ``McastGPUBuffer`` ``[3][t][rank][H]``
     """
     hi = cute.arch.shuffle_sync_bfly(v, 8)
-    pred = cutlass.select_(low, cutlass.Int32(1), cutlass.Int32(0))
-    cs = cutlass.select_(low, cl, cutlass.Int32(0))
+    w0 = _bf16x2_word(v, hi)
+    w1 = cute.arch.shuffle_sync_bfly(w0, 16)
+    w2 = cute.arch.shuffle_sync_bfly(w0, 1)
+    w3 = cute.arch.shuffle_sync_bfly(w1, 1)
+    is_vec = (lane & cutlass.Int32(25)) == cutlass.Int32(0)
+    pred = cutlass.select_(is_vec, cutlass.Int32(1), cutlass.Int32(0))
+    cs = cutlass.select_(is_vec, cl, cutlass.Int32(0))
     mc, rk, world, maxt, mode, stride_b = ard
     parity = cutlass.Int64(slot_raw & cutlass.Int32(1))
     slot3 = cutlass.Int64(slot_raw % cutlass.Int32(3))
@@ -405,7 +422,7 @@ def _ar_push_pre(ard, slot_raw, v, low, t, cl):
         off_m0 * cutlass.Int64(4),
         cutlass.select_(mode == cutlass.Int64(1), off_m1 * cutlass.Int64(4), byte_m2),
     )
-    _st_global_b32_if(mc + byte_off, _bf16x2_word(v, hi), pred)
+    _multimem_st_v4_f32_if(mc + byte_off, w0, w1, w2, w3, pred)
 
 
 @dsl_user_op
@@ -3609,11 +3626,8 @@ def ml4_moe_kernel(
                             )
                         out.store(cutlass.BFloat16(acc_o), idx=ch)
                         if ar_on:
-                            low_lane = (
-                                (lane >> cutlass.Int32(3)) & cutlass.Int32(1)
-                            ) == cutlass.Int32(0)
                             if cutlass.const_expr(AR_PRE):
-                                _ar_push_pre(ard, pars[bt], _bf16_round(acc_o), low_lane, t, cl)
+                                _ar_push_pre(ard, pars[bt], _bf16_round(acc_o), lane, t, cl)
                             else:
                                 ard_now = tuple(
                                     cutlass.Int64(
@@ -3622,7 +3636,7 @@ def ml4_moe_kernel(
                                     for i_ in (1, 3, 4, 5, 6, 7)
                                 )
                                 slot_now = _ar_slot_word(arp, ard_now[4], t, cl)
-                                _ar_push_pre(ard_now, slot_now, _bf16_round(acc_o), low_lane, t, cl)
+                                _ar_push_pre(ard_now, slot_now, _bf16_round(acc_o), lane, t, cl)
 
             if tidx == 0:
                 epochs.store(ep + cutlass.Int32(1), idx=bx)

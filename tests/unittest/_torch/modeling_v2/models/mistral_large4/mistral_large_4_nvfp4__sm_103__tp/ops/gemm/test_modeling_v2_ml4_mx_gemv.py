@@ -11,12 +11,16 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
     ML4_GEMV_CONFIGS,
     ML4_GEMV_MAX_M,
     ML4_PROJECTIONS,
+    ar_push_tuple_from_lamport,
     get_config,
     ml4_mx_gemv,
     ml4_mx_gemv_swiglu,
     prepare_r128c4_weight_scale,
     r128c4_to_deepgemm_weight_scale,
     serves,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling_fused_q import (  # noqa: E501
+    ssmax_scaling_fused_q,
 )
 
 __extra_import_path__ = ["../../../../.."]
@@ -140,3 +144,90 @@ def test_ml4_mx_gemv_cuda_graph_replay() -> None:
     torch.cuda.synchronize()
     eager1 = ml4_mx_gemv(x, w, ws_r128c4, weight_scale_dg=ws_dg)
     assert torch.equal(captured.view(torch.int16), eager1.view(torch.int16))
+
+
+@pytest.mark.cpu_only
+def test_ar_push_tuple_from_lamport_validation() -> None:
+    """`ar_push_tuple_from_lamport` validates multicast base and world size."""
+    from types import SimpleNamespace
+
+    state = torch.zeros(6, dtype=torch.int32)
+    ws = SimpleNamespace(multicast_base=0x20000, world=4, max_rows=16384, rank=2, state=state)
+    tup = ar_push_tuple_from_lamport(ws, ar_push=1)
+    assert tup == (0x20000, state.data_ptr(), 2, 4, 16384, 1, 1)
+    ws_no_mc = SimpleNamespace(multicast_base=0, world=4, max_rows=16384, rank=0, state=state)
+    assert ar_push_tuple_from_lamport(ws_no_mc) is None
+    ws_bad_world = SimpleNamespace(
+        multicast_base=0x20000, world=2, max_rows=16384, rank=0, state=state
+    )
+    assert ar_push_tuple_from_lamport(ws_bad_world) is None
+
+
+@_requires_sm103
+@pytest.mark.parametrize("n", (2048, 1024, 512))
+@pytest.mark.parametrize("m", (1, 2, 4, 8))
+@pytest.mark.parametrize("rope", (True, False))
+def test_ml4_mx_gemv_wq_ssmax_exact_parity(n: int, m: int, rope: bool) -> None:
+    """Fused wq + ssmax epilogue matches unfused ml4_mx_gemv + ssmax_scaling_fused_q bitwise."""
+    k = 6144
+    heads = n // 128
+    w, ws_r128c4, ws_dg = _weights(n, k, seed=900 + n)
+    x = _input(m, k, seed=950 + m)
+    gen = torch.Generator(device="cuda").manual_seed(1100 + n + m + int(rope))
+    # Exercise 0, negative padding clamp, mid-context, and 1M-1 boundary positions.
+    pos_vals = [0, 1048575, -1, 355123, 17, 65535, 524288, 1023][:m]
+    pos = torch.tensor(pos_vals, dtype=torch.int32, device="cuda")
+    ss_s = (torch.rand((heads,), generator=gen, device="cuda") * 0.66 - 0.08).to(torch.bfloat16)
+    ss_b = (torch.rand((heads,), generator=gen, device="cuda") * 0.70 + 0.90).to(torch.bfloat16)
+
+    fq_ref = torch.full((m, heads, 576), 3.25, dtype=torch.bfloat16, device="cuda")
+    fq_fused = fq_ref.clone()
+    q_ref = ml4_mx_gemv(x, w, ws_r128c4, weight_scale_dg=ws_dg)
+    q_ref3 = q_ref.view(m, heads, 128)
+    ssmax_scaling_fused_q(q_ref3, pos, ss_s, ss_b, q_ref3, fq_ref[..., 512:], rope)
+
+    q_fused = ml4_mx_gemv(
+        x, w, ws_r128c4, weight_scale_dg=ws_dg, ssmax=(pos, ss_s, ss_b, fq_fused[..., 512:], rope)
+    )
+    assert torch.equal(q_fused.view(torch.int16), q_ref.view(torch.int16))
+    assert torch.equal(fq_fused.view(torch.int16), fq_ref.view(torch.int16))
+
+
+@_requires_sm103
+def test_ml4_mx_gemv_wq_ssmax_cuda_graph_and_i64_pos() -> None:
+    """Fused wq + ssmax captures cleanly into a CUDA graph and supports int64 positions."""
+    m, n, k = 4, 2048, 6144
+    heads = n // 128
+    w, ws_r128c4, ws_dg = _weights(n, k, seed=1313)
+    x = _input(m, k, seed=1414)
+    gen = torch.Generator(device="cuda").manual_seed(1515)
+    pos = torch.tensor([0, 128, 32768, 1048575], dtype=torch.int64, device="cuda")
+    ss_s = (torch.rand((heads,), generator=gen, device="cuda") * 0.66 - 0.08).to(torch.bfloat16)
+    ss_b = (torch.rand((heads,), generator=gen, device="cuda") * 0.70 + 0.90).to(torch.bfloat16)
+    fq = torch.zeros((m, heads, 576), dtype=torch.bfloat16, device="cuda")
+
+    eager0 = ml4_mx_gemv(
+        x, w, ws_r128c4, weight_scale_dg=ws_dg, ssmax=(pos, ss_s, ss_b, fq[..., 512:], True)
+    )
+    fq_eager0 = fq.clone()
+    fq.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = ml4_mx_gemv(
+            x, w, ws_r128c4, weight_scale_dg=ws_dg, ssmax=(pos, ss_s, ss_b, fq[..., 512:], True)
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured.view(torch.int16), eager0.view(torch.int16))
+    assert torch.equal(fq.view(torch.int16), fq_eager0.view(torch.int16))
+
+    x.copy_(_input(m, k, seed=1616))
+    pos.copy_(torch.tensor([500000, -5, 1, 999999], dtype=torch.int64, device="cuda"))
+    graph.replay()
+    torch.cuda.synchronize()
+    fq_ref = torch.zeros_like(fq)
+    q_ref = ml4_mx_gemv(x, w, ws_r128c4, weight_scale_dg=ws_dg)
+    q_ref3 = q_ref.view(m, heads, 128)
+    ssmax_scaling_fused_q(q_ref3, pos, ss_s, ss_b, q_ref3, fq_ref[..., 512:], True)
+    assert torch.equal(captured.view(torch.int16), q_ref.view(torch.int16))
+    assert torch.equal(fq.view(torch.int16), fq_ref.view(torch.int16))

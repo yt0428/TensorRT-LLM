@@ -174,6 +174,8 @@ class LamportWorkspace:
     fused_add2: object = None
     #: The one-shot fused kernel whose caller already pushed into the Lamport multicast slot.
     fused_skip_publish: object = None
+    #: The one-shot fused+NVFP4-quant kernel whose caller already pushed into Lamport multicast.
+    fused_quant_skip_publish: object = None
 
 
 def build_workspace(
@@ -298,6 +300,7 @@ def build_workspace(
             **common,
         )
     fused_skip_publish = None
+    fused_quant_skip_publish = None
     if skip_publish and use_mc:
         fused_skip_publish = _ar.compile_fused_for_rank(
             rank,
@@ -306,6 +309,20 @@ def build_workspace(
             hidden,
             eps=eps,
             pdl_release_policy=_FUSED_PDL_POLICY,
+            prefetch_fused_inputs=True,
+            multicast_publish=True,
+            skip_publish=True,
+            **parallel_poll_kw,
+            **{**_FUSED_OPTIONS, "elide_self_rank": False},
+            **common,
+        )
+        fused_quant_skip_publish = _ar.compile_fused_out_quant_for_rank(
+            rank,
+            world,
+            dev.index,
+            hidden,
+            eps=eps,
+            pdl_release_policy=_FUSED_QUANT_PDL_POLICY,
             prefetch_fused_inputs=True,
             multicast_publish=True,
             skip_publish=True,
@@ -340,6 +357,7 @@ def build_workspace(
         fused_twoshot=fused_twoshot,
         fused_add2=fused_add2,
         fused_skip_publish=fused_skip_publish,
+        fused_quant_skip_publish=fused_quant_skip_publish,
     )
 
 

@@ -544,7 +544,7 @@ from .ml4_mx_gemv import ml4_mx_gemv as _ml4_mx_gemv  # noqa: E402
 from .ml4_mx_gemv import r128c4_to_deepgemm_weight_scale as _r128c4_to_dg  # noqa: E402
 
 #: Row-count crossover above which fused Triton LayerNorm+FP8 quant + DeepGEMM beats LN + GEMV.
-TRITON_LN_MIN_TOKENS = 24
+TRITON_LN_MIN_TOKENS = 17
 
 
 class Ml4IxQFused(OpWrapper):

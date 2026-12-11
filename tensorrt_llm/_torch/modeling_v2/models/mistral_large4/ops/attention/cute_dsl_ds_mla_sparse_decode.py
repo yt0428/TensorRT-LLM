@@ -210,6 +210,8 @@ def build(device_id: int, *, num_heads: int) -> CompiledDsMlaSparseDecode:
             }
             vup_keys: set[tuple[int, int]] = set()
             for r in range(1, GLOBAL_DIRECT_MAX_ROWS + 1):
+                if r * num_heads > _FUSED_VUP_MAX_ROW_HEADS:
+                    continue
                 ns = _select_low_row_direct_splits(
                     r, num_sms, global_direct_fns, allow_ns8=True, num_heads=num_heads
                 )
@@ -1156,6 +1158,22 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
                 rows=16,
                 heads=8,
                 h_q=8,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=614,
+                layers=1,
+                direct=True,
+                captured=True,
+            ),
+        ),
+        Cell(
+            why="SM103/SM107 tp4 batch 16 (16 heads, global_direct ns=8 + bmm_out fallback)",
+            spec=dict(
+                rows=16,
+                heads=16,
+                h_q=16,
                 topk=2048,
                 kv_len=32768,
                 page_size=32,

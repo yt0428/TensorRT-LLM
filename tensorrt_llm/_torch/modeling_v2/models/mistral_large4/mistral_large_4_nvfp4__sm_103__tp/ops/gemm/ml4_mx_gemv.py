@@ -21,6 +21,9 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, t
 from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
     flashinfer_silu_and_mul as _silu_and_mul,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling_fused_q import (  # noqa: E501
+    ssmax_scaling_fused_q as _ssmax_fused_q,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fp8_prequantized_swap_ab_gemm import (  # noqa: E501
     _per_element_scale,
 )
@@ -39,6 +42,7 @@ __all__ = [
     "ML4_PROJECTIONS",
     "Ml4MxGemv",
     "Ml4MxGemvSwiglu",
+    "ar_push_tuple_from_lamport",
     "get_config",
     "ml4_mx_gemv",
     "ml4_mx_gemv_swiglu",
@@ -325,6 +329,18 @@ def _placeholder_scales(k: int, device) -> torch.Tensor:
     return t
 
 
+def ar_push_tuple_from_lamport(
+    workspace, *, ar_push: int = 1, max_tokens: Optional[int] = None
+) -> Optional[tuple]:
+    """Build a ``mode=1`` AR-push tuple from ML4's ``LamportWorkspace``, or None if unsupported."""
+    mc = int(getattr(workspace, "multicast_base", 0) or 0)
+    world = int(getattr(workspace, "world", 0))
+    if mc == 0 or world not in (4, 8, 16):
+        return None
+    cap = workspace.max_rows if max_tokens is None else max_tokens
+    return (mc, int(workspace.state.data_ptr()), int(workspace.rank), world, int(cap), ar_push, 1)
+
+
 def _run(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -335,6 +351,8 @@ def _run(
     cfg: Optional[tuple] = None,
     use_pdl: Optional[bool] = None,
     ar: Optional[tuple] = None,
+    ssmax: Optional[tuple] = None,
+    compile_only: bool = False,
 ) -> Optional[torch.Tensor]:
     import cuda.bindings.driver as cuda_driver
     import cutlass.cute as cute
@@ -371,9 +389,9 @@ def _run(
 
     ar_ws, ar_flags, ar_rank, ar_mode, ar_push, ar_world, ar_maxt = (0, 0, 0, 0, 0, 1, 8)
     if ar is not None:
-        if split > 4 or n % 2 != 0:
+        if split > 4 or n % 8 != 0:
             raise ValueError(
-                f"ml4_mx_gemv: fused allreduce requires split <= 4 and even N, got split={split}, n={n}"
+                f"ml4_mx_gemv: fused allreduce requires split <= 4 and N % 8 == 0, got split={split}, n={n}"
             )
         if len(ar) == 7:
             ar_ws, ar_flags, ar_rank, ar_world, ar_maxt, ar_push, ar_mode = ar
@@ -382,6 +400,52 @@ def _run(
             ar_mode = 0
         if ar_push == 2:
             trigger_early = False
+
+    (
+        ssmax_pos_ptr,
+        ssmax_s_ptr,
+        ssmax_b_ptr,
+        ssmax_tail_ptr,
+        ssmax_s_st,
+        ssmax_b_st,
+        ssmax_tail_st,
+        ssmax_tail_sh,
+        ssmax_mode,
+        ssmax_pos_i64,
+    ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, False)
+    if ssmax is not None:
+        if ar_push > 0 or x_swiglu:
+            raise ValueError("ml4_mx_gemv: ssmax epilogue cannot be combined with ar or x_swiglu")
+        positions, ss_s, ss_b, tail, rope = ssmax
+        heads = n // 128
+        if (
+            positions.dtype not in (torch.int32, torch.int64)
+            or tuple(positions.shape) != (m,)
+            or not positions.is_contiguous()
+            or ss_s.dtype != torch.bfloat16
+            or ss_b.dtype != torch.bfloat16
+            or tuple(ss_s.shape) != (heads,)
+            or tuple(ss_b.shape) != (heads,)
+            or tail.dtype != torch.bfloat16
+            or tuple(tail.shape) != (m, heads, 64)
+            or tail.stride(2) != 1
+        ):
+            raise ValueError(
+                "ml4_mx_gemv: invalid ssmax operands "
+                f"(m={m}, heads={heads}, pos={tuple(positions.shape)}/{positions.dtype}, "
+                f"s={tuple(ss_s.shape)}/{ss_s.dtype}, b={tuple(ss_b.shape)}/{ss_b.dtype}, "
+                f"tail={tuple(tail.shape)}/{tail.stride()})"
+            )
+        ssmax_pos_ptr = int(positions.data_ptr())
+        ssmax_s_ptr = int(ss_s.data_ptr())
+        ssmax_b_ptr = int(ss_b.data_ptr())
+        ssmax_tail_ptr = int(tail.data_ptr())
+        ssmax_s_st = int(ss_s.stride(0))
+        ssmax_b_st = int(ss_b.stride(0))
+        ssmax_tail_st = int(tail.stride(0))
+        ssmax_tail_sh = int(tail.stride(1))
+        ssmax_mode = 2 if rope else 1
+        ssmax_pos_i64 = positions.dtype == torch.int64
 
     if use_pdl is None:
         use_pdl = get_env_enable_pdl()
@@ -398,10 +462,13 @@ def _run(
         st_async,
         True,  # x_bf16
         x_swiglu,
+        ar_mode,
         ar_push,
         ar_world,
         ar_maxt,
         mma_n,
+        ssmax_mode,
+        ssmax_pos_i64,
         use_pdl,
     )
 
@@ -454,10 +521,36 @@ def _run(
                     ar_world,
                     ar_maxt,
                     mma_n,
+                    ssmax_pos_ptr,
+                    ssmax_s_ptr,
+                    ssmax_b_ptr,
+                    ssmax_tail_ptr,
+                    ssmax_s_st,
+                    ssmax_b_st,
+                    ssmax_tail_st,
+                    ssmax_tail_sh,
+                    ssmax_mode,
+                    ssmax_pos_i64,
                     use_pdl,
                     stream,
                 )
-    fn(*tensor_args, m, ar_ws, ar_flags, ar_rank, ar_mode, stream)
+    if not compile_only:
+        fn(
+            *tensor_args,
+            m,
+            ar_ws,
+            ar_flags,
+            ar_rank,
+            ssmax_pos_ptr,
+            ssmax_s_ptr,
+            ssmax_b_ptr,
+            ssmax_tail_ptr,
+            ssmax_s_st,
+            ssmax_b_st,
+            ssmax_tail_st,
+            ssmax_tail_sh,
+            stream,
+        )
     return y
 
 
@@ -468,6 +561,9 @@ def precompile(
     *,
     x_swiglu: bool = False,
     use_pdl: Optional[bool] = None,
+    ssmax_rope: Optional[bool] = None,
+    ssmax_pos_dtype: torch.dtype = torch.int32,
+    ar: Optional[tuple] = None,
 ) -> bool:
     """Compile the kernel for ``(weight.shape, m, options)`` ahead of CUDA-graph capture."""
     n, k = tuple(weight.shape)
@@ -475,12 +571,23 @@ def precompile(
         return False
     dev = weight.device
     x = torch.zeros((m, 2 * k if x_swiglu else k), dtype=torch.bfloat16, device=dev)
+    ssmax = None
+    if ssmax_rope is not None:
+        heads = n // 128
+        pos = torch.zeros((m,), dtype=ssmax_pos_dtype, device=dev)
+        ss_s = torch.zeros((heads,), dtype=torch.bfloat16, device=dev)
+        ss_b = torch.ones((heads,), dtype=torch.bfloat16, device=dev)
+        tail = torch.empty((m, heads, 64), dtype=torch.bfloat16, device=dev)
+        ssmax = (pos, ss_s, ss_b, tail, bool(ssmax_rope))
     out = _run(
         x,
         weight,
         weight_scale,
         x_swiglu=x_swiglu,
         use_pdl=use_pdl,
+        ar=ar,
+        ssmax=ssmax,
+        compile_only=(ar is not None),
     )
     return out is not None
 
@@ -524,6 +631,7 @@ class Ml4MxGemv(OpWrapper):
         cfg: Optional[tuple] = None,
         use_pdl: Optional[bool] = None,
         ar: Optional[tuple] = None,
+        ssmax: Optional[tuple] = None,
     ) -> torch.Tensor:
         n, k = weight.shape
         m = input.shape[0]
@@ -536,13 +644,19 @@ class Ml4MxGemv(OpWrapper):
                 cfg=cfg,
                 use_pdl=use_pdl,
                 ar=ar,
+                ssmax=ssmax,
             )
             if out is None:
                 raise RuntimeError(f"ml4_mx_gemv rejected served shape ({m}, {n}, {k})")
             return out
         if cfg is not None or ar is not None:
             raise ValueError(f"ml4_mx_gemv: unsupported shape (m={m}, n={n}, k={k})")
-        return _deepgemm_linear(input, weight, weight_scale, weight_scale_dg)
+        out = _deepgemm_linear(input, weight, weight_scale, weight_scale_dg)
+        if ssmax is not None:
+            positions, ss_s, ss_b, tail, rope = ssmax
+            q3 = out.view(m, n // 128, 128)
+            _ssmax_fused_q(q3, positions, ss_s, ss_b, q3, tail, rope)
+        return out
 
     def reference(
         self,
@@ -551,7 +665,14 @@ class Ml4MxGemv(OpWrapper):
         weight_scale: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
-        return _reference_linear(input, weight, weight_scale)
+        out = _reference_linear(input, weight, weight_scale)
+        ssmax = kwargs.get("ssmax")
+        if ssmax is not None:
+            positions, ss_s, ss_b, _tail, rope = ssmax
+            q3 = out.view(input.shape[0], weight.shape[0] // 128, 128)
+            scaled, _ = _ssmax_fused_q.reference(q3, positions, ss_s, ss_b, q3, _tail, rope)
+            return scaled.reshape(out.shape)
+        return out
 
     def is_valid(
         self,
@@ -564,6 +685,7 @@ class Ml4MxGemv(OpWrapper):
         cfg: Optional[tuple] = None,
         use_pdl: Optional[bool] = None,
         ar: Optional[tuple] = None,
+        ssmax: Optional[tuple] = None,
     ) -> None:
         del weight_scale_dg, trigger_early, use_pdl
         assert input.dtype == torch.bfloat16 and input.dim() == 2 and input.is_contiguous(), (
@@ -577,6 +699,13 @@ class Ml4MxGemv(OpWrapper):
             assert serves(n, k, m, x_bf16=True, x_swiglu=False, cfg=cfg), (
                 f"ml4_mx_gemv: unsupported shape (m={m}, n={n}, k={k})"
             )
+        if ssmax is not None:
+            assert ar is None, "ml4_mx_gemv: ssmax and ar are mutually exclusive"
+            positions, ss_s, ss_b, tail, _rope = ssmax
+            heads = n // 128
+            assert tuple(positions.shape) == (m,)
+            assert tuple(ss_s.shape) == (heads,) and tuple(ss_b.shape) == (heads,)
+            assert tuple(tail.shape) == (m, heads, 64) and tail.stride(2) == 1
 
 
 class Ml4MxGemvSwiglu(OpWrapper):
