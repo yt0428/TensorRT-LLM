@@ -1663,6 +1663,8 @@ class DecodeTarget:
 class DraftModel(_BaseDraftModel):
     """SM103 DEP BF16 DSpark backbone and fused recurrent Markov head."""
 
+    _supports_raw_greedy_markov = True
+
     def __init__(self, shell, draft_config, *, cublas_op=None):
         super().__init__(shell, draft_config, cublas_op=cublas_op)
         self._fused_kv_a = None
@@ -1670,6 +1672,7 @@ class DraftModel(_BaseDraftModel):
         self._kv_stream = None
         self._kv_fork = None
         self._kv_join = None
+        self._raw_base_logits_for_greedy = False
 
     def _ensure_kv_stream(self, device: torch.device) -> None:
         if self._kv_stream is None or self._kv_stream.device != device:
@@ -1679,6 +1682,8 @@ class DraftModel(_BaseDraftModel):
 
     def logits_processor(self, hidden, lm_head, attn_metadata, gather):
         if gather and lm_head is getattr(self._shell, "lm_head", None) and callable(lm_head):
+            if self._raw_base_logits_for_greedy:
+                return lm_head(hidden)
             return _capped_logits(self._shell, hidden)
         logits = self._shell.logits_processor(hidden, lm_head, attn_metadata, gather)
         return tanh_softcap(logits, self._shell.softcap)
@@ -1778,7 +1783,8 @@ class DraftModel(_BaseDraftModel):
         output = w["draft_markov_output"]
         previous = first_prev_tokens.long()
         state = None
-        refined = torch.empty_like(base_logits)
+        softcap = self._shell.softcap if base_logits.dtype == torch.bfloat16 else None
+        refined = torch.empty(base_logits.shape, dtype=torch.float32, device=base_logits.device)
         for i in range(base_logits.shape[1]):
             joint = cublas_mm(
                 triton_markov_input(
@@ -1790,7 +1796,7 @@ class DraftModel(_BaseDraftModel):
             )
             state, emitted = triton_markov_gate(joint, state)
             bias = cublas_mm(emitted, output.t(), None, None)
-            previous = triton_markov_logits(base_logits[:, i], bias, refined[:, i])
+            previous = triton_markov_logits(base_logits[:, i], bias, refined[:, i], softcap=softcap)
         return refined
 
     def apply_markov_chain_greedy(
@@ -1805,6 +1811,7 @@ class DraftModel(_BaseDraftModel):
         output = w["draft_markov_output"]
         previous = first_prev_tokens.long()
         state = None
+        softcap = self._shell.softcap if base_logits.dtype == torch.bfloat16 else None
         steps = []
         for i in range(base_logits.shape[1]):
             joint = cublas_mm(
@@ -1817,7 +1824,7 @@ class DraftModel(_BaseDraftModel):
             )
             state, emitted = triton_markov_gate(joint, state)
             bias = cublas_mm(emitted, output.t(), None, None)
-            previous = triton_markov_logits(base_logits[:, i], bias, None)
+            previous = triton_markov_logits(base_logits[:, i], bias, None, softcap=softcap)
             steps.append(previous)
         return torch.stack(steps, dim=1)
 

@@ -351,14 +351,15 @@ def v_up_fp8_quantize_kernel(
 def _v_up_launch_config(rows: int) -> tuple[int, int, int, int]:
     """``(BLOCK_M, BLOCK_K, num_warps, num_stages)`` tuned for GB300 (152 SMs).
 
-    ``rows > 128`` uses ``(128, 64, 8, 3)`` (96 KB SMEM, 2 CTAs/SM occupancy, 2x ``v_b_t`` reuse).
+    ``rows <= 128`` uses ``BLOCK_K=128`` (4 K-steps instead of 8), and ``rows > 128`` uses
+    ``(128, 64, 8, 3)`` (96 KB SMEM, 2 CTAs/SM occupancy, 2x ``v_b_t`` reuse).
     """
-    if rows <= 32:
+    if rows <= 16:
         return 16, 128, 4, 4
     if rows <= 64:
-        return 32, 64, 4, 4
+        return 32, 128, 4, 3
     if rows <= 128:
-        return 64, 64, 8, 4
+        return 64, 128, 8, 3
     return 128, 64, 8, 3
 
 

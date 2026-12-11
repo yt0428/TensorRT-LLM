@@ -13,8 +13,17 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+from triton.language.extra.cuda import gdc_wait
 
 from tensorrt_llm._torch.speculative.vocab_parallel import argmax_combine
+
+
+@triton.jit
+def _mul_rn(a, b):
+    """fp32 product rounded to nearest with subnormals kept, matching `_widen_softcap_kernel`."""
+    return tl.inline_asm_elementwise(
+        "mul.rn.f32 $0, $1, $2;", "=f,f,f", [a, b], dtype=tl.float32, is_pure=True, pack=1
+    )
 
 
 @triton.jit
@@ -351,17 +360,29 @@ def markov_logits_kernel(
     part_max_ptr,
     part_idx_ptr,
     vocab,
+    inv_cap,
+    cap,
     CHUNKS: tl.constexpr,
     BLOCK_V: tl.constexpr,
     WRITE_OUT: tl.constexpr = True,
+    SOFTCAP: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
 ):
-    """`out[b] = base[b] + bias[b]` (fp32 plus a widened bf16) over one vocabulary chunk, and
-    the chunk's maximum with its first index. When `WRITE_OUT` is False, skips writing `out`."""
+    """`out[b] = base[b] + bias[b]` (fp32 or softcapped bf16 base plus a widened bf16 bias) over
+    one vocabulary chunk, and the chunk's maximum with its first index. When `WRITE_OUT` is False,
+    skips writing `out`. When `SOFTCAP` is True, applies bit-exact `cap * tanh(float(base) *
+    inv_cap)` inline before adding `bias`."""
     b = tl.program_id(0).to(tl.int64)
     chunk = tl.program_id(1)
     v = chunk * BLOCK_V + tl.arange(0, BLOCK_V)
     mask = v < vocab
+    if USE_PDL:
+        gdc_wait()
     x = tl.load(base_ptr + b * base_s_row + v, mask=mask, other=0.0)
+    if SOFTCAP:
+        y = _mul_rn(x.to(tl.float32), inv_cap)
+        t = tl.where(tl.abs(y) < 1.1754943508222875e-38, y, libdevice.tanh(y))
+        x = _mul_rn(t, cap)
     x = x + tl.load(bias_ptr + b * vocab + v, mask=mask, other=0.0).to(tl.float32)
     if WRITE_OUT:
         tl.store(out_ptr + b * out_s_row + v, x, mask=mask)

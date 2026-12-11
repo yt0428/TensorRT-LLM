@@ -368,6 +368,20 @@ class MistralLarge4DSparkWorker(DSparkWorker):
         self._step_draft_model = draft_model
         self._step_total_target_tokens = input_ids.shape[0]
         self._pending_ctx_projection = None
+        use_raw_greedy = (
+            draft_model is not None
+            and not spec_metadata.wants_advanced_draft_sampling
+            and getattr(draft_model, "has_markov_head", False)
+            and not getattr(draft_model, "markov_output_is_sharded", False)
+            and getattr(draft_model, "_supports_raw_greedy_markov", False)
+            and getattr(draft_model, "lilicorr", None) is None
+            and not getattr(draft_model, "has_candidate_selector", False)
+            and self._vocab_parallel is None
+            and self.guided_decoder is None
+            and (self._accept_stats is None or self._accept_stats.confidence_provider is None)
+        )
+        if use_raw_greedy:
+            draft_model._raw_base_logits_for_greedy = True
         try:
             return super()._forward_impl(
                 input_ids,
@@ -380,6 +394,8 @@ class MistralLarge4DSparkWorker(DSparkWorker):
                 resource_manager=resource_manager,
             )
         finally:
+            if use_raw_greedy:
+                draft_model._raw_base_logits_for_greedy = False
             self._drain_pending_ctx_projection()
             self._step_draft_model = None
             self._step_total_target_tokens = 0

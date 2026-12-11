@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import functools
 
+import numpy as np
 import torch
 import triton
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _dspark_draft_kernels as _kernels,
@@ -686,7 +688,12 @@ class TritonMarkovLogits(OpWrapper):
     )
 
     def __call__(
-        self, base: torch.Tensor, bias: torch.Tensor, out: torch.Tensor | None = None
+        self,
+        base: torch.Tensor,
+        bias: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        softcap: float | None = None,
     ) -> torch.Tensor:
         # MV2-EXCEPTION(op): companion chunked logit-add/argmax and reduction-finish kernels
         batch, vocab = bias.shape
@@ -696,9 +703,15 @@ class TritonMarkovLogits(OpWrapper):
         tokens = bias.new_empty((batch,), dtype=torch.int64)
         write_out = out is not None
         out_buf = out if write_out else base
+        do_softcap = softcap is not None
+        cap = float(softcap) if do_softcap else 1.0
+        inv_cap = float(np.float32(1.0) / np.float32(cap)) if do_softcap else 1.0
+        pdl = get_env_enable_pdl()
         _kernels.markov_logits_kernel[(batch, chunks)](
             base, base.stride(0), bias, out_buf, out_buf.stride(0), part_max, part_idx, vocab,
-            CHUNKS=chunks, BLOCK_V=_ARGMAX_BLOCK, WRITE_OUT=write_out, num_warps=8,
+            inv_cap, cap,
+            CHUNKS=chunks, BLOCK_V=_ARGMAX_BLOCK, WRITE_OUT=write_out, SOFTCAP=do_softcap,
+            USE_PDL=pdl, num_warps=8, enable_fp_fusion=not do_softcap, launch_pdl=pdl,
         )  # fmt: skip
         _kernels.argmax_finish_kernel[(batch,)](
             part_max, part_idx, tokens, CHUNKS=chunks, CHUNKS_P2=triton.next_power_of_2(chunks),
@@ -707,15 +720,30 @@ class TritonMarkovLogits(OpWrapper):
         return tokens
 
     def reference(
-        self, base: torch.Tensor, bias: torch.Tensor, out: torch.Tensor | None = None
+        self,
+        base: torch.Tensor,
+        bias: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        softcap: float | None = None,
     ) -> torch.Tensor:
-        summed = base + bias
+        base_f32 = (
+            torch.tanh(base.float() / float(softcap)) * float(softcap)
+            if softcap is not None
+            else base
+        )
+        summed = base_f32 + bias
         if out is not None:
             out.copy_(summed)
         return torch.argmax(summed, dim=-1)
 
     def is_valid(
-        self, base: torch.Tensor, bias: torch.Tensor, out: torch.Tensor | None = None
+        self,
+        base: torch.Tensor,
+        bias: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        softcap: float | None = None,
     ) -> None:
         if base.ndim != 2 or bias.ndim != 2 or base.shape != bias.shape:
             raise ValueError("base and bias must have matching 2-D shapes [batch, vocab]")
@@ -723,6 +751,8 @@ class TritonMarkovLogits(OpWrapper):
             raise ValueError("base needs unit last stride and bias must be contiguous")
         if out is not None and (out.shape != base.shape or out.stride(1) != 1):
             raise ValueError("out must match base shape with unit last stride")
+        if softcap is not None and (not np.isfinite(softcap) or softcap == 0.0):
+            raise ValueError(f"softcap must be finite and non-zero, got {softcap!r}")
 
 
 triton_draft_attention = TritonDraftAttention()

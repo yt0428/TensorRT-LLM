@@ -249,6 +249,21 @@ def test_markov_logits_cells(cell, certifying) -> None:  # noqa: F811
         assert bool((tokens == 1000).all())
     assert torch.equal(refined, expected)
 
+    # Fused BF16 softcap path matches standalone widen+softcap followed by markov_logits bitwise.
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.activation.triton_widen_softcap import (  # noqa: E501
+        triton_widen_softcap,
+    )
+
+    base_bf16 = _randn(batch, VOCAB, gen=gen, std=8.0)
+    capped = triton_widen_softcap(base_bf16, 30.0)
+    ref_out = torch.empty_like(capped)
+    got_out = torch.empty_like(capped)
+    ref_tok = markov_logits(capped, bias, ref_out)
+    got_tok = markov_logits(base_bf16, bias, got_out, softcap=30.0)
+    got_tok_greedy = markov_logits(base_bf16, bias, None, softcap=30.0)
+    assert torch.equal(got_out, ref_out)
+    assert torch.equal(got_tok, ref_tok) and torch.equal(got_tok_greedy, ref_tok)
+
 
 def test_draft_ops_graph_replay_and_guards() -> None:
     """Captured Markov chain + embed replay cleanly; invalid shapes are rejected by guards."""
@@ -290,6 +305,8 @@ def test_draft_ops_graph_replay_and_guards() -> None:
         embed_draft_block(
             previous, embedding, torch.zeros(1, MARKOV_RANK, dtype=torch.bfloat16, device="cuda"), 3
         )
+    with validating(markov_logits), pytest.raises(ValueError, match="softcap"):
+        markov_logits(base, bias, None, softcap=0.0)
 
 
 def test_markov_logits_nan_rows_return_valid_token() -> None:
