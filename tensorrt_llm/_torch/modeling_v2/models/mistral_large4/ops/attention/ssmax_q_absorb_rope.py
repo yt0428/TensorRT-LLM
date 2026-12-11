@@ -51,7 +51,7 @@ def _round_bf16(x):
     return r.to(tl.float32)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M", "max_pos"])
 def _ssmax_q_absorb_rope_kernel(
     q_ptr,  # bf16 [M, H, 128], unit stride over 128
     q_sm,
@@ -178,7 +178,7 @@ def _ssmax_q_absorb_rope_kernel(
                 r0 = (q0 * qc - q1 * qs).to(tl.bfloat16)
                 r1 = (q0 * qs + q1 * qc).to(tl.bfloat16)
                 tl.store(
-                    fq_base + m[:, None].to(tl.int64) * fq_sm + (KV_LORA_RANK + d[None, :]),
+                    fq_base + m[:, None].to(tl.int64) * fq_sm + (512 + d[None, :]),
                     tl.reshape(tl.join(r0, r1), [BLOCK_M, 64]),
                     mask=m_mask[:, None],
                 )
@@ -193,7 +193,7 @@ def _ssmax_q_absorb_rope_kernel(
                 ).to(tl.float32)
                 hi = (hi_raw * scale[:, None]).to(tl.bfloat16)
                 tl.store(
-                    fq_base + m[:, None].to(tl.int64) * fq_sm + (KV_LORA_RANK + d[None, :]),
+                    fq_base + m[:, None].to(tl.int64) * fq_sm + (512 + d[None, :]),
                     hi,
                     mask=m_mask[:, None],
                 )
@@ -201,7 +201,7 @@ def _ssmax_q_absorb_rope_kernel(
             if USE_PDL:
                 gdc_wait()
             tl.store(
-                fq_base + m[:, None].to(tl.int64) * fq_sm + (KV_LORA_RANK + d[None, :]),
+                fq_base + m[:, None].to(tl.int64) * fq_sm + (512 + d[None, :]),
                 tl.zeros([BLOCK_M, 64], dtype=tl.bfloat16),
                 mask=m_mask[:, None],
             )
