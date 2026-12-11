@@ -144,6 +144,15 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.indexer
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_indexer_q_side_fused import (  # noqa: E501
     ssmax_indexer_q_side_fused,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_q_absorb_rope import (  # noqa: E501
+    MAX_TOKENS as _ML4_Q_ABSORB_MAX_TOKENS,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_q_absorb_rope import (  # noqa: E501
+    SUPPORTED_HEADS as _ML4_Q_ABSORB_HEADS,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_q_absorb_rope import (  # noqa: E501
+    ssmax_q_absorb_rope,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling_fused_q import (
     ssmax_scaling_fused_q,
 )
@@ -420,9 +429,61 @@ def _precompile_target_gemv(
         and core.max_num_tokens not in ssmax_buckets
     ):
         ssmax_buckets.append(core.max_num_tokens)
+    use_q_absorb = (
+        core.heads in _ML4_Q_ABSORB_HEADS
+        and core.kv_lora == 512
+        and core.qk_dim == 128
+        and core.rope_dim == 64
+    )
     for m in sorted(set(ssmax_buckets)):
-        precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=True, ssmax_apply_rope=True)
+        if not use_q_absorb:
+            precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=True, ssmax_apply_rope=True)
         precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=False)
+    if use_q_absorb and core.max_num_tokens > 0:
+        qa_rows = [1] + ([17] if core.max_num_tokens > 16 else [])
+        dummy_rope = torch.zeros((1, core.rope_dim), dtype=torch.float32, device=L0.wq.device)
+        dummy_kb_64 = torch.zeros(
+            (core.heads, core.rope_dim, core.kv_lora),
+            dtype=L0.attn_norm.dtype,
+            device=L0.wq.device,
+        )
+        dummy_kb_128 = (
+            torch.zeros(
+                (core.heads, core.qk_dim, core.kv_lora),
+                dtype=L0.attn_norm.dtype,
+                device=L0.wq.device,
+            )
+            if core.max_num_tokens > _ML4_WQ_SSMAX_MAX_TOKENS
+            else None
+        )
+        for m_warm in qa_rows:
+            dummy_q = torch.zeros(
+                (m_warm, core.heads, core.qk_dim), dtype=L0.attn_norm.dtype, device=L0.wq.device
+            )
+            dummy_pos = torch.zeros((m_warm,), dtype=torch.int32, device=L0.wq.device)
+            dummy_fq = torch.empty(
+                (m_warm, core.heads, core.lat_dim), dtype=L0.attn_norm.dtype, device=L0.wq.device
+            )
+            ssmax_q_absorb_rope(
+                dummy_q,
+                dummy_kb_64,
+                dummy_pos,
+                L0.ssmax_s,
+                L0.ssmax_b,
+                dummy_fq,
+                True,
+                rope_table=dummy_rope,
+            )
+            if dummy_kb_128 is not None:
+                ssmax_q_absorb_rope(
+                    dummy_q,
+                    dummy_kb_128,
+                    dummy_pos,
+                    L0.ssmax_s,
+                    L0.ssmax_b,
+                    dummy_fq,
+                    False,
+                )
     if core.max_num_tokens > _ML4_WQ_SSMAX_MAX_TOKENS:
         dummy_q = torch.zeros(
             (1, core.heads, core.qk_dim), dtype=L0.attn_norm.dtype, device=L0.wq.device
@@ -1907,33 +1968,63 @@ class DecodeTarget:
                     step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
                 )  # fmt: skip
 
+        use_fused_q_absorb = (
+            rows <= _ML4_Q_ABSORB_MAX_TOKENS
+            and core.heads in _ML4_Q_ABSORB_HEADS
+            and core.kv_lora == 512
+            and core.qk_dim == 128
+            and core.rope_dim == 64
+            and (L.rope or rows > _ML4_WQ_SSMAX_MAX_TOKENS or pos.dtype != torch.int32)
+        )
+
         def query():
-            if rows <= _ML4_WQ_SSMAX_MAX_TOKENS and pos.dtype == torch.int32:
-                q = ml4_mx_gemv(
-                    x,
-                    L.wq,
-                    L.wq_s_r128c4,
-                    weight_scale_dg=L.wq_s,
-                    ssmax=(pos, L.ssmax_s, L.ssmax_b, fq[..., core.kv_lora :], L.rope, rope_table),
-                )
-                q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
-            else:
+            if use_fused_q_absorb:
                 q = ml4_mx_gemv(x, L.wq, L.wq_s_r128c4, weight_scale_dg=L.wq_s)
                 q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
-                ssmax_scaling_fused_q(
+                ssmax_q_absorb_rope(
                     q3,
+                    L.k_b,
                     pos,
                     L.ssmax_s,
                     L.ssmax_b,
-                    q3,
-                    fq[..., core.kv_lora :],
+                    fq,
                     L.rope,
                     rope_table=rope_table,
                 )
-            bmm_out(
-                torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
-                torch.transpose(fq[..., : core.kv_lora], 0, 1),
-            )  # fmt: skip
+            else:
+                if rows <= _ML4_WQ_SSMAX_MAX_TOKENS and pos.dtype == torch.int32:
+                    q = ml4_mx_gemv(
+                        x,
+                        L.wq,
+                        L.wq_s_r128c4,
+                        weight_scale_dg=L.wq_s,
+                        ssmax=(
+                            pos,
+                            L.ssmax_s,
+                            L.ssmax_b,
+                            fq[..., core.kv_lora :],
+                            L.rope,
+                            rope_table,
+                        ),
+                    )
+                    q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
+                else:
+                    q = ml4_mx_gemv(x, L.wq, L.wq_s_r128c4, weight_scale_dg=L.wq_s)
+                    q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
+                    ssmax_scaling_fused_q(
+                        q3,
+                        pos,
+                        L.ssmax_s,
+                        L.ssmax_b,
+                        q3,
+                        fq[..., core.kv_lora :],
+                        L.rope,
+                        rope_table=rope_table,
+                    )
+                bmm_out(
+                    torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
+                    torch.transpose(fq[..., : core.kv_lora], 0, 1),
+                )  # fmt: skip
             if L.owner and not latent_on_main:
                 lat = self._latent(x, L, s.nope_lat)
                 ds_mla_rope_append(
