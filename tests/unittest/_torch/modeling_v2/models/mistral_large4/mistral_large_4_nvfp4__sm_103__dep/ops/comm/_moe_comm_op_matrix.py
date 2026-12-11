@@ -572,6 +572,36 @@ def check_one_shot_sparse_combine_cells() -> None:
             if norm:
                 _bitwise(residual, ref_res, f"lamport_moe_combine_sparse {counts} residual")
                 _within_one_ulp(out, ref, f"lamport_moe_combine_sparse {counts} norm")
+                from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
+                    fp8_quantize_1x128_packed_ue8m0,
+                )
+
+                res_fp8 = res_in.clone()
+                out_f, fp8_c, fp8_s = combine_sparse(
+                    perm,
+                    idx,
+                    wts,
+                    ids_own,
+                    shared,
+                    res_fp8,
+                    w,
+                    1e-5,
+                    counts,
+                    local_experts,
+                    WS,
+                    emit_fp8=True,
+                )
+                _bitwise(res_fp8, ref_res, f"lamport_moe_combine_sparse emit_fp8 {counts} residual")
+                _bitwise(out_f, out, f"lamport_moe_combine_sparse emit_fp8 {counts} out")
+                ref_fp8_c, ref_fp8_s = fp8_quantize_1x128_packed_ue8m0(out_f)
+                _bitwise(fp8_c, ref_fp8_c, f"lamport_moe_combine_sparse emit_fp8 {counts} fp8_c")
+                assert fp8_s.stride() == ref_fp8_s.stride(), (
+                    counts,
+                    fp8_s.stride(),
+                    ref_fp8_s.stride(),
+                )
+                _bitwise(fp8_s, ref_fp8_s, f"lamport_moe_combine_sparse emit_fp8 {counts} fp8_s")
+                del res_fp8, out_f, fp8_c, fp8_s, ref_fp8_c, ref_fp8_s
             else:
                 _bitwise(out, ref, f"lamport_moe_combine_sparse {counts}")
             del d_args, perm, idx, wts, ids_own, shared, residual, res_in, out, every, ref, ref_res

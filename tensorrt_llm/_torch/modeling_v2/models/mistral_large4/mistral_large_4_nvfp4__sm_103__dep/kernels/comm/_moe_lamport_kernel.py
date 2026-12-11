@@ -32,6 +32,10 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (
+    quantize_k128_ue8m0_exponents,
+)
+
 #: bf16 -0.0 as int16: a word whose row has not landed.
 SENTINEL = tl.constexpr(-32768)
 #: Slots the device counter rotates over.
@@ -192,11 +196,17 @@ def _or_combine(a, b):
 
 
 @triton.jit
-def _round_bf16_f32(x):
-    """Round fp32 to bf16 (RN) and widen back without letting the compiler elide the round."""
-    r = tl.inline_asm_elementwise(
+def _cvt_f32_to_bf16(x):
+    """Round fp32 to bf16 (RN) without letting the compiler elide a subsequent widen."""
+    return tl.inline_asm_elementwise(
         "cvt.rn.bf16.f32 $0, $1;", "=h,r", [x], dtype=tl.bfloat16, is_pure=True, pack=1
     )
+
+
+@triton.jit
+def _round_bf16_f32(x):
+    """Round fp32 to bf16 (RN) and widen back without letting the compiler elide the round."""
+    r = _cvt_f32_to_bf16(x)
     return r.to(tl.float32)
 
 
@@ -781,6 +791,9 @@ def sparse_combine_kernel(
     row_off,
     tile_rows,
     ack_off,
+    fp8_ptr,
+    fp8_scale_ptr,
+    scale_ld,
     H: tl.constexpr,
     TOPK: tl.constexpr,
     LOCAL_EXPERTS: tl.constexpr,
@@ -789,6 +802,7 @@ def sparse_combine_kernel(
     TILES: tl.constexpr,
     NORM: tl.constexpr,
     SYNC_ACK: tl.constexpr = False,
+    EMIT_FP8: tl.constexpr = False,
 ):
     """Fused sparse MoE finalize + Lamport reduce-scatter with ``ids``-bitmask skipping for tile
     ``[row_off, row_off + tile_rows)``.
@@ -1002,10 +1016,6 @@ def sparse_combine_kernel(
                 r_val = tl.load(residual + io_row_off, mask=live, other=0.0).to(tl.float32)
                 h = (r_val + mlp.to(tl.float32)).to(tl.bfloat16)
                 tl.store(residual_out + io_row_off, h, mask=live)
-                hf = h.to(tl.float32)
-                inv = tl.math.rsqrt(tl.sum(hf * hf, axis=0) / H + eps)
-                w = tl.load(weight + cols, mask=live, other=0.0).to(tl.float32)
-                tl.store(out + io_row_off, (hf * inv * w).to(tl.bfloat16), mask=live)
                 if p0 >= 0:
                     tl.store(
                         buf + slot_base + tl.cast(p0, tl.int64) * region + slot_row_off,
@@ -1035,6 +1045,34 @@ def sparse_combine_kernel(
                             mask=live,
                             cache_modifier=".cs",
                         )
+                hf = h.to(tl.float32)
+                inv = tl.math.rsqrt(tl.sum(hf * hf, axis=0) / H + eps)
+                w = tl.load(weight + cols, mask=live, other=0.0).to(tl.float32)
+                if EMIT_FP8:
+                    y_bf16 = _cvt_f32_to_bf16(hf * inv * w)
+                    tl.store(out + io_row_off, y_bf16, mask=live)
+                    BLOCKS_FP8: tl.constexpr = BLOCK_H // 128
+                    WORDS_FP8: tl.constexpr = BLOCKS_FP8 // 4
+                    num_blocks = H // 128
+                    num_words = (num_blocks + 3) // 4
+                    y_f32 = tl.where(live, y_bf16.to(tl.float32), 0.0)
+                    y128 = tl.reshape(y_f32, [BLOCKS_FP8, 128])
+                    fp8_codes, exponent = quantize_k128_ue8m0_exponents(y128, BLOCKS_FP8)
+                    cols2 = tl.reshape(cols, [BLOCKS_FP8, 128])
+                    tl.store(fp8_ptr + own_j * H + cols2, fp8_codes, mask=cols2 < H)
+                    kb = tl.arange(0, BLOCKS_FP8)
+                    valid_exp = tl.where(kb < num_blocks, exponent, 0).to(tl.uint32)
+                    exp4 = tl.reshape(valid_exp, [WORDS_FP8, 4])
+                    shifts = (tl.arange(0, 4) * 8).to(tl.uint32)
+                    scale_word = tl.sum(exp4 << shifts[None, :], axis=1).to(tl.int32, bitcast=True)
+                    wc = tl.arange(0, WORDS_FP8)
+                    tl.store(
+                        fp8_scale_ptr + wc.to(tl.int64) * scale_ld + own_j,
+                        scale_word,
+                        mask=wc < num_words,
+                    )
+                else:
+                    tl.store(out + io_row_off, (hf * inv * w).to(tl.bfloat16), mask=live)
             else:
                 sum_sq = tl.zeros((), dtype=tl.float32)
                 for t in range(TILES):
@@ -1135,7 +1173,47 @@ def sparse_combine_kernel(
                     io_row_off = io_row_base + cols
                     hf = tl.load(residual_out + io_row_off, mask=live, other=0.0).to(tl.float32)
                     w = tl.load(weight + cols, mask=live, other=0.0).to(tl.float32)
-                    tl.store(out + io_row_off, (hf * inv * w).to(tl.bfloat16), mask=live)
+                    if EMIT_FP8:
+                        y_bf16 = _cvt_f32_to_bf16(hf * inv * w)
+                        tl.store(out + io_row_off, y_bf16, mask=live)
+                        BLOCKS_FP8: tl.constexpr = BLOCK_H // 128
+                        WORDS_FP8: tl.constexpr = BLOCKS_FP8 // 4
+                        num_blocks = H // 128
+                        num_words = (num_blocks + 3) // 4
+                        y_f32 = tl.where(live, y_bf16.to(tl.float32), 0.0)
+                        y128 = tl.reshape(y_f32, [BLOCKS_FP8, 128])
+                        fp8_codes, exponent = quantize_k128_ue8m0_exponents(y128, BLOCKS_FP8)
+                        cols2 = tl.reshape(cols, [BLOCKS_FP8, 128])
+                        tl.store(fp8_ptr + own_j * H + cols2, fp8_codes, mask=cols2 < H)
+                        kb = t * BLOCKS_FP8 + tl.arange(0, BLOCKS_FP8)
+                        valid_exp = tl.where(kb < num_blocks, exponent, 0).to(tl.uint32)
+                        exp4 = tl.reshape(valid_exp, [WORDS_FP8, 4])
+                        shifts = (tl.arange(0, 4) * 8).to(tl.uint32)
+                        scale_word = tl.sum(exp4 << shifts[None, :], axis=1).to(
+                            tl.int32, bitcast=True
+                        )
+                        wc = t * WORDS_FP8 + tl.arange(0, WORDS_FP8)
+                        tl.store(
+                            fp8_scale_ptr + wc.to(tl.int64) * scale_ld + own_j,
+                            scale_word,
+                            mask=wc < num_words,
+                        )
+                    else:
+                        tl.store(out + io_row_off, (hf * inv * w).to(tl.bfloat16), mask=live)
+        if EMIT_FP8:
+            if pid == 0 and row_off == 0:
+                n_own_total = _count(rank, c0, c1, c2, c3, c4, c5, c6, c7)
+                WORDS_P: tl.constexpr = BLOCK_H // 512
+                num_words = ((H // 128) + 3) // 4
+                for pr in range(n_own_total, scale_ld):
+                    pr_i64 = tl.cast(pr, tl.int64)
+                    for t in range(TILES):
+                        wc = t * WORDS_P + tl.arange(0, WORDS_P)
+                        tl.store(
+                            fp8_scale_ptr + wc.to(tl.int64) * scale_ld + pr_i64,
+                            tl.zeros([WORDS_P], tl.int32),
+                            mask=wc < num_words,
+                        )
     else:
         for task in range(pid, n_own * TILES, programs):
             t = task % TILES

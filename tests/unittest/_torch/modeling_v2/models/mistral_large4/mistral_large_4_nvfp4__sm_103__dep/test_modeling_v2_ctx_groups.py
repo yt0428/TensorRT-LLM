@@ -166,7 +166,8 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
     ctx_big = _target(room)._ctx_workspace(step_big, 2000, torch.device("cpu"))
     assert ctx_big.ws_rows_needed == 602000 and not ctx_big.can_keep_shared
 
-    # Prefill indexer tiling uses 1<<27 ceiling without 152-row cap and builds schedules once.
+    # Prefill indexer tiling uses 1<<28 up to 453K keys and caps at 1<<27 past that
+    # so 512K/1M remain in GVR prefill Tiers 1/0 (<=296 / <=148 rows) with lower peak HBM.
     sched_calls = []
     monkeypatch.setattr(
         M,
@@ -178,7 +179,7 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
         _max_ctx_len=1048576,
         prefill_logits_budget=M._prefill_logits_budget(16384, 1048576),
     )
-    assert t_ix.core.prefill_logits_budget == 1 << 27
+    assert t_ix.core.prefill_logits_budget == 1 << 28
     tc = 1000
     ix_step = dict(
         indexer_prefill_chunks=None,
@@ -189,8 +190,25 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
         host_cu_ctx_kv=[0, 330000],
     )
     plan = t_ix._ix_plan(ix_step, tc, 32)
-    assert [(lo, hi) for lo, hi, *_ in plan[0].tiles] == [(0, 406), (406, 812), (812, 1000)]
-    assert sched_calls == [(406, 330000, 32), (406, 330000, 32), (188, 330000, 32)]
+    assert [(lo, hi) for lo, hi, *_ in plan[0].tiles] == [(0, 813), (813, 1000)]
+    assert sched_calls == [(813, 330000, 32), (187, 330000, 32)]
+    for n_k_big, expected_tile in ((524288, 256), (1048576, 128)):
+        sched_calls.clear()
+        big_tc = expected_tile + 17
+        big_step = dict(
+            indexer_prefill_chunks=None,
+            num_ctx_kv_tokens=n_k_big,
+            cu_seqlen_ks=torch.zeros(big_tc, dtype=torch.int32),
+            cu_seqlen_ke=torch.full((big_tc,), n_k_big, dtype=torch.int32),
+            host_cu_ctx_new=[0, big_tc],
+            host_cu_ctx_kv=[0, n_k_big],
+        )
+        big_plan = t_ix._ix_plan(big_step, big_tc, 32)
+        assert [(lo, hi) for lo, hi, *_ in big_plan[0].tiles] == [
+            (0, expected_tile),
+            (expected_tile, big_tc),
+        ]
+        assert sched_calls == [(expected_tile, n_k_big, 32), (17, n_k_big, 32)]
 
     # One-shot Lamport vs A2A / NCCL crossover.
     comm_dep4 = MoeCommHandle(
@@ -286,22 +304,27 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     target.core = _NoSideStreamCore()
 
     o = torch.ones((4, 8), dtype=torch.bfloat16).as_subclass(_NoRecordStreamTensor)
+    o_fp8 = torch.ones((4, 8), dtype=torch.uint8).as_subclass(_NoRecordStreamTensor)
+    o_fp8_s = torch.ones((4, 1), dtype=torch.int32).as_subclass(_NoRecordStreamTensor)
+    fp4_c = torch.ones((4, 4), dtype=torch.uint8).as_subclass(_NoRecordStreamTensor)
+    fp4_s = torch.ones((4,), dtype=torch.uint8).as_subclass(_NoRecordStreamTensor)
     residual = torch.full((4, 8), 2.0, dtype=torch.bfloat16)
     shared_out = torch.full((4, 8), 3.0, dtype=torch.bfloat16).as_subclass(_NoRecordStreamTensor)
     routed_out = torch.full((4, 8), 5.0, dtype=torch.bfloat16)
 
-    def fake_dense(inp, L):
-        calls.append("dense")
-        assert inp is o
+    def fake_dense_prequant(inp_c, inp_s, L, out=None):
+        calls.append("dense_prequant")
+        assert inp_c is o_fp8 and inp_s is o_fp8_s and out is None
         return shared_out
 
-    def fake_own(core, m, inp):
-        calls.append("own")
+    def fake_routing(core, m, inp):
+        calls.append("routing")
         assert inp is o
-        return (inp, inp, inp, inp)
+        return (inp, inp)
 
     def fake_dispatch(*args):
         calls.append("dispatch")
+        assert args[0] is fp4_c and args[1] is fp4_s
         return ("g_codes", "g_scales", "g_ids", "g_weights")
 
     def fake_payload(counts, comm):
@@ -313,22 +336,32 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         assert gathered == ("g_codes", "g_scales", "g_ids", "g_weights")
         return routed_out
 
-    def fake_combine(routed_all, shared, res, next_norm, eps, counts, comm):
-        calls.append("combine")
+    def fake_combine(routed_all, shared, res, next_norm, eps, counts, comm, *, emit_fp8=False):
+        calls.append(f"combine(fp8={emit_fp8})")
         assert routed_all is routed_out and shared is shared_out and res is residual
-        return routed_all + shared + res
+        val = routed_all + shared + res
+        return (val, "c_fp8", "s_fp8") if emit_fp8 else val
 
-    target._dense = fake_dense
-    monkeypatch.setattr(M, "_own_expert_inputs", fake_own)
+    target._dense_prequant = fake_dense_prequant
+    monkeypatch.setattr(M, "_own_routing", fake_routing)
     monkeypatch.setattr(M, "moe_dispatch", fake_dispatch)
     monkeypatch.setattr(M, "moe_combine_payload", fake_payload)
     monkeypatch.setattr(M, "_routed_experts", fake_routed)
     monkeypatch.setattr(M, "moe_combine", fake_combine)
 
     L_moe = SimpleNamespace(moe=object(), next_norm=object())
-    out, out_res = target._moe(o, L_moe, residual, (4, 4, 4, 4))
-    assert calls == ["dense", "own", "dispatch", "payload", "routed", "combine"]
-    assert out_res is residual
+    o_pack = [o, o_fp8, o_fp8_s, fp4_c, fp4_s]
+    out, out_fp8, out_res = target._moe(o_pack, L_moe, residual, (4, 4, 4, 4), emit_fp8=True)
+    assert o_pack == []
+    assert calls == [
+        "dense_prequant",
+        "routing",
+        "dispatch",
+        "payload",
+        "routed",
+        "combine(fp8=True)",
+    ]
+    assert out_res is residual and out_fp8 == ("c_fp8", "s_fp8")
     assert torch.equal(out, torch.full((4, 8), 10.0, dtype=torch.bfloat16))
 
     # Tiled sparse Lamport + zero-record_stream event-synced overlap path.
@@ -372,17 +405,19 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         ),
     )
 
-    def fake_dense_into(inp, L, out_buf):
+    def fake_dense_into(inp_c, inp_s, L, out_buf):
         ov_events.append("dense_into")
-        assert inp is o
+        assert inp_c is o_fp8 and inp_s is o_fp8_s
         out_buf.fill_(3.0)
 
     def fake_routed_perm(core, m, gathered):
         ov_events.append("routed_perm")
         return ("perm", "idx", "g_weights")
 
-    def fake_sparse_combine(perm, idx, gw, ids_own, sh, res, nn, eps, counts, le, ws):
-        ov_events.append("sparse_combine")
+    def fake_sparse_combine(
+        perm, idx, gw, ids_own, sh, res, nn, eps, counts, le, ws, *, emit_fp8=False
+    ):
+        ov_events.append(f"sparse_combine(fp8={emit_fp8})")
         assert (perm, idx, gw, ids_own, le, ws) == (
             "perm",
             "idx",
@@ -392,13 +427,18 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
             lamport_sentinel,
         )
         assert sh is shared_buf and res is residual
-        return sh + res
+        val = sh + res
+        return (val, "sc_fp8", "ss_fp8") if emit_fp8 else val
 
     ov_target._dense_into = fake_dense_into
     monkeypatch.setattr(M, "_routed_experts_permuted", fake_routed_perm)
     monkeypatch.setattr(M, "lamport_moe_combine_sparse", fake_sparse_combine)
     shared_buf = torch.zeros((4, 8), dtype=torch.bfloat16).as_subclass(_NoRecordStreamTensor)
-    ov_out, ov_res = ov_target._moe(o, L_moe, residual, (4, 4, 4, 4), shared_buf=shared_buf)
+    ov_pack = [o, o_fp8, o_fp8_s, fp4_c, fp4_s]
+    ov_out, ov_fp8, ov_res = ov_target._moe(
+        ov_pack, L_moe, residual, (4, 4, 4, 4), shared_buf=shared_buf, emit_fp8=True
+    )
+    assert ov_pack == []
     assert ov_events == [
         "fork.record(main)",
         "side.wait(fork)",
@@ -406,9 +446,9 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         "join.record(side)",
         "routed_perm",
         "main.wait(join)",
-        "sparse_combine",
+        "sparse_combine(fp8=True)",
     ]
-    assert ov_res is residual
+    assert ov_res is residual and ov_fp8 == ("sc_fp8", "ss_fp8")
     assert torch.equal(ov_out, torch.full((4, 8), 5.0, dtype=torch.bfloat16))
 
     # Lazy MoeAlltoAllWorkspace allocation & hybrid tiled-Lamport vs A2A routing crossover.

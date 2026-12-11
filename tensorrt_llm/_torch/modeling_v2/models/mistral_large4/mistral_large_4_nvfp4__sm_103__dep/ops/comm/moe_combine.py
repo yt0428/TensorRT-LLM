@@ -14,7 +14,11 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducesca
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (
     flashinfer_fused_add_rmsnorm,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
+    fp8_quantize_1x128_packed_ue8m0,
+)
 
+from ..norm.fused_add_rmsnorm_quantize import add2_rmsnorm_fp8_quantize
 from ._moe_workspace import MoeCommHandle, get_a2a, use_one_shot
 from .a2a_moe_combine import a2a_moe_combine
 from .lamport_moe_combine import lamport_moe_combine
@@ -64,24 +68,44 @@ class MoeCombine(OpWrapper):
         eps: float,
         counts: Sequence[int],
         comm: MoeCommHandle,
-    ) -> torch.Tensor:
+        *,
+        emit_fp8: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if use_one_shot(counts, comm):
-            return lamport_moe_combine(
+            out = lamport_moe_combine(
                 partial, shared, residual, norm_weight, eps, counts, comm.lamport
             )
+            if emit_fp8:
+                fp8_codes, fp8_scale = fp8_quantize_1x128_packed_ue8m0(out)
+                return out, fp8_codes, fp8_scale
+            return out
         # MV2-EXCEPTION(op): shape-boundary fallback past one-shot crossover uses
-        # a2a_moe_combine/reducescatter + add + optional flashinfer_fused_add_rmsnorm.
+        # a2a_moe_combine/reducescatter + fused add2_rmsnorm_fp8_quantize (or in-place add).
         a2a = get_a2a(comm)
         if a2a is not None:
             routed = a2a_moe_combine(partial, a2a)
         else:
             sizes = None if len(set(counts)) == 1 else list(counts)
             routed = reducescatter(partial, sizes, comm.dp_group, comm.dp_pg)
-        routed.add_(shared)
-        mlp = routed
         if residual is None:
-            return mlp
-        out, _ = flashinfer_fused_add_rmsnorm(mlp, residual, norm_weight, eps)
+            routed.add_(shared)
+            if emit_fp8:
+                fp8_codes, fp8_scale = fp8_quantize_1x128_packed_ue8m0(routed)
+                return routed, fp8_codes, fp8_scale
+            return routed
+        if routed.is_cuda and routed.shape[1] % 128 == 0:
+            out, fp8_codes, fp8_scale, _ = add2_rmsnorm_fp8_quantize(
+                routed, shared, residual, norm_weight, eps, emit_fp8=emit_fp8
+            )
+            if emit_fp8:
+                assert fp8_codes is not None and fp8_scale is not None
+                return out, fp8_codes, fp8_scale
+            return out
+        routed.add_(shared)
+        out, _ = flashinfer_fused_add_rmsnorm(routed, residual, norm_weight, eps)
+        if emit_fp8:
+            fp8_codes, fp8_scale = fp8_quantize_1x128_packed_ue8m0(out)
+            return out, fp8_codes, fp8_scale
         return out
 
     def reference(
@@ -127,6 +151,8 @@ class MoeCombine(OpWrapper):
         eps: float,
         counts: Sequence[int],
         comm: MoeCommHandle,
+        *,
+        emit_fp8: bool = False,
     ) -> None:
         if use_one_shot(counts, comm):
             lamport_moe_combine.is_valid(
@@ -134,6 +160,10 @@ class MoeCombine(OpWrapper):
             )
             return
         assert (residual is None) == (norm_weight is None), "residual and norm_weight go together"
+        if emit_fp8:
+            assert shared.shape[1] % 128 == 0, (
+                f"emit_fp8 requires hidden % 128 == 0, got {shared.shape[1]}"
+            )
         a2a = get_a2a(comm)
         if a2a is not None:
             a2a_moe_combine.is_valid(partial, a2a)

@@ -12,7 +12,7 @@ with dynamic 1x128 UE8M0 quantization (`fp8_quantize_1x128_packed_ue8m0`, fused
 
 Context path:
 - DeepGEMM FP8 MQA prefill scorer (`fp8_mqa_logits`) with per-step split-KV schedule
-  (`mqa_logits_schedule`), 512 MiB logits budget, and GVR prefill top-k
+  (`mqa_logits_schedule`), 1 GiB logits budget (512 MiB past 453K keys), and GVR prefill top-k
   (`cute_dsl_gvr_topk_prefill`);
 - `flashinfer_fused_add_rmsnorm` for attention/dense residual + RMSNorm and fused
   residual + RMSNorm inside `moe_combine`;
@@ -173,9 +173,17 @@ from .ops.gemm.mla_v_up_fp8_block_scale_linear import (
     v_up_fp8_quantize_into,
 )
 from .ops.moe.moe_finalize import moe_finalize
+from .ops.norm.fused_add_rmsnorm_quantize import (
+    fused_add_rmsnorm_bf16_fp8_quantize,
+    fused_add_rmsnorm_fp8_fp4_quantize,
+    fused_add_rmsnorm_fp8_quantize,
+)
 
-# capacity: fixed: 512 MiB fp32 prefill logits tile (128 rows at 1M keys, 406 at 330K).
-_PREFILL_LOGITS_CEILING = 1 << 27
+# capacity: fixed: 1 GiB fp32 prefill logits tile up to 453K keys (GVR Tier 2),
+# capped at 512 MiB past that so 512K/1M stay in GVR Tiers 1/0 (<=296 / <=148 rows).
+_PREFILL_LOGITS_CEILING = 1 << 28
+_PREFILL_LOGITS_LARGE_NK_BUDGET = 1 << 27
+_PREFILL_LOGITS_LARGE_NK = _PREFILL_LOGITS_LARGE_NK_BUDGET // 296
 # DSpark verification (next_n=4) rows and columns served by cluster_radix_topk_decode.
 _TOPK_VERIFY_COLUMNS = (20480, 1048584)
 _TOPK_VERIFY_ROWS = tuple(range(4, 257, 4))
@@ -851,7 +859,12 @@ class PrefillTarget:
                 tiles = []
                 if n_k > 0:
                     shift = k_token_start - chunk.k_token_start
-                    tile = max(1, core.prefill_logits_budget // n_k)
+                    tile_budget = (
+                        min(core.prefill_logits_budget, _PREFILL_LOGITS_LARGE_NK_BUDGET)
+                        if n_k > _PREFILL_LOGITS_LARGE_NK
+                        else core.prefill_logits_budget
+                    )
+                    tile = max(1, tile_budget // n_k)
                     for lo in range(token_start, token_end, tile):
                         hi = min(lo + tile, token_end)
                         ks = chunk.cu_seqlen_ks[lo - chunk.token_start : hi - chunk.token_start]
@@ -899,7 +912,13 @@ class PrefillTarget:
             cs = torch.reshape(cs, [-1])
             for lo, hi, ks, ke, schedule in block.tiles:
                 logits = fp8_mqa_logits(
-                    q_fp8[lo:hi], (ck, cs), weights[lo:hi], ks, ke, schedule_meta=schedule
+                    q_fp8[lo:hi],
+                    (ck, cs),
+                    weights[lo:hi],
+                    ks,
+                    ke,
+                    clean_logits=False,
+                    schedule_meta=schedule,
                 )
                 cute_dsl_gvr_topk_prefill(
                     logits, ks, ke, topk_buf[lo:hi], core.idx_topk, self._gvr_ws
@@ -942,29 +961,37 @@ class PrefillTarget:
     def _v_up_quantize_into(self, L, lat, codes, scale_buf, row_offset: int, scale_end: int):
         v_up_fp8_quantize_into(lat, L.v_b_t, codes, scale_buf, row_offset, scale_end)
 
-    def _dense(self, o, L):
-        gu = self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s)
+    def _dense_prequant(self, o_fp8, o_fp8_s, L, out: torch.Tensor | None = None):
+        gu = fp8_prequantized_swap_ab_gemm(
+            o_fp8, o_fp8_s, L.mlp_gu, L.mlp_gu_s, torch.bfloat16, True
+        )
         codes, scale = silu_and_mul_fp8_quantize(gu)
         del gu
         return fp8_prequantized_swap_ab_gemm(
-            codes, scale, L.mlp_dn, L.mlp_dn_s, torch.bfloat16, True
+            codes, scale, L.mlp_dn, L.mlp_dn_s, torch.bfloat16, True, out=out
         )
 
-    def _dense_into(self, o, L, out: torch.Tensor) -> None:
-        tmp = self._dense(o, L)
-        out.copy_(tmp)
-        del tmp
+    def _dense(self, o, L):
+        o_fp8, o_fp8_s = fp8_quantize_1x128_packed_ue8m0(o)
+        return self._dense_prequant(o_fp8, o_fp8_s, L)
+
+    def _dense_into(self, o_fp8, o_fp8_s, L, out: torch.Tensor) -> None:
+        self._dense_prequant(o_fp8, o_fp8_s, L, out=out)
 
     def _moe(
         self,
-        o,
+        o_pack: list[torch.Tensor],
         L,
         residual,
         counts: tuple[int, ...],
         shared_buf: torch.Tensor | None = None,
+        *,
+        emit_fp8: bool = False,
     ):
         core = self.core
         m = L.moe
+        o, o_fp8, o_fp8_s, codes, scales = o_pack
+        o_pack.clear()
         overlap = shared_buf is not None and core._side_stream is not None
         if overlap:
             main = torch.cuda.current_stream()
@@ -972,12 +999,14 @@ class PrefillTarget:
             self._moe_fork.record(main)
             side.wait_event(self._moe_fork)
             with torch.cuda.stream(side):
-                self._dense_into(o, L, shared_buf)
+                self._dense_into(o_fp8, o_fp8_s, L, shared_buf)
                 self._moe_join.record(side)
             shared = shared_buf
         else:
-            shared = self._dense(o, L)
-        codes, scales, ids, weights = _own_expert_inputs(core, m, o)
+            shared = self._dense_prequant(o_fp8, o_fp8_s, L)
+            del o_fp8, o_fp8_s
+        ids, weights = _own_routing(core, m, o)
+        del o
         gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
         del codes, scales, weights
         if (
@@ -989,8 +1018,8 @@ class PrefillTarget:
             del gathered
             if overlap:
                 main.wait_event(self._moe_join)
-            del o
-            x = lamport_moe_combine_sparse(
+                del o_fp8, o_fp8_s
+            res = lamport_moe_combine_sparse(
                 permuted,
                 idx,
                 g_weights,
@@ -1002,16 +1031,32 @@ class PrefillTarget:
                 counts,
                 core.local_experts,
                 core.moe_comm.lamport,
+                emit_fp8=emit_fp8,
             )
             del permuted, idx, g_weights, ids
-            return x, residual
+            if emit_fp8:
+                x, x_fp8_c, x_fp8_s = res
+                return x, (x_fp8_c, x_fp8_s), residual
+            return res, None, residual
         routed_all = _routed_experts(core, m, gathered, moe_combine_payload(counts, core.moe_comm))
         del gathered, ids
         if overlap:
             main.wait_event(self._moe_join)
-        del o
-        x = moe_combine(routed_all, shared, residual, L.next_norm, core.eps, counts, core.moe_comm)
-        return x, residual
+            del o_fp8, o_fp8_s
+        res = moe_combine(
+            routed_all,
+            shared,
+            residual,
+            L.next_norm,
+            core.eps,
+            counts,
+            core.moe_comm,
+            emit_fp8=emit_fp8,
+        )
+        if emit_fp8:
+            x, x_fp8_c, x_fp8_s = res
+            return x, (x_fp8_c, x_fp8_s), residual
+        return res, None, residual
 
     def _topk_buf(self, step, rows: int, tc: int, skip_ctx: bool, skip_gen: bool):
         if skip_ctx and skip_gen:
@@ -1086,7 +1131,21 @@ class PrefillTarget:
             can_keep_shared=can_keep_shared,
         )
 
-    def _attention(self, step, L, x, pos, req_idx, topk_buf, s, ctx, tc, skip_ctx, skip_gen):
+    def _attention(
+        self,
+        step,
+        L,
+        x,
+        pos,
+        req_idx,
+        topk_buf,
+        s,
+        ctx,
+        tc,
+        skip_ctx,
+        skip_gen,
+        x_fp8_ref: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ):
         core = self.core
         rows = x.shape[0]
         if L.indexer is not None:
@@ -1094,7 +1153,12 @@ class PrefillTarget:
         q_size = rows * _FLASH_MLA_HEADS * core.lat_dim
         q_buf = torch.empty([q_size], dtype=torch.bfloat16, device=x.device)
         fq = q_buf.view(rows, _FLASH_MLA_HEADS, core.lat_dim)
-        q = self._linear_fp8(x, L.wq, L.wq_s)
+        if x_fp8_ref:
+            x_fp8_c, x_fp8_s = x_fp8_ref.pop()
+            q = fp8_prequantized_swap_ab_gemm(x_fp8_c, x_fp8_s, L.wq, L.wq_s, torch.bfloat16, True)
+            del x_fp8_c, x_fp8_s
+        else:
+            q = self._linear_fp8(x, L.wq, L.wq_s)
         q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
         ssmax_scaling_fused_q(q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope)
         bmm_out(
@@ -1175,6 +1239,7 @@ class PrefillTarget:
         ctx = self._ctx_workspace(step, tc, dev) if tc else None
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
+        x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None
         residual = h if inputs_embeds is None else h.clone()
         shared_buf = (
             torch.empty([rows, core.hidden], dtype=h.dtype, device=dev)
@@ -1182,20 +1247,61 @@ class PrefillTarget:
             else None
         )
         spec_metadata = kwargs.get("spec_metadata")
+        last_layer = len(self._layers) - 1
         for layer_idx, L in enumerate(self._layers):
+            emit_next_fp8 = layer_idx < last_layer
+            x_fp8_ref = [x_fp8] if x_fp8 is not None else None
+            x_fp8 = None
             wo_out = self._attention(
-                step, L, x, pos, req_idx, topk_buf, scratch, ctx, tc, skip_ctx, skip_gen
+                step,
+                L,
+                x,
+                pos,
+                req_idx,
+                topk_buf,
+                scratch,
+                ctx,
+                tc,
+                skip_ctx,
+                skip_gen,
+                x_fp8_ref=x_fp8_ref,
             )
-            o, residual = flashinfer_fused_add_rmsnorm(wo_out, residual, L.ffn_norm, core.eps)
-            del wo_out
+            del x, x_fp8_ref
             if L.moe is None:
-                x, residual = flashinfer_fused_add_rmsnorm(
-                    self._dense(o, L), residual, L.next_norm, core.eps
+                o_fp8, o_fp8_s, residual = fused_add_rmsnorm_fp8_quantize(
+                    wo_out, residual, L.ffn_norm, core.eps
                 )
-                del o
+                del wo_out
+                dense_out = self._dense_prequant(o_fp8, o_fp8_s, L)
+                del o_fp8, o_fp8_s
+                if emit_next_fp8:
+                    x, x_fp8_c, x_fp8_s, residual = fused_add_rmsnorm_bf16_fp8_quantize(
+                        dense_out, residual, L.next_norm, core.eps
+                    )
+                    x_fp8 = (x_fp8_c, x_fp8_s)
+                    del x_fp8_c, x_fp8_s
+                else:
+                    x, residual = flashinfer_fused_add_rmsnorm(
+                        dense_out, residual, L.next_norm, core.eps
+                    )
+                del dense_out
             else:
-                x, residual = self._moe(o, L, residual, counts, shared_buf=shared_buf)
-                del o
+                o_pack = list(
+                    fused_add_rmsnorm_fp8_fp4_quantize(
+                        wo_out, residual, L.ffn_norm, L.moe.gscale, core.eps
+                    )
+                )
+                del wo_out
+                residual = o_pack.pop()
+                x, x_fp8, residual = self._moe(
+                    o_pack,
+                    L,
+                    residual,
+                    counts,
+                    shared_buf=shared_buf,
+                    emit_fp8=emit_next_fp8,
+                )
+                del o_pack
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x

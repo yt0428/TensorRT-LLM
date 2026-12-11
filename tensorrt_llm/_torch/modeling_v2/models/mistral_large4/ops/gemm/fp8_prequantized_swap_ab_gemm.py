@@ -44,10 +44,14 @@ targets' shards.
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm.deep_gemm import fp8_gemm_nt as _deep_gemm_fp8_gemm_nt
 
 #: Every FP8 block-scale projection of the Mistral Large 4 targets, as the weight's [N, K]: per rank
 #: at tep4 (FP8 and NVFP4 alike), then the NVFP4 target's attention projections at dep4, where
@@ -354,8 +358,28 @@ class Fp8PrequantizedSwapAbGemm(OpWrapper):
         weight_scale: torch.Tensor,
         output_dtype: torch.dtype = torch.bfloat16,
         disable_ue8m0_cast: bool = False,
+        *,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        return torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
+        if out is not None and not AutoTuner.get().is_tuning_mode:
+            scale_m_aligned = (activation_scale.size(0) + 3) // 4 * 4
+            if activation_scale.stride() != (1, scale_m_aligned):
+                normalized_scale = torch.empty_strided(
+                    activation_scale.shape,
+                    (1, scale_m_aligned),
+                    dtype=activation_scale.dtype,
+                    device=activation_scale.device,
+                )
+                normalized_scale.copy_(activation_scale)
+                activation_scale = normalized_scale
+            _deep_gemm_fp8_gemm_nt(
+                (activation, activation_scale),
+                (weight, weight_scale),
+                out,
+                disable_ue8m0_cast=disable_ue8m0_cast,
+            )
+            return out
+        res = torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
             activation,
             activation_scale,
             weight,
@@ -363,6 +387,10 @@ class Fp8PrequantizedSwapAbGemm(OpWrapper):
             output_dtype=output_dtype,
             disable_ue8m0_cast=disable_ue8m0_cast,
         )
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
 
     def reference(
         self,
@@ -372,6 +400,8 @@ class Fp8PrequantizedSwapAbGemm(OpWrapper):
         weight_scale: torch.Tensor,
         output_dtype: torch.dtype = torch.bfloat16,
         disable_ue8m0_cast: bool = False,
+        *,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Dequantize both operands to fp32 (exact: a power-of-two scale times an e4m3
         code), multiply in fp32 with TF32 off (`true_fp32_matmul`), round once.
@@ -379,6 +409,7 @@ class Fp8PrequantizedSwapAbGemm(OpWrapper):
         Takes int32 packed scales only. `disable_ue8m0_cast` is ignored: on int32 scales it
         changes nothing.
         """
+        del out
         m, k = activation.shape
         n = weight.shape[0]
         a = activation.float() * _per_element_scale(activation_scale, m, k)

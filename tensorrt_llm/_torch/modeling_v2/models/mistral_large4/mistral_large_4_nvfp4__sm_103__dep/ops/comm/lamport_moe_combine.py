@@ -278,8 +278,11 @@ class LamportMoeCombineSparse(OpWrapper):
         counts: Sequence[int],
         local_experts: int,
         workspace: MoeCommWorkspace,
-    ) -> torch.Tensor:
+        *,
+        emit_fp8: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         hidden = shared.shape[1]
+        n_own_total = shared.shape[0]
         topk = idx.shape[1]
         norm = residual is not None
         out = torch.empty_like(shared)
@@ -295,6 +298,25 @@ class LamportMoeCombineSparse(OpWrapper):
             assert workspace.region_words > workspace.ack_off, (
                 "multi-round tiled sparse combine requires ack words in MoeCommWorkspace"
             )
+        if emit_fp8:
+            assert norm, "emit_fp8 requires residual and norm_weight"
+            assert hidden % 128 == 0, f"emit_fp8 requires hidden % 128 == 0, got {hidden}"
+            num_words = ((hidden // 128) + 3) // 4
+            scale_ld = (n_own_total + 3) // 4 * 4
+            fp8_codes = torch.empty(
+                (n_own_total, hidden), dtype=torch.float8_e4m3fn, device=shared.device
+            )
+            fp8_scale_buf = torch.empty(
+                (num_words, scale_ld), dtype=torch.int32, device=shared.device
+            )
+            fp8_ptr = fp8_codes
+            fp8_scale_ptr = fp8_scale_buf
+        else:
+            scale_ld = 0
+            fp8_codes = None
+            fp8_scale_buf = None
+            fp8_ptr = out
+            fp8_scale_ptr = workspace.state
         region = workspace.region_words
         ack_off = workspace.ack_off
         buf_i16 = workspace.buffer.view(torch.int16)
@@ -328,6 +350,9 @@ class LamportMoeCombineSparse(OpWrapper):
                 row_off,
                 tile_rows,
                 ack_off,
+                fp8_ptr,
+                fp8_scale_ptr,
+                scale_ld,
                 H=hidden,
                 TOPK=topk,
                 LOCAL_EXPERTS=local_experts,
@@ -336,8 +361,12 @@ class LamportMoeCombineSparse(OpWrapper):
                 TILES=tiles,
                 NORM=norm,
                 SYNC_ACK=sync_ack,
+                EMIT_FP8=emit_fp8,
                 num_warps=num_warps,
             )
+        if emit_fp8:
+            assert fp8_codes is not None and fp8_scale_buf is not None
+            return out, fp8_codes, fp8_scale_buf[:, :n_own_total].t()
         return out
 
     def reference(
@@ -381,6 +410,8 @@ class LamportMoeCombineSparse(OpWrapper):
         counts: Sequence[int],
         local_experts: int,
         workspace: MoeCommWorkspace,
+        *,
+        emit_fp8: bool = False,
     ) -> None:
         del eps
         assert len(counts) == workspace.world <= _MAX_WORLD, (len(counts), workspace.world)
@@ -402,6 +433,11 @@ class LamportMoeCombineSparse(OpWrapper):
         assert shared.is_contiguous()
         assert local_experts > 0
         assert (residual is None) == (norm_weight is None), "residual and norm_weight go together"
+        if emit_fp8:
+            assert residual is not None, "emit_fp8 requires residual and norm_weight"
+            assert workspace.hidden % 128 == 0, (
+                f"emit_fp8 requires hidden % 128 == 0, got {workspace.hidden}"
+            )
         if residual is not None:
             assert residual.shape == shared.shape and residual.is_contiguous()
             assert norm_weight.shape == (workspace.hidden,) and norm_weight.is_contiguous()
