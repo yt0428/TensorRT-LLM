@@ -58,7 +58,7 @@ from .remote_spool import (
     _infer_required_gpus,
     reconcile_orphaned_pending_jobs,
 )
-from .spool_adapter import DEFAULT_WATCHER_STALE_S
+from .spool_adapter import DEFAULT_WATCHER_STALE_S, stage_compute_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -763,6 +763,11 @@ class SiteEndpoint:
         except OSError:
             return candidate
 
+    @property
+    def spool_local_dir(self) -> Path | None:
+        """Resolved local mounted spool directory for this site, or ``None`` if unavailable."""
+        return self.resolve_local_spool_dir()
+
 
 @dataclass(frozen=True)
 class SiteSelection:
@@ -1069,7 +1074,22 @@ class AdaptiveSiteRouter:
         self._cache: dict[str, _SiteProbeState] = {
             site_id: _SiteProbeState() for site_id in self._endpoint_order
         }
+        self._unavailable_listeners: list[Callable[[str], None]] = []
         self._load_persisted_maintenance_states()
+
+    def _register_unavailable_listener(self, callback: Callable[[str], None]) -> None:
+        with self._lock:
+            if callback not in self._unavailable_listeners:
+                self._unavailable_listeners.append(callback)
+
+    def _notify_site_unavailable(self, site_id: str) -> None:
+        with self._lock:
+            listeners = tuple(self._unavailable_listeners)
+        for callback in listeners:
+            try:
+                callback(site_id)
+            except Exception:
+                pass
 
     def _mark_mount_unreachable(
         self,
@@ -1252,6 +1272,7 @@ class AdaptiveSiteRouter:
             if already_unavailable:
                 active_snap = self._active_unavailable_locked(endpoint.site_id, now_ts)
                 if active_snap is not None:
+                    self._notify_site_unavailable(endpoint.site_id)
                     return active_snap
             if persist or ttl_s is None:
                 state.maintenance_streak += 1
@@ -1274,6 +1295,7 @@ class AdaptiveSiteRouter:
             state.last_local_allocations = ()
             state.last_local_gang_allocations = ()
             state.last_local_allocation_views = ()
+        self._notify_site_unavailable(endpoint.site_id)
         if persist:
             if eff_ttl > 0.0:
                 write_site_maintenance(
@@ -1513,7 +1535,9 @@ class AdaptiveSiteRouter:
                         detail=detail,
                     )
                 state.queue_snapshot = degraded
-                return degraded
+            if not degraded.healthy:
+                self._notify_site_unavailable(endpoint.site_id)
+            return degraded
 
         normalized = replace(
             probed,
@@ -1549,6 +1573,8 @@ class AdaptiveSiteRouter:
                     state.unavailable_until = now_ts + backoff_s
                     state.unavailable_reason = eff_reason
                     maint_persist = (eff_reason, state.unavailable_until, state.maintenance_streak)
+        if not normalized.healthy:
+            self._notify_site_unavailable(endpoint.site_id)
         if should_clear_maint:
             clear_site_maintenance(endpoint.resolve_local_spool_dir())
         elif maint_persist is not None:
@@ -2089,6 +2115,11 @@ class MultiSiteSpoolExecutor:
         self._job_site_map: dict[str, str] = {}
         self._spool_site_map: dict[str, set[str]] = {}
         self._site_idle_since: dict[str, dict[str, float]] = {}
+        self._compute_staged_sites: set[str] = set()
+        self._compute_stage_locks: dict[str, threading.Lock] = {}
+        register_listener = getattr(self.router, "_register_unavailable_listener", None)
+        if callable(register_listener):
+            register_listener(self._invalidate_site_compute_runtime)
         for ep in self.router.endpoints:
             if (
                 ep.broker_backend is not None
@@ -2102,6 +2133,118 @@ class MultiSiteSpoolExecutor:
                 and getattr(ep.spool_executor, "lease_spec", None) is None
             ):
                 ep.spool_executor.lease_spec = ep.lease_spec
+
+    def _invalidate_site_compute_runtime(self, site_id: str) -> None:
+        cleaned = str(site_id or "").strip()
+        if not cleaned:
+            return
+        with self._lock:
+            self._compute_staged_sites.discard(cleaned)
+
+    def _get_compute_stage_lock(self, site_id: str) -> threading.Lock:
+        with self._lock:
+            lock = self._compute_stage_locks.get(site_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._compute_stage_locks[site_id] = lock
+            return lock
+
+    def _ensure_site_compute_runtime_fresh(
+        self,
+        ep: SiteEndpoint,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Ensure ``<spool>/_compute/`` is synced to the latest runtime on ``ep``.
+
+        Returns ``True`` immediately (O(1) in-memory check) when ``ep.site_id`` is
+        already synced in this process lifecycle. Automatically re-runs
+        :func:`stage_compute_runtime` once on cold start or after ``ep`` recovers
+        from an ``unavailable`` / ``maintenance_blocked`` / mount-unreachable state.
+        Catches ``OSError`` safely so a single broken mount never crashes the loop.
+        """
+        site_id = ep.site_id
+        if self.router.is_site_unavailable(site_id, now=now):
+            self._invalidate_site_compute_runtime(site_id)
+            return False
+        snap = self.router.cached_snapshot(site_id)
+        if snap is not None and snap.maintenance_blocked:
+            self._invalidate_site_compute_runtime(site_id)
+            return False
+        with self._lock:
+            if site_id in self._compute_staged_sites:
+                return True
+
+        site_lock = self._get_compute_stage_lock(site_id)
+        with site_lock:
+            if self.router.is_site_unavailable(site_id, now=now):
+                self._invalidate_site_compute_runtime(site_id)
+                return False
+            snap = self.router.cached_snapshot(site_id)
+            if snap is not None and snap.maintenance_blocked:
+                self._invalidate_site_compute_runtime(site_id)
+                return False
+            with self._lock:
+                if site_id in self._compute_staged_sites:
+                    return True
+
+            local_spool: Path | None = None
+            try:
+                raw_local = getattr(ep, "spool_local_dir", None)
+                if raw_local is None:
+                    resolve_fn = getattr(ep, "resolve_local_spool_dir", None)
+                    raw_local = resolve_fn() if callable(resolve_fn) else None
+                if raw_local is None or not str(raw_local).strip():
+                    return False
+                local_spool = Path(raw_local)
+                if not local_spool.is_dir():
+                    return False
+                stage_compute_runtime(local_spool)
+            except OSError as exc:
+                self._invalidate_site_compute_runtime(site_id)
+                if _is_mount_unreachable_oserror(exc):
+                    self.router._mark_mount_unreachable(site_id, exc, now=now)
+                else:
+                    logger.warning(
+                        "failed to refresh _compute runtime for site %s at %s: %s",
+                        site_id,
+                        local_spool if local_spool is not None else "<unresolved>",
+                        exc,
+                    )
+                return False
+
+            if self.router.is_site_unavailable(site_id, now=now):
+                self._invalidate_site_compute_runtime(site_id)
+                return False
+            with self._lock:
+                self._compute_staged_sites.add(site_id)
+            logger.info(
+                "refreshed _compute runtime for site %s at %s",
+                site_id,
+                local_spool,
+            )
+            return True
+
+    def select_site(
+        self,
+        req_gpus: int,
+        req_wall_s: int,
+        *,
+        preferred_site: str | None = None,
+        require_same_interconnect: str | None = None,
+        now: float | None = None,
+    ) -> SiteSelection:
+        """Select a healthy site via the router and ensure its ``_compute/`` runtime is fresh."""
+        selection = self.router.select_site(
+            req_gpus,
+            req_wall_s,
+            preferred_site=preferred_site,
+            require_same_interconnect=require_same_interconnect,
+            now=now,
+        )
+        endpoint = self.router.get_endpoint(selection.site_id)
+        self._ensure_site_compute_runtime_fresh(endpoint, now=now)
+        return selection
 
     def _is_mount_unreachable_in_cooldown(
         self,
@@ -2621,7 +2764,7 @@ class MultiSiteSpoolExecutor:
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
         )
-        selection = self.router.select_site(
+        selection = self.select_site(
             req_gpus,
             req_wall_s,
             preferred_site=eff_pref,
@@ -2690,7 +2833,7 @@ class MultiSiteSpoolExecutor:
             preferred_site=preferred_site,
             require_same_interconnect=require_same_interconnect,
         )
-        selection = self.router.select_site(
+        selection = self.select_site(
             req_gpus,
             req_wall_s,
             preferred_site=eff_pref,
@@ -3325,6 +3468,7 @@ class MultiSiteSpoolExecutor:
         for ep in self.router.endpoints:
             try:
                 if self.router.is_site_unavailable(ep.site_id, now=now_ts):
+                    self._invalidate_site_compute_runtime(ep.site_id)
                     _, unavail_reason, remaining_s = self.router._unavailable_window_detail(
                         ep.site_id, now=now_ts
                     )
@@ -3406,6 +3550,25 @@ class MultiSiteSpoolExecutor:
                     if reclaimed_events:
                         cooldown_decision["reclaimed"] = reclaimed_events
                     decisions.append(cooldown_decision)
+                    continue
+
+                self._ensure_site_compute_runtime_fresh(ep, now=now_ts)
+                if self.router.is_site_unavailable(ep.site_id, now=now_ts):
+                    _, unavail_reason, _rem = self.router._unavailable_window_detail(
+                        ep.site_id, now=now_ts
+                    )
+                    decisions.append(
+                        {
+                            "action": "SITE_UNREACHABLE",
+                            "site_id": ep.site_id,
+                            "interconnect_class": ep.interconnect_class,
+                            "job_id": "",
+                            "nodes": 0,
+                            "wall_time": "",
+                            "reason": unavail_reason or "spool mount unreachable",
+                            "pending_jobs": [],
+                        }
+                    )
                     continue
 
                 exec_ensure = getattr(ep.spool_executor, "ensure_capacity_for_pending", None)

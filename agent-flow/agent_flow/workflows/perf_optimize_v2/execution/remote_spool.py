@@ -137,6 +137,7 @@ DEFAULT_CPM_CACHE_NFS = ""
 DEFAULT_CPM_CACHE_MD5 = ""
 DEFAULT_WARM_CACHE_NFS = ""
 DEFAULT_NCCL_LD_PRELOAD = ""
+DEFAULT_OMPI_TCP_IF_EXCLUDE: str = "lo,docker0,virbr0,cilium_host,cilium_net,br-,veth"
 DEFAULT_REMOTE_WORKDIR = "/workspace/TensorRT-LLM"
 DEFAULT_GPUS_PER_NODE = 4
 DEFAULT_EXPECTED_MODEL_SHARDS = 0
@@ -5348,6 +5349,21 @@ def _render_gang_common_env_dump_lines(
     ]
 
 
+def _render_ompi_tcp_if_lines() -> list[str]:
+    """Render default OpenMPI/PMIx TCP interface exclusions while honoring explicit ``*_if_include``."""
+    return [
+        'if [[ -z "${OMPI_MCA_btl_tcp_if_include:-}" ]]; then',
+        f'  export OMPI_MCA_btl_tcp_if_exclude="${{OMPI_MCA_btl_tcp_if_exclude:-{DEFAULT_OMPI_TCP_IF_EXCLUDE}}}"',
+        "fi",
+        'if [[ -z "${OMPI_MCA_oob_tcp_if_include:-}" ]]; then',
+        f'  export OMPI_MCA_oob_tcp_if_exclude="${{OMPI_MCA_oob_tcp_if_exclude:-{DEFAULT_OMPI_TCP_IF_EXCLUDE}}}"',
+        "fi",
+        'if [[ -z "${PMIX_MCA_ptl_base_if_include:-}" ]]; then',
+        f'  export PMIX_MCA_ptl_base_if_exclude="${{PMIX_MCA_ptl_base_if_exclude:-{DEFAULT_OMPI_TCP_IF_EXCLUDE}}}"',
+        "fi",
+    ]
+
+
 def _render_gang_rank_cache_shim(
     *,
     triton_tag: str,
@@ -5371,6 +5387,7 @@ def _render_gang_rank_cache_shim(
     lines.extend(
         [
             *role_env_lines,
+            *_render_ompi_tcp_if_lines(),
             'export MASTER_ADDR="${PERFOPT_MASTER_ADDR:-127.0.0.1}"',
             'export MASTER_PORT="${PERFOPT_MASTER_PORT:-29500}"',
             'export RANK="$_RANK"',
@@ -5415,7 +5432,16 @@ def _render_gang_instance_launch_subshell(
     )
     lines: list[str] = [
         "set -uo pipefail",
+        '_PERFOPT_SAVED_PMIX_PTL_INC="${PMIX_MCA_ptl_base_if_include:-}"',
+        '_PERFOPT_SAVED_PMIX_PTL_EXC="${PMIX_MCA_ptl_base_if_exclude:-}"',
         *render_strip_outer_scheduler_env_lines(),
+        'if [[ -n "$_PERFOPT_SAVED_PMIX_PTL_INC" ]]; then',
+        '  export PMIX_MCA_ptl_base_if_include="$_PERFOPT_SAVED_PMIX_PTL_INC"',
+        "fi",
+        'if [[ -n "$_PERFOPT_SAVED_PMIX_PTL_EXC" ]]; then',
+        '  export PMIX_MCA_ptl_base_if_exclude="$_PERFOPT_SAVED_PMIX_PTL_EXC"',
+        "fi",
+        "unset _PERFOPT_SAVED_PMIX_PTL_INC _PERFOPT_SAVED_PMIX_PTL_EXC",
         *role_env_lines,
         *device_lines,
         *pre_launch_hooks,
@@ -5424,6 +5450,7 @@ def _render_gang_instance_launch_subshell(
         f"export PERFOPT_WORLD_SIZE={int(inst_gpus)}",
         f"export PERFOPT_GPUS_PER_NODE={max(1, int(gpus_per_node))}",
         'export OMPI_MCA_pml="${OMPI_MCA_pml:-ob1}"',
+        *_render_ompi_tcp_if_lines(),
         "set +e",
     ]
     if inst_nodes <= 1:
@@ -5450,13 +5477,31 @@ def _render_gang_instance_launch_subshell(
                 "_MPIRUN_X_ARGS=("
                 "-x PATH -x PYTHONPATH -x PERFOPT_MASTER_ADDR -x PERFOPT_MASTER_PORT "
                 "-x PERFOPT_WORLD_SIZE -x PERFOPT_GPUS_PER_NODE)",
+                'if [[ -n "${OMPI_MCA_btl_tcp_if_include:-}" ]]; then',
+                "  _MPIRUN_X_ARGS+=(-x OMPI_MCA_btl_tcp_if_include)",
+                "else",
+                "  _MPIRUN_X_ARGS+=(-x OMPI_MCA_btl_tcp_if_exclude)",
+                "fi",
+                'if [[ -n "${OMPI_MCA_oob_tcp_if_include:-}" ]]; then',
+                "  _MPIRUN_X_ARGS+=(-x OMPI_MCA_oob_tcp_if_include)",
+                "else",
+                "  _MPIRUN_X_ARGS+=(-x OMPI_MCA_oob_tcp_if_exclude)",
+                "fi",
+                'if [[ -n "${PMIX_MCA_ptl_base_if_include:-}" ]]; then',
+                "  _MPIRUN_X_ARGS+=(-x PMIX_MCA_ptl_base_if_include)",
+                "else",
+                "  _MPIRUN_X_ARGS+=(-x PMIX_MCA_ptl_base_if_exclude)",
+                "fi",
                 "while IFS= read -r _ev; do",
                 '  [[ "$_ev" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue',
                 '  [[ -v "$_ev" ]] || continue',
                 '  case "$_ev" in',
                 "    CUDA_VISIBLE_DEVICES|TRITON_CACHE_DIR|PATH|PYTHONPATH|"
                 "PERFOPT_MASTER_ADDR|PERFOPT_MASTER_PORT|PERFOPT_WORLD_SIZE|"
-                "PERFOPT_GPUS_PER_NODE)",
+                "PERFOPT_GPUS_PER_NODE|"
+                "OMPI_MCA_btl_tcp_if_include|OMPI_MCA_btl_tcp_if_exclude|"
+                "OMPI_MCA_oob_tcp_if_include|OMPI_MCA_oob_tcp_if_exclude|"
+                "PMIX_MCA_ptl_base_if_include|PMIX_MCA_ptl_base_if_exclude)",
                 "      continue ;;",
                 f"    {_GANG_PROPAGATED_ENV_PATTERNS})",
                 '      _MPIRUN_X_ARGS+=(-x "$_ev") ;;',
@@ -11999,6 +12044,7 @@ __all__ = [
     "DEFAULT_MULTISTEP_SERVER_PORT",
     "DEFAULT_NCCL_LD_PRELOAD",
     "DEFAULT_OFFICIAL_METADATA_NFS",
+    "DEFAULT_OMPI_TCP_IF_EXCLUDE",
     "DEFAULT_ORPHAN_MISSING_GRACE_S",
     "DEFAULT_ORPHAN_MISSING_MIN_STRIKES",
     "DEFAULT_ORPHAN_REAP_MIN_STRIKES",
