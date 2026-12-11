@@ -297,9 +297,16 @@ def markov_input_kernel(
 
 @triton.jit
 def markov_gate_kernel(
-    joint_ptr, state_ptr, state_out_ptr, emit_ptr, HAS_STATE: tl.constexpr, RANK: tl.constexpr
+    joint_ptr,
+    state_ptr,
+    bias_ptr,
+    state_out_ptr,
+    emit_ptr,
+    HAS_STATE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    RANK: tl.constexpr,
 ):
-    """`gate, cand, emit = joint.chunk(3)`; `state = sigmoid(gate) * state + (1 -
+    """`gate, cand, emit = (joint + bias).chunk(3)`; `state = sigmoid(gate) * state + (1 -
     sigmoid(gate)) * tanh(cand)`; `emit = tanh(emit)`. Every op rounds to bf16 as the bf16
     torch chain does; sigmoid is `1 / (1 + exp(-x))` in fp32, the torch kernel's form."""
     b = tl.program_id(0).to(tl.int64)
@@ -308,6 +315,10 @@ def markov_gate_kernel(
     g = tl.load(joint + d).to(tl.float32)
     c = tl.load(joint + RANK + d).to(tl.float32)
     e = tl.load(joint + 2 * RANK + d).to(tl.float32)
+    if HAS_BIAS:
+        g = _round_bf16(g + tl.load(bias_ptr + d).to(tl.float32))
+        c = _round_bf16(c + tl.load(bias_ptr + RANK + d).to(tl.float32))
+        e = _round_bf16(e + tl.load(bias_ptr + 2 * RANK + d).to(tl.float32))
     gate = _round_bf16(libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g)))
     if HAS_STATE:
         state = tl.load(state_ptr + b * RANK + d).to(tl.float32)

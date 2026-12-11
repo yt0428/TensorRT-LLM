@@ -367,12 +367,15 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         weight: torch.Tensor,
         out: torch.Tensor,
         workspace: LamportWorkspace,
+        *,
+        residual_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         rows = int(partial.shape[0])
         if rows > workspace.max_rows and not torch.cuda.is_current_stream_capturing():
             raise ValueError(f"{rows} rows exceed the collective's budget of {workspace.max_rows}")
         compiled = workspace.fused_twoshot if rows > TWOSHOT_ABOVE else workspace.fused
-        compiled(partial, residual, weight, out, residual, *tail(workspace, fused=True))
+        res_out = residual if residual_out is None else residual_out
+        compiled(partial, residual, weight, out, res_out, *tail(workspace, fused=True))
         return out
 
     def reference(
@@ -400,8 +403,16 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         weight: torch.Tensor,
         out: torch.Tensor,
         workspace: LamportWorkspace,
+        *,
+        residual_out: torch.Tensor | None = None,
     ) -> None:
         check_rows(int(partial.shape[0]), workspace)
+        if residual_out is not None and (
+            residual_out.shape != residual.shape
+            or residual_out.dtype != residual.dtype
+            or residual_out.device != residual.device
+        ):
+            raise ValueError("residual_out must match residual shape, dtype, and device")
 
 
 class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):

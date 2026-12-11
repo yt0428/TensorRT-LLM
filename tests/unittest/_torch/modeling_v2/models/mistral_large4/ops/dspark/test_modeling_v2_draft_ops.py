@@ -224,6 +224,10 @@ def test_markov_gate_cells(cell, certifying) -> None:  # noqa: F811
     new_state, emitted = markov_gate(joint, state)
     ref_state, ref_emitted = markov_gate.reference(joint, state)
     assert _bitwise(new_state, ref_state) and _bitwise(emitted, ref_emitted)
+    bias = _randn(3 * MARKOV_RANK, gen=gen, std=0.5)
+    b_state, b_emitted = markov_gate(joint, state, bias=bias)
+    ref_b_state, ref_b_emitted = markov_gate.reference(joint, state, bias=bias)
+    assert _bitwise(b_state, ref_b_state) and _bitwise(b_emitted, ref_b_emitted)
 
 
 @pytest.mark.parametrize("cell", markov_logits.CELLS, ids=[c.why[:48] for c in markov_logits.CELLS])
@@ -278,6 +282,10 @@ def test_draft_ops_graph_replay_and_guards() -> None:
 
     with validating(markov_gate), pytest.raises(ValueError, match="power of two"):
         markov_gate(torch.zeros(batch, 9, dtype=torch.bfloat16, device="cuda"), None)
+    with validating(markov_gate), pytest.raises(ValueError, match="bias"):
+        markov_gate(
+            joint, state, bias=torch.zeros(MARKOV_RANK, dtype=torch.bfloat16, device="cuda")
+        )
     with validating(embed_draft_block), pytest.raises(ValueError, match="masks has"):
         embed_draft_block(
             previous, embedding, torch.zeros(1, MARKOV_RANK, dtype=torch.bfloat16, device="cuda"), 3

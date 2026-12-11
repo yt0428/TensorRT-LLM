@@ -110,6 +110,7 @@ class MistralLarge4DSparkWorker(DSparkWorker):
             and self._vocab_parallel.head.lm_head is lm_head
             and self._vocab_parallel.head.softcap == resolved_softcap
         ):
+            self._vocab_parallel.head.maybe_upgrade_symm_exchange()
             return
         self._vocab_parallel = VocabParallelSelection(
             head=SoftcapVocabParallelHead(lm_head, softcap=resolved_softcap, gather_fn=gather_fn),

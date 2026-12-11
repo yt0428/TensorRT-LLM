@@ -1805,6 +1805,7 @@ class DraftModel(_BaseDraftModel):
         self._kv_stream = None
         self._kv_fork = None
         self._kv_join = None
+        self._proj_zeros = None
 
     @property
     def markov_vocab_size(self) -> int:
@@ -1866,6 +1867,11 @@ class DraftModel(_BaseDraftModel):
         if kv_a_rows:
             self._fused_kv_a = torch.cat(kv_a_rows, dim=0).contiguous().t()
             self._fused_kv_norm = torch.stack(kv_norms, dim=0).contiguous()
+        if "draft_target_norm" in w:
+            norm_w = w["draft_target_norm"]
+            self._proj_zeros = torch.zeros(
+                (256, core.hidden), dtype=norm_w.dtype, device=norm_w.device
+            )
 
     def embed_draft_block(self, anchors, block_size):
         weight = self.core.w["embed"]
@@ -1873,6 +1879,22 @@ class DraftModel(_BaseDraftModel):
         if anchors.is_cuda:
             return triton_embed_draft_block(anchors, weight, masks, block_size)
         return triton_embed_draft_block.reference(anchors, weight, masks, block_size)
+
+    def _ensure_proj_zeros(
+        self, rows: int, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        if rows > 256:
+            return torch.zeros((rows, self.core.hidden), dtype=dtype, device=device)
+        if (
+            self._proj_zeros is not None
+            and self._proj_zeros.device == device
+            and self._proj_zeros.dtype == dtype
+        ):
+            return self._proj_zeros[:rows]
+        if torch.cuda.is_current_stream_capturing():
+            return torch.zeros((rows, self.core.hidden), dtype=dtype, device=device)
+        self._proj_zeros = torch.zeros((256, self.core.hidden), dtype=dtype, device=device)
+        return self._proj_zeros[:rows]
 
     def project_target_hidden(self, hidden):
         w = self.core.w
@@ -1884,12 +1906,18 @@ class DraftModel(_BaseDraftModel):
             return flashinfer_rmsnorm(projected, w["draft_target_norm"], self.core.eps)
         k_shard = w_proj.shape[1]
         k_start = self.core.tp_rank * k_shard
-        hidden_shard = hidden[:, k_start : k_start + k_shard].contiguous()
-        partial = cublas_mm(hidden_shard, w_proj.t(), None, None)
-        zeros = torch.zeros_like(partial)
+        hidden_shard = hidden[:, k_start : k_start + k_shard]
+        partial = torch.mm(hidden_shard, w_proj.t())
+        zeros = self._ensure_proj_zeros(partial.shape[0], partial.dtype, partial.device)
         out = torch.empty_like(partial)
+        res_scratch = torch.empty_like(partial)
         return cute_dsl_allreduce_add_rmsnorm(
-            partial, zeros, w["draft_target_norm"], out, self.core._lamport
+            partial,
+            zeros,
+            w["draft_target_norm"],
+            out,
+            self.core._lamport,
+            residual_out=res_scratch,
         )
 
     def precompute_context_kv(self, projected_hidden, positions):

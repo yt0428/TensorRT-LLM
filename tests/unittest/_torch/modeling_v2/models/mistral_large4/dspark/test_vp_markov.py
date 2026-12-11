@@ -92,6 +92,53 @@ def test_softcap_vocab_parallel_head_cpu_behavior(monkeypatch: pytest.MonkeyPatc
     assert torch.equal(seen["out_rows"], full_out_w[8:12])
     assert seen["col_base"] == 8 and seen["softcap"] == SOFTCAP
 
+    # build_symm_pair_exchange cleanly declines ineligible mappings and CPU environments.
+    fallback = vp._PairExchange(None, 4, 0)
+    assert vp_markov.build_symm_pair_exchange(None, fallback) is None
+    assert (
+        vp_markov.build_symm_pair_exchange(
+            SimpleNamespace(
+                tp_size=1,
+                tp_rank=0,
+                world_size=1,
+                enable_attention_dp=False,
+                has_cp=lambda: False,
+            ),
+            fallback,
+        )
+        is None
+    )
+    assert (
+        vp_markov.build_symm_pair_exchange(
+            SimpleNamespace(
+                tp_size=4,
+                tp_rank=0,
+                world_size=4,
+                enable_attention_dp=True,
+                has_cp=lambda: False,
+            ),
+            fallback,
+        )
+        is None
+    )
+    # SymmPairExchange falls back to _PairExchange on CPU or when rows > max_rows.
+    symm_stub = vp_markov.SymmPairExchange(
+        tp_size=4,
+        tp_rank=0,
+        max_rows=2,
+        uc_buf=torch.zeros((3, 2, 4, 4), dtype=torch.int32),
+        peer_buffers=[],
+        peer_ptrs=torch.zeros((4,), dtype=torch.int64),
+        state=torch.zeros((8,), dtype=torch.int32),
+        multicast_base=0,
+        compiled=lambda *args: (_ for _ in ()).throw(AssertionError("should not invoke")),
+        fallback=fallback,
+    )
+    cpu_layout = symm_stub.layout(2, 1024, torch.device("cpu"))
+    assert cpu_layout.buffer.shape == (2, 2 * 4 * cpu_layout.splits)
+    assert symm_stub._uses_symm(2, torch.device("cpu")) is False
+    assert symm_stub._uses_symm(3, torch.device("cuda", 0)) is False
+
 
 @_requires_supported_sm
 @pytest.mark.parametrize("tp_size", [4, 8, 16])

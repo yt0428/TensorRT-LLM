@@ -49,6 +49,30 @@ _ATTN_64_HEADS_SM103 = (
     (8, (32, 32, 8, 4, 3)),
     (None, (32, 64, 2, 8, 2)),
 )
+#: SM103 (152 SMs) wave-aligned split tables for TP16 (4H), TP8 (8H), and TP4 (16H) draft
+#: attention: pick splits so `batch * ceil(block * heads / 16) * (nsplit + 1)` fills a single
+#: wave instead of spilling into 2-3 partial waves.
+_ATTN_TP_HEADS_SM103: dict[
+    int, tuple[tuple[int | None, tuple[int, int, int, int, int | None]], ...]
+] = {
+    4: (
+        (1, (16, 16, 128, 4, 2)),
+        (2, (16, 16, 128, 4, None)),
+        (4, (16, 32, 32, 4, 2)),
+        (None, (16, 64, 16, 4, 2)),
+    ),
+    8: (
+        (1, (16, 16, 128, 4, 2)),
+        (2, (16, 32, 64, 4, 3)),
+        (4, (16, 64, 16, 4, 2)),
+        (None, (16, 64, 8, 4, None)),
+    ),
+    16: (
+        (2, (16, 64, 16, 4, 2)),
+        (4, (16, 64, 8, 4, None)),
+        (None, (16, 64, 8, 4, None)),
+    ),
+}
 #: The Markov logit add and argmax read the vocabulary in chunks of this many columns.
 _ARGMAX_BLOCK = 4096
 
@@ -62,13 +86,17 @@ def _attn_config(
     batch: int, heads: int, device: torch.device | None = None
 ) -> tuple[int, int, int, int, int | None]:
     """(rows per program, key tile, window splits, warps, stages or None for Triton's default)."""
+    is_sm103 = False
+    if device is not None and device.type == "cuda":
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        is_sm103 = _device_capability(dev_idx) < (10, 7)
     if heads == 64:
-        table = _ATTN_64_HEADS
-        if device is not None and device.type == "cuda":
-            dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-            if _device_capability(dev_idx) < (10, 7):
-                table = _ATTN_64_HEADS_SM103
+        table = _ATTN_64_HEADS_SM103 if is_sm103 else _ATTN_64_HEADS
         for most, config in table:
+            if most is None or batch <= most:
+                return config
+    if is_sm103 and heads in _ATTN_TP_HEADS_SM103:
+        for most, config in _ATTN_TP_HEADS_SM103[heads]:
             if most is None or batch <= most:
                 return config
     splits = _ATTN_SPLITS_FEW if batch <= _ATTN_FEW_SEQUENCES else _ATTN_SPLITS_MANY
@@ -113,6 +141,12 @@ class TritonDraftAttention(OpWrapper):
         Cell(
             why="tp4 small batch (16 heads, 32 splits) over long paged context",
             spec=dict(batch=1, heads=16, block=3, window=2048, page=64, lengths=(17800,)),
+        ),
+        Cell(
+            why="tp8 low-latency batch (8 heads, wave-aligned splits on SM103)",
+            spec=dict(
+                batch=4, heads=8, block=3, window=2048, page=64, lengths=(1, 2048, 4096, 17800)
+            ),
         ),
         Cell(
             why="tp8 larger batch (8 heads, 8 splits) crossing window edges and short contexts",
@@ -563,27 +597,51 @@ class TritonMarkovGate(OpWrapper):
     )
 
     def __call__(
-        self, joint: torch.Tensor, state: torch.Tensor | None
+        self,
+        joint: torch.Tensor,
+        state: torch.Tensor | None,
+        *,
+        bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch, rank = joint.shape[0], joint.shape[1] // 3
         new_state = joint.new_empty((batch, rank))
         emit = torch.empty_like(new_state)
         _kernels.markov_gate_kernel[(batch,)](
-            joint, state if state is not None else new_state, new_state, emit,
-            HAS_STATE=state is not None, RANK=rank, num_warps=4, enable_fp_fusion=False,
-        )  # fmt: skip
+            joint,
+            state if state is not None else new_state,
+            bias if bias is not None else new_state,
+            new_state,
+            emit,
+            HAS_STATE=state is not None,
+            HAS_BIAS=bias is not None,
+            RANK=rank,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
         return new_state, emit
 
     def reference(
-        self, joint: torch.Tensor, state: torch.Tensor | None
+        self,
+        joint: torch.Tensor,
+        state: torch.Tensor | None,
+        *,
+        bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if bias is not None:
+            joint = joint + bias
         gate, candidate, emitted = joint.chunk(3, dim=-1)
         if state is None:
             state = torch.zeros_like(gate)
         gate = torch.sigmoid(gate)
         return gate * state + (1 - gate) * torch.tanh(candidate), torch.tanh(emitted)
 
-    def is_valid(self, joint: torch.Tensor, state: torch.Tensor | None) -> None:
+    def is_valid(
+        self,
+        joint: torch.Tensor,
+        state: torch.Tensor | None,
+        *,
+        bias: torch.Tensor | None = None,
+    ) -> None:
         if joint.ndim != 2 or not joint.is_contiguous() or joint.shape[1] % 3 != 0:
             raise ValueError("joint must be contiguous [batch, 3 * rank]")
         rank = joint.shape[1] // 3
@@ -593,6 +651,10 @@ class TritonMarkovGate(OpWrapper):
             tuple(state.shape) != (joint.shape[0], rank) or not state.is_contiguous()
         ):
             raise ValueError("state must be contiguous [batch, rank]")
+        if bias is not None and (
+            bias.ndim != 1 or bias.shape[0] != joint.shape[1] or not bias.is_contiguous()
+        ):
+            raise ValueError("bias must be contiguous [3 * rank]")
 
 
 class TritonMarkovLogits(OpWrapper):
