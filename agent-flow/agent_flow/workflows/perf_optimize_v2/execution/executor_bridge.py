@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import posixpath
+import shlex
 import shutil
 import threading
 import uuid
@@ -552,6 +553,7 @@ def _is_valid_bench_summary_json(path: Path) -> bool:
     return (
         path.suffix.lower() == ".json"
         and "timeslice" not in name
+        and not name.startswith("provenance")
         and name not in _NON_BENCH_SUMMARY_JSON_NAMES
         and "l1" not in path.parts
         and not _is_l2_accuracy_path(path)
@@ -565,6 +567,62 @@ def _summary_priority(path: Path) -> int:
     if name.startswith("bench_result") and name.endswith(".json"):
         return 1
     return 2 if (name.startswith("profile_export") and name.endswith(".json")) else 3
+
+
+_NON_LOCKED_INFRA_ENV_KEYS = frozenset(
+    {
+        "TRITON_CACHE_DIR",
+        "TLLM_AUTOTUNER_CACHE_DIR",
+        "TLLM_AUTOTUNER_CACHE_PATH",
+        "FLASHINFER_WORKSPACE_DIR",
+        "FLASHINFER_WORKSPACE_BASE",
+        "PIP_CACHE_DIR",
+        "UV_CACHE_DIR",
+        "CCACHE_DIR",
+        "PYTHONPYCACHEPREFIX",
+        "TMPDIR",
+        "CUDA_DEVICE_MAX_CONNECTIONS",
+        "NSYS_TRACE",
+    }
+)
+_NON_LOCKED_INFRA_ENV_PREFIXES = ("UCX_", "OMPI_", "PMIX_", "NCCL_")
+
+
+def _is_non_locked_infra_env_key(key: str) -> bool:
+    cleaned = str(key or "").strip()
+    return cleaned in _NON_LOCKED_INFRA_ENV_KEYS or cleaned.startswith(
+        _NON_LOCKED_INFRA_ENV_PREFIXES
+    )
+
+
+def _read_sibling_compute_env(out_root: Path) -> dict[str, str] | None:
+    """Parse real compute-node ``../config/gang_common_env.sh`` exports if present."""
+    env_sh = out_root.parent / "config" / "gang_common_env.sh"
+    if not env_sh.is_file():
+        return None
+    observed: dict[str, str] = {}
+    try:
+        text = env_sh.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("export "):
+            continue
+        body = stripped[7:]
+        if "=" not in body:
+            continue
+        key, raw_val = body.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        try:
+            toks = shlex.split(raw_val)
+            val = toks[0] if len(toks) == 1 else raw_val
+        except ValueError:
+            val = raw_val.strip("\"'")
+        observed[key] = val
+    return observed or None
 
 
 def inspect_collected_outputs(
@@ -632,8 +690,20 @@ def inspect_collected_outputs(
                 and str(prov_norm.get("staged_commit_sha") or "").strip()
             ):
                 prov_norm["commit_sha"] = str(prov_norm["staged_commit_sha"]).strip()
+            if not isinstance(prov_norm.get("env"), Mapping):
+                sibling_env = _read_sibling_compute_env(root)
+                if sibling_env is not None:
+                    prov_norm["env"] = sibling_env
+            eff_run_spec = run_spec
+            if run_spec.locked_env and any(
+                _is_non_locked_infra_env_key(k) for k, _ in run_spec.locked_env
+            ):
+                filtered_locked = tuple(
+                    (k, v) for k, v in run_spec.locked_env if not _is_non_locked_infra_env_key(k)
+                )
+                eff_run_spec = replace(run_spec, locked_env=filtered_locked)
             tcb_res = verify_run_provenance(
-                run_spec, prov_norm, baseline_recipe_sha1=baseline_recipe_sha1
+                eff_run_spec, prov_norm, baseline_recipe_sha1=baseline_recipe_sha1
             )
             if prov_data.get("ok") is False:
                 tcb_res = TcbVerificationResult(
@@ -962,7 +1032,9 @@ class AgentDrivenExecutor:
         locked_env: dict[str, str] = {}
         env_spec = _field(self.task_spec, "environment")
         if callable(getattr(env_spec, "effective_env", None)):
-            locked_env.update(env_spec.effective_env())
+            for k, v in env_spec.effective_env().items():
+                if not _is_non_locked_infra_env_key(str(k)):
+                    locked_env[str(k)] = str(v)
         locked_env.update(overlay_env)
         if extra_env:
             locked_env.update({str(k): str(v) for k, v in extra_env.items() if str(k).strip()})

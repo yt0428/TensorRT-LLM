@@ -1079,3 +1079,69 @@ def test_workflow_executor_first_e2e_dispatch_zero_token_poll_and_infra_self_hea
     assert final_graph.by_id()["land-ef"].status == "done"
     assert final_graph.by_id()["ms-ef"].status == "done"
     assert os.path.isfile(ws / "optimization_report.md")
+
+
+def test_inspect_collected_outputs_reads_sibling_compute_env_and_skips_infra_keys(
+    tmp_path: Path,
+) -> None:
+    """Compute-node sibling config/gang_common_env.sh supplies real runtime env; infra cache keys are not locked."""
+    run_dir = tmp_path / "run_gang_1"
+    out_dir = run_dir / "out"
+    cfg_dir = run_dir / "config"
+    out_dir.mkdir(parents=True)
+    cfg_dir.mkdir(parents=True)
+
+    _write_aiperf_summary(
+        out_dir / "points" / "pt1" / "profile_export_aiperf.json", x_value=94.0, y_value=84300.0
+    )
+    # Per-instance provenance_*.json must NOT pollute raw_result_paths.
+    (out_dir / "provenance_ctx_0.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
+    (out_dir / "provenance.json").write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "expected_commit_sha": COMMIT_A,
+                "staged_commit_sha": COMMIT_A,
+                "origin": "/stage/tensorrt_llm/__init__.py",
+                "repo_dir": "/stage",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (cfg_dir / "gang_common_env.sh").write_text(
+        "export TRTLLM_MODELING_V2=require\nexport TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772\n",
+        encoding="utf-8",
+    )
+
+    spec = build_run_spec(
+        run_id="req-gang-1",
+        task_id="scout-gang",
+        expected_commit_sha=COMMIT_A,
+        config_payload={"tensor_parallel_size": 8},
+        scenario_sha1=SCENARIO_SHA1,
+        exec_recipe_id="distilled_nvl72_gang_py_rsh",
+        expected_gpus=16,
+        deployment="disagg",
+        locked_env={
+            "TRTLLM_MODELING_V2": "require",
+            "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "1.772",
+            "TRITON_CACHE_DIR": "/shared/cache/triton",
+            "UCX_TLS": "cuda_ipc,cuda_copy,sm,self,tcp",
+            "CUDA_DEVICE_MAX_CONNECTIONS": "8",
+        },
+    )
+    res = inspect_collected_outputs(out_dir, run_spec=spec)
+    assert res["provenance_ok"] is True
+    assert res["tcb_ok"] is True
+    assert res["violations"] == []
+    assert len(res["raw_result_paths"]) == 1
+    assert res["raw_result_paths"][0].endswith("profile_export_aiperf.json")
+
+    # Tampered fairness env key in gang_common_env.sh MUST still be rejected!
+    (cfg_dir / "gang_common_env.sh").write_text(
+        "export TRTLLM_MODELING_V2=require\nexport TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=9.999\n",
+        encoding="utf-8",
+    )
+    bad = inspect_collected_outputs(out_dir, run_spec=spec)
+    assert bad["provenance_ok"] is False
+    assert any("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" in v for v in bad["violations"])
