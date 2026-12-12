@@ -655,7 +655,7 @@ def _poll_spool_rc_file(spool: str, job_id: str) -> JobPollResult:
 
 
 def _normalize_poll_result(
-    raw: JobPollResult | tuple[bool, int | None] | bool | None,
+    raw: Any,
 ) -> JobPollResult:
     if raw is None:
         return JobPollResult(done=False)
@@ -663,6 +663,14 @@ def _normalize_poll_result(
         return raw
     if isinstance(raw, tuple) and len(raw) == 2:
         return JobPollResult(done=bool(raw[0]), rc=raw[1])
+    if hasattr(raw, "done"):
+        raw_rc = getattr(raw, "rc", None)
+        eff_rc = int(raw_rc) if raw_rc is not None and not isinstance(raw_rc, bool) else None
+        return JobPollResult(
+            done=bool(getattr(raw, "done", False)),
+            rc=eff_rc,
+            detail=str(getattr(raw, "detail", "") or ""),
+        )
     return JobPollResult(done=bool(raw), rc=0 if raw else None)
 
 

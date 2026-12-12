@@ -292,6 +292,36 @@ DECISIONS: dict[str, tuple[Decision, ...]] = {
     ),
     "executor": (
         Decision(
+            name="JOB_SUBMITTED",
+            when=(
+                "you have dispatched or queued the requested GPU workload from `run_request.json` "
+                "(choosing a healthy site, reusing or provisioning any required lease, and writing "
+                "`executor_job.json`) and are exiting immediately so Python can poll `watch_path` "
+                "at 0 LLM tokens"
+            ),
+            then=(
+                "the Executor releases its slot at 0 tokens while Python polls `watch_path` "
+                "locally and performs zero-trust TCB verification upon completion"
+            ),
+            finishes=True,
+            urgent=False,
+            required_keys=("job_id", "watch_path"),
+            optional_keys=(
+                "site_id",
+                "slurm_job_id",
+                "out_dir",
+                "spool",
+                "token",
+                "exec_recipe_id",
+                "exec_recipe_sha1",
+                "bad_nodes",
+                "env_quirks",
+                "site_cooldowns",
+                "note",
+                "artifacts",
+            ),
+        ),
+        Decision(
             name="OPS_ACTION_APPLIED",
             when=(
                 "concrete infrastructure actions were applied (quarantining faulty nodes in "
@@ -535,11 +565,26 @@ def validate_decision_payload(role: str, payload: Any) -> dict[str, Any]:
         "recipe_id",
         "target_task_id",
         "blocker",
+        "watch_path",
+        "out_dir",
+        "spool",
+        "token",
+        "exec_recipe_id",
+        "exec_recipe_sha1",
     ):
         if str_key in payload and payload[str_key] is not None:
             sv = payload[str_key]
             if not isinstance(sv, str) or not sv.strip():
                 errors.append(f"'{role}.{decision_name}.{str_key}' must be a non-empty string")
+
+    if "slurm_job_id" in payload and payload["slurm_job_id"] is not None:
+        sji = payload["slurm_job_id"]
+        if isinstance(sji, bool) or not (
+            (isinstance(sji, str) and sji.strip()) or (isinstance(sji, int) and sji > 0)
+        ):
+            errors.append(
+                f"'{role}.{decision_name}.slurm_job_id' must be a non-empty string or positive integer"
+            )
 
     if "bad_nodes" in payload and payload["bad_nodes"] is not None:
         raw_nodes = payload["bad_nodes"]
@@ -677,9 +722,17 @@ def validate_decision_payload(role: str, payload: Any) -> dict[str, Any]:
         "recipe_id",
         "target_task_id",
         "blocker",
+        "watch_path",
+        "out_dir",
+        "spool",
+        "token",
+        "exec_recipe_id",
+        "exec_recipe_sha1",
     ):
         if str_key in normalized and isinstance(normalized[str_key], str):
             normalized[str_key] = normalized[str_key].strip()
+    if "slurm_job_id" in normalized and normalized["slurm_job_id"] is not None:
+        normalized["slurm_job_id"] = str(normalized["slurm_job_id"]).strip()
     if "site_cooldowns" in normalized and isinstance(normalized["site_cooldowns"], Mapping):
         normalized["site_cooldowns"] = {
             str(k).strip(): (dict(v) if isinstance(v, Mapping) else v)

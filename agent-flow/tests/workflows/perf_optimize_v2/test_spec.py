@@ -731,16 +731,14 @@ def test_cli_spawn_monitor_and_build_spool_executor_x_f1(
 ) -> None:
     import shutil
     import subprocess
-    from types import SimpleNamespace
 
     from agent_flow.workflows.perf_optimize_v2.cli import (
-        _build_spool_executor,
+        _resolve_reference_recipes_dir,
         _spawn_monitor_companion,
     )
-    from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
+    from agent_flow.workflows.perf_optimize_v2.execution.executor_bridge import (
         ENV_MOUNT_MAP,
-        MountedSharedSpoolExecutor,
-        SlurmRemoteSpoolExecutor,
+        MountPathMapper,
     )
 
     ws = tmp_path / "campaign-demo"
@@ -801,53 +799,47 @@ def test_cli_spawn_monitor_and_build_spool_executor_x_f1(
     assert 'json.load(sys.stdin)["session_id"]' in skill_text
     assert 'MY_ID="$(devin-orch whoami)"' not in skill_text
 
-    # 3. X#F1: _build_spool_executor explicitly passes bench session spool_dir, access.mount_map,
-    # and scales job_timeout_s >= 14400.0s for 3600s AgentX runs!
+    # 3. MountPathMapper and --reference-recipes-dir auto-detection work cleanly.
     monkeypatch.delenv(ENV_MOUNT_MAP, raising=False)
-    monkeypatch.delenv("PERFOPT_SLURM_HELPER", raising=False)
-    site_raw = _site_dict()
-    site_raw["environment"]["sessions"] = [
-        {"name": "dev-pool", "spool": "/shared/spools/dev", "pool": "dev"},
-        {"name": "bench-pool", "spool": "/shared/spools/bench", "pool": "bench"},
-    ]
-    site_raw["environment"]["lease"]["provider"] = "slurm_broker"
-    site_file = tmp_path / "site_broker.yaml"
-    site_file.write_text(yaml.safe_dump(site_raw), encoding="utf-8")
-    task_raw = _base_task_dict(
-        harness="aiperf_agentx",
-        harness_config={"preset": "agentx_v2", "duration_s": 3600},
-    )
-    del task_raw["identity"]["trtllm_repo_path"]
-    task_file = tmp_path / "task_broker.yaml"
-    task_file.write_text(yaml.safe_dump(task_raw), encoding="utf-8")
+    mapper = MountPathMapper.parse("/shared=/mnt/local-shared")
+    assert mapper.has_remote("/shared/spools/bench")
+    assert mapper.to_local("/shared/spools/bench") == Path("/mnt/local-shared/spools/bench")
 
-    spec = load_and_validate_task_yaml(task_file, site_path=site_file)
-    spec.raw["environment"]["access"] = SimpleNamespace(
-        mount_map="/shared=/mnt/local-shared",
-        poll_interval_s=12.0,
-    )
-    mounted_exec = _build_spool_executor(spec, lease_job_id="2740252")
-    assert isinstance(mounted_exec, MountedSharedSpoolExecutor)
-    assert mounted_exec.default_spool_dir == "/shared/spools/bench"
-    assert mounted_exec.mount_map.has_remote("/shared/spools/bench")
-    assert mounted_exec.poll_interval_s == 12.0
-    assert mounted_exec.job_timeout_s >= 14400.0
+    task_dir = tmp_path / "campaign_bundle"
+    task_dir.mkdir()
+    site_file = task_dir / "site.yaml"
+    site_file.write_text(yaml.safe_dump(_site_dict()), encoding="utf-8")
+    task_file = task_dir / "task.yaml"
+    task_file.write_text(yaml.safe_dump(_base_task_dict()), encoding="utf-8")
+    assert _resolve_reference_recipes_dir(task_file, None) is None
 
-    # 4. SlurmRemoteSpoolExecutor recognizes environment.access.helper_cmd, poll_interval_s, and
-    # scaled job_timeout_s.
-    site_ssh = _site_dict()
-    site_ssh_file = tmp_path / "site_ssh.yaml"
-    site_ssh_file.write_text(yaml.safe_dump(site_ssh), encoding="utf-8")
-    spec_ssh = load_and_validate_task_yaml(task_file, site_path=site_ssh_file)
-    spec_ssh.raw["environment"]["access"] = SimpleNamespace(
-        helper_cmd="/usr/bin/python3 /opt/helpers/cluster_ssh.py --profile test",
-        poll_interval_s=18.0,
-        transient_retries=3,
+    auto_refs = task_dir / "reference_recipes"
+    auto_refs.mkdir()
+    assert _resolve_reference_recipes_dir(task_file, None) == auto_refs.resolve()
+
+    explicit_refs = tmp_path / "custom_recipes"
+    explicit_refs.mkdir()
+    assert _resolve_reference_recipes_dir(task_file, explicit_refs) == explicit_refs.resolve()
+
+    # Dry-run includes resolved reference_recipes_dir in JSON preview.
+    capsys.readouterr()
+    rc_dry = run_cli(
+        [
+            "--task",
+            str(task_file),
+            "--site",
+            str(site_file),
+            "--workspace",
+            str(tmp_path / "ws_ref_dry"),
+            "--dry-run",
+            "--skip-commit-check",
+            "--reference-recipes-dir",
+            str(explicit_refs),
+        ]
     )
-    ssh_exec = _build_spool_executor(spec_ssh, lease_job_id="3527761")
-    assert isinstance(ssh_exec, SlurmRemoteSpoolExecutor)
-    assert ssh_exec.poll_interval_s == 18.0
-    assert ssh_exec.job_timeout_s >= 14400.0
+    assert rc_dry == 0
+    dry_preview = json.loads(capsys.readouterr().out)
+    assert dry_preview["reference_recipes_dir"] == str(explicit_refs.resolve())
 
 
 def test_cli_no_auto_lease_flag_and_live_wiring(
@@ -1086,10 +1078,8 @@ def test_cli_multi_site_live_wiring_and_access_preflight_degradation(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from types import SimpleNamespace
-
-    from agent_flow.workflows.perf_optimize_v2.execution import lease_bridge as lb_mod
-    from agent_flow.workflows.perf_optimize_v2.execution.multi_site import MultiSiteSpoolExecutor
+    from agent_flow.workflows.perf_optimize_v2.execution.executor_bridge import AgentDrivenExecutor
+    from agent_flow.workflows.perf_optimize_v2.run import workflow as wf_mod
     from agent_flow.workflows.perf_optimize_v2.run.workflow import (
         PerfOptimizeV2Workflow,
         WorkflowResult,
@@ -1160,20 +1150,22 @@ def test_cli_multi_site_live_wiring_and_access_preflight_degradation(
     checked_skills: list[str] = []
     fail_skills: set[str] = {"secondary-access"}
 
-    def _fake_access_preflight(access_spec: object, **_kw: object) -> SimpleNamespace:
+    def _fake_eval_access(
+        access_spec: object, **_kw: object
+    ) -> tuple[bool, str, dict[str, object]]:
         skill = str(getattr(access_spec, "skill", "") or "")
         checked_skills.append(skill)
         if skill in fail_skills:
-            return SimpleNamespace(ok=False, detail=f"{skill} tunnel down", skill=skill)
-        return SimpleNamespace(ok=True, detail="ok", skill=skill)
+            return False, f"{skill} tunnel down", {"ok": False}
+        return True, "", {"ok": True}
 
-    monkeypatch.setattr(lb_mod, "run_access_preflight", _fake_access_preflight)
+    monkeypatch.setattr(wf_mod, "_evaluate_access_preflight", _fake_eval_access)
 
-    captured_execs: list[MultiSiteSpoolExecutor] = []
+    captured_execs: list[AgentDrivenExecutor] = []
 
     def _capture_run(self: PerfOptimizeV2Workflow) -> WorkflowResult:
         pf = self.preflight()
-        assert isinstance(self.spool_executor, MultiSiteSpoolExecutor)
+        assert isinstance(self.spool_executor, AgentDrivenExecutor)
         captured_execs.append(self.spool_executor)
         report = self.deliver("done")
         return WorkflowResult(
@@ -1187,7 +1179,7 @@ def test_cli_multi_site_live_wiring_and_access_preflight_degradation(
 
     monkeypatch.setattr(PerfOptimizeV2Workflow, "run", _capture_run)
 
-    # 1. Primary passes, extra site fails access preflight -> warning + degraded healthy=False.
+    # 1. Primary passes, extra site fails access preflight -> warning + ops_memory unhealthy degradation.
     rc = run_cli(
         [
             "--task",
@@ -1207,11 +1199,11 @@ def test_cli_multi_site_live_wiring_and_access_preflight_degradation(
     assert "healthy=False" in captured_io.err
     assert checked_skills == ["primary-access", "secondary-access"]
     assert len(captured_execs) == 1
-    router = captured_execs[0].router
-    assert router.site_ids == ("site_a", "site_b")
-    snap_b = router.cached_snapshot("site_b")
-    assert snap_b is not None and snap_b.healthy is False
-    assert router.probe_site("site_b").healthy is False
+    snap = captured_execs[0].resource_snapshot()
+    assert snap["executor"] == "agent_driven"
+    assert snap["preferred_healthy_site"] == "site_a"
+    assert snap["unavailable_sites"] == ["site_b"]
+    assert snap["sites"]["site_b"]["unavailable"] is True
 
     # 2. Primary fails access preflight -> fail-fast RuntimeError!
     checked_skills.clear()

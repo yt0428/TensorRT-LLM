@@ -516,16 +516,11 @@ def test_build_optimizer_prompt_injects_healthy_spool_and_cold_spool_auto_lease_
     tmp_path: Path,
 ) -> None:
     """Optimizer prompt injects healthy non-maintenance spool and PERFOPT_ALLOW_COLD_SPOOL=1 guidance."""
-    from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import LeaseSpec
-    from agent_flow.workflows.perf_optimize_v2.execution.multi_site import (
-        AdaptiveSiteRouter,
-        MultiSiteSpoolExecutor,
-        SiteEndpoint,
+    from agent_flow.workflows.perf_optimize_v2.execution.executor_bridge import (
+        AgentDrivenExecutor,
+        ExecutorJobHandle,
     )
-    from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
-        MountedSharedSpoolExecutor,
-        RemoteSpoolConfig,
-    )
+    from agent_flow.workflows.perf_optimize_v2.execution.ops_memory import OpsMemoryStore
 
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -543,55 +538,38 @@ def test_build_optimizer_prompt_injects_healthy_spool_and_cold_spool_auto_lease_
     (local_a / "perf-opt-v2" / "spools" / "bench").mkdir(parents=True)
     (local_b / "perf-opt-v2" / "spools" / "bench").mkdir(parents=True)
 
-    exec_a = MountedSharedSpoolExecutor(
-        RemoteSpoolConfig(
-            lease_job_id="1001",
-            remote_root="/shared/site-a/perf-opt-v2",
-            spool_dir=remote_a,
-            storage_mode="shared_fs",
-            mount_map={"/shared/site-a": str(local_a)},
-        )
+    ops = OpsMemoryStore(ws / "ops_memory")
+    ops.update_site_health(
+        "site-b", status="maintenance_blocked", reason="Reserved for maintenance"
     )
-    exec_b = MountedSharedSpoolExecutor(
-        RemoteSpoolConfig(
-            lease_job_id="1002",
-            remote_root="/shared/site-b/perf-opt-v2",
-            spool_dir=remote_b,
-            storage_mode="shared_fs",
-            mount_map={"/shared/site-b": str(local_b)},
-        )
+
+    agent_exec = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=lambda req: ExecutorJobHandle(
+            job_id="unused", watch_path=f"{req.out_dir}/done.rc"
+        ),
+        site_specs={
+            "site-b": {
+                "gpus_per_node": 4,
+                "max_nodes": 2,
+                "spool_dir": remote_b,
+                "environment": {"access": {"mount_map": {"/shared/site-b": str(local_b)}}},
+            },
+            "site-a": {
+                "gpus_per_node": 4,
+                "max_nodes": 2,
+                "spool_dir": remote_a,
+                "environment": {"access": {"mount_map": {"/shared/site-a": str(local_a)}}},
+            },
+        },
     )
-    t0 = 90_000.0
-    router = AdaptiveSiteRouter(
-        [
-            SiteEndpoint(
-                "site-b",
-                exec_b,
-                lease_spec=LeaseSpec(cluster="site-b", spool=remote_b, nodes=1, gpus_per_node=4),
-                priority=1,
-            ),
-            SiteEndpoint(
-                "site-a",
-                exec_a,
-                lease_spec=LeaseSpec(cluster="site-a", spool=remote_a, nodes=1, gpus_per_node=4),
-                priority=0,
-            ),
-        ],
-        clock=lambda: t0,
-    )
-    router.mark_site_unavailable(
-        "site-b",
-        reason="Reserved for maintenance",
-        ttl_s=600.0,
-        now=t0,
-    )
-    multi = MultiSiteSpoolExecutor(router, default_preferred_site="site-b")
 
     prompt = build_optimizer_prompt(
         task,
         workspace=ws,
         decision_path=ws / "tasks" / "opt-cold-spool" / "decisions" / "optimizer-a1-001.yaml",
-        spool_executor=multi,
+        spool_executor=agent_exec,
         enable_auto_lease=True,
     )
     assert f"Active healthy spool (healthy site `site-a`): `{remote_a}`" in prompt
@@ -603,12 +581,12 @@ def test_build_optimizer_prompt_injects_healthy_spool_and_cold_spool_auto_lease_
     assert "_compute/spoolctl.py" in prompt
     assert "exit 70" in prompt
 
-    # Also works from a serialized MultiSiteSpoolExecutor resource_snapshot() without the live executor.
+    # Also works from a serialized AgentDrivenExecutor resource_snapshot() without the live executor.
     prompt_from_res = build_optimizer_prompt(
         task,
         workspace=ws,
         decision_path=ws / "tasks" / "opt-cold-spool" / "decisions" / "optimizer-a1-002.yaml",
-        resources=multi.resource_snapshot(),
+        resources=agent_exec.resource_snapshot(),
         enable_auto_lease=True,
     )
     assert f"Active healthy spool (healthy site `site-a`): `{remote_a}`" in prompt_from_res
@@ -635,6 +613,7 @@ def test_executor_system_prompt_and_turn_prompt_bundle(tmp_path: Path) -> None:
     assert "Eval Harness" in sys_prompt
     assert "BenchReceipt" in sys_prompt
     assert "NEED_AB_SANITY" in sys_prompt
+    assert "JOB_SUBMITTED" in sys_prompt
     assert "OPS_ACTION_APPLIED" in sys_prompt
     assert "INFRA_RESOLVED" in sys_prompt
     assert "INFRA_ESCALATE" in sys_prompt
@@ -712,3 +691,30 @@ def test_executor_system_prompt_and_turn_prompt_bundle(tmp_path: Path) -> None:
     assert "## Persistent Operations Memory (`ops_memory/`)" in turn_prompt
     assert "triton_local_tmp" in turn_prompt
     assert "executor-a1-001.yaml" in turn_prompt
+
+    # Dispatch mode renders RunRequest, site configs, cluster skills, reference_recipes_dir, and JOB_SUBMITTED rules.
+    dispatch_prompt = build_executor_prompt(
+        workspace=ws,
+        decision_path=ws / "tasks" / "executor" / "decisions" / "executor-a1-002.yaml",
+        mode="dispatch",
+        ops_memory=ops_store,
+        run_request={
+            "request_id": "bench-opt-moe-1",
+            "task_id": "opt-moe-1",
+            "phase": "bench",
+            "out_dir": str(ws / "tasks" / "opt-moe-1" / "bench"),
+            "executor_job_path": str(ws / "tasks" / "opt-moe-1" / "bench" / "executor_job.json"),
+        },
+        run_request_path=ws / "tasks" / "opt-moe-1" / "bench" / "run_request.json",
+        site_config_paths=[tmp_path / "site_a.yaml"],
+        cluster_skills=["cluster-a-workflow"],
+        reference_recipes_dir=tmp_path / "reference_recipes",
+    )
+    assert "Mode: `dispatch" in dispatch_prompt
+    assert "## Dispatch Execution Protocol (0-Token Suspension)" in dispatch_prompt
+    assert "JOB_SUBMITTED" in dispatch_prompt
+    assert "run_request.json" in dispatch_prompt
+    assert "executor_job.json" in dispatch_prompt
+    assert "site_a.yaml" in dispatch_prompt
+    assert "cluster-a-workflow" in dispatch_prompt
+    assert "reference_recipes" in dispatch_prompt

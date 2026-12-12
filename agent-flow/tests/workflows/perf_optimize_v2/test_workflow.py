@@ -27,7 +27,12 @@ from agent_flow.workflows.perf_optimize_v2.cli import (
     _clean_workspace,
     run_cli,
 )
-from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import SlurmRemoteSpoolExecutor
+from agent_flow.workflows.perf_optimize_v2.execution.executor_bridge import (
+    AgentDrivenExecutor,
+    ExecutorJobHandle,
+    MountPathMapper,
+)
+from agent_flow.workflows.perf_optimize_v2.execution.ops_memory import OpsMemoryStore
 from agent_flow.workflows.perf_optimize_v2.gates.ledger_roi import AttributionLedger
 from agent_flow.workflows.perf_optimize_v2.gates.logits_check import (
     LogitsSample,
@@ -1480,7 +1485,7 @@ def test_cli_live_wiring_slurm_executor_session_gates_and_clean(
     dry_out = json.loads(capsys.readouterr().out)
     assert dry_out["mode"] == "dry-run"
 
-    # 2. Live mode with PERFOPT_LEASE_JOB_ID automatically injects SlurmRemoteSpoolExecutor!
+    # 2. Live mode with --site automatically injects AgentDrivenExecutor!
     captured: list[dict[str, Any]] = []
 
     def _capture_run(self: PerfOptimizeV2Workflow) -> WorkflowResult:
@@ -1519,8 +1524,8 @@ def test_cli_live_wiring_slurm_executor_session_gates_and_clean(
     out_text = capsys.readouterr().out
     assert "verdict=done" in out_text
     assert len(captured) == 1
-    assert isinstance(captured[0]["spool_executor"], SlurmRemoteSpoolExecutor)
-    assert captured[0]["spool_executor"].config.lease_job_id == "9988776"
+    assert isinstance(captured[0]["spool_executor"], AgentDrivenExecutor)
+    assert os.environ.get(ENV_LEASE_JOB_ID) == "9988776"
     assert captured[0]["enable_primers"] is True
 
     # 3. _clean_workspace clears all transient/state files and directories completely.
@@ -1630,17 +1635,22 @@ def test_cli_live_wiring_slurm_executor_session_gates_and_clean(
     )
     capsys.readouterr()
 
-    # 6. `session` subcommand is wired to spool_adapter:session_cli_main (NOT modeling_v2 sessions!).
-    from agent_flow.workflows.perf_optimize_v2.execution import spool_adapter
-
-    session_calls: list[list[str]] = []
-    monkeypatch.setattr(
-        spool_adapter,
-        "session_cli_main",
-        lambda argv: (session_calls.append(list(argv)), 0)[1],
-    )
-    assert SUBCOMMANDS["session"](["render", "--task", str(task_yaml)]) == 0
-    assert session_calls == [["render", "--task", str(task_yaml)]]
+    # 6. Core CLI subcommands remain registered and legacy spool_adapter session subcommand is gone.
+    for cmd_name in (
+        "gate",
+        "spool",
+        "monitor",
+        "feedback",
+        "metrics",
+        "gc",
+        "archive",
+        "approve",
+        "pause",
+        "resume",
+        "stop",
+    ):
+        assert cmd_name in SUBCOMMANDS
+    assert "session" not in SUBCOMMANDS
 
 
 def test_workflow_preflight_restart_immutability_and_drift_detection(tmp_path: Path) -> None:
@@ -1842,12 +1852,9 @@ def test_workflow_matches_exact_slurm_remote_spool_executor_signatures(tmp_path:
 
 def test_workflow_access_preflight_fail_fast_with_guidance_and_skip_flag(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """preflight() checks environment.access before spending tokens/GPUs and fails fast with skill + auth_hint_cmd."""
     from types import SimpleNamespace
-
-    from agent_flow.workflows.perf_optimize_v2.execution import lease_bridge as lb_mod
 
     repo = _make_signed_repo(tmp_path)
     site_yaml, task_yaml = _write_site_and_task(
@@ -1861,46 +1868,42 @@ def test_workflow_access_preflight_fail_fast_with_guidance_and_skip_flag(
         skill="cluster-access-workflow",
         check_cmd="cluster-check --ping",
         reconnect_cmd="cluster-reconnect",
-        auth_hint_cmd="cluster-auth login --mfa",
+        auth_hint_cmd=("cluster-auth", "login", "--mfa"),
     )
 
-    # 1. When lease_bridge.run_access_preflight returns ok=False (with tuple auth_hint_cmd),
-    # preflight() raises RuntimeError with readable skill + shlex-joined auth_hint_cmd guidance.
-    monkeypatch.setattr(
-        lb_mod,
-        "run_access_preflight",
-        lambda _access, **_kw: SimpleNamespace(
-            ok=False,
-            detail="SSH ControlMaster socket expired",
-            skill="cluster-access-workflow",
-            auth_hint_cmd=("cluster-auth", "login", "--mfa"),
-        ),
-        raising=False,
-    )
+    # 1. When check_cmd + reconnect_cmd fail, preflight() raises RuntimeError with readable
+    # skill + shlex-joined auth_hint_cmd guidance.
+    cmds_run: list[Any] = []
+
+    def _fail_runner(cmd: Any) -> dict[str, Any]:
+        cmds_run.append(cmd)
+        return {"returncode": 1, "stdout": "", "stderr": "SSH ControlMaster socket expired"}
+
     ws_fail = tmp_path / "ws_access_fail"
-    wf_fail = PerfOptimizeV2Workflow(spec, ws_fail)
+    wf_fail = PerfOptimizeV2Workflow(spec, ws_fail, access_command_runner=_fail_runner)
     with pytest.raises(RuntimeError) as exc_info:
         wf_fail.preflight()
     msg = str(exc_info.value)
     assert "cluster-access-workflow" in msg
     assert "cluster-auth login --mfa" in msg
+    assert cmds_run == ["cluster-check --ping", "cluster-reconnect", "cluster-check --ping"]
     assert not (ws_fail / MANIFEST_FILENAME).exists()
 
     # 2. skip_access_check=True bypasses the access check for offline validation.
     ws_skip = tmp_path / "ws_access_skip"
-    wf_skip = PerfOptimizeV2Workflow(spec, ws_skip, skip_access_check=True)
+    wf_skip = PerfOptimizeV2Workflow(
+        spec, ws_skip, skip_access_check=True, access_command_runner=_fail_runner
+    )
     pf = wf_skip.preflight()
     assert pf.manifest_path.is_file()
 
-    # 3. Passing run_access_preflight allows preflight() to succeed.
-    monkeypatch.setattr(
-        lb_mod,
-        "run_access_preflight",
-        lambda _access, **_kw: SimpleNamespace(ok=True, detail="connected"),
-        raising=False,
-    )
+    # 3. Passing check_cmd allows preflight() to succeed.
     ws_ok = tmp_path / "ws_access_ok"
-    wf_ok = PerfOptimizeV2Workflow(spec, ws_ok)
+    wf_ok = PerfOptimizeV2Workflow(
+        spec,
+        ws_ok,
+        access_command_runner=lambda _cmd: {"returncode": 0, "stdout": "connected", "stderr": ""},
+    )
     assert wf_ok.preflight().manifest_path.is_file()
 
 
@@ -2982,14 +2985,11 @@ def test_workflow_async_waiting_job_phases_zero_token_collect_and_hmac(
 
 def test_workflow_startup_reconcile_orphaned_pending_and_auto_lease_wiring(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Startup recovery cancels orphaned pending scripts and wires auto-lease ticks."""
     import threading
     import time
-    from types import SimpleNamespace
 
-    from agent_flow.workflows.perf_optimize_v2.execution import lease_bridge as lb_mod
     from agent_flow.workflows.perf_optimize_v2.run.graph import GRAPH_FILENAME, PerfGraph
 
     repo = _make_signed_repo(tmp_path)
@@ -3010,7 +3010,7 @@ def test_workflow_startup_reconcile_orphaned_pending_and_auto_lease_wiring(
         "#!/bin/bash\necho old-b\n", encoding="utf-8"
     )
 
-    # Seed persisted graph.yaml: one waiting_job, one running (interrupted), one done.
+    # Seed persisted graph.yaml: one waiting_job, one done.
     PerfGraph(
         tasks=[
             PerfTask(
@@ -3048,6 +3048,7 @@ def test_workflow_startup_reconcile_orphaned_pending_and_auto_lease_wiring(
     )
 
     reconcile_calls: list[set[str]] = []
+    lease_calls: list[int] = []
 
     class _RecoveryExecutor:
         def __init__(self, spool_dir: Path) -> None:
@@ -3063,6 +3064,18 @@ def test_workflow_startup_reconcile_orphaned_pending_and_auto_lease_wiring(
                     script.rename(self.spool_dir / "cancel" / script.name)
                     cancelled.append(jid)
             return cancelled
+
+        def ensure_capacity_for_pending(self) -> dict[str, Any]:
+            lease_calls.append(len(lease_calls) + 1)
+            if len(lease_calls) == 1:
+                return {
+                    "action": "PROVISIONED",
+                    "job_id": "778899",
+                    "nodes": 2,
+                    "wall_time": "04:00:00",
+                    "reason": "auto-provisioned 2-node lease",
+                }
+            return {"action": "NOOP", "job_id": "", "nodes": 0, "wall_time": "", "reason": "ok"}
 
         def poll_job(self, _task: Any, job_id: str, _spool: str) -> JobPollResult:
             rc_file = self.spool_dir / "done" / f"{job_id}.rc"
@@ -3080,31 +3093,6 @@ def test_workflow_startup_reconcile_orphaned_pending_and_auto_lease_wiring(
             self, _meta: dict[str, Any], *, rc: int | None = None
         ) -> dict[str, Any]:
             return {"ok": rc == 0, "summary": "collected recovered profile"}
-
-    lease_calls: list[tuple[Any, Path, str]] = []
-
-    def _fake_ensure_capacity(
-        spec: Any,
-        spool_local_dir: Path,
-        *,
-        broker_backend: Any = None,
-        active_jobs_fn: Any = None,
-        session_entry_script: str = "",
-        max_wall_s: Any = None,
-    ) -> Any:
-        del broker_backend, active_jobs_fn, max_wall_s
-        lease_calls.append((spec, Path(spool_local_dir), session_entry_script))
-        if len(lease_calls) == 1:
-            return SimpleNamespace(
-                action="PROVISIONED",
-                job_id="778899",
-                nodes=2,
-                wall_time="04:00:00",
-                reason="auto-provisioned 2-node lease",
-            )
-        return SimpleNamespace(action="NOOP", job_id="", nodes=0, wall_time="", reason="ok")
-
-    monkeypatch.setattr(lb_mod, "ensure_capacity_for_pending", _fake_ensure_capacity, raising=False)
 
     site_yaml, task_yaml = _write_site_and_task(
         tmp_path, repo, spool_dir=spool, env_kind="slurm_lease_spool"
@@ -3151,10 +3139,8 @@ def test_workflow_startup_reconcile_orphaned_pending_and_auto_lease_wiring(
     assert (spool / "cancel" / "job-orphan-a.sh").is_file()
     assert (spool / "cancel" / "job-orphan-b.sh").is_file()
 
-    # Auto-lease invoked ensure_capacity_for_pending and emitted LEASE_PROVISIONED milestone!
+    # Auto-lease invoked delegated ensure_capacity_for_pending and emitted LEASE_PROVISIONED milestone!
     assert len(lease_calls) >= 1
-    assert lease_calls[0][1] == spool
-    assert lease_calls[0][2] == f"{spool}/session_entry.sh"
     ms_records = [
         json.loads(line)
         for line in (ws / "milestones.jsonl").read_text(encoding="utf-8").splitlines()
@@ -3164,19 +3150,16 @@ def test_workflow_startup_reconcile_orphaned_pending_and_auto_lease_wiring(
         r.get("event") == "LEASE_PROVISIONED" and r.get("job_id") == "778899" for r in ms_records
     )
 
-    # Default enable_auto_lease=False never wires ensure_capacity_for_pending!
+    # Default enable_auto_lease=False returns None from _build_lease_tick_fn!
     wf_default = PerfOptimizeV2Workflow(spec, tmp_path / "ws_default_off")
     assert wf_default.enable_auto_lease is False
     assert wf_default._build_lease_tick_fn(default_spool=str(spool)) is None
 
 
-def test_workflow_lease_tick_forwards_max_concurrent_leases_and_max_nodes(
+def test_workflow_lease_tick_delegates_and_updates_ops_memory(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify _lease_tick passes max_nodes and max_concurrent_leases into ensure_capacity_for_pending."""
-    from agent_flow.workflows.perf_optimize_v2.execution import lease_bridge as lb_mod
-
+    """Verify _build_lease_tick_fn delegates to custom executor/callback and syncs ops_memory."""
     repo = _make_signed_repo(tmp_path)
     spool = tmp_path / "spool_multi"
     spool.mkdir(parents=True)
@@ -3193,42 +3176,23 @@ def test_workflow_lease_tick_forwards_max_concurrent_leases_and_max_nodes(
     assert spec.environment.lease.max_nodes == 4
     assert spec.environment.lease.max_concurrent_leases == 3
 
-    seen_calls: list[dict[str, Any]] = []
+    calls: list[int] = []
 
-    def _capture_ensure_capacity(
-        lease_spec: Any,
-        spool_local_dir: Path,
-        *,
-        broker_backend: Any = None,
-        session_entry_script: str = "",
-        max_nodes: int | None = None,
-        max_concurrent_leases: int | None = None,
-    ) -> lb_mod.LeaseDemandDecision:
-        seen_calls.append(
-            {
-                "lease_spec": lease_spec,
-                "spool_local_dir": Path(spool_local_dir),
-                "broker_backend": broker_backend,
-                "session_entry_script": session_entry_script,
-                "max_nodes": max_nodes,
-                "max_concurrent_leases": max_concurrent_leases,
+    class _LeaseExec:
+        def ensure_capacity_for_pending(self) -> dict[str, Any]:
+            calls.append(len(calls) + 1)
+            return {
+                "action": "PROVISIONED",
+                "site_id": "site-alpha",
+                "job_id": "889900",
+                "nodes": 1,
+                "wall_time": "02:00:00",
+                "reason": "provisioned 1-node lease 889900",
             }
-        )
-        return lb_mod.LeaseDemandDecision(
-            action="PROVISIONED",
-            job_id="889900",
-            nodes=1,
-            wall_time="02:00:00",
-            reason=(
-                "provisioned 1-node lease 889900 (wall=02:00:00; active_leases=1->2, "
-                "blocked_pending=3, effective_after_running_s=2244s)"
-            ),
-            pending_jobs=("job-1", "job-2", "job-3"),
-        )
 
-    monkeypatch.setattr(lb_mod, "ensure_capacity_for_pending", _capture_ensure_capacity)
-
-    wf = PerfOptimizeV2Workflow(spec, tmp_path / "ws_multi", enable_auto_lease=True)
+    wf = PerfOptimizeV2Workflow(
+        spec, tmp_path / "ws_multi", spool_executor=_LeaseExec(), enable_auto_lease=True
+    )
     tick_fn = wf._build_lease_tick_fn(default_spool=str(spool))
     assert tick_fn is not None
 
@@ -3238,40 +3202,18 @@ def test_workflow_lease_tick_forwards_max_concurrent_leases_and_max_nodes(
     assert result["job_id"] == "889900"
     assert result["nodes"] == 1
     assert result["wall_time"] == "02:00:00"
-    assert "effective_after_running_s=2244s" in result["reason"]
-
-    assert len(seen_calls) == 1
-    assert seen_calls[0]["max_nodes"] == 4
-    assert seen_calls[0]["max_concurrent_leases"] == 3
-    assert seen_calls[0]["lease_spec"].max_concurrent_leases == 3
-    assert seen_calls[0]["spool_local_dir"] == spool
-    assert seen_calls[0]["session_entry_script"] == f"{spool}/session_entry.sh"
+    assert len(calls) == 1
+    health = wf.ops_memory.get_site_health("site-alpha")
+    assert health is not None and health["status"] == "healthy"
 
 
 def test_workflow_multi_site_lease_tick_delegation_and_provenance_audit(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PerfOptimizeV2Workflow delegates _lease_tick to MultiSiteSpoolExecutor and audits site_id."""
+    """PerfOptimizeV2Workflow delegates lease ticks and audits site_id/interconnect into receipts."""
     import threading
     import time
 
-    from agent_flow.workflows.perf_optimize_v2.execution import lease_bridge as lb_mod
-    from agent_flow.workflows.perf_optimize_v2.execution.lease_bridge import (
-        LeaseDemandDecision,
-        LeaseSpec,
-    )
-    from agent_flow.workflows.perf_optimize_v2.execution.multi_site import (
-        AdaptiveSiteRouter,
-        MultiSiteSpoolExecutor,
-        SiteEndpoint,
-        SiteQueueSnapshot,
-    )
-    from agent_flow.workflows.perf_optimize_v2.execution.remote_spool import (
-        MountedSharedSpoolExecutor,
-        MountPathMapper,
-        RemoteSpoolConfig,
-    )
     from agent_flow.workflows.perf_optimize_v2.gates.receipt import read_receipt_json
     from agent_flow.workflows.perf_optimize_v2.run.graph import GRAPH_FILENAME, PerfGraph
 
@@ -3282,96 +3224,12 @@ def test_workflow_multi_site_lease_tick_delegation_and_provenance_audit(
         for sub in ("pending", "running", "done", "logs", "cancel", "watchers"):
             (mnt / "spools" / "bench" / sub).mkdir(parents=True, exist_ok=True)
         (mnt / "runs").mkdir(parents=True, exist_ok=True)
-        (mnt / "stage").mkdir(parents=True, exist_ok=True)
 
     remote_root_a = "/shared/site-a/perf-opt"
     remote_root_b = "/shared/site-b/perf-opt"
     remote_spool_a = f"{remote_root_a}/spools/bench"
     remote_spool_b = f"{remote_root_b}/spools/bench"
     local_spool_b = mnt_b / "spools" / "bench"
-
-    exec_a = MountedSharedSpoolExecutor(
-        RemoteSpoolConfig(
-            lease_job_id="1001",
-            remote_root=remote_root_a,
-            spool_dir=remote_spool_a,
-            gpus_per_node=4,
-            storage_mode="shared_fs",
-            mount_map={remote_root_a: str(mnt_a)},
-        ),
-        mount_map=MountPathMapper(((remote_root_a, str(mnt_a)),)),
-        spool_dir=remote_spool_a,
-    )
-    exec_b = MountedSharedSpoolExecutor(
-        RemoteSpoolConfig(
-            lease_job_id="2002",
-            remote_root=remote_root_b,
-            spool_dir=remote_spool_b,
-            gpus_per_node=4,
-            storage_mode="shared_fs",
-            mount_map={remote_root_b: str(mnt_b)},
-        ),
-        mount_map=MountPathMapper(((remote_root_b, str(mnt_b)),)),
-        spool_dir=remote_spool_b,
-    )
-
-    spec_a = LeaseSpec(cluster="site-a", spool=remote_spool_a, nodes=1, gpus_per_node=4)
-    spec_b = LeaseSpec(cluster="site-b", spool=remote_spool_b, nodes=2, gpus_per_node=4)
-
-    multi_lease_calls: list[str] = []
-
-    def _multi_lease_ensure(
-        spec: LeaseSpec,
-        _local_spool: Path,
-        **_kw: Any,
-    ) -> LeaseDemandDecision:
-        multi_lease_calls.append(spec.cluster)
-        if spec.cluster == "site-b" and multi_lease_calls.count("site-b") == 1:
-            return LeaseDemandDecision(
-                action="PROVISIONED",
-                job_id="90421",
-                nodes=2,
-                wall_time="04:00:00",
-                reason="provisioned 2-node lease on site-b",
-                pending_jobs=("sweep-job-1",),
-            )
-        return LeaseDemandDecision(action="NOOP", reason="idle")
-
-    router = AdaptiveSiteRouter(
-        [
-            SiteEndpoint(
-                site_id="site-a",
-                spool_executor=exec_a,
-                lease_spec=spec_a,
-                gpus_per_node=4,
-                max_nodes=4,
-                priority=0,
-                interconnect_class="ib",
-                queue_probe_fn=lambda: SiteQueueSnapshot(
-                    "site-a", healthy=True, idle_nodes=0, schedulable_pending_jobs=20
-                ),
-            ),
-            SiteEndpoint(
-                site_id="site-b",
-                spool_executor=exec_b,
-                lease_spec=spec_b,
-                gpus_per_node=4,
-                max_nodes=8,
-                priority=1,
-                interconnect_class="roce",
-                queue_probe_fn=lambda: SiteQueueSnapshot(
-                    "site-b", healthy=True, idle_nodes=12, schedulable_pending_jobs=0
-                ),
-            ),
-        ]
-    )
-    multi_exec = MultiSiteSpoolExecutor(router, lease_ensure_fn=_multi_lease_ensure)
-
-    # Single-site lease_bridge.ensure_capacity_for_pending must NOT be invoked directly!
-    def _forbid_single_site_ensure(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("workflow should delegate to MultiSiteSpoolExecutor, not single-site")
-
-    monkeypatch.setattr(lb_mod, "ensure_capacity_for_pending", _forbid_single_site_ensure)
 
     site_yaml, task_yaml = _write_site_and_task(
         tmp_path,
@@ -3384,15 +3242,52 @@ def test_workflow_multi_site_lease_tick_delegation_and_provenance_audit(
     ws = tmp_path / "ws_multi_site_wf"
     ws.mkdir(parents=True)
 
-    # Seed one waiting frontier_scout job on site-b so workflow.run() both ticks auto-lease
-    # and exercises async collect_sweep_plan provenance propagation into OperatingPoint.
+    sweep_out_dir = ws / "tasks" / "scout-1" / "sweep"
     sweep_json = _write_agentx_json(
-        mnt_b / "runs" / "scout-1" / "points" / "c64" / "bench_result.json",
+        sweep_out_dir / "points" / "c64" / "bench_result.json",
         x_value=48.0,
         y_value=1450.0,
         num_gpus=4,
     )
-    sweep_out_dir = ws / "tasks" / "scout-1" / "sweep"
+    (sweep_out_dir / "provenance.json").write_text(
+        json.dumps({"ok": True}),
+        encoding="utf-8",
+    )
+
+    multi_lease_calls: list[str] = []
+
+    class _MultiSiteAgentExecutor(AgentDrivenExecutor):
+        def ensure_capacity_for_pending(self) -> dict[str, Any]:
+            multi_lease_calls.append("site-b")
+            if len(multi_lease_calls) == 1:
+                return {
+                    "action": "PROVISIONED",
+                    "site_id": "site-b",
+                    "interconnect_class": "roce",
+                    "job_id": "90421",
+                    "nodes": 2,
+                    "wall_time": "04:00:00",
+                    "reason": "provisioned 2-node lease on site-b",
+                    "pending_jobs": ["sweep-job-1"],
+                }
+            return {"action": "NOOP", "site_id": "site-b", "reason": "idle"}
+
+    multi_exec = _MultiSiteAgentExecutor(
+        workspace=ws,
+        ops_memory=OpsMemoryStore(ws / "ops_memory"),
+        dispatch_fn=lambda req: ExecutorJobHandle(
+            job_id="unused",
+            watch_path=f"{req.out_dir}/done.rc",
+            site_id="site-b",
+        ),
+        task_spec=task_spec,
+        site_specs={
+            "site-a": {"gpus_per_node": 4, "max_nodes": 4, "spool_dir": remote_spool_a},
+            "site-b": {"gpus_per_node": 4, "max_nodes": 8, "spool_dir": remote_spool_b},
+        },
+        mount_map=MountPathMapper(((remote_root_a, str(mnt_a)), (remote_root_b, str(mnt_b)))),
+    )
+
     PerfGraph(
         tasks=[
             PerfTask(
@@ -3418,10 +3313,10 @@ def test_workflow_multi_site_lease_tick_delegation_and_provenance_audit(
                 "meta": {
                     "job_id": "sweep-job-1",
                     "spool": remote_spool_b,
+                    "watch_path": f"{remote_spool_b}/done/sweep-job-1.rc",
                     "site_id": "site-b",
                     "interconnect_class": "roce",
                     "out_dir": str(sweep_out_dir),
-                    "remote_out_dir": f"{remote_root_b}/runs/scout-1",
                     "log_path": f"{remote_spool_b}/logs/sweep-job-1.log",
                 },
                 "context": {
@@ -3495,12 +3390,15 @@ def test_workflow_multi_site_lease_tick_delegation_and_provenance_audit(
 
     # 3. collect_bench_candidate -> HMAC BenchReceipt also retains site_id + interconnect_class.
     bench_out_dir = ws / "tasks" / "opt-ms" / "bench"
-    remote_bench_dir = mnt_b / "runs" / "opt-ms"
     _write_agentx_json(
-        remote_bench_dir / "bench_result.json",
+        bench_out_dir / "bench_result.json",
         x_value=52.0,
         y_value=1650.0,
         num_gpus=4,
+    )
+    (bench_out_dir / "provenance.json").write_text(
+        json.dumps({"ok": True}),
+        encoding="utf-8",
     )
     (local_spool_b / "done" / "bench-job-1.rc").write_text("0\n", encoding="utf-8")
     (local_spool_b / "done" / "bench-job-1.json").write_text(
@@ -3528,10 +3426,10 @@ def test_workflow_multi_site_lease_tick_delegation_and_provenance_audit(
             "meta": {
                 "job_id": "bench-job-1",
                 "spool": remote_spool_b,
+                "watch_path": f"{remote_spool_b}/done/bench-job-1.rc",
                 "site_id": "site-b",
                 "interconnect_class": "roce",
                 "out_dir": str(bench_out_dir),
-                "remote_out_dir": f"{remote_root_b}/runs/opt-ms",
                 "log_path": f"{remote_spool_b}/logs/bench-job-1.log",
             },
             "context": {
