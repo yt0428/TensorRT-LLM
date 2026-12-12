@@ -595,34 +595,43 @@ def _is_non_locked_infra_env_key(key: str) -> bool:
     )
 
 
-def _read_sibling_compute_env(out_root: Path) -> dict[str, str] | None:
-    """Parse real compute-node ``../config/gang_common_env.sh`` exports if present."""
-    env_sh = out_root.parent / "config" / "gang_common_env.sh"
-    if not env_sh.is_file():
-        return None
+def _read_sibling_compute_env(
+    out_root: Path,
+    *,
+    watch_path: Path | None = None,
+) -> dict[str, str] | None:
+    """Parse real compute-node ``../config/gang_common_env.sh`` or archived ``done/<job>.sh`` exports."""
+    candidates: list[Path] = [out_root.parent / "config" / "gang_common_env.sh"]
+    if watch_path is not None and str(watch_path).strip():
+        candidates.append(watch_path.with_suffix(".sh"))
     observed: dict[str, str] = {}
-    try:
-        text = env_sh.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return None
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith("export "):
-            continue
-        body = stripped[7:]
-        if "=" not in body:
-            continue
-        key, raw_val = body.split("=", 1)
-        key = key.strip()
-        if not key:
-            continue
+    for env_sh in candidates:
         try:
-            toks = shlex.split(raw_val)
-            val = toks[0] if len(toks) == 1 else raw_val
-        except ValueError:
-            val = raw_val.strip("\"'")
-        observed[key] = val
-    return observed or None
+            if not env_sh.is_file():
+                continue
+            text = env_sh.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("export "):
+                continue
+            body = stripped[7:]
+            if "=" not in body:
+                continue
+            key, raw_val = body.split("=", 1)
+            key = key.strip()
+            if not key or not key.replace("_", "").isalnum():
+                continue
+            try:
+                toks = shlex.split(raw_val)
+                val = toks[0] if len(toks) == 1 else raw_val
+            except ValueError:
+                val = raw_val.strip("\"'")
+            observed.setdefault(key, val)
+        if observed:
+            return observed
+    return None
 
 
 def inspect_collected_outputs(
@@ -631,6 +640,7 @@ def inspect_collected_outputs(
     run_spec: RunSpec | None = None,
     baseline_recipe_sha1: str = "",
     exclude_paths: Sequence[str | Path] = (),
+    watch_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Filter benchmark summary JSONs, locate L1/L2 outputs, and verify provenance via TCB."""
     root = Path(out_dir)
@@ -690,7 +700,14 @@ def inspect_collected_outputs(
                 and str(prov_norm.get("staged_commit_sha") or "").strip()
             ):
                 prov_norm["commit_sha"] = str(prov_norm["staged_commit_sha"]).strip()
-            sibling_env = _read_sibling_compute_env(root)
+            sibling_env = _read_sibling_compute_env(
+                root,
+                watch_path=(
+                    Path(watch_path)
+                    if (watch_path is not None and str(watch_path).strip())
+                    else None
+                ),
+            )
             if sibling_env is not None:
                 existing_env = (
                     dict(prov_norm["env"]) if isinstance(prov_norm.get("env"), Mapping) else {}
@@ -848,6 +865,7 @@ class AgentDrivenExecutor:
         )
         self.capacity_gpus = _positive_int(capacity_gpus)
         self.baseline_recipe_sha1 = str(baseline_recipe_sha1 or "").strip().lower()
+        self._baseline_recipe_by_id: dict[str, str] = {}
         self.exclude_nodes_fn = exclude_nodes_fn
         self._lock = threading.RLock()
         self._jobs: dict[str, dict[str, Any]] = {}
@@ -945,9 +963,15 @@ class AgentDrivenExecutor:
         }
 
     def _default_recipe(self, gpus: int, deployment: str) -> tuple[str, str]:
+        gpn_values = [
+            int(info["gpus_per_node"])
+            for info in self._sites.values()
+            if int(info.get("gpus_per_node") or 0) > 0
+        ]
+        single_node_max_gpus = min(gpn_values) if gpn_values else 8
         target = (
             "distilled_nvl72_gang_py_rsh"
-            if (deployment == "disagg" or gpus > 8)
+            if (deployment == "disagg" or gpus > single_node_max_gpus)
             else "distilled_single_node_spool"
         )
         recipe = self.ops_memory.get_recipe(target) or (
@@ -1120,8 +1144,9 @@ class AgentDrivenExecutor:
         eff_run_spec = replace(
             run_spec, exec_recipe_id=eff_recipe_id, exec_recipe_sha1=eff_recipe_sha1
         )
-        if not self.baseline_recipe_sha1 and eff_recipe_sha1:
-            self.baseline_recipe_sha1 = eff_recipe_sha1
+        if eff_recipe_id and eff_recipe_sha1:
+            with self._lock:
+                self._baseline_recipe_by_id.setdefault(eff_recipe_id, eff_recipe_sha1)
 
         meta: dict[str, Any] = {
             "job_id": handle.job_id,
@@ -1447,13 +1472,25 @@ class AgentDrivenExecutor:
                 except (OSError, ValueError, KeyError):
                     run_spec = None
 
+        recipe_id_for_baseline = (
+            run_spec.exec_recipe_id
+            if run_spec is not None
+            else str(meta.get("exec_recipe_id") or "")
+        )
+        with self._lock:
+            per_recipe_baseline = self._baseline_recipe_by_id.get(recipe_id_for_baseline, "")
+        eff_baseline_recipe_sha1 = str(
+            meta.get("baseline_recipe_sha1")
+            or self.baseline_recipe_sha1
+            or per_recipe_baseline
+            or ""
+        )
         inspected = inspect_collected_outputs(
             local_out,
             run_spec=run_spec,
-            baseline_recipe_sha1=str(
-                meta.get("baseline_recipe_sha1") or self.baseline_recipe_sha1 or ""
-            ),
+            baseline_recipe_sha1=eff_baseline_recipe_sha1,
             exclude_paths=[local_watch, local_watch.with_suffix(".json")] if watch_raw else (),
+            watch_path=local_watch if watch_raw else None,
         )
         artifacts = dict(inspected["artifacts"])
         artifacts.setdefault("job_id", job_id)
