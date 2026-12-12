@@ -5911,3 +5911,217 @@ def test_workflow_terminal_worktree_auto_gc_archives_and_cleans(tmp_path: Path) 
         WorkerOutcome("HYPOTHESIS_FALSIFIED", summary="failed"),
     )
     assert kept_wt.is_dir()
+
+
+def _make_sample_run_request(out_dir: Path, request_id: str, task_id: str, repo: Path) -> Any:
+    from agent_flow.workflows.perf_optimize_v2.execution.executor_bridge import RunRequest
+    from agent_flow.workflows.perf_optimize_v2.execution.tcb import RunSpec
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    spec = RunSpec(
+        run_id=request_id,
+        task_id=task_id,
+        expected_commit_sha="a" * 40,
+        expected_config_sha256="b" * 64,
+        scenario_sha1="c" * 40,
+        nonce="nonce-1234",
+        exec_recipe_id="distilled_single_node_spool",
+        exec_recipe_sha1="d" * 40,
+        expected_gpus=4,
+    )
+    return RunRequest(
+        request_id=request_id,
+        task_id=task_id,
+        phase="bench",
+        commit_sha="a" * 40,
+        repo_path=str(repo),
+        gpus=4,
+        out_dir=str(out_dir),
+        run_spec=spec,
+    )
+
+
+def test_executor_turns_serialize_across_concurrent_dispatches_and_incidents(
+    tmp_path: Path,
+) -> None:
+    """Concurrent dispatch and incident Executor turns serialize strictly (max active == 1)."""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_flow.workflows.perf_optimize_v2.agents.turns import TurnOutcome, TurnRequest
+
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_exec_serial"
+    spool = tmp_path / "spool_serial"
+    spool.mkdir(parents=True)
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    wf = PerfOptimizeV2Workflow(spec, ws, backend=FakeDevinBackend(lambda _m, _p: "unused"))
+
+    counter_lock = threading.Lock()
+    active_turns = 0
+    max_active_turns = 0
+    captured_requests: list[TurnRequest] = []
+
+    def _spy_run(turn_req: TurnRequest) -> TurnOutcome:
+        nonlocal active_turns, max_active_turns
+        with counter_lock:
+            active_turns += 1
+            max_active_turns = max(max_active_turns, active_turns)
+            captured_requests.append(turn_req)
+        try:
+            time.sleep(0.08)
+            assert turn_req.decision_file is not None
+            dec_path = Path(turn_req.decision_file)
+            if "executor dispatch " in turn_req.what:
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "JOB_SUBMITTED",
+                            "summary": f"submitted {turn_req.what}",
+                            "job_id": f"job-{turn_req.attempt}",
+                            "watch_path": str(ws / f"done-{turn_req.attempt}.rc"),
+                            "site_id": "site-alpha",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            else:
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "INFRA_RESOLVED",
+                            "summary": "checked cluster health",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return TurnOutcome(
+                role=turn_req.role,
+                task_id=turn_req.task_id,
+                turn_id=f"{turn_req.attempt:03d}-executor",
+                text="ok",
+            )
+        finally:
+            with counter_lock:
+                active_turns -= 1
+
+    wf.turn_executor.run = _spy_run  # type: ignore[method-assign]
+
+    req1 = _make_sample_run_request(ws / "run1", "req-1", "opt-1", repo)
+    req2 = _make_sample_run_request(ws / "run2", "req-2", "opt-2", repo)
+    barrier = threading.Barrier(3)
+
+    def _call_dispatch(req: Any) -> ExecutorJobHandle:
+        barrier.wait(timeout=5.0)
+        return wf._dispatch_run_request_via_executor(req)
+
+    def _call_incident() -> dict[str, Any] | None:
+        barrier.wait(timeout=5.0)
+        return wf._run_executor_turn(
+            [{"blame": "INFRA_FAULT", "site_id": "site-alpha", "reason": "transient queue stall"}]
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_d1 = pool.submit(_call_dispatch, req1)
+        f_d2 = pool.submit(_call_dispatch, req2)
+        f_inc = pool.submit(_call_incident)
+        h1 = f_d1.result(timeout=10.0)
+        h2 = f_d2.result(timeout=10.0)
+        inc_payload = f_inc.result(timeout=10.0)
+
+    assert max_active_turns == 1
+    assert active_turns == 0
+    assert h1.job_id and h2.job_id and h1.job_id != h2.job_id
+    assert inc_payload is not None and inc_payload["decision"] == "INFRA_RESOLVED"
+    assert len(captured_requests) == 3
+
+    dispatch_reqs = [r for r in captured_requests if "executor dispatch " in r.what]
+    incident_reqs = [r for r in captured_requests if "executor ops turn " in r.what]
+    assert len(dispatch_reqs) == 2
+    assert len(incident_reqs) == 1
+    assert all(r.timeout_s == 480.0 for r in dispatch_reqs)
+    assert all(r.timeout_s == 600.0 for r in incident_reqs)
+
+
+def test_executor_timeout_adopts_written_job_handle_or_fails_gracefully(tmp_path: Path) -> None:
+    """Dispatch TurnTimeout adopts valid executor_job.json; otherwise raises; incident returns None."""
+    from agent_flow.workflows.perf_optimize_v2.agents.turns import TurnRequest, TurnTimeout
+
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_exec_timeout"
+    spool = tmp_path / "spool_timeout"
+    spool.mkdir(parents=True)
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    logs: list[str] = []
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(lambda _m, _p: "unused"),
+        executor_dispatch_timeout_s=123.0,
+        executor_incident_timeout_s=234.0,
+        log=logs.append,
+    )
+
+    seen_timeouts: list[tuple[str, float | None]] = []
+
+    # 1. Dispatch TurnTimeout AFTER executor_job.json was written -> adopts job handle without error.
+    req_adopt = _make_sample_run_request(ws / "run_adopt", "req-adopt", "opt-adopt", repo)
+    watch_file = str(ws / "run_adopt" / "done.rc")
+
+    def _timeout_after_writing_handle(turn_req: TurnRequest) -> Any:
+        seen_timeouts.append((turn_req.what, turn_req.timeout_s))
+        Path(req_adopt.executor_job_path).write_text(
+            json.dumps(
+                {
+                    "job_id": "slurm-recovered-77",
+                    "watch_path": watch_file,
+                    "site_id": "site-alpha",
+                    "slurm_job_id": "998877",
+                }
+            ),
+            encoding="utf-8",
+        )
+        raise TurnTimeout("001-executor: no answer within 123s (executor turn timeout).")
+
+    wf.turn_executor.run = _timeout_after_writing_handle  # type: ignore[method-assign]
+    adopted = wf._dispatch_run_request_via_executor(req_adopt)
+    assert isinstance(adopted, ExecutorJobHandle)
+    assert adopted.job_id == "slurm-recovered-77"
+    assert adopted.watch_path == watch_file
+    assert adopted.out_dir == str(ws / "run_adopt")
+    assert adopted.site_id == "site-alpha"
+    assert adopted.slurm_job_id == "998877"
+    assert seen_timeouts[-1][1] == 123.0
+
+    # 2. Dispatch TurnTimeout WITHOUT executor_job.json -> raises clear RuntimeError.
+    req_missing = _make_sample_run_request(ws / "run_missing", "req-missing", "opt-missing", repo)
+
+    def _timeout_no_file(turn_req: TurnRequest) -> Any:
+        seen_timeouts.append((turn_req.what, turn_req.timeout_s))
+        raise TurnTimeout("002-executor: no answer within 123s (executor turn timeout).")
+
+    wf.turn_executor.run = _timeout_no_file  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="executor dispatch timed out"):
+        wf._dispatch_run_request_via_executor(req_missing)
+
+    # 3. Dispatch TurnTimeout with incomplete executor_job.json (null job_id) -> still raises.
+    req_bad = _make_sample_run_request(ws / "run_bad", "req-bad", "opt-bad", repo)
+    Path(req_bad.executor_job_path).write_text(
+        json.dumps({"job_id": None, "watch_path": "/tmp/watch.rc"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="executor dispatch timed out"):
+        wf._dispatch_run_request_via_executor(req_bad)
+
+    # 4. Incident TurnTimeout -> logs clear warning and safely returns None.
+    res = wf._run_executor_turn(
+        [{"blame": "INFRA_FAULT", "site_id": "site-alpha", "reason": "node hung"}]
+    )
+    assert res is None
+    assert seen_timeouts[-1][1] == 234.0
+    assert any("incident ops turn" in msg and "timed out" in msg for msg in logs)

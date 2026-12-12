@@ -62,6 +62,7 @@ from ..agents.turns import (
     InProcessTurnExecutor,
     Priority,
     TurnRequest,
+    TurnTimeout,
     allocate_decision_path,
     find_adoptable_decision,
     mark_decision_consumed,
@@ -176,6 +177,8 @@ DISPATCH_DIRNAME = "dispatch"
 HEARTBEAT_FILENAME = "orchestrator.heartbeat"
 EXIT_FILENAME = "orchestrator.exit"
 ESCALATIONS_FILENAME = "escalations.jsonl"
+DEFAULT_EXECUTOR_DISPATCH_TIMEOUT_S: float = 480.0
+DEFAULT_EXECUTOR_INCIDENT_TIMEOUT_S: float = 600.0
 _DEFAULT_SITE_COOLDOWN_TTL_S: float = 600.0
 _FORBIDDEN_RECIPE_OVERRIDE_KEYS: frozenset[str] = EXCLUDED_RECIPE_MODEL_KEYS | frozenset(
     {
@@ -1455,6 +1458,8 @@ class PerfOptimizeV2Workflow:
         enable_executor: bool = True,
         enable_worktree_gc: bool = True,
         executor_cooldown_s: float = DEFAULT_EXECUTOR_COOLDOWN_S,
+        executor_dispatch_timeout_s: float = DEFAULT_EXECUTOR_DISPATCH_TIMEOUT_S,
+        executor_incident_timeout_s: float = DEFAULT_EXECUTOR_INCIDENT_TIMEOUT_S,
         enable_auto_lease: bool = False,
         lease_tick_fn: Callable[[], Mapping[str, Any] | None] | None = None,
         lease_tick_interval_s: float = DEFAULT_LEASE_TICK_INTERVAL_S,
@@ -1495,6 +1500,8 @@ class PerfOptimizeV2Workflow:
         self.enable_executor = bool(enable_executor)
         self.enable_worktree_gc = bool(enable_worktree_gc)
         self.executor_cooldown_s = max(0.0, float(executor_cooldown_s))
+        self.executor_dispatch_timeout_s = max(0.001, float(executor_dispatch_timeout_s))
+        self.executor_incident_timeout_s = max(0.001, float(executor_incident_timeout_s))
         self.enable_auto_lease = bool(enable_auto_lease)
         self._lease_tick_fn = lease_tick_fn
         self.lease_tick_interval_s = max(0.0, float(lease_tick_interval_s))
@@ -1583,6 +1590,7 @@ class PerfOptimizeV2Workflow:
         self._planner_seq: int = 0
         self._executor_seq: int = 0
         self._executor_turn_lock = threading.Lock()
+        self._executor_exec_lock = threading.Lock()
         self._primer_futures: dict[str, Future[PrimerRecord | None]] = {}
         self._primer_pool: ThreadPoolExecutor | None = None
         self._stopped_event = threading.Event()
@@ -2151,6 +2159,35 @@ class PerfOptimizeV2Workflow:
                 skills.append(skill)
         return tuple(skills)
 
+    def _try_recover_executor_job_handle(self, request: RunRequest) -> ExecutorJobHandle | None:
+        """Recover a valid ``ExecutorJobHandle`` from ``request.executor_job_path`` if present."""
+        if not request.executor_job_path:
+            return None
+        ej_path = Path(request.executor_job_path)
+        if not ej_path.is_file():
+            return None
+        loaded = read_json(ej_path)
+        if not isinstance(loaded, Mapping):
+            return None
+        raw_job_id = loaded.get("job_id")
+        raw_watch_path = loaded.get("watch_path")
+        if (
+            raw_job_id is None
+            or isinstance(raw_job_id, bool)
+            or not str(raw_job_id).strip()
+            or not isinstance(raw_watch_path, str)
+            or not raw_watch_path.strip()
+        ):
+            return None
+        try:
+            handle = ExecutorJobHandle.from_dict(loaded)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not handle.out_dir and request.out_dir:
+            handle = replace(handle, out_dir=request.out_dir)
+            handle.write_json(ej_path)
+        return handle
+
     def _dispatch_run_request_via_executor(self, request: RunRequest) -> ExecutorJobHandle:
         """Dispatch an immutable ``RunRequest`` through the reserved ``Executor`` agent role."""
         if not self._executor_enabled():
@@ -2159,177 +2196,220 @@ class PerfOptimizeV2Workflow:
         if agent is None:
             raise RuntimeError("Executor role agent configuration is missing")
 
-        with self._executor_turn_lock:
-            self._executor_seq += 1
-            seq = self._executor_seq
+        with self._executor_exec_lock:
+            with self._executor_turn_lock:
+                self._executor_seq += 1
+                seq = self._executor_seq
 
-        system_prompt = self.system_prompts.get(EXECUTOR_ROLE)
-        if not system_prompt:
-            system_prompt = render_role_system_prompt(
-                EXECUTOR_ROLE,
-                self.task_spec,
+            system_prompt = self.system_prompts.get(EXECUTOR_ROLE)
+            if not system_prompt:
+                system_prompt = render_role_system_prompt(
+                    EXECUTOR_ROLE,
+                    self.task_spec,
+                    self.workspace,
+                    host_facts_path=self.workspace / HOST_FACTS_FILENAME,
+                    max_attempts=self.max_attempts,
+                )
+                self.system_prompts[EXECUTOR_ROLE] = system_prompt
+
+            decision_path, dispatch_path = allocate_decision_path(
                 self.workspace,
-                host_facts_path=self.workspace / HOST_FACTS_FILENAME,
-                max_attempts=self.max_attempts,
-            )
-            self.system_prompts[EXECUTOR_ROLE] = system_prompt
-
-        decision_path, dispatch_path = allocate_decision_path(
-            self.workspace,
-            EXECUTOR_ROLE,
-            EXECUTOR_ROLE,
-            attempt=seq,
-        )
-        req_path = (Path(request.out_dir) / RUN_REQUEST_FILENAME) if request.out_dir else None
-        site_health = self._collect_site_health_snapshot()
-        prompt = build_executor_prompt(
-            workspace=self.workspace,
-            decision_path=decision_path,
-            mode="dispatch",
-            ops_memory=self.ops_memory,
-            ops_memory_summary=self.ops_memory.format_summary(),
-            site_health=site_health,
-            run_request=request,
-            run_request_path=req_path,
-            site_config_paths=self.site_config_paths or request.site_config_paths,
-            cluster_skills=self._collect_cluster_skills(),
-            reference_recipes_dir=self.reference_recipes_dir
-            or request.reference_recipes_dir
-            or None,
-        )
-
-        self.turn_executor.run(
-            TurnRequest(
-                role=EXECUTOR_ROLE,
-                task_id=EXECUTOR_ROLE,
-                task_kind=EXECUTOR_ROLE,
-                what=f"executor dispatch {request.phase}:{request.task_id} (turn {seq})",
-                prompt=prompt,
-                system_prompt=system_prompt,
-                backend=agent.backend,
-                model=agent.model,
-                reasoning_effort=agent.reasoning_effort,
-                extra_mcp_servers=agent.extra_mcp_servers,
-                cwd=self.workspace,
-                decision_file=decision_path,
-                dispatch_file=dispatch_path,
+                EXECUTOR_ROLE,
+                EXECUTOR_ROLE,
                 attempt=seq,
-                priority=Priority.CRITICAL,
             )
-        )
-
-        payload = read_and_validate_decision(
-            EXECUTOR_ROLE,
-            decision_path,
-            dispatch_path,
-            strict=True,
-        )
-        if payload is None:
-            raise RuntimeError(
-                f"executor wrote no fresh decision file at {decision_path} "
-                f"for request {request.request_id}"
+            req_path = (Path(request.out_dir) / RUN_REQUEST_FILENAME) if request.out_dir else None
+            site_health = self._collect_site_health_snapshot()
+            prompt = build_executor_prompt(
+                workspace=self.workspace,
+                decision_path=decision_path,
+                mode="dispatch",
+                ops_memory=self.ops_memory,
+                ops_memory_summary=self.ops_memory.format_summary(),
+                site_health=site_health,
+                run_request=request,
+                run_request_path=req_path,
+                site_config_paths=self.site_config_paths or request.site_config_paths,
+                cluster_skills=self._collect_cluster_skills(),
+                reference_recipes_dir=self.reference_recipes_dir
+                or request.reference_recipes_dir
+                or None,
             )
-        mark_decision_consumed(decision_path)
 
-        decision = str(payload["decision"])
-        summary = str(payload["summary"])
-        site_id = str(payload.get("site_id") or "").strip()
-        fallback_site = site_id or self._default_site_id()
-
-        if decision == "JOB_SUBMITTED":
-            if any(payload.get(k) for k in ("bad_nodes", "env_quirks", "site_cooldowns")):
-                applied = self._apply_executor_ops_actions(payload, fallback_site=fallback_site)
-                self.log(f"[executor] persisted ops updates on JOB_SUBMITTED ({applied})")
-
-            file_handle: dict[str, Any] = {}
-            if request.executor_job_path:
-                ej_path = Path(request.executor_job_path)
-                if ej_path.is_file():
-                    loaded = read_json(ej_path)
-                    if isinstance(loaded, Mapping):
-                        file_handle = dict(loaded)
-
-            handle = ExecutorJobHandle(
-                job_id=str(payload["job_id"]),
-                watch_path=str(payload["watch_path"]),
-                out_dir=str(
-                    payload.get("out_dir") or file_handle.get("out_dir") or request.out_dir
-                ),
-                site_id=site_id or str(file_handle.get("site_id") or ""),
-                slurm_job_id=str(
-                    payload.get("slurm_job_id") or file_handle.get("slurm_job_id") or ""
-                ),
-                exec_recipe_id=str(
-                    payload.get("exec_recipe_id") or file_handle.get("exec_recipe_id") or ""
-                ),
-                exec_recipe_sha1=str(
-                    payload.get("exec_recipe_sha1") or file_handle.get("exec_recipe_sha1") or ""
-                ),
-                token=str(payload.get("token") or file_handle.get("token") or ""),
-                spool=str(payload.get("spool") or file_handle.get("spool") or ""),
-            )
-            if request.executor_job_path:
-                handle.write_json(request.executor_job_path)
-            self.log(
-                f"[executor] JOB_SUBMITTED request={request.request_id} job_id={handle.job_id} "
-                f"site={handle.site_id or 'default'} watch={handle.watch_path}: {summary}"
-            )
             try:
-                append_campaign_milestone(
-                    self.workspace,
-                    "EXECUTOR_JOB_SUBMITTED",
-                    reason=summary,
-                    task_id=request.task_id,
-                    extra={
-                        "request_id": request.request_id,
-                        "phase": request.phase,
-                        "job_id": handle.job_id,
-                        "site_id": handle.site_id,
-                        "slurm_job_id": handle.slurm_job_id,
-                        "watch_path": handle.watch_path,
-                    },
-                )
-            except OSError:
-                pass
-            return handle
-
-        if decision == "OPS_ACTION_APPLIED":
-            self._apply_executor_ops_actions(payload, fallback_site=fallback_site)
-        elif decision == "INFRA_ESCALATE":
-            blocker = str(payload.get("blocker") or summary).strip()
-            esc_record = {
-                "at": utc_now(),
-                "decision": decision,
-                "blocker": blocker,
-                "summary": summary,
-                "request_id": request.request_id,
-                "task_id": request.task_id,
-            }
-            try:
-                self.ops_memory.ops_dir.mkdir(parents=True, exist_ok=True)
-                esc_path = self.ops_memory.ops_dir / ESCALATIONS_FILENAME
-                with esc_path.open("a", encoding="utf-8") as handle_fp:
-                    handle_fp.write(
-                        json.dumps(esc_record, sort_keys=True, ensure_ascii=False) + "\n"
+                self.turn_executor.run(
+                    TurnRequest(
+                        role=EXECUTOR_ROLE,
+                        task_id=EXECUTOR_ROLE,
+                        task_kind=EXECUTOR_ROLE,
+                        what=f"executor dispatch {request.phase}:{request.task_id} (turn {seq})",
+                        prompt=prompt,
+                        system_prompt=system_prompt,
+                        backend=agent.backend,
+                        model=agent.model,
+                        reasoning_effort=agent.reasoning_effort,
+                        extra_mcp_servers=agent.extra_mcp_servers,
+                        cwd=self.workspace,
+                        decision_file=decision_path,
+                        dispatch_file=dispatch_path,
+                        attempt=seq,
+                        priority=Priority.CRITICAL,
+                        timeout_s=self.executor_dispatch_timeout_s,
                     )
-                    handle_fp.flush()
-            except OSError:
-                pass
-            try:
-                append_campaign_milestone(
-                    self.workspace,
-                    "EXECUTOR_INFRA_ESCALATE",
-                    reason=blocker,
-                    task_id=request.task_id,
-                    extra={"request_id": request.request_id, "summary": summary},
                 )
-            except OSError:
-                pass
-            raise RuntimeError(f"executor escalated dispatch for {request.request_id}: {blocker}")
-        raise RuntimeError(
-            f"executor returned unexpected decision {decision!r} instead of JOB_SUBMITTED "
-            f"for {request.request_id}: {summary}"
-        )
+            except TurnTimeout as exc:
+                recovered = self._try_recover_executor_job_handle(request)
+                if recovered is not None:
+                    self.log(
+                        f"[executor] dispatch turn {seq} timed out after "
+                        f"{self.executor_dispatch_timeout_s:g}s for {request.request_id}, "
+                        f"but recovered valid executor_job.json "
+                        f"(job_id={recovered.job_id}, watch={recovered.watch_path}); adopting job"
+                    )
+                    try:
+                        append_campaign_milestone(
+                            self.workspace,
+                            "EXECUTOR_JOB_SUBMITTED",
+                            reason="adopted valid executor_job.json after dispatch turn timeout",
+                            task_id=request.task_id,
+                            extra={
+                                "request_id": request.request_id,
+                                "phase": request.phase,
+                                "job_id": recovered.job_id,
+                                "site_id": recovered.site_id,
+                                "slurm_job_id": recovered.slurm_job_id,
+                                "watch_path": recovered.watch_path,
+                                "recovered_after_timeout": True,
+                            },
+                        )
+                    except OSError:
+                        pass
+                    return recovered
+                self.log(
+                    f"[executor] WARNING: dispatch turn {seq} timed out after "
+                    f"{self.executor_dispatch_timeout_s:g}s for {request.request_id} "
+                    f"with no valid executor_job.json ({exc})"
+                )
+                raise RuntimeError(
+                    f"executor dispatch timed out after {self.executor_dispatch_timeout_s:g}s "
+                    f"for request {request.request_id}: {exc}"
+                ) from exc
+
+            payload = read_and_validate_decision(
+                EXECUTOR_ROLE,
+                decision_path,
+                dispatch_path,
+                strict=True,
+            )
+            if payload is None:
+                raise RuntimeError(
+                    f"executor wrote no fresh decision file at {decision_path} "
+                    f"for request {request.request_id}"
+                )
+            mark_decision_consumed(decision_path)
+
+            decision = str(payload["decision"])
+            summary = str(payload["summary"])
+            site_id = str(payload.get("site_id") or "").strip()
+            fallback_site = site_id or self._default_site_id()
+
+            if decision == "JOB_SUBMITTED":
+                if any(payload.get(k) for k in ("bad_nodes", "env_quirks", "site_cooldowns")):
+                    applied = self._apply_executor_ops_actions(payload, fallback_site=fallback_site)
+                    self.log(f"[executor] persisted ops updates on JOB_SUBMITTED ({applied})")
+
+                file_handle: dict[str, Any] = {}
+                if request.executor_job_path:
+                    ej_path = Path(request.executor_job_path)
+                    if ej_path.is_file():
+                        loaded = read_json(ej_path)
+                        if isinstance(loaded, Mapping):
+                            file_handle = dict(loaded)
+
+                handle = ExecutorJobHandle(
+                    job_id=str(payload["job_id"]),
+                    watch_path=str(payload["watch_path"]),
+                    out_dir=str(
+                        payload.get("out_dir") or file_handle.get("out_dir") or request.out_dir
+                    ),
+                    site_id=site_id or str(file_handle.get("site_id") or ""),
+                    slurm_job_id=str(
+                        payload.get("slurm_job_id") or file_handle.get("slurm_job_id") or ""
+                    ),
+                    exec_recipe_id=str(
+                        payload.get("exec_recipe_id") or file_handle.get("exec_recipe_id") or ""
+                    ),
+                    exec_recipe_sha1=str(
+                        payload.get("exec_recipe_sha1") or file_handle.get("exec_recipe_sha1") or ""
+                    ),
+                    token=str(payload.get("token") or file_handle.get("token") or ""),
+                    spool=str(payload.get("spool") or file_handle.get("spool") or ""),
+                )
+                if request.executor_job_path:
+                    handle.write_json(request.executor_job_path)
+                self.log(
+                    f"[executor] JOB_SUBMITTED request={request.request_id} "
+                    f"job_id={handle.job_id} site={handle.site_id or 'default'} "
+                    f"watch={handle.watch_path}: {summary}"
+                )
+                try:
+                    append_campaign_milestone(
+                        self.workspace,
+                        "EXECUTOR_JOB_SUBMITTED",
+                        reason=summary,
+                        task_id=request.task_id,
+                        extra={
+                            "request_id": request.request_id,
+                            "phase": request.phase,
+                            "job_id": handle.job_id,
+                            "site_id": handle.site_id,
+                            "slurm_job_id": handle.slurm_job_id,
+                            "watch_path": handle.watch_path,
+                        },
+                    )
+                except OSError:
+                    pass
+                return handle
+
+            if decision == "OPS_ACTION_APPLIED":
+                self._apply_executor_ops_actions(payload, fallback_site=fallback_site)
+            elif decision == "INFRA_ESCALATE":
+                blocker = str(payload.get("blocker") or summary).strip()
+                esc_record = {
+                    "at": utc_now(),
+                    "decision": decision,
+                    "blocker": blocker,
+                    "summary": summary,
+                    "request_id": request.request_id,
+                    "task_id": request.task_id,
+                }
+                try:
+                    self.ops_memory.ops_dir.mkdir(parents=True, exist_ok=True)
+                    esc_path = self.ops_memory.ops_dir / ESCALATIONS_FILENAME
+                    with esc_path.open("a", encoding="utf-8") as handle_fp:
+                        handle_fp.write(
+                            json.dumps(esc_record, sort_keys=True, ensure_ascii=False) + "\n"
+                        )
+                        handle_fp.flush()
+                except OSError:
+                    pass
+                try:
+                    append_campaign_milestone(
+                        self.workspace,
+                        "EXECUTOR_INFRA_ESCALATE",
+                        reason=blocker,
+                        task_id=request.task_id,
+                        extra={"request_id": request.request_id, "summary": summary},
+                    )
+                except OSError:
+                    pass
+                raise RuntimeError(
+                    f"executor escalated dispatch for {request.request_id}: {blocker}"
+                )
+            raise RuntimeError(
+                f"executor returned unexpected decision {decision!r} instead of JOB_SUBMITTED "
+                f"for {request.request_id}: {summary}"
+            )
 
     def _run_executor_turn(
         self,
@@ -2381,173 +2461,184 @@ class PerfOptimizeV2Workflow:
             return None
         fallback_site = fallback_site or self._default_site_id()
 
-        with self._executor_turn_lock:
-            self._executor_seq += 1
-            seq = self._executor_seq
+        with self._executor_exec_lock:
+            with self._executor_turn_lock:
+                self._executor_seq += 1
+                seq = self._executor_seq
 
-        system_prompt = self.system_prompts.get(EXECUTOR_ROLE)
-        if not system_prompt:
-            system_prompt = render_role_system_prompt(
-                EXECUTOR_ROLE,
-                self.task_spec,
+            system_prompt = self.system_prompts.get(EXECUTOR_ROLE)
+            if not system_prompt:
+                system_prompt = render_role_system_prompt(
+                    EXECUTOR_ROLE,
+                    self.task_spec,
+                    self.workspace,
+                    host_facts_path=self.workspace / HOST_FACTS_FILENAME,
+                    max_attempts=self.max_attempts,
+                )
+                self.system_prompts[EXECUTOR_ROLE] = system_prompt
+
+            decision_path, dispatch_path = allocate_decision_path(
                 self.workspace,
-                host_facts_path=self.workspace / HOST_FACTS_FILENAME,
-                max_attempts=self.max_attempts,
-            )
-            self.system_prompts[EXECUTOR_ROLE] = system_prompt
-
-        decision_path, dispatch_path = allocate_decision_path(
-            self.workspace,
-            EXECUTOR_ROLE,
-            EXECUTOR_ROLE,
-            attempt=seq,
-        )
-
-        # Build strictly structured blocked-task metadata (no Planner/Optimizer free text).
-        impacted_tasks: list[dict[str, Any]] = []
-        if self.orchestrator is not None:
-            try:
-                for t in list(self.orchestrator.graph.tasks):
-                    if t.status == "waiting_job" or t.id in incident_task_ids:
-                        impacted_tasks.append(
-                            {
-                                "task_id": t.id,
-                                "kind": t.kind,
-                                "status": t.status,
-                                "pool": t.pool,
-                                "gpus": t.gpus,
-                                "reason": (
-                                    f"waiting_job={t.waiting_job_id}"
-                                    if t.waiting_job_id
-                                    else "impacted_by_infra_incident"
-                                ),
-                            }
-                        )
-            except Exception:
-                pass
-
-        site_health = self._collect_site_health_snapshot()
-        prompt = build_executor_prompt(
-            workspace=self.workspace,
-            decision_path=decision_path,
-            mode="incident",
-            ops_memory=self.ops_memory,
-            ops_memory_summary=self.ops_memory.format_summary(),
-            incidents=sanitized_incidents,
-            blocked_tasks=impacted_tasks,
-            site_health=site_health,
-            site_config_paths=self.site_config_paths,
-            cluster_skills=self._collect_cluster_skills(),
-            reference_recipes_dir=self.reference_recipes_dir or None,
-        )
-
-        self.turn_executor.run(
-            TurnRequest(
-                role=EXECUTOR_ROLE,
-                task_id=EXECUTOR_ROLE,
-                task_kind=EXECUTOR_ROLE,
-                what=f"executor ops turn {seq} ({len(sanitized_incidents)} incident(s))",
-                prompt=prompt,
-                system_prompt=system_prompt,
-                backend=agent.backend,
-                model=agent.model,
-                reasoning_effort=agent.reasoning_effort,
-                extra_mcp_servers=agent.extra_mcp_servers,
-                cwd=self.workspace,
-                decision_file=decision_path,
-                dispatch_file=dispatch_path,
-                attempt=seq,
-                priority=Priority.CRITICAL,
-            )
-        )
-
-        try:
-            payload = read_and_validate_decision(
                 EXECUTOR_ROLE,
-                decision_path,
-                dispatch_path,
-                strict=True,
+                EXECUTOR_ROLE,
+                attempt=seq,
             )
-        except DecisionValidationError as exc:
-            self.log(f"[executor] rejected invalid executor decision: {exc}")
-            return None
-        if payload is None:
-            self.log(f"[executor] wrote no fresh decision file at {decision_path}")
-            return None
-        mark_decision_consumed(decision_path)
 
-        decision = str(payload["decision"])
-        summary = str(payload["summary"])
-        if decision == "OPS_ACTION_APPLIED":
-            applied = self._apply_executor_ops_actions(payload, fallback_site=fallback_site)
-            self.log(f"[executor] OPS_ACTION_APPLIED ({applied}): {summary}")
-            try:
-                append_campaign_milestone(
-                    self.workspace,
-                    "EXECUTOR_OPS_ACTION_APPLIED",
-                    reason=summary,
-                    extra={"applied": applied, "incidents": len(sanitized_incidents)},
-                )
-            except OSError:
-                pass
-        elif decision == "NEED_AB_SANITY":
-            self.log(
-                f"[executor] NEED_AB_SANITY (site={payload.get('site_id', '')}, "
-                f"recipe={payload.get('recipe_id', '')}, "
-                f"target={payload.get('target_task_id', '')}): {summary}"
+            # Build strictly structured blocked-task metadata (no Planner/Optimizer free text).
+            impacted_tasks: list[dict[str, Any]] = []
+            if self.orchestrator is not None:
+                try:
+                    for t in list(self.orchestrator.graph.tasks):
+                        if t.status == "waiting_job" or t.id in incident_task_ids:
+                            impacted_tasks.append(
+                                {
+                                    "task_id": t.id,
+                                    "kind": t.kind,
+                                    "status": t.status,
+                                    "pool": t.pool,
+                                    "gpus": t.gpus,
+                                    "reason": (
+                                        f"waiting_job={t.waiting_job_id}"
+                                        if t.waiting_job_id
+                                        else "impacted_by_infra_incident"
+                                    ),
+                                }
+                            )
+                except Exception:
+                    pass
+
+            site_health = self._collect_site_health_snapshot()
+            prompt = build_executor_prompt(
+                workspace=self.workspace,
+                decision_path=decision_path,
+                mode="incident",
+                ops_memory=self.ops_memory,
+                ops_memory_summary=self.ops_memory.format_summary(),
+                incidents=sanitized_incidents,
+                blocked_tasks=impacted_tasks,
+                site_health=site_health,
+                site_config_paths=self.site_config_paths,
+                cluster_skills=self._collect_cluster_skills(),
+                reference_recipes_dir=self.reference_recipes_dir or None,
             )
-            try:
-                append_campaign_milestone(
-                    self.workspace,
-                    "EXECUTOR_NEED_AB_SANITY",
-                    reason=summary,
-                    task_id=str(payload.get("target_task_id") or ""),
-                    extra={
-                        "site_id": str(payload.get("site_id") or fallback_site),
-                        "recipe_id": str(payload.get("recipe_id") or ""),
-                    },
-                )
-            except OSError:
-                pass
-        elif decision == "INFRA_RESOLVED":
-            self.log(f"[executor] INFRA_RESOLVED: {summary}")
-            try:
-                append_campaign_milestone(
-                    self.workspace,
-                    "EXECUTOR_INFRA_RESOLVED",
-                    reason=summary,
-                )
-            except OSError:
-                pass
-        elif decision == "INFRA_ESCALATE":
-            blocker = str(payload.get("blocker") or summary).strip()
-            self.log(f"[executor] INFRA_ESCALATE: {blocker}")
-            esc_record = {
-                "at": utc_now(),
-                "decision": decision,
-                "blocker": blocker,
-                "summary": summary,
-                "incidents": sanitized_incidents,
-            }
-            try:
-                self.ops_memory.ops_dir.mkdir(parents=True, exist_ok=True)
-                esc_path = self.ops_memory.ops_dir / ESCALATIONS_FILENAME
-                with esc_path.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(esc_record, sort_keys=True, ensure_ascii=False) + "\n")
-                    handle.flush()
-            except OSError:
-                pass
-            try:
-                append_campaign_milestone(
-                    self.workspace,
-                    "EXECUTOR_INFRA_ESCALATE",
-                    reason=blocker,
-                    extra={"summary": summary},
-                )
-            except OSError:
-                pass
 
-        return payload
+            try:
+                self.turn_executor.run(
+                    TurnRequest(
+                        role=EXECUTOR_ROLE,
+                        task_id=EXECUTOR_ROLE,
+                        task_kind=EXECUTOR_ROLE,
+                        what=f"executor ops turn {seq} ({len(sanitized_incidents)} incident(s))",
+                        prompt=prompt,
+                        system_prompt=system_prompt,
+                        backend=agent.backend,
+                        model=agent.model,
+                        reasoning_effort=agent.reasoning_effort,
+                        extra_mcp_servers=agent.extra_mcp_servers,
+                        cwd=self.workspace,
+                        decision_file=decision_path,
+                        dispatch_file=dispatch_path,
+                        attempt=seq,
+                        priority=Priority.CRITICAL,
+                        timeout_s=self.executor_incident_timeout_s,
+                    )
+                )
+            except TurnTimeout as exc:
+                self.log(
+                    f"[executor] WARNING: incident ops turn {seq} timed out after "
+                    f"{self.executor_incident_timeout_s:g}s ({exc}); skipping turn safely"
+                )
+                return None
+
+            try:
+                payload = read_and_validate_decision(
+                    EXECUTOR_ROLE,
+                    decision_path,
+                    dispatch_path,
+                    strict=True,
+                )
+            except DecisionValidationError as exc:
+                self.log(f"[executor] rejected invalid executor decision: {exc}")
+                return None
+            if payload is None:
+                self.log(f"[executor] wrote no fresh decision file at {decision_path}")
+                return None
+            mark_decision_consumed(decision_path)
+
+            decision = str(payload["decision"])
+            summary = str(payload["summary"])
+            if decision == "OPS_ACTION_APPLIED":
+                applied = self._apply_executor_ops_actions(payload, fallback_site=fallback_site)
+                self.log(f"[executor] OPS_ACTION_APPLIED ({applied}): {summary}")
+                try:
+                    append_campaign_milestone(
+                        self.workspace,
+                        "EXECUTOR_OPS_ACTION_APPLIED",
+                        reason=summary,
+                        extra={"applied": applied, "incidents": len(sanitized_incidents)},
+                    )
+                except OSError:
+                    pass
+            elif decision == "NEED_AB_SANITY":
+                self.log(
+                    f"[executor] NEED_AB_SANITY (site={payload.get('site_id', '')}, "
+                    f"recipe={payload.get('recipe_id', '')}, "
+                    f"target={payload.get('target_task_id', '')}): {summary}"
+                )
+                try:
+                    append_campaign_milestone(
+                        self.workspace,
+                        "EXECUTOR_NEED_AB_SANITY",
+                        reason=summary,
+                        task_id=str(payload.get("target_task_id") or ""),
+                        extra={
+                            "site_id": str(payload.get("site_id") or fallback_site),
+                            "recipe_id": str(payload.get("recipe_id") or ""),
+                        },
+                    )
+                except OSError:
+                    pass
+            elif decision == "INFRA_RESOLVED":
+                self.log(f"[executor] INFRA_RESOLVED: {summary}")
+                try:
+                    append_campaign_milestone(
+                        self.workspace,
+                        "EXECUTOR_INFRA_RESOLVED",
+                        reason=summary,
+                    )
+                except OSError:
+                    pass
+            elif decision == "INFRA_ESCALATE":
+                blocker = str(payload.get("blocker") or summary).strip()
+                self.log(f"[executor] INFRA_ESCALATE: {blocker}")
+                esc_record = {
+                    "at": utc_now(),
+                    "decision": decision,
+                    "blocker": blocker,
+                    "summary": summary,
+                    "incidents": sanitized_incidents,
+                }
+                try:
+                    self.ops_memory.ops_dir.mkdir(parents=True, exist_ok=True)
+                    esc_path = self.ops_memory.ops_dir / ESCALATIONS_FILENAME
+                    with esc_path.open("a", encoding="utf-8") as handle:
+                        handle.write(
+                            json.dumps(esc_record, sort_keys=True, ensure_ascii=False) + "\n"
+                        )
+                        handle.flush()
+                except OSError:
+                    pass
+                try:
+                    append_campaign_milestone(
+                        self.workspace,
+                        "EXECUTOR_INFRA_ESCALATE",
+                        reason=blocker,
+                        extra={"summary": summary},
+                    )
+                except OSError:
+                    pass
+
+            return payload
 
     def _maybe_gc_terminal_worktree(self, task: PerfTask, outcome: WorkerOutcome) -> None:
         """Archive refs/patches and remove worktrees when tasks reach terminal state."""
@@ -7986,6 +8077,8 @@ class PerfOptimizeV2Workflow:
 
 __all__ = [
     "ASYNC_JOB_FILENAME",
+    "DEFAULT_EXECUTOR_DISPATCH_TIMEOUT_S",
+    "DEFAULT_EXECUTOR_INCIDENT_TIMEOUT_S",
     "DISPATCH_DIRNAME",
     "EXIT_FILENAME",
     "FinalCheckFn",

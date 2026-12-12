@@ -63,6 +63,7 @@ DEFAULT_ROLE_TURN_TIMEOUTS: dict[str, float] = {
     "analyst": 60 * 60.0,
     "optimizer": 4 * 3600.0,
     "challenger": 30 * 60.0,
+    "executor": 10 * 60.0,
 }
 
 TASKS_DIRNAME = "tasks"

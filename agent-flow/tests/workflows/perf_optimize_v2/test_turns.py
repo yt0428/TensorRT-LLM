@@ -33,6 +33,7 @@ from agent_flow.workflows.perf_optimize_v2.agents.primers import (
 )
 from agent_flow.workflows.perf_optimize_v2.agents.roles import RoleAgentConfig
 from agent_flow.workflows.perf_optimize_v2.agents.turns import (
+    DEFAULT_ROLE_TURN_TIMEOUTS,
     AgentGate,
     InProcessTurnExecutor,
     Priority,
@@ -733,3 +734,27 @@ def test_register_turn_and_record_task_artifact_preserve_session_and_paths(tmp_p
     )
     assert "Read-only rule" in primer_txt
     assert "receipts/" in primer_txt
+
+
+def test_executor_default_role_turn_timeout(tmp_path: Path) -> None:
+    """Executor role has an explicit 10-minute default turn timeout instead of 2h fallback."""
+    assert DEFAULT_ROLE_TURN_TIMEOUTS["executor"] == 600.0
+    turn_exec = InProcessTurnExecutor(workspace=tmp_path / "ws_exec_timeout")
+    assert (
+        turn_exec.timeout_for(
+            TurnRequest(role="executor", task_id="executor", what="dispatch", prompt="run")
+        )
+        == 600.0
+    )
+    assert (
+        turn_exec.timeout_for(
+            TurnRequest(
+                role="executor",
+                task_id="executor",
+                what="dispatch",
+                prompt="run",
+                timeout_s=480.0,
+            )
+        )
+        == 480.0
+    )
