@@ -2159,15 +2159,29 @@ class PerfOptimizeV2Workflow:
                 skills.append(skill)
         return tuple(skills)
 
-    def _try_recover_executor_job_handle(self, request: RunRequest) -> ExecutorJobHandle | None:
-        """Recover a valid ``ExecutorJobHandle`` from ``request.executor_job_path`` if present."""
+    def _try_recover_executor_job_handle(
+        self,
+        request: RunRequest,
+        *,
+        min_mtime: float | None = None,
+    ) -> ExecutorJobHandle | None:
+        """Recover a fresh, matching ``ExecutorJobHandle`` from ``request.executor_job_path``."""
         if not request.executor_job_path:
             return None
         ej_path = Path(request.executor_job_path)
         if not ej_path.is_file():
             return None
+        if min_mtime is not None:
+            try:
+                if ej_path.stat().st_mtime < (min_mtime - 0.05):
+                    return None
+            except OSError:
+                return None
         loaded = read_json(ej_path)
         if not isinstance(loaded, Mapping):
+            return None
+        raw_req_id = str(loaded.get("request_id") or "").strip()
+        if raw_req_id and request.request_id and raw_req_id != request.request_id:
             return None
         raw_job_id = loaded.get("job_id")
         raw_watch_path = loaded.get("watch_path")
@@ -2179,6 +2193,20 @@ class PerfOptimizeV2Workflow:
             or not raw_watch_path.strip()
         ):
             return None
+        job_id_str = str(raw_job_id).strip()
+        req_id_str = str(request.request_id or "").strip()
+        if req_id_str and job_id_str != req_id_str:
+            req_m = re.match(r"^(.*)-([0-9a-f]{8})$", req_id_str)
+            job_m = re.match(r"^(.*)-([0-9a-f]{8})$", job_id_str)
+            if req_m and job_m and req_m.group(1) == job_m.group(1):
+                return None
+        if min_mtime is not None:
+            try:
+                wp = Path(raw_watch_path.strip())
+                if wp.is_file() and wp.stat().st_mtime < (min_mtime - 0.05):
+                    return None
+            except OSError:
+                pass
         try:
             handle = ExecutorJobHandle.from_dict(loaded)
         except (KeyError, TypeError, ValueError):
@@ -2236,6 +2264,12 @@ class PerfOptimizeV2Workflow:
                 or None,
             )
 
+            if request.executor_job_path:
+                try:
+                    Path(request.executor_job_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            dispatch_started_at = time.time()
             try:
                 self.turn_executor.run(
                     TurnRequest(
@@ -2258,7 +2292,9 @@ class PerfOptimizeV2Workflow:
                     )
                 )
             except TurnTimeout as exc:
-                recovered = self._try_recover_executor_job_handle(request)
+                recovered = self._try_recover_executor_job_handle(
+                    request, min_mtime=dispatch_started_at
+                )
                 if recovered is not None:
                     self.log(
                         f"[executor] dispatch turn {seq} timed out after "

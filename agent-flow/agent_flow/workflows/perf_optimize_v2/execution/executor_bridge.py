@@ -1022,6 +1022,7 @@ class AgentDrivenExecutor:
             reference_recipes_dir=self.reference_recipes_dir,
             executor_job_path=str(exec_job_path),
         )
+        exec_job_path.unlink(missing_ok=True)
         request_path = request.write_json(out_path / RUN_REQUEST_FILENAME)
 
         raw_handle = self.dispatch_fn(request)
@@ -1038,8 +1039,7 @@ class AgentDrivenExecutor:
 
         if not handle.out_dir:
             handle = replace(handle, out_dir=str(out_path))
-        if not exec_job_path.is_file():
-            handle.write_json(exec_job_path)
+        handle.write_json(exec_job_path)
 
         eff_recipe_id = handle.exec_recipe_id or run_spec.exec_recipe_id
         eff_recipe_sha1 = handle.exec_recipe_sha1 or run_spec.exec_recipe_sha1
