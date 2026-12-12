@@ -68,6 +68,14 @@ from ..agents.turns import (
     read_and_validate_decision,
     register_turn_in_index,
 )
+from ..execution.executor_bridge import (
+    RUN_REQUEST_FILENAME,
+    AgentDrivenExecutor,
+    ExecutorJobHandle,
+    MountPathMapper,
+    RunRequest,
+    poll_watch_path,
+)
 from ..execution.harness_adapters import HarnessParseError, parse_harness_result
 from ..execution.ops_memory import (
     BUILTIN_DISTILLED_RECIPES,
@@ -191,9 +199,13 @@ _SEED_METADATA_KEYS: frozenset[str] = frozenset({"name", "role"})
 _NON_BENCH_SUMMARY_JSON_NAMES: frozenset[str] = frozenset(
     {
         "bench_meta.json",
+        "done.json",
+        "executor_job.json",
         "l1_logits_check.json",
         "l2_accuracy_results.json",
+        "logits_result.json",
         "provenance.json",
+        "run_request.json",
     }
 )
 _L2_PRIMARY_METRIC_KEYS: tuple[str, ...] = (
@@ -1243,6 +1255,8 @@ def _run_shell_or_argv(
 ) -> tuple[int, str, str]:
     if command_runner is not None:
         raw = command_runner(cmd)
+        if isinstance(raw, tuple) and len(raw) == 3:
+            return int(raw[0]), str(raw[1] or ""), str(raw[2] or "")
         if isinstance(raw, Mapping):
             return (
                 int(raw.get("returncode", 0)),
@@ -1254,23 +1268,28 @@ def _run_shell_or_argv(
             str(getattr(raw, "stdout", "") or ""),
             str(getattr(raw, "stderr", "") or ""),
         )
-    if isinstance(cmd, str):
-        done = subprocess.run(
-            ["bash", "-c", cmd],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-    else:
-        done = subprocess.run(
-            [str(tok) for tok in cmd],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-    return done.returncode, done.stdout or "", done.stderr or ""
+    try:
+        if isinstance(cmd, str):
+            done = subprocess.run(
+                ["bash", "-c", cmd],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        else:
+            done = subprocess.run(
+                [str(tok) for tok in cmd],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        return done.returncode, done.stdout or "", done.stderr or ""
+    except subprocess.TimeoutExpired:
+        return 124, "", f"access check command timed out after {timeout_s:g}s"
+    except OSError as exc:
+        return 127, "", str(exc)
 
 
 def _format_access_failure_message(
@@ -1310,38 +1329,6 @@ def _evaluate_access_preflight(
     """Evaluate one site's ``environment.access`` preflight, returning ``(ok, error_msg, raw)``."""
     skill = str(_access_attr(access_spec, "skill", "") or "").strip()
     auth_hint_cmd = _format_cmd_hint(_access_attr(access_spec, "auth_hint_cmd", ""))
-
-    from ..execution import lease_bridge as lease_bridge_mod
-
-    preflight_fn = getattr(lease_bridge_mod, "run_access_preflight", None)
-    if callable(preflight_fn):
-        kwargs: dict[str, Any] = {}
-        if _fn_accepts_param(preflight_fn, "command_runner"):
-            kwargs["command_runner"] = command_runner
-        res = preflight_fn(access_spec, **kwargs)
-        if isinstance(res, Mapping):
-            ok = bool(res.get("ok", True))
-            res_skill = str(res.get("skill") or skill).strip()
-            res_hint = _format_cmd_hint(res.get("auth_hint_cmd")) or auth_hint_cmd
-            detail = str(res.get("detail") or res.get("error") or res.get("message") or "").strip()
-        else:
-            ok = bool(getattr(res, "ok", True))
-            res_skill = str(getattr(res, "skill", "") or skill).strip()
-            res_hint = _format_cmd_hint(getattr(res, "auth_hint_cmd", None)) or auth_hint_cmd
-            detail = str(
-                getattr(res, "detail", "")
-                or getattr(res, "error", "")
-                or getattr(res, "message", "")
-                or ""
-            ).strip()
-        if not ok:
-            return (
-                False,
-                _format_access_failure_message(detail, skill=res_skill, auth_hint_cmd=res_hint),
-                res,
-            )
-        return True, "", res
-
     check_cmd = _access_attr(access_spec, "check_cmd", None)
     reconnect_cmd = _access_attr(access_spec, "reconnect_cmd", None)
     if not check_cmd:
@@ -1365,86 +1352,27 @@ def _mark_router_site_unhealthy(
     site_id: str,
     detail: str,
     *,
-    access_spec: Any | None = None,
-    command_runner: Callable[..., Any] | None = None,
+    ops_memory: OpsMemoryStore | None = None,
 ) -> None:
-    """Degrade one site in ``AdaptiveSiteRouter`` to ``healthy=False`` after access preflight failure."""
+    """Record a failed access preflight in ``ops_memory`` and any optional custom router."""
+    if ops_memory is not None:
+        try:
+            ops_memory.update_site_health(
+                site_id,
+                status="unhealthy",
+                reason=f"access preflight failed: {detail}",
+                recent_failures=1,
+            )
+        except OSError:
+            pass
     if router is None:
         return
-    get_ep = getattr(router, "get_endpoint", None)
-    if not callable(get_ep):
-        return
-    try:
-        ep = get_ep(site_id)
-    except KeyError:
-        return
-
-    from ..execution.multi_site import SiteQueueSnapshot
-
-    clock = getattr(router, "_clock", None)
-    now_ts = float(clock()) if callable(clock) else time.time()
-    unhealthy_snap = SiteQueueSnapshot(
-        site_id=ep.site_id,
-        healthy=False,
-        probed_at=now_ts,
-        detail=f"access preflight failed: {detail}",
-    )
-    router_lock = getattr(router, "_lock", None)
-    cache = getattr(router, "_cache", None)
-    threshold = int(getattr(router, "unhealthy_after_failures", 2) or 2)
-    if isinstance(cache, dict):
-        if router_lock is not None:
-            with router_lock:
-                state = cache.get(ep.site_id)
-                if state is not None:
-                    state.queue_snapshot = unhealthy_snap
-                    state.last_merged_snapshot = unhealthy_snap
-                    state.last_probe_at = now_ts
-                    state.consecutive_failures = max(int(state.consecutive_failures), threshold)
-                    state.last_error = detail
-        else:
-            state = cache.get(ep.site_id)
-            if state is not None:
-                state.queue_snapshot = unhealthy_snap
-                state.last_merged_snapshot = unhealthy_snap
-                state.last_probe_at = now_ts
-                state.consecutive_failures = max(int(state.consecutive_failures), threshold)
-                state.last_error = detail
-
-    orig_probe = getattr(ep, "queue_probe_fn", None)
-
-    def _guarded_probe() -> SiteQueueSnapshot:
-        if access_spec is not None:
-            try:
-                ok_now, err_now, _ = _evaluate_access_preflight(
-                    access_spec,
-                    command_runner=command_runner,
-                )
-            except Exception as exc:
-                ok_now, err_now = False, f"{type(exc).__name__}: {exc}"
-            if not ok_now:
-                return SiteQueueSnapshot(
-                    site_id=ep.site_id,
-                    healthy=False,
-                    probed_at=time.time(),
-                    detail=f"access preflight failed: {err_now}",
-                )
-            if callable(orig_probe):
-                return orig_probe()
-            return SiteQueueSnapshot(
-                site_id=ep.site_id,
-                healthy=True,
-                probed_at=time.time(),
-                detail="access preflight recovered",
-            )
-        return SiteQueueSnapshot(
-            site_id=ep.site_id,
-            healthy=False,
-            probed_at=time.time(),
-            detail=f"access preflight failed: {detail}",
-        )
-
-    ep.queue_probe_fn = _guarded_probe
+    mark_fn = getattr(router, "mark_site_unavailable", None)
+    if callable(mark_fn):
+        try:
+            mark_fn(site_id, reason=f"access preflight failed: {detail}", ttl_s=600.0)
+        except Exception:
+            pass
 
 
 def _normalize_lease_decision_payload(
@@ -1534,6 +1462,9 @@ class PerfOptimizeV2Workflow:
         skip_access_check: bool = False,
         access_command_runner: Callable[..., Any] | None = None,
         extra_site_access: Mapping[str, Any] | None = None,
+        site_specs: Mapping[str, Any] | Sequence[Any] | None = None,
+        site_config_paths: Sequence[str | Path] = (),
+        reference_recipes_dir: str | Path | None = None,
         max_parallel: int = DEFAULT_MAX_PARALLEL_TASKS,
         revision_cap: int = DEFAULT_REVISION_CAP,
         max_attempts: int = MAX_ATTEMPTS,
@@ -1577,6 +1508,27 @@ class PerfOptimizeV2Workflow:
             for site_id, access_spec in (extra_site_access or {}).items()
             if str(site_id).strip()
         }
+        self.site_specs: dict[str, Any] = {}
+        if isinstance(site_specs, Mapping):
+            self.site_specs = {
+                str(sid).strip(): spec for sid, spec in site_specs.items() if str(sid).strip()
+            }
+        elif site_specs:
+            for idx, item in enumerate(site_specs):
+                if isinstance(item, tuple) and len(item) == 2:
+                    sid = str(item[0]).strip() or f"site-{idx}"
+                    self.site_specs[sid] = item[1]
+                else:
+                    sid = str(getattr(item, "site_id", "") or f"site-{idx}").strip()
+                    self.site_specs[sid] = item
+        self.site_config_paths: tuple[str, ...] = tuple(
+            str(Path(p).resolve()) for p in (site_config_paths or ()) if str(p).strip()
+        )
+        self.reference_recipes_dir: str = (
+            str(Path(reference_recipes_dir).resolve())
+            if reference_recipes_dir is not None and str(reference_recipes_dir).strip()
+            else ""
+        )
         self.max_parallel = max(1, int(max_parallel))
         self.revision_cap = max(1, int(revision_cap))
         self.max_attempts = max(1, int(max_attempts))
@@ -1589,6 +1541,20 @@ class PerfOptimizeV2Workflow:
         self.blackboard = BlackboardStore(self.workspace)
         self.ops_memory = OpsMemoryStore(self.workspace / OPS_MEMORY_DIRNAME)
         self._bootstrap_ops_memory_recipes()
+        if (
+            self.spool_executor is None
+            and self._executor_enabled()
+            and (self.site_specs or self.site_config_paths)
+        ):
+            self.spool_executor = AgentDrivenExecutor(
+                workspace=self.workspace,
+                ops_memory=self.ops_memory,
+                dispatch_fn=self._dispatch_run_request_via_executor,
+                task_spec=self.task_spec,
+                site_specs=self.site_specs,
+                site_config_paths=self.site_config_paths,
+                reference_recipes_dir=self.reference_recipes_dir or None,
+            )
         self._bind_spool_exclude_nodes()
         gate_min_capacity = 3 if self._executor_enabled() else 2
         self.gate = AgentGate(capacity=max(gate_min_capacity, self.max_parallel))
@@ -1666,6 +1632,8 @@ class PerfOptimizeV2Workflow:
             self.spool_executor.exclude_nodes_fn = self.ops_memory.active_excluded_nodes
 
     def _default_site_id(self) -> str:
+        if self.site_specs:
+            return next(iter(self.site_specs))
         router = (
             getattr(self.spool_executor, "router", None)
             if self.spool_executor is not None
@@ -2165,6 +2133,204 @@ class PerfOptimizeV2Workflow:
 
         return counts
 
+    def _collect_cluster_skills(self) -> tuple[str, ...]:
+        """Collect deduplicated cluster access skill names declared across task & site specs."""
+        skills: list[str] = []
+        seen: set[str] = set()
+        specs_to_check: list[Any] = [self.task_spec, *self.site_specs.values()]
+        for spec in specs_to_check:
+            env = getattr(spec, "environment", None)
+            access = getattr(env, "access", None) if env is not None else None
+            if access is None and isinstance(spec, Mapping):
+                raw_env = spec.get("environment")
+                if isinstance(raw_env, Mapping):
+                    access = raw_env.get("access")
+            skill = str(_access_attr(access, "skill", "") or "").strip()
+            if skill and skill not in seen:
+                seen.add(skill)
+                skills.append(skill)
+        return tuple(skills)
+
+    def _dispatch_run_request_via_executor(self, request: RunRequest) -> ExecutorJobHandle:
+        """Dispatch an immutable ``RunRequest`` through the reserved ``Executor`` agent role."""
+        if not self._executor_enabled():
+            raise RuntimeError("Executor role is disabled; cannot dispatch RunRequest")
+        agent = self.role_agents.get(EXECUTOR_ROLE)
+        if agent is None:
+            raise RuntimeError("Executor role agent configuration is missing")
+
+        with self._executor_turn_lock:
+            self._executor_seq += 1
+            seq = self._executor_seq
+
+        system_prompt = self.system_prompts.get(EXECUTOR_ROLE)
+        if not system_prompt:
+            system_prompt = render_role_system_prompt(
+                EXECUTOR_ROLE,
+                self.task_spec,
+                self.workspace,
+                host_facts_path=self.workspace / HOST_FACTS_FILENAME,
+                max_attempts=self.max_attempts,
+            )
+            self.system_prompts[EXECUTOR_ROLE] = system_prompt
+
+        decision_path, dispatch_path = allocate_decision_path(
+            self.workspace,
+            EXECUTOR_ROLE,
+            EXECUTOR_ROLE,
+            attempt=seq,
+        )
+        req_path = (Path(request.out_dir) / RUN_REQUEST_FILENAME) if request.out_dir else None
+        site_health = self._collect_site_health_snapshot()
+        prompt = build_executor_prompt(
+            workspace=self.workspace,
+            decision_path=decision_path,
+            mode="dispatch",
+            ops_memory=self.ops_memory,
+            ops_memory_summary=self.ops_memory.format_summary(),
+            site_health=site_health,
+            run_request=request,
+            run_request_path=req_path,
+            site_config_paths=self.site_config_paths or request.site_config_paths,
+            cluster_skills=self._collect_cluster_skills(),
+            reference_recipes_dir=self.reference_recipes_dir
+            or request.reference_recipes_dir
+            or None,
+        )
+
+        self.turn_executor.run(
+            TurnRequest(
+                role=EXECUTOR_ROLE,
+                task_id=EXECUTOR_ROLE,
+                task_kind=EXECUTOR_ROLE,
+                what=f"executor dispatch {request.phase}:{request.task_id} (turn {seq})",
+                prompt=prompt,
+                system_prompt=system_prompt,
+                backend=agent.backend,
+                model=agent.model,
+                reasoning_effort=agent.reasoning_effort,
+                extra_mcp_servers=agent.extra_mcp_servers,
+                cwd=self.workspace,
+                decision_file=decision_path,
+                dispatch_file=dispatch_path,
+                attempt=seq,
+                priority=Priority.CRITICAL,
+            )
+        )
+
+        payload = read_and_validate_decision(
+            EXECUTOR_ROLE,
+            decision_path,
+            dispatch_path,
+            strict=True,
+        )
+        if payload is None:
+            raise RuntimeError(
+                f"executor wrote no fresh decision file at {decision_path} "
+                f"for request {request.request_id}"
+            )
+        mark_decision_consumed(decision_path)
+
+        decision = str(payload["decision"])
+        summary = str(payload["summary"])
+        site_id = str(payload.get("site_id") or "").strip()
+        fallback_site = site_id or self._default_site_id()
+
+        if decision == "JOB_SUBMITTED":
+            if any(payload.get(k) for k in ("bad_nodes", "env_quirks", "site_cooldowns")):
+                applied = self._apply_executor_ops_actions(payload, fallback_site=fallback_site)
+                self.log(f"[executor] persisted ops updates on JOB_SUBMITTED ({applied})")
+
+            file_handle: dict[str, Any] = {}
+            if request.executor_job_path:
+                ej_path = Path(request.executor_job_path)
+                if ej_path.is_file():
+                    loaded = read_json(ej_path)
+                    if isinstance(loaded, Mapping):
+                        file_handle = dict(loaded)
+
+            handle = ExecutorJobHandle(
+                job_id=str(payload["job_id"]),
+                watch_path=str(payload["watch_path"]),
+                out_dir=str(
+                    payload.get("out_dir") or file_handle.get("out_dir") or request.out_dir
+                ),
+                site_id=site_id or str(file_handle.get("site_id") or ""),
+                slurm_job_id=str(
+                    payload.get("slurm_job_id") or file_handle.get("slurm_job_id") or ""
+                ),
+                exec_recipe_id=str(
+                    payload.get("exec_recipe_id") or file_handle.get("exec_recipe_id") or ""
+                ),
+                exec_recipe_sha1=str(
+                    payload.get("exec_recipe_sha1") or file_handle.get("exec_recipe_sha1") or ""
+                ),
+                token=str(payload.get("token") or file_handle.get("token") or ""),
+                spool=str(payload.get("spool") or file_handle.get("spool") or ""),
+            )
+            if request.executor_job_path:
+                handle.write_json(request.executor_job_path)
+            self.log(
+                f"[executor] JOB_SUBMITTED request={request.request_id} job_id={handle.job_id} "
+                f"site={handle.site_id or 'default'} watch={handle.watch_path}: {summary}"
+            )
+            try:
+                append_campaign_milestone(
+                    self.workspace,
+                    "EXECUTOR_JOB_SUBMITTED",
+                    reason=summary,
+                    task_id=request.task_id,
+                    extra={
+                        "request_id": request.request_id,
+                        "phase": request.phase,
+                        "job_id": handle.job_id,
+                        "site_id": handle.site_id,
+                        "slurm_job_id": handle.slurm_job_id,
+                        "watch_path": handle.watch_path,
+                    },
+                )
+            except OSError:
+                pass
+            return handle
+
+        if decision == "OPS_ACTION_APPLIED":
+            self._apply_executor_ops_actions(payload, fallback_site=fallback_site)
+        elif decision == "INFRA_ESCALATE":
+            blocker = str(payload.get("blocker") or summary).strip()
+            esc_record = {
+                "at": utc_now(),
+                "decision": decision,
+                "blocker": blocker,
+                "summary": summary,
+                "request_id": request.request_id,
+                "task_id": request.task_id,
+            }
+            try:
+                self.ops_memory.ops_dir.mkdir(parents=True, exist_ok=True)
+                esc_path = self.ops_memory.ops_dir / ESCALATIONS_FILENAME
+                with esc_path.open("a", encoding="utf-8") as handle_fp:
+                    handle_fp.write(
+                        json.dumps(esc_record, sort_keys=True, ensure_ascii=False) + "\n"
+                    )
+                    handle_fp.flush()
+            except OSError:
+                pass
+            try:
+                append_campaign_milestone(
+                    self.workspace,
+                    "EXECUTOR_INFRA_ESCALATE",
+                    reason=blocker,
+                    task_id=request.task_id,
+                    extra={"request_id": request.request_id, "summary": summary},
+                )
+            except OSError:
+                pass
+            raise RuntimeError(f"executor escalated dispatch for {request.request_id}: {blocker}")
+        raise RuntimeError(
+            f"executor returned unexpected decision {decision!r} instead of JOB_SUBMITTED "
+            f"for {request.request_id}: {summary}"
+        )
+
     def _run_executor_turn(
         self,
         incidents: Sequence[Mapping[str, Any]],
@@ -2264,11 +2430,15 @@ class PerfOptimizeV2Workflow:
         prompt = build_executor_prompt(
             workspace=self.workspace,
             decision_path=decision_path,
+            mode="incident",
             ops_memory=self.ops_memory,
             ops_memory_summary=self.ops_memory.format_summary(),
             incidents=sanitized_incidents,
             blocked_tasks=impacted_tasks,
             site_health=site_health,
+            site_config_paths=self.site_config_paths,
+            cluster_skills=self._collect_cluster_skills(),
+            reference_recipes_dir=self.reference_recipes_dir or None,
         )
 
         self.turn_executor.run(
@@ -2535,8 +2705,7 @@ class PerfOptimizeV2Workflow:
                         router,
                         extra_site_id,
                         extra_err,
-                        access_spec=extra_access,
-                        command_runner=self._access_command_runner,
+                        ops_memory=self.ops_memory,
                     )
 
         return primary_res
@@ -7306,11 +7475,15 @@ class PerfOptimizeV2Workflow:
         if self.spool_executor is not None and callable(
             getattr(self.spool_executor, "poll_job", None)
         ):
-            return self.spool_executor.poll_job(task, job_id, spool)
+            return _normalize_poll_result(self.spool_executor.poll_job(task, job_id, spool))
         if spool and job_id:
-            from ..execution.spool_adapter import poll_spool_job
-
-            return poll_spool_job(spool, job_id)
+            local_target = self._resolve_local_spool_dir(spool)
+            watch_path = (
+                local_target
+                if local_target.suffix in (".rc", ".json")
+                else (local_target / "done" / f"{job_id}.rc")
+            )
+            return _normalize_poll_result(poll_watch_path(watch_path))
         return None
 
     def _on_task_finished(self, task: PerfTask, outcome: WorkerOutcome) -> None:
@@ -7481,8 +7654,6 @@ class PerfOptimizeV2Workflow:
                 except Exception:
                     pass
         try:
-            from ..execution.remote_spool import MountPathMapper
-
             env_mapper = MountPathMapper.from_env()
             if env_mapper:
                 return Path(env_mapper.to_local(cleaned, strict=False))
@@ -7545,24 +7716,27 @@ class PerfOptimizeV2Workflow:
 
         if not default_spool:
             return
-        try:
-            from ..execution import remote_spool as remote_spool_mod
-        except Exception:
-            return
-        standalone_fn = getattr(remote_spool_mod, "reconcile_orphaned_pending_jobs", None)
-        if not callable(standalone_fn):
-            return
         local_spool = self._resolve_local_spool_dir(default_spool)
-        if not (local_spool / "pending").is_dir():
+        pending_dir = local_spool / "pending"
+        if not pending_dir.is_dir():
             return
+        cancel_dir = local_spool / "cancel"
+        cancelled: list[str] = []
         try:
-            result = standalone_fn(local_spool, active_ids)
-            self.log(
-                f"[recovery] reconciled orphaned pending spool jobs under {local_spool} "
-                f"(active={sorted(active_ids)}): {result}"
-            )
-        except Exception as exc:
-            self.log(f"[recovery] reconcile_orphaned_pending_jobs failed (ignored): {exc}")
+            for script in sorted(pending_dir.glob("*.sh")):
+                jid = script.stem
+                if jid in active_ids:
+                    continue
+                cancel_dir.mkdir(parents=True, exist_ok=True)
+                script.rename(cancel_dir / script.name)
+                cancelled.append(jid)
+            if cancelled:
+                self.log(
+                    f"[recovery] cancelled orphaned pending spool scripts under {local_spool}: "
+                    f"{cancelled}"
+                )
+        except OSError as exc:
+            self.log(f"[recovery] local orphan pending cleanup failed (ignored): {exc}")
 
     def _record_lease_reclaimed_milestone(
         self,
@@ -7723,106 +7897,8 @@ class PerfOptimizeV2Workflow:
 
             return _delegated_lease_tick
 
-        env_spec = self.task_spec.environment
-        if env_spec is None or env_spec.kind != "slurm_lease_spool" or env_spec.lease is None:
-            return None
-
-        from ..execution import lease_bridge as lease_bridge_mod
-
-        ensure_fn = getattr(lease_bridge_mod, "ensure_capacity_for_pending", None)
-        if not callable(ensure_fn):
-            self.log(
-                "[lease] auto-lease disabled: execution.lease_bridge.ensure_capacity_for_pending "
-                "is unavailable"
-            )
-            return None
-
-        bench_sessions = env_spec.bench_sessions()
-        session_name = (
-            bench_sessions[0].name
-            if bench_sessions
-            else (env_spec.sessions[0].name if env_spec.sessions else None)
-        )
-        try:
-            lease_spec = lease_bridge_mod.LeaseSpec.from_task_spec(
-                self.task_spec,
-                session_name=session_name,
-            )
-        except Exception as exc:
-            self.log(f"[lease] auto-lease disabled (failed building LeaseSpec): {exc}")
-            return None
-
-        remote_spool = (lease_spec.spool or default_spool or "").strip().rstrip("/")
-        if not remote_spool:
-            self.log("[lease] auto-lease disabled: no spool directory resolved")
-            return None
-        spool_local_dir = self._resolve_local_spool_dir(remote_spool)
-        session_entry_script = f"{remote_spool}/session_entry.sh"
-
-        broker_backend: Any | None = None
-        if lease_spec.cluster == "slurm_broker":
-            try:
-                broker_backend = lease_bridge_mod.BrokerLeaseBackend(spec=lease_spec)
-            except Exception as exc:
-                self.log(
-                    f"[lease] auto-lease disabled (failed constructing BrokerLeaseBackend): {exc}"
-                )
-                return None
-
-        lease_idle_since: dict[str, float] = {}
-
-        def _lease_tick() -> dict[str, Any] | None:
-            site_id = self._default_site_id()
-            eff_lease_spec = lease_spec
-            try:
-                dyn_excluded = self.ops_memory.active_excluded_nodes(site_id)
-                if dyn_excluded:
-                    merged_excl = tuple(dict.fromkeys((*lease_spec.exclude_nodes, *dyn_excluded)))
-                    if merged_excl != lease_spec.exclude_nodes:
-                        eff_lease_spec = replace(lease_spec, exclude_nodes=merged_excl)
-            except Exception:
-                pass
-            call_kwargs: dict[str, Any] = {}
-            if _fn_accepts_param(ensure_fn, "broker_backend"):
-                call_kwargs["broker_backend"] = broker_backend
-            if _fn_accepts_param(ensure_fn, "session_entry_script"):
-                call_kwargs["session_entry_script"] = session_entry_script
-            if _fn_accepts_param(ensure_fn, "idle_since"):
-                call_kwargs["idle_since"] = lease_idle_since
-            if _fn_accepts_param(ensure_fn, "exclude_nodes_fn"):
-                call_kwargs["exclude_nodes_fn"] = self.ops_memory.active_excluded_nodes
-            if _fn_accepts_param(ensure_fn, "site_id"):
-                call_kwargs["site_id"] = site_id
-            if env_spec.lease is not None:
-                if env_spec.lease.max_nodes is not None and _fn_accepts_param(
-                    ensure_fn, "max_nodes"
-                ):
-                    call_kwargs["max_nodes"] = env_spec.lease.max_nodes
-                if env_spec.lease.max_concurrent_leases is not None and _fn_accepts_param(
-                    ensure_fn, "max_concurrent_leases"
-                ):
-                    call_kwargs["max_concurrent_leases"] = env_spec.lease.max_concurrent_leases
-            decision = ensure_fn(eff_lease_spec, spool_local_dir, **call_kwargs)
-            payload = _normalize_lease_decision_payload(
-                decision,
-                default_nodes=eff_lease_spec.nodes,
-                default_wall_time=eff_lease_spec.wall_time,
-            )
-            if payload:
-                act_upper = str(payload.get("action") or "").strip().upper()
-                if act_upper == "RECLAIMED":
-                    if isinstance(payload.get("reclaimed"), Sequence) and not isinstance(
-                        payload.get("reclaimed"), (str, bytes)
-                    ):
-                        self._record_nested_reclaimed_milestones(payload)
-                    else:
-                        self._record_lease_reclaimed_milestone(payload)
-                else:
-                    self._record_nested_reclaimed_milestones(payload)
-                self._observe_lease_tick_result(payload)
-            return payload
-
-        return _lease_tick
+        del default_spool
+        return None
 
     # ------------------------------------------------------------------- run
     def run(self) -> WorkflowResult:

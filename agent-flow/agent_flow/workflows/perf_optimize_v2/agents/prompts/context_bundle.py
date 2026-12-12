@@ -789,6 +789,15 @@ def resolve_optimizer_spool_context(
                     local_spool = str(to_local(resolved_spool)).strip().rstrip("/")
                 except Exception:
                     local_spool = ""
+        if resources is None and router is None:
+            snap_fn = getattr(spool_executor, "resource_snapshot", None)
+            if callable(snap_fn):
+                try:
+                    snap_res = snap_fn()
+                    if isinstance(snap_res, Mapping):
+                        resources = snap_res
+                except Exception:
+                    pass
 
     if isinstance(resources, Mapping):
         if auto_lease is None and "enable_auto_lease" in resources:
@@ -1213,21 +1222,45 @@ def _format_distilled_recipes_table(
     return "\n".join(lines)
 
 
+def _serialize_run_request_mapping(run_request: Any) -> dict[str, Any]:
+    if run_request is None:
+        return {}
+    to_dict = getattr(run_request, "to_dict", None)
+    if callable(to_dict):
+        converted = to_dict()
+        if isinstance(converted, Mapping):
+            return dict(converted)
+    if isinstance(run_request, Mapping):
+        return dict(run_request)
+    return {}
+
+
 def build_executor_prompt(
     *,
     workspace: str | Path,
     decision_path: str | Path,
+    mode: str = "incident",
     ops_memory: OpsMemoryStore | None = None,
     ops_memory_summary: str | None = None,
     incidents: Sequence[Mapping[str, Any] | str] = (),
     blocked_tasks: Sequence[PerfTask | Mapping[str, Any]] = (),
     site_health: Mapping[str, Mapping[str, Any]] | None = None,
     recipes: Sequence[DistilledRecipe | Mapping[str, Any]] | None = None,
-    run_request: Mapping[str, Any] | None = None,
+    run_request: Any | None = None,
+    run_request_path: str | Path | None = None,
+    site_config_paths: Sequence[str | Path] = (),
+    cluster_skills: Sequence[str] = (),
+    reference_recipes_dir: str | Path | None = None,
     extra_notes: Sequence[str] = (),
     max_ops_summary_chars: int = DEFAULT_SUMMARY_MAX_CHARS,
 ) -> str:
-    """Assemble an Executor operations prompt from ``ops_memory/`` and fault telemetry."""
+    """Assemble an Executor prompt for ``mode='dispatch'`` or ``mode='incident'``."""
+    clean_mode = str(mode or "incident").strip().lower()
+    if clean_mode not in ("dispatch", "incident"):
+        raise ValueError(
+            f"unknown executor prompt mode {mode!r}; expected 'dispatch' or 'incident'"
+        )
+
     ws = Path(workspace).resolve()
     store = ops_memory if ops_memory is not None else OpsMemoryStore(ws / OPS_MEMORY_DIRNAME)
     resolved_health = dict(site_health) if site_health is not None else store.all_site_health()
@@ -1239,28 +1272,89 @@ def build_executor_prompt(
         if ops_memory_summary is not None
         else store.format_summary(max_chars=max_ops_summary_chars)
     )
+    req_map = _serialize_run_request_mapping(run_request)
 
-    sections: list[str] = [
-        "# Executor Operations Turn\n\n"
-        f"- Workspace: `{ws}`\n"
-        f"- Persistent ops memory directory: `{store.ops_dir}`\n"
-        "- Zero-Trust TCB reminder: do NOT alter target model code, `canonical_serving_config.yaml`, "
-        "`Eval Harness`, `locked_env`, or `<workspace>/receipts/`."
+    resolved_sites = [str(p).strip() for p in site_config_paths if str(p).strip()]
+    if not resolved_sites and isinstance(req_map.get("site_config_paths"), Sequence):
+        resolved_sites = [
+            str(p).strip()
+            for p in req_map["site_config_paths"]
+            if not isinstance(req_map["site_config_paths"], (str, bytes)) and str(p).strip()
+        ]
+    resolved_ref_dir = (
+        str(reference_recipes_dir).strip()
+        if reference_recipes_dir is not None and str(reference_recipes_dir).strip()
+        else str(req_map.get("reference_recipes_dir") or "").strip()
+    )
+    resolved_skills = [str(s).strip() for s in cluster_skills if str(s).strip()]
+
+    mode_label = (
+        "dispatch (Normal Task Execution — submit & exit immediately with `JOB_SUBMITTED`)"
+        if clean_mode == "dispatch"
+        else "incident (Infrastructure Fault Diagnosis & Self-Healing)"
+    )
+    header_lines = [
+        "# Executor Operations Turn",
+        "",
+        f"- Mode: `{mode_label}`",
+        f"- Workspace: `{ws}`",
+        f"- Persistent ops memory directory: `{store.ops_dir}`",
     ]
+    if run_request_path is not None and str(run_request_path).strip():
+        header_lines.append(f"- Frozen `run_request.json`: `{run_request_path}`")
+    if req_map.get("executor_job_path"):
+        header_lines.append(f"- Target `executor_job.json`: `{req_map['executor_job_path']}`")
+    if resolved_sites:
+        header_lines.append(
+            "- Site configuration files: " + ", ".join(f"`{p}`" for p in resolved_sites)
+        )
+    if resolved_skills:
+        header_lines.append(
+            "- Available cluster skills: " + ", ".join(f"`{s}`" for s in resolved_skills)
+        )
+    if resolved_ref_dir:
+        header_lines.append(f"- Local reference recipes directory: `{resolved_ref_dir}`")
+    header_lines.append(
+        "- Zero-Trust TCB reminder: do NOT alter target model code, "
+        "`canonical_serving_config.yaml`, `Eval Harness`, `locked_env`, or "
+        "`<workspace>/receipts/`."
+    )
+    sections: list[str] = ["\n".join(header_lines)]
 
-    if run_request:
-        req_yaml = yaml.safe_dump(dict(run_request), sort_keys=True, allow_unicode=True).strip()
+    if req_map:
+        req_yaml = yaml.safe_dump(req_map, sort_keys=True, allow_unicode=True).strip()
         sections.append(
             f"## Structured RunRequest (Frozen TCB Contract)\n\n```yaml\n{req_yaml}\n```"
         )
 
-    sections.append(
-        "## Infrastructure Incidents & Fault Events\n\n" + _format_execution_incidents(incidents)
-    )
-
-    sections.append(
-        "## Blocked / Impacted Tasks\n\n" + _format_blocked_tasks_for_ops(blocked_tasks)
-    )
+    if clean_mode == "dispatch":
+        exec_job_target = str(req_map.get("executor_job_path") or "<out_dir>/executor_job.json")
+        out_dir_target = str(req_map.get("out_dir") or "<out_dir>")
+        sections.append(
+            "## Dispatch Execution Protocol (0-Token Suspension)\n\n"
+            "1. Select the best healthy site from the declared `site*.yaml` configs and "
+            "`ops_memory/` (respecting quarantined `bad_nodes`, active `site_cooldowns`, and "
+            "`env_quirks`).\n"
+            "2. Reuse an existing compatible allocation/lease or provision one on demand; launch "
+            "the workload using the frozen `canonical_serving_config_path` (and optional "
+            "`disagg_spec_path`), propagating `run_spec` (`expected_commit_sha`, "
+            "`expected_config_sha256`, `nonce`, `locked_env`, `expected_gpus`) so the job writes "
+            f"`provenance.json` and outputs under `{out_dir_target}`.\n"
+            f"3. Write `{exec_job_target}` and **immediately end your turn** with "
+            "`decision: JOB_SUBMITTED` (`job_id` and locally `stat`-able `watch_path`, plus "
+            "`site_id`, `slurm_job_id`, `exec_recipe_id`, `exec_recipe_sha1`).\n"
+            "4. **Do NOT sleep or poll** waiting for GPU completion: Python's `executor_bridge.py` "
+            "polls `watch_path` locally at 0 LLM tokens and runs deterministic TCB verification "
+            "once finished."
+        )
+    else:
+        sections.append(
+            "## Infrastructure Incidents & Fault Events\n\n"
+            + _format_execution_incidents(incidents)
+        )
+        sections.append(
+            "## Blocked / Impacted Tasks\n\n" + _format_blocked_tasks_for_ops(blocked_tasks)
+        )
 
     sections.append(
         "## Site Health & Active Exclusions\n\n"

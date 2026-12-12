@@ -184,11 +184,51 @@ def test_executor_role_registration_and_closed_set_decisions(tmp_path: Path) -> 
     assert resolved["executor"].stateless is False
 
     assert DECISIONS_BY_ROLE["executor"] == (
+        "JOB_SUBMITTED",
         "OPS_ACTION_APPLIED",
         "NEED_AB_SANITY",
         "INFRA_RESOLVED",
         "INFRA_ESCALATE",
     )
+
+    submit_spec = decision_spec("executor", "JOB_SUBMITTED")
+    assert submit_spec.finishes is True
+    assert submit_spec.urgent is False
+    assert submit_spec.required_keys == ("job_id", "watch_path")
+    assert submit_spec.optional_keys == (
+        "site_id",
+        "slurm_job_id",
+        "out_dir",
+        "spool",
+        "token",
+        "exec_recipe_id",
+        "exec_recipe_sha1",
+        "bad_nodes",
+        "env_quirks",
+        "site_cooldowns",
+        "note",
+        "artifacts",
+    )
+    assert "JOB_SUBMITTED" in finishing_decisions("executor")
+
+    submitted_payload = validate_decision_payload(
+        "executor",
+        {
+            "decision": "JOB_SUBMITTED",
+            "summary": "Dispatched candidate bench job on site-a",
+            "job_id": " job-42 ",
+            "watch_path": " /mnt/shared/spools/bench/done/job-42.rc ",
+            "site_id": " site-a ",
+            "slurm_job_id": 990123,
+            "exec_recipe_id": "distilled_single_node_spool",
+            "exec_recipe_sha1": "a" * 40,
+            "bad_nodes": ["node-09"],
+        },
+    )
+    assert submitted_payload["job_id"] == "job-42"
+    assert submitted_payload["watch_path"] == "/mnt/shared/spools/bench/done/job-42.rc"
+    assert submitted_payload["site_id"] == "site-a"
+    assert submitted_payload["slurm_job_id"] == "990123"
 
     ops_spec = decision_spec("executor", "OPS_ACTION_APPLIED")
     assert ops_spec.finishes is True
@@ -290,6 +330,15 @@ def test_executor_role_registration_and_closed_set_decisions(tmp_path: Path) -> 
 @pytest.mark.parametrize(
     ("decision", "bad_fields", "match"),
     [
+        ("JOB_SUBMITTED", {"job_id": "j1"}, "watch_path"),
+        ("JOB_SUBMITTED", {"watch_path": "/tmp/done.rc"}, "job_id"),
+        ("JOB_SUBMITTED", {"job_id": "j1", "watch_path": "  "}, "watch_path"),
+        (
+            "JOB_SUBMITTED",
+            {"job_id": "j1", "watch_path": "/tmp/x.rc", "slurm_job_id": True},
+            "slurm_job_id",
+        ),
+        ("JOB_SUBMITTED", {"job_id": "j1", "watch_path": "/tmp/x.rc", "unknown_x": 1}, "unknown"),
         ("OPS_ACTION_APPLIED", {"bogus_key": 1}, "unknown"),
         ("OPS_ACTION_APPLIED", {"bad_nodes": "node-01"}, "bad_nodes"),
         ("OPS_ACTION_APPLIED", {"bad_nodes": [{}]}, "bad_nodes"),
