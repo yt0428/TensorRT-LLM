@@ -1,15 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pure CuTe-DSL 1-kernel histogram-exchange ISS-8/16 decode Top-K & shard metadata ops.
+"""Pure CuTe-DSL 1-kernel histogram-exchange ISS-4/8/16 decode Top-K & shard metadata ops.
 
-For TP8/TP16 MNNVL decode batches (``B = 1..4``, ``next_n in {1, 4}``, ``rows <= 16``), each
-sequence's indexer keys are sharded across ranks when ``kv_len > l_thresh`` (131,072) and kept
-unsharded locally when ``kv_len <= l_thresh`` inside the exact same captured CUDA graph:
+For TP4/TEP4/TP8/TEP8/TP16 MNNVL decode batches (``B = 1..16``, ``next_n in {1, 4}``,
+``rows <= 64``), each sequence's indexer keys are sharded across ranks when ``kv_len > l_thresh``
+and kept unsharded locally when ``kv_len <= l_thresh`` inside the exact same captured CUDA graph:
 
 1. ``cute_hist_shard_meta`` builds per-sequence ``shard_ctx`` and ``shard_block_table`` (full
    unsharded view when ``kv_len <= l_thresh``, contiguous rank shard when ``kv_len > l_thresh``).
-2. ``cute_dsl_fp8_paged_mqa_logits`` scores ``<= 131,072`` keys per sequence.
-3. ``cute_hist_topk`` runs ``Ml4DsaHistTopkKernel``: local 8-CTA cluster radix when
+2. ``cute_dsl_fp8_paged_mqa_logits`` scores up to ``max_shard_for_world(world_size)`` keys per
+   sequence (``262,272`` on W=4, ``131,200`` on W=8/16, covering full 1,048,576 + 8 contexts).
+3. ``cute_hist_topk`` runs ``Ml4DsaHistTopkKernel``: local cluster radix when
    ``kv_len <= l_thresh`` (zero MNNVL traffic) and 1-kernel 3-level histogram exchange across all
    ranks when ``kv_len > l_thresh``, yielding bit-identical exact global Top-2048 on every rank.
 """
@@ -34,12 +35,12 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._hist_topk_de
     CTAS_PER_ROW,
     MAX_RANKS,
     MAX_ROWS,
-    MAX_SHARD,
     SHARD_ALIGN,
-    STATE_WORDS,
     TOP_K,
-    WORKSPACE_WORDS,
     Ml4DsaHistTopkKernel,
+    max_shard_for_world,
+    state_words,
+    workspace_words,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport import (
     ensure_process_group,
@@ -48,18 +49,29 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport impo
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
-#: TP world sizes enabling ISS-8/16 by default on SM103.
-ISS_WORLD_SIZES: tuple[int, ...] = (8, 16)
-#: Maximum decode batch size (B=1..4 -> 4..16 verify rows -> 32..128 CTAs <= 152 SMs).
-ISS_MAX_BATCH_SIZE: int = 4
-#: Default device-side bypass cutoff: kv_len <= 131,072 runs purely local with zero MNNVL.
+#: TP world sizes enabling ISS-4/8/16 by default on SM103.
+ISS_WORLD_SIZES: tuple[int, ...] = (4, 8, 16)
+#: Maximum decode batch size (B=1..16 -> up to 64 verify rows with persistent single-wave clusters).
+ISS_MAX_BATCH_SIZE: int = 16
+#: Default device-side bypass cutoff: kv_len <= l_thresh runs purely local with zero MNNVL.
 ISS_DEFAULT_L_THRESH: int = BASE_MAX_SHARD
-#: Row count threshold above which 4-CTA clusters keep total CTAs <= 64 (1 wave on 152-SM SM103).
+#: Per-world-size default bypass cutoff (keep 131,072 on W=8/16; W=4 tuned on 4G NVSwitch).
+ISS_DEFAULT_L_THRESH_BY_WORLD: dict[int, int] = {
+    4: 32768,
+    8: BASE_MAX_SHARD,
+    16: BASE_MAX_SHARD,
+}
+#: Row count threshold above which 4-CTA clusters keep total CTAs compact on 152-SM SM103.
 ISS_COMPACT_CLUSTER_MIN_ROWS: int = 9
 #: DeepGEMM paged MQA logits schedule block granularity.
 DG_SCHEDULE_BLOCK_KV: int = 64
 
 _TOKEN_BITS = 21
+
+
+def default_l_thresh(world_size: int) -> int:
+    """Default device-side bypass cutoff for ``world_size``."""
+    return ISS_DEFAULT_L_THRESH_BY_WORLD.get(int(world_size), ISS_DEFAULT_L_THRESH)
 
 
 def shard_size(kv_len: int, group_size: int) -> int:
@@ -100,7 +112,7 @@ def should_use_iss(
         or SHARD_ALIGN % tokens_per_block != 0
     ):
         return False
-    return shard_capacity(max_ctx_len, tp_size) <= MAX_SHARD
+    return shard_capacity(max_ctx_len, tp_size) <= max_shard_for_world(tp_size)
 
 
 def canonical_rows(rows: torch.Tensor) -> torch.Tensor:
@@ -271,7 +283,7 @@ class CuteHistShardMeta(OpWrapper):
 cute_hist_shard_meta = CuteHistShardMeta()
 
 
-_COMPILED_KERNELS: dict[tuple[int, int, int, int, bool, int], object] = {}
+_COMPILED_KERNELS: dict[tuple[int, int, int, int, bool, int, int, int], object] = {}
 
 
 def compile_hist_topk_kernel(
@@ -282,10 +294,15 @@ def compile_hist_topk_kernel(
     rank: int,
     use_pdl: bool | None = None,
     ctas_per_row: int = CTAS_PER_ROW,
+    max_rows: int = MAX_ROWS,
+    max_clusters: int | None = None,
 ) -> object:
     """Precompile ``Ml4DsaHistTopkKernel`` with symbolic row/column dims before CG capture."""
     if use_pdl is None:
         use_pdl = get_env_enable_pdl()
+    if max_clusters is None:
+        sm_count = torch.cuda.get_device_properties(device_id).multi_processor_count
+        max_clusters = max(1, sm_count // int(ctas_per_row))
     key = (
         int(device_id),
         int(next_n),
@@ -293,6 +310,8 @@ def compile_hist_topk_kernel(
         int(rank),
         bool(use_pdl),
         int(ctas_per_row),
+        int(max_rows),
+        int(max_clusters),
     )
     compiled = _COMPILED_KERNELS.get(key)
     if compiled is not None:
@@ -310,9 +329,11 @@ def compile_hist_topk_kernel(
             cutlass.Int32, (sym_rows, TOP_K), stride_order=(1, 0), assumed_align=16
         )
         fake_local_bnd = make_fake_compact_tensor(
-            cutlass.Int32, (MAX_ROWS, BOUNDARY_CAP * 2), stride_order=(1, 0), assumed_align=16
+            cutlass.Int32, (max_rows, BOUNDARY_CAP * 2), stride_order=(1, 0), assumed_align=16
         )
-        fake_state = make_fake_compact_tensor(cutlass.Int32, (STATE_WORDS,), assumed_align=8)
+        fake_state = make_fake_compact_tensor(
+            cutlass.Int32, (state_words(max_rows),), assumed_align=8
+        )
         fake_stream = make_fake_stream(use_tvm_ffi_env_stream=True)
         kernel = Ml4DsaHistTopkKernel(
             next_n=next_n,
@@ -320,6 +341,8 @@ def compile_hist_topk_kernel(
             rank=rank,
             use_pdl=use_pdl,
             ctas_per_row=ctas_per_row,
+            max_rows=max_rows,
+            max_clusters=max_clusters,
         )
         compiled = cute.compile(
             kernel,
@@ -330,7 +353,7 @@ def compile_hist_topk_kernel(
             fake_state,
             cutlass.Int64(0),
             cutlass.Int64(0),
-            cutlass.Int32(ISS_DEFAULT_L_THRESH),
+            cutlass.Int32(default_l_thresh(world_size)),
             fake_stream,
             options="--enable-tvm-ffi",
         )
@@ -345,6 +368,7 @@ def _compile_workspace_variants(
     world_size: int,
     rank: int,
     use_pdl: bool | None,
+    max_rows: int = MAX_ROWS,
 ) -> dict[tuple[int, int], object]:
     compiled: dict[tuple[int, int], object] = {}
     for nn in next_n_variants:
@@ -355,6 +379,7 @@ def _compile_workspace_variants(
             rank=rank,
             use_pdl=use_pdl,
             ctas_per_row=8,
+            max_rows=max_rows,
         )
         if nn * ISS_MAX_BATCH_SIZE >= ISS_COMPACT_CLUSTER_MIN_ROWS:
             compiled[(nn, 4)] = compile_hist_topk_kernel(
@@ -364,6 +389,7 @@ def _compile_workspace_variants(
                 rank=rank,
                 use_pdl=use_pdl,
                 ctas_per_row=4,
+                max_rows=max_rows,
             )
     return compiled
 
@@ -382,18 +408,25 @@ class HistTopkWorkspace:
     state: torch.Tensor
     local_bnd: torch.Tensor
     compiled: dict[tuple[int, int], object]
+    max_rows: int = MAX_ROWS
 
 
 def hist_topk_supported(mapping: "Mapping") -> bool:
-    """Whether pure CuTe-DSL ISS-8/16 can serve ``mapping`` (TP8/TP16 MNNVL, no CP/ADP)."""
+    """Whether pure CuTe-DSL ISS-4/8/16 can serve ``mapping`` (TP/TEP NVLink/MNNVL, no CP/ADP)."""
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
     from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 
-    return (
+    if not (
         mapping.tp_size in ISS_WORLD_SIZES
         and mapping.world_size == mapping.tp_size
         and not mapping.has_cp()
         and not mapping.enable_attention_dp
-        and MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16)
+    ):
+        return False
+    if mapping.is_multi_node():
+        return MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16)
+    return MNNVLAllReduce.is_mnnvl(mapping, torch.bfloat16, explicitly_requested=True) or (
+        torch.cuda.is_available() and MnnvlMemory.supports_mnnvl()
     )
 
 
@@ -402,17 +435,19 @@ def build_local_hist_topk_workspace(
     *,
     next_n_variants: tuple[int, ...] = (1, 4),
     use_pdl: bool | None = None,
+    max_rows: int = MAX_ROWS,
 ) -> HistTopkWorkspace:
     """Single-rank local-bypass workspace (``mc_ptr=0``) for unit testing without MNNVL."""
     dev = torch.device("cuda", device_id)
-    state = torch.zeros(STATE_WORDS, dtype=torch.int32, device=dev)
-    local_bnd = torch.empty((MAX_ROWS, BOUNDARY_CAP * 2), dtype=torch.int32, device=dev)
+    state = torch.zeros(state_words(max_rows), dtype=torch.int32, device=dev)
+    local_bnd = torch.empty((max_rows, BOUNDARY_CAP * 2), dtype=torch.int32, device=dev)
     compiled = _compile_workspace_variants(
         device_id,
         next_n_variants=next_n_variants,
         world_size=1,
         rank=0,
         use_pdl=use_pdl,
+        max_rows=max_rows,
     )
     return HistTopkWorkspace(
         rank=0,
@@ -425,6 +460,7 @@ def build_local_hist_topk_workspace(
         state=state,
         local_bnd=local_bnd,
         compiled=compiled,
+        max_rows=max_rows,
     )
 
 
@@ -435,6 +471,7 @@ def build_hist_topk_workspace(
     next_n_variants: tuple[int, ...] = (1, 4),
     use_pdl: bool | None = None,
     group: Any = None,
+    max_rows: int = MAX_ROWS,
 ) -> HistTopkWorkspace | None:
     """Collectively allocate the 3-slot symm_mem workspace and compile ``Ml4DsaHistTopkKernel``.
 
@@ -451,7 +488,8 @@ def build_hist_topk_workspace(
     pg = dist.group.WORLD if group is None else group
     group_name = getattr(pg, "group_name", pg)
 
-    comm_buffer = symm_mem.empty((WORKSPACE_WORDS,), dtype=torch.int32, device=dev)
+    ws_words = workspace_words(world_size, max_rows)
+    comm_buffer = symm_mem.empty((ws_words,), dtype=torch.int32, device=dev)
     comm_buffer.fill_(-1)
     handle = symm_mem.rendezvous(comm_buffer, group=group_name)
     try:
@@ -464,14 +502,15 @@ def build_hist_topk_workspace(
         return None
 
     uc_ptr = int(comm_buffer.data_ptr())
-    state = torch.zeros(STATE_WORDS, dtype=torch.int32, device=dev)
-    local_bnd = torch.empty((MAX_ROWS, BOUNDARY_CAP * 2), dtype=torch.int32, device=dev)
+    state = torch.zeros(state_words(max_rows), dtype=torch.int32, device=dev)
+    local_bnd = torch.empty((max_rows, BOUNDARY_CAP * 2), dtype=torch.int32, device=dev)
     compiled = _compile_workspace_variants(
         dev_idx,
         next_n_variants=next_n_variants,
         world_size=world_size,
         rank=rank,
         use_pdl=use_pdl,
+        max_rows=max_rows,
     )
     torch.cuda.synchronize(dev)
     dist.barrier(group=pg)
@@ -486,6 +525,7 @@ def build_hist_topk_workspace(
         state=state,
         local_bnd=local_bnd,
         compiled=compiled,
+        max_rows=max_rows,
     )
 
 

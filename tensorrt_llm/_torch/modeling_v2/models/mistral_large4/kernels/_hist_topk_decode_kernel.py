@@ -1,22 +1,27 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pure CuTe-DSL 1-kernel histogram-exchange ISS-8/16 decode Top-K with device-side bypass.
+"""Pure CuTe-DSL 1-kernel histogram-exchange ISS-4/8/16 decode Top-K with device-side bypass.
 
 Selects the exact global top-2048 keys per verify row across a tensor-parallel MNNVL group
 (world_size in 2..16) in a single kernel launch without a 2-phase local-top-2048 pass:
 
-- ``kCtas = 8`` CTAs per row (one 8-CTA cluster) x ``kThreads = 1024`` threads x ``kVecs = 4``
-  ``float4`` vectors per thread -> ``kMaxShard = 131,072`` keys per rank (native 1,048,576-token
-  context on TP8 and 2,097,152 on TP16), ``B = 1..4`` (``rows = 1..16``, <= 128 CTAs = 1 wave on
-  152-SM SM103 GPUs).
+- ``kCtas = 8`` CTAs per row (rows <= 8) or ``kCtas = 4`` CTAs per row (rows = 9..64) x
+  ``kThreads = 1024`` threads with persistent single-wave cluster looping (<= SM count CTAs,
+  deadlock-free across all ranks for ``B = 1..16``, ``rows = 1..64``).
+- Full 1,048,576+8 context support across TP4/TEP4/TP8/TEP8/TP16:
+  ``W = 8/16`` uses ``MAX_SHARD = 131,200`` (131,072 + 128 tail; ``VECS = 4`` on 8-CTA, ``VECS = 8``
+  on 4-CTA); ``W = 4`` uses ``MAX_SHARD_W4 = 262,272`` (262,144 + 128 tail; ``VECS = 8`` on 8-CTA
+  in ~185 KiB SMEM, and fast SMEM-resident up to 524,800 + exact streaming 2-pass fallback up to
+  1,049,088 on 4-CTA with zero extra SMEM).
+- World-size-scaled 3-slot symmetric workspace (~26.1 MiB on TP4 for ``MAX_ROWS = 64``).
 - Non-saturating 32-bit histogram bins (2048 L0/L1, 1024 L2) + 32-bin coarse group summaries.
 - Sound system-scope PTX: ``multimem.st.relaxed.sys.global`` broadcasts, ``ld.relaxed.sys``
   spin-polling followed by ``fence.acquire.sys``, and 3-slot per-row Lamport rotation with
   ``st.relaxed.sys.global.L2::cache_hint`` (``L2::evict_first``) + ``fence.release.sys`` hidden
   behind NVLink flight #2.
 - Device-side bypass inside one captured CUDA graph: any sequence with ``kv_len <= l_thresh``
-  (default 131,072) runs purely local 8-CTA cluster radix Top-K on the full unsharded logits
-  without touching the MNNVL workspace or Lamport state.
+  runs purely local cluster radix Top-K on the full unsharded logits without touching the MNNVL
+  workspace or Lamport state.
 """
 
 from __future__ import annotations
@@ -33,8 +38,8 @@ from cutlass.utils import SmemAllocator
 TOP_K = 2048
 #: Maximum supported TP ranks.
 MAX_RANKS = 16
-#: Maximum supported rows per launch (B=1..4 x next_n=4).
-MAX_ROWS = 16
+#: Maximum supported rows per launch (B=1..16 x next_n=4).
+MAX_ROWS = 64
 #: Default CTAs per row (one portable cluster); supported variants are 4 and 8.
 CTAS_PER_ROW = 8
 SUPPORTED_CTAS_PER_ROW = (4, 8)
@@ -42,16 +47,20 @@ SUPPORTED_CTAS_PER_ROW = (4, 8)
 THREADS = 1024
 #: Shard alignment in keys (divisible by page sizes 32/64 and CTAS_PER_ROW * 4).
 SHARD_ALIGN = 128
-#: Default float4 vectors loaded per thread (for CTAS_PER_ROW = 8; CTAS_PER_ROW = 4 uses 8).
+#: Default float4 vectors loaded per thread (for CTAS_PER_ROW = 8 on W >= 8; 4-CTA & W=4 8-CTA use 8).
 VECS = 4
 #: Default keys per thread (4 * VECS).
 KEYS_PER_THREAD = 4 * VECS
-#: Base shard capacity per rank handled by the main k-loop (8 * 1024 * 16 = 131,072).
+#: Base shard capacity per rank handled by the main k-loop on W >= 8 (8 * 1024 * 16 = 131,072).
 BASE_MAX_SHARD = CTAS_PER_ROW * THREADS * KEYS_PER_THREAD
-#: Tail shard headroom (1 aligned shard step) covering DSpark max_seq_len = 1,048,576 + 8 on TP8.
+#: Base shard capacity per rank for W = 4 8-CTA SMEM residency (8 * 1024 * 32 = 262,144).
+BASE_MAX_SHARD_W4 = 2 * BASE_MAX_SHARD
+#: Tail shard headroom (1 aligned shard step) covering DSpark max_seq_len = 1,048,576 + 8.
 TAIL_SHARD = SHARD_ALIGN
-#: Maximum shard capacity per rank (131,200 -> up to 1,049,600 tokens on TP8, 2,099,200 on TP16).
+#: Maximum shard capacity per rank on W >= 8 (131,200 -> up to 1,049,600 on TP8, 2,099,200 on TP16).
 MAX_SHARD = BASE_MAX_SHARD + TAIL_SHARD
+#: Maximum shard capacity per rank on W = 4 (262,272 -> up to 1,049,088 on TP4/TEP4).
+MAX_SHARD_W4 = BASE_MAX_SHARD_W4 + TAIL_SHARD
 #: Maximum uint16 entries buffered by L0 bucketing (16 KiB; >= TOP_K + BOUNDARY_CAP = 6144).
 _STAGE_CAP = 8192
 _STAGE_WORDS = _STAGE_CAP // 2
@@ -80,12 +89,6 @@ PRE_ROW = GROUP_BINS + 4
 #: Empty Lamport sentinel.
 EMPTY_U32 = 0xFFFFFFFF
 
-HIST_REGION_WORDS = MAX_ROWS * MAX_RANKS * HIST_WORDS
-OUT_REGION_WORDS = MAX_ROWS * TOP_K
-BND_REGION_WORDS = MAX_ROWS * BOUNDARY_CAP * 2
-BUFFER_WORDS = LEVELS * HIST_REGION_WORDS + OUT_REGION_WORDS + BND_REGION_WORDS
-WORKSPACE_WORDS = NUM_BUFFERS * BUFFER_WORDS
-
 # Per-row device state layout (8 int32 words per row + 4 global header words):
 #   header[0]: error word (atomicExch on timeout / mismatch)
 #   row_state[row * 8 + 0..1]: uint64 CTA arrival count (epoch = arrivals >> 3)
@@ -94,7 +97,39 @@ WORKSPACE_WORDS = NUM_BUFFERS * BUFFER_WORDS
 #   row_state[row * 8 + 4]: prev bndPairs
 STATE_HEADER_WORDS = 4
 ROW_STATE_WORDS = 8
-STATE_WORDS = STATE_HEADER_WORDS + MAX_ROWS * ROW_STATE_WORDS
+
+
+def max_shard_for_world(world_size: int) -> int:
+    """Maximum per-rank shard width supported for ``world_size`` (covers 1,048,576 + 8)."""
+    if 2 <= world_size <= 4:
+        return MAX_SHARD_W4
+    return MAX_SHARD
+
+
+def buffer_words(world_size: int, max_rows: int = MAX_ROWS) -> int:
+    """Single Lamport ring slot size in uint32 words, scaled to ``world_size`` and ``max_rows``."""
+    hist_region = max_rows * world_size * HIST_WORDS
+    out_region = max_rows * TOP_K
+    bnd_region = max_rows * BOUNDARY_CAP * 2
+    return LEVELS * hist_region + out_region + bnd_region
+
+
+def workspace_words(world_size: int, max_rows: int = MAX_ROWS) -> int:
+    """Total 3-slot symmetric workspace size in uint32 words for ``world_size`` and ``max_rows``."""
+    return NUM_BUFFERS * buffer_words(world_size, max_rows)
+
+
+def state_words(max_rows: int = MAX_ROWS) -> int:
+    """Per-row device state size in int32 words for ``max_rows``."""
+    return STATE_HEADER_WORDS + max_rows * ROW_STATE_WORDS
+
+
+HIST_REGION_WORDS = MAX_ROWS * MAX_RANKS * HIST_WORDS
+OUT_REGION_WORDS = MAX_ROWS * TOP_K
+BND_REGION_WORDS = MAX_ROWS * BOUNDARY_CAP * 2
+BUFFER_WORDS = buffer_words(MAX_RANKS, MAX_ROWS)
+WORKSPACE_WORDS = workspace_words(MAX_RANKS, MAX_ROWS)
+STATE_WORDS = state_words(MAX_ROWS)
 
 # Default wait timeout (120 seconds in ns).
 DEFAULT_TIMEOUT_NS = 120_000_000_000
@@ -1020,34 +1055,6 @@ def _ballot_u32(pred, *, loc=None, ip=None):
 
 # --------------------------------------------------------------------------- Offset helpers
 @cute.jit
-def _hist_off(buf, level, row, rank):
-    return (
-        cutlass.Int64(buf) * cutlass.Int64(BUFFER_WORDS)
-        + (cutlass.Int64(level) * cutlass.Int64(MAX_ROWS) + cutlass.Int64(row))
-        * cutlass.Int64(MAX_RANKS * HIST_WORDS)
-        + cutlass.Int64(rank) * cutlass.Int64(HIST_WORDS)
-    )
-
-
-@cute.jit
-def _out_off(buf, row):
-    return (
-        cutlass.Int64(buf) * cutlass.Int64(BUFFER_WORDS)
-        + cutlass.Int64(LEVELS * HIST_REGION_WORDS)
-        + cutlass.Int64(row) * cutlass.Int64(TOP_K)
-    )
-
-
-@cute.jit
-def _bnd_off(buf, row):
-    return (
-        cutlass.Int64(buf) * cutlass.Int64(BUFFER_WORDS)
-        + cutlass.Int64(LEVELS * HIST_REGION_WORDS + OUT_REGION_WORDS)
-        + cutlass.Int64(row) * cutlass.Int64(BOUNDARY_CAP * 2)
-    )
-
-
-@cute.jit
 def _any_empty(w0, w1, w2, w3, valid):
     emp = cutlass.Uint32(EMPTY_U32)
     e0 = (valid > cutlass.Int32(0)) & (w0 == emp)
@@ -1063,7 +1070,7 @@ def _nibble_count(mask, k: cutlass.Constexpr[int]):
 
 
 class Ml4DsaHistTopkKernel:
-    """Pure CuTe-DSL 1-kernel histogram-exchange ISS-8/16 decode Top-K with device-side bypass."""
+    """Pure CuTe-DSL 1-kernel histogram-exchange ISS-4/8/16 decode Top-K with device-side bypass."""
 
     def __init__(
         self,
@@ -1072,25 +1079,46 @@ class Ml4DsaHistTopkKernel:
         rank: int,
         use_pdl: bool = True,
         ctas_per_row: int = CTAS_PER_ROW,
+        max_rows: int = MAX_ROWS,
+        max_clusters: int = 38,
     ):
         assert next_n in (1, 4)
         assert 1 <= world_size <= MAX_RANKS
         assert 0 <= rank < world_size
         assert ctas_per_row in SUPPORTED_CTAS_PER_ROW
+        assert 1 <= max_rows <= MAX_ROWS
+        assert max_clusters >= 1
         self.next_n = int(next_n)
         self.world = int(world_size)
         self.rank = int(rank)
         self.use_pdl = bool(use_pdl)
         self.ctas_per_row = int(ctas_per_row)
+        self.max_rows = int(max_rows)
+        self.max_clusters = int(max_clusters)
         self.log2_ctas = self.ctas_per_row.bit_length() - 1
-        self.vecs = BASE_MAX_SHARD // (self.ctas_per_row * THREADS * 4)
+        self.max_shard = max_shard_for_world(self.world)
+        if self.ctas_per_row == 8 and 2 <= self.world <= 4:
+            self.base_max_smem_shard = BASE_MAX_SHARD_W4
+        else:
+            self.base_max_smem_shard = BASE_MAX_SHARD
+        self.vecs = self.base_max_smem_shard // (self.ctas_per_row * THREADS * 4)
         self.keys_per_thread = 4 * self.vecs
         self.base_keys_per_cta = self.keys_per_thread * THREADS
         self.tail_keys_per_cta = TAIL_SHARD // self.ctas_per_row
         self.tail_vecs_per_cta = self.tail_keys_per_cta // 4
         self.keys_per_cta = self.base_keys_per_cta + self.tail_keys_per_cta
+        self.max_smem_shard = self.base_max_smem_shard + TAIL_SHARD
+        self.allow_streaming = self.max_shard > self.max_smem_shard
         self.out_per_cta = TOP_K // self.ctas_per_row
         self.arrival_step = 8 // self.ctas_per_row
+
+        # Per-world-size, per-max-rows symmetric workspace offsets (uint32 words).
+        self._hist_region_words = self.max_rows * self.world * HIST_WORDS
+        self._out_region_words = self.max_rows * TOP_K
+        self._bnd_region_words = self.max_rows * BOUNDARY_CAP * 2
+        self._buffer_words = (
+            LEVELS * self._hist_region_words + self._out_region_words + self._bnd_region_words
+        )
 
         # Per-variant 16-byte aligned shared-memory offsets (uint32 words).
         self._smem_hist = 0
@@ -1110,6 +1138,31 @@ class Ml4DsaHistTopkKernel:
         self._smem_small = self._smem_misc + 16
         self._smem_bar = self._smem_small + 2 * SMALL_RANK
         self._smem_words = self._smem_bar + 32
+
+    @cute.jit
+    def _hist_off(self, buf, level, row, rank):
+        return (
+            cutlass.Int64(buf) * cutlass.Int64(self._buffer_words)
+            + (cutlass.Int64(level) * cutlass.Int64(self.max_rows) + cutlass.Int64(row))
+            * cutlass.Int64(self.world * HIST_WORDS)
+            + cutlass.Int64(rank) * cutlass.Int64(HIST_WORDS)
+        )
+
+    @cute.jit
+    def _out_off(self, buf, row):
+        return (
+            cutlass.Int64(buf) * cutlass.Int64(self._buffer_words)
+            + cutlass.Int64(LEVELS * self._hist_region_words)
+            + cutlass.Int64(row) * cutlass.Int64(TOP_K)
+        )
+
+    @cute.jit
+    def _bnd_off(self, buf, row):
+        return (
+            cutlass.Int64(buf) * cutlass.Int64(self._buffer_words)
+            + cutlass.Int64(LEVELS * self._hist_region_words + self._out_region_words)
+            + cutlass.Int64(row) * cutlass.Int64(BOUNDARY_CAP * 2)
+        )
 
     @cute.jit
     def _abort(self, state_ptr, what):
@@ -1765,7 +1818,7 @@ class Ml4DsaHistTopkKernel:
                     fine_vecs = cutlass.const_expr(nbins // 4)
                     grp_vecs = cutlass.const_expr(nbins // (4 * GROUP_BINS))
                     rank_vecs = cutlass.const_expr(fine_vecs + grp_vecs)
-                    base_ptr = uc_base + _hist_off(
+                    base_ptr = uc_base + self._hist_off(
                         buf, cutlass.Int32(lv), row, cutlass.Int32(0)
                     ) * cutlass.Int64(4)
                     total_v = cutlass.Int32(self.world * rank_vecs)
@@ -1787,7 +1840,7 @@ class Ml4DsaHistTopkKernel:
                         i = i + step
         if rec_out > cutlass.Int32(0):
             out_vecs = (rec_out + cutlass.Int32(3)) >> cutlass.Int32(2)
-            o_ptr = uc_base + _out_off(buf, row) * cutlass.Int64(4)
+            o_ptr = uc_base + self._out_off(buf, row) * cutlass.Int64(4)
             i = cta_idx * cutlass.Int32(THREADS) + tid
             step = cta_cnt * cutlass.Int32(THREADS)
             while i < out_vecs:
@@ -1797,7 +1850,7 @@ class Ml4DsaHistTopkKernel:
                 i = i + step
         if rec_bnd > cutlass.Int32(0):
             bnd_vecs = (cutlass.Int32(2) * rec_bnd + cutlass.Int32(3)) >> cutlass.Int32(2)
-            b_ptr = uc_base + _bnd_off(buf, row) * cutlass.Int64(4)
+            b_ptr = uc_base + self._bnd_off(buf, row) * cutlass.Int64(4)
             i = cta_idx * cutlass.Int32(THREADS) + tid
             step = cta_cnt * cutlass.Int32(THREADS)
             while i < bnd_vecs:
@@ -2394,6 +2447,115 @@ class Ml4DsaHistTopkKernel:
             self._store_words_global(dst_out_ptr, stage_addr, cutlass.Int32(sel_count), tid)
 
     @cute.jit
+    def _classify_and_emit_streaming(
+        self,
+        smem_base,
+        row_logits_ptr,
+        chunk,
+        v_cnt,
+        shift_f,
+        prefix,
+        mode,
+        base_tok,
+        cbase,
+        dst_out_ptr,
+        dst_bnd_ptr,
+        tid,
+    ):
+        """2-pass global-streaming classify & multicast emit for 4-CTA shards > 131,200."""
+        stage_addr = smem_base + cutlass.Int32(self._smem_stage * 4)
+        ws_addr = smem_base + cutlass.Int32(self._smem_ws * 4)
+        offs_addr = smem_base + cutlass.Int32(self._smem_offs * 4)
+        shift_u = cutlass.Uint32(shift_f)
+        first_taken = cutlass.Uint32(0)
+        if mode == cutlass.Int32(_MODE_TIES):
+            first_taken = _ld_smem_u32(offs_addr + cutlass.Int32(_OFFS_BND_CTA * 4)) - _ld_smem_u32(
+                offs_addr + cutlass.Int32(_OFFS_TAKE * 4)
+            )
+
+        sel_running = cutlass.Uint32(0)
+        bnd_running = cutlass.Uint32(0)
+        tile_base = cutlass.Int32(0)
+        while (tile_base << cutlass.Int32(2)) < chunk:
+            q = tile_base + tid
+            col = cbase + (q << cutlass.Int32(2))
+            above_m = cutlass.Uint32(0)
+            bnd_m = cutlass.Uint32(0)
+            k0 = cutlass.Uint32(0)
+            k1 = cutlass.Uint32(0)
+            k2 = cutlass.Uint32(0)
+            k3 = cutlass.Uint32(0)
+            if ((q << cutlass.Int32(2)) < chunk) & (col < v_cnt):
+                x0, x1, x2, x3 = _ldcg_v4_f32(row_logits_ptr + cutlass.Int64(q) * cutlass.Int64(16))
+                k0 = _ordered_key(x0)
+                k1 = _ordered_key(x1)
+                k2 = _ordered_key(x2)
+                k3 = _ordered_key(x3)
+                ks = (k0, k1, k2, k3)
+                for j in cutlass.range_constexpr(4):
+                    if col + cutlass.Int32(j) < v_cnt:
+                        s = ks[j] >> shift_u
+                        bit = cutlass.Uint32(1 << j)
+                        if s > prefix:
+                            above_m = above_m | bit
+                        elif s == prefix:
+                            bnd_m = bnd_m | bit
+
+            v_ab = _popc_u32(bnd_m) | (_popc_u32(above_m) << cutlass.Uint32(16))
+            pre_ab, tot_ab = self._block_excl_scan1(v_ab, ws_addr, tid)
+            bnd_off_t = bnd_running + (pre_ab & cutlass.Uint32(0xFFFF))
+            above_off_t = pre_ab >> cutlass.Uint32(16)
+            tot_bnd_t = tot_ab & cutlass.Uint32(0xFFFF)
+            tot_above_t = tot_ab >> cutlass.Uint32(16)
+
+            sel_m = above_m
+            sel_off_t = sel_running + above_off_t
+            tot_sel_t = tot_above_t
+            if mode == cutlass.Int32(_MODE_FULL):
+                sel_m = above_m | bnd_m
+                sel_off_t = sel_running + above_off_t + (pre_ab & cutlass.Uint32(0xFFFF))
+                tot_sel_t = tot_above_t + tot_bnd_t
+            elif mode == cutlass.Int32(_MODE_TIES):
+                pos_t = bnd_off_t
+                for j in cutlass.range_constexpr(4):
+                    bit = cutlass.Uint32(1 << j)
+                    if (bnd_m & bit) != cutlass.Uint32(0):
+                        if pos_t >= first_taken:
+                            sel_m = sel_m | bit
+                        pos_t = pos_t + cutlass.Uint32(1)
+                pre_s, tot_s = self._block_excl_scan1(
+                    _popc_u32(sel_m), ws_addr + cutlass.Int32(64 * 4), tid
+                )
+                sel_off_t = sel_running + pre_s
+                tot_sel_t = tot_s
+
+            pair_m = cutlass.Uint32(0)
+            if mode == cutlass.Int32(_MODE_CAND):
+                pair_m = bnd_m
+            if (sel_m | pair_m) != cutlass.Uint32(0):
+                ks = (k0, k1, k2, k3)
+                sp = sel_off_t
+                bp = bnd_off_t
+                for j in cutlass.range_constexpr(4):
+                    bit = cutlass.Uint32(1 << j)
+                    tok = cutlass.Uint32(base_tok + col + cutlass.Int32(j))
+                    if (sel_m & bit) != cutlass.Uint32(0):
+                        _st_smem_u32(stage_addr + cutlass.Int32(sp) * cutlass.Int32(4), tok)
+                        sp = sp + cutlass.Uint32(1)
+                    elif (pair_m & bit) != cutlass.Uint32(0):
+                        p_addr = dst_bnd_ptr + cutlass.Int64(bp) * cutlass.Int64(8)
+                        _multimem_st_v2_u32(p_addr, ks[j], tok)
+                    if (bnd_m & bit) != cutlass.Uint32(0):
+                        bp = bp + cutlass.Uint32(1)
+
+            sel_running = sel_running + tot_sel_t
+            bnd_running = bnd_running + tot_bnd_t
+            tile_base = tile_base + cutlass.Int32(THREADS)
+            cute.arch.barrier()
+
+        self._store_words_mc(dst_out_ptr, stage_addr, cutlass.Int32(sel_running), tid)
+
+    @cute.jit
     def _run_local_bypass(
         self,
         smem_base,
@@ -2760,9 +2922,10 @@ class Ml4DsaHistTopkKernel:
                     tid,
                 )
 
-    @cute.kernel
-    def kernel(
+    @cute.jit
+    def _run_row(
         self,
+        smem_base,
         logits: cute.Tensor,
         kv_lens: cute.Tensor,
         out: cute.Tensor,
@@ -2771,16 +2934,11 @@ class Ml4DsaHistTopkKernel:
         mc_ptr: cutlass.Int64,
         uc_ptr: cutlass.Int64,
         l_thresh: cutlass.Int32,
+        row,
+        c,
+        tid,
+        is_first,
     ):
-        bid, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        c = bid & cutlass.Int32(self.ctas_per_row - 1)
-        row = bid >> cutlass.Int32(self.log2_ctas)
-
-        smem = SmemAllocator()
-        s_mem = smem.allocate_tensor(cutlass.Uint32, cute.make_layout((self._smem_words,)), 128)
-        smem_base = s_mem.iterator.toint()
-
         hist_addr = smem_base + cutlass.Int32(self._smem_hist * 4)
         suff_addr = smem_base + cutlass.Int32(self._smem_suff * 4)
         keys_addr = smem_base + cutlass.Int32(self._smem_keys * 4)
@@ -2795,13 +2953,6 @@ class Ml4DsaHistTopkKernel:
         pre_bar0 = smem_base + cutlass.Int32((self._smem_bar + _MBAR_PRE * 2) * 4)
         loc_coarse_bar0 = smem_base + cutlass.Int32((self._smem_bar + _MBAR_LOC_COARSE * 2) * 4)
         loc_cut_bar0 = smem_base + cutlass.Int32((self._smem_bar + _MBAR_LOC_CUT * 2) * 4)
-
-        # Overlap SMEM zeroing with predecessor MQA tail (PDL).
-        i = tid
-        while i < cutlass.Int32(BINS):
-            _st_smem_u32(hist_addr + i * cutlass.Int32(4), cutlass.Uint32(0))
-            _st_smem_u32(rhist_addr + i * cutlass.Int32(4), cutlass.Uint32(0))
-            i = i + cutlass.Int32(THREADS)
 
         seq_idx = row // cutlass.Int32(self.next_n)
         sub = row - seq_idx * cutlass.Int32(self.next_n)
@@ -2841,7 +2992,8 @@ class Ml4DsaHistTopkKernel:
             _cluster_arrive_relaxed()
 
         if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
+            if is_first:
+                cute.arch.griddepcontrol_wait()
 
         out_row_ptr = out[row, None].iterator.toint()
         if is_identity:
@@ -2862,7 +3014,7 @@ class Ml4DsaHistTopkKernel:
                 S = (
                     (per_rank + cutlass.Int32(SHARD_ALIGN - 1)) // cutlass.Int32(SHARD_ALIGN)
                 ) * cutlass.Int32(SHARD_ALIGN)
-                if (S > local_cap) | (S > cutlass.Int32(MAX_SHARD)):
+                if (S > local_cap) | (S > cutlass.Int32(self.max_shard)):
                     self._abort(state_ptr, cutlass.Int32(400))
                 base_tok = cutlass.Int32(self.rank) * S
                 n_r = kv_len - base_tok
@@ -2879,7 +3031,7 @@ class Ml4DsaHistTopkKernel:
                 S = (
                     (kv_len + cutlass.Int32(SHARD_ALIGN - 1)) // cutlass.Int32(SHARD_ALIGN)
                 ) * cutlass.Int32(SHARD_ALIGN)
-                if (S > local_cap) | (S > cutlass.Int32(BASE_MAX_SHARD)):
+                if (S > local_cap) | (S > cutlass.Int32(self.base_max_smem_shard)):
                     self._abort(state_ptr, cutlass.Int32(400))
                 base_tok = cutlass.Int32(0)
                 v_cnt = row_win
@@ -2889,24 +3041,28 @@ class Ml4DsaHistTopkKernel:
             row_logits_ptr = logits[row, None].iterator.toint() + cutlass.Int64(
                 cbase
             ) * cutlass.Int64(4)
+            use_streaming = cutlass.Boolean(False)
+            if cutlass.const_expr(self.allow_streaming):
+                use_streaming = use_iss & (chunk > cutlass.Int32(self.keys_per_cta))
 
             # Issue first 4 float4 loads while clusterWait hides mbarrier-init rendezvous.
             f_reg = cute.make_rmem_tensor(cute.make_layout((16,)), cutlass.Float32)
-            for k in cutlass.range_constexpr(4):
-                q = tid + cutlass.Int32(k * THREADS)
-                if (q << cutlass.Int32(2)) < chunk:
-                    x0, x1, x2, x3 = _ldcg_v4_f32(
-                        row_logits_ptr + cutlass.Int64(q) * cutlass.Int64(16)
-                    )
-                    f_reg[4 * k + 0] = x0
-                    f_reg[4 * k + 1] = x1
-                    f_reg[4 * k + 2] = x2
-                    f_reg[4 * k + 3] = x3
-                else:
-                    f_reg[4 * k + 0] = cutlass.Float32(0.0)
-                    f_reg[4 * k + 1] = cutlass.Float32(0.0)
-                    f_reg[4 * k + 2] = cutlass.Float32(0.0)
-                    f_reg[4 * k + 3] = cutlass.Float32(0.0)
+            if not use_streaming:
+                for k in cutlass.range_constexpr(4):
+                    q = tid + cutlass.Int32(k * THREADS)
+                    if (q << cutlass.Int32(2)) < chunk:
+                        x0, x1, x2, x3 = _ldcg_v4_f32(
+                            row_logits_ptr + cutlass.Int64(q) * cutlass.Int64(16)
+                        )
+                        f_reg[4 * k + 0] = x0
+                        f_reg[4 * k + 1] = x1
+                        f_reg[4 * k + 2] = x2
+                        f_reg[4 * k + 3] = x3
+                    else:
+                        f_reg[4 * k + 0] = cutlass.Float32(0.0)
+                        f_reg[4 * k + 1] = cutlass.Float32(0.0)
+                        f_reg[4 * k + 2] = cutlass.Float32(0.0)
+                        f_reg[4 * k + 3] = cutlass.Float32(0.0)
 
             # Read per-row epoch and previous clear record (ISS mode only) before clusterWait.
             buf = cutlass.Int32(0)
@@ -2935,55 +3091,59 @@ class Ml4DsaHistTopkKernel:
             cute.arch.sync_warp()
             _cluster_wait()
 
-            # Stage ordered keys in SMEM and build validMask.
+            # Stage ordered keys in SMEM and build validMask (skipped in streaming mode).
             valid_mask = cutlass.Uint32(0)
-            for k in cutlass.range_constexpr(4):
-                q = tid + cutlass.Int32(k * THREADS)
-                if (q << cutlass.Int32(2)) < chunk:
-                    k0 = _ordered_key(f_reg[4 * k + 0])
-                    k1 = _ordered_key(f_reg[4 * k + 1])
-                    k2 = _ordered_key(f_reg[4 * k + 2])
-                    k3 = _ordered_key(f_reg[4 * k + 3])
-                    _st_smem_v4_u32(keys_addr + (q << cutlass.Int32(4)), k0, k1, k2, k3)
-                    col = cbase + (q << cutlass.Int32(2))
-                    for j in cutlass.range_constexpr(4):
-                        if col + cutlass.Int32(j) < v_cnt:
-                            valid_mask = valid_mask | cutlass.Uint32(1 << (4 * k + j))
-            if cutlass.const_expr(self.vecs > 4):
-                for k in cutlass.range_constexpr(4, self.vecs):
+            has_tail = cutlass.Boolean(False)
+            tail_mask = cutlass.Uint32(0)
+            if not use_streaming:
+                for k in cutlass.range_constexpr(4):
                     q = tid + cutlass.Int32(k * THREADS)
                     if (q << cutlass.Int32(2)) < chunk:
-                        x0, x1, x2, x3 = _ldcg_v4_f32(
-                            row_logits_ptr + cutlass.Int64(q) * cutlass.Int64(16)
-                        )
-                        k0 = _ordered_key(x0)
-                        k1 = _ordered_key(x1)
-                        k2 = _ordered_key(x2)
-                        k3 = _ordered_key(x3)
+                        k0 = _ordered_key(f_reg[4 * k + 0])
+                        k1 = _ordered_key(f_reg[4 * k + 1])
+                        k2 = _ordered_key(f_reg[4 * k + 2])
+                        k3 = _ordered_key(f_reg[4 * k + 3])
                         _st_smem_v4_u32(keys_addr + (q << cutlass.Int32(4)), k0, k1, k2, k3)
                         col = cbase + (q << cutlass.Int32(2))
                         for j in cutlass.range_constexpr(4):
                             if col + cutlass.Int32(j) < v_cnt:
                                 valid_mask = valid_mask | cutlass.Uint32(1 << (4 * k + j))
+                if cutlass.const_expr(self.vecs > 4):
+                    for k in cutlass.range_constexpr(4, self.vecs):
+                        q = tid + cutlass.Int32(k * THREADS)
+                        if (q << cutlass.Int32(2)) < chunk:
+                            x0, x1, x2, x3 = _ldcg_v4_f32(
+                                row_logits_ptr + cutlass.Int64(q) * cutlass.Int64(16)
+                            )
+                            k0 = _ordered_key(x0)
+                            k1 = _ordered_key(x1)
+                            k2 = _ordered_key(x2)
+                            k3 = _ordered_key(x3)
+                            _st_smem_v4_u32(keys_addr + (q << cutlass.Int32(4)), k0, k1, k2, k3)
+                            col = cbase + (q << cutlass.Int32(2))
+                            for j in cutlass.range_constexpr(4):
+                                if col + cutlass.Int32(j) < v_cnt:
+                                    valid_mask = valid_mask | cutlass.Uint32(1 << (4 * k + j))
 
-            has_tail = chunk > cutlass.Int32(self.base_keys_per_cta)
-            tail_mask = cutlass.Uint32(0)
-            if has_tail:
-                if tid < cutlass.Int32(self.tail_vecs_per_cta):
-                    tail_q = tid + cutlass.Int32(self.vecs * THREADS)
-                    if (tail_q << cutlass.Int32(2)) < chunk:
-                        x0, x1, x2, x3 = _ldcg_v4_f32(
-                            row_logits_ptr + cutlass.Int64(tail_q) * cutlass.Int64(16)
-                        )
-                        k0 = _ordered_key(x0)
-                        k1 = _ordered_key(x1)
-                        k2 = _ordered_key(x2)
-                        k3 = _ordered_key(x3)
-                        _st_smem_v4_u32(keys_addr + (tail_q << cutlass.Int32(4)), k0, k1, k2, k3)
-                        col = cbase + (tail_q << cutlass.Int32(2))
-                        for j in cutlass.range_constexpr(4):
-                            if col + cutlass.Int32(j) < v_cnt:
-                                tail_mask = tail_mask | cutlass.Uint32(1 << j)
+                has_tail = chunk > cutlass.Int32(self.base_keys_per_cta)
+                if has_tail:
+                    if tid < cutlass.Int32(self.tail_vecs_per_cta):
+                        tail_q = tid + cutlass.Int32(self.vecs * THREADS)
+                        if (tail_q << cutlass.Int32(2)) < chunk:
+                            x0, x1, x2, x3 = _ldcg_v4_f32(
+                                row_logits_ptr + cutlass.Int64(tail_q) * cutlass.Int64(16)
+                            )
+                            k0 = _ordered_key(x0)
+                            k1 = _ordered_key(x1)
+                            k2 = _ordered_key(x2)
+                            k3 = _ordered_key(x3)
+                            _st_smem_v4_u32(
+                                keys_addr + (tail_q << cutlass.Int32(4)), k0, k1, k2, k3
+                            )
+                            col = cbase + (tail_q << cutlass.Int32(2))
+                            for j in cutlass.range_constexpr(4):
+                                if col + cutlass.Int32(j) < v_cnt:
+                                    tail_mask = tail_mask | cutlass.Uint32(1 << j)
 
             if use_local:
                 local_bnd_row_ptr = local_bnd[row, None].iterator.toint()
@@ -3009,28 +3169,23 @@ class Ml4DsaHistTopkKernel:
                         mask_now = cutlass.const_expr(_LEVEL_SPECS[lv][3])
                         shift_prev = cutlass.const_expr(0 if lv == 0 else _LEVEL_SPECS[lv - 1][0])
 
-                        for k in cutlass.range_constexpr(self.vecs):
-                            vm = (valid_mask >> cutlass.Uint32(4 * k)) & cutlass.Uint32(0xF)
-                            if vm != cutlass.Uint32(0):
-                                q = tid + cutlass.Int32(k * THREADS)
-                                k0, k1, k2, k3 = _ld_smem_v4_u32(
-                                    keys_addr + (q << cutlass.Int32(4))
-                                )
-                                ks = (k0, k1, k2, k3)
-                                for j in cutlass.range_constexpr(4):
-                                    if (
-                                        (vm >> cutlass.Uint32(j)) & cutlass.Uint32(1)
-                                    ) != cutlass.Uint32(0):
-                                        if cutlass.const_expr(lv == 0):
-                                            b = (
-                                                ks[j] >> cutlass.Uint32(shift_now)
-                                            ) & cutlass.Uint32(mask_now)
-                                            _atom_add_smem_u32(
-                                                hist_addr + cutlass.Int32(b) * cutlass.Int32(4),
-                                                cutlass.Uint32(1),
-                                            )
-                                        else:
-                                            if (ks[j] >> cutlass.Uint32(shift_prev)) == prefix:
+                        if use_streaming:
+                            q = tid
+                            while (q << cutlass.Int32(2)) < chunk:
+                                col = cbase + (q << cutlass.Int32(2))
+                                if col < v_cnt:
+                                    x0, x1, x2, x3 = _ldcg_v4_f32(
+                                        row_logits_ptr + cutlass.Int64(q) * cutlass.Int64(16)
+                                    )
+                                    ks = (
+                                        _ordered_key(x0),
+                                        _ordered_key(x1),
+                                        _ordered_key(x2),
+                                        _ordered_key(x3),
+                                    )
+                                    for j in cutlass.range_constexpr(4):
+                                        if col + cutlass.Int32(j) < v_cnt:
+                                            if cutlass.const_expr(lv == 0):
                                                 b = (
                                                     ks[j] >> cutlass.Uint32(shift_now)
                                                 ) & cutlass.Uint32(mask_now)
@@ -3038,27 +3193,31 @@ class Ml4DsaHistTopkKernel:
                                                     hist_addr + cutlass.Int32(b) * cutlass.Int32(4),
                                                     cutlass.Uint32(1),
                                                 )
-                        if has_tail:
-                            if tail_mask != cutlass.Uint32(0):
-                                tail_q = tid + cutlass.Int32(self.vecs * THREADS)
-                                k0, k1, k2, k3 = _ld_smem_v4_u32(
-                                    keys_addr + (tail_q << cutlass.Int32(4))
-                                )
-                                ks = (k0, k1, k2, k3)
-                                for j in cutlass.range_constexpr(4):
-                                    if (
-                                        (tail_mask >> cutlass.Uint32(j)) & cutlass.Uint32(1)
-                                    ) != cutlass.Uint32(0):
-                                        if cutlass.const_expr(lv == 0):
-                                            b = (
-                                                ks[j] >> cutlass.Uint32(shift_now)
-                                            ) & cutlass.Uint32(mask_now)
-                                            _atom_add_smem_u32(
-                                                hist_addr + cutlass.Int32(b) * cutlass.Int32(4),
-                                                cutlass.Uint32(1),
-                                            )
-                                        else:
-                                            if (ks[j] >> cutlass.Uint32(shift_prev)) == prefix:
+                                            else:
+                                                if (ks[j] >> cutlass.Uint32(shift_prev)) == prefix:
+                                                    b = (
+                                                        ks[j] >> cutlass.Uint32(shift_now)
+                                                    ) & cutlass.Uint32(mask_now)
+                                                    _atom_add_smem_u32(
+                                                        hist_addr
+                                                        + cutlass.Int32(b) * cutlass.Int32(4),
+                                                        cutlass.Uint32(1),
+                                                    )
+                                q = q + cutlass.Int32(THREADS)
+                        else:
+                            for k in cutlass.range_constexpr(self.vecs):
+                                vm = (valid_mask >> cutlass.Uint32(4 * k)) & cutlass.Uint32(0xF)
+                                if vm != cutlass.Uint32(0):
+                                    q = tid + cutlass.Int32(k * THREADS)
+                                    k0, k1, k2, k3 = _ld_smem_v4_u32(
+                                        keys_addr + (q << cutlass.Int32(4))
+                                    )
+                                    ks = (k0, k1, k2, k3)
+                                    for j in cutlass.range_constexpr(4):
+                                        if (
+                                            (vm >> cutlass.Uint32(j)) & cutlass.Uint32(1)
+                                        ) != cutlass.Uint32(0):
+                                            if cutlass.const_expr(lv == 0):
                                                 b = (
                                                     ks[j] >> cutlass.Uint32(shift_now)
                                                 ) & cutlass.Uint32(mask_now)
@@ -3066,13 +3225,52 @@ class Ml4DsaHistTopkKernel:
                                                     hist_addr + cutlass.Int32(b) * cutlass.Int32(4),
                                                     cutlass.Uint32(1),
                                                 )
+                                            else:
+                                                if (ks[j] >> cutlass.Uint32(shift_prev)) == prefix:
+                                                    b = (
+                                                        ks[j] >> cutlass.Uint32(shift_now)
+                                                    ) & cutlass.Uint32(mask_now)
+                                                    _atom_add_smem_u32(
+                                                        hist_addr
+                                                        + cutlass.Int32(b) * cutlass.Int32(4),
+                                                        cutlass.Uint32(1),
+                                                    )
+                            if has_tail:
+                                if tail_mask != cutlass.Uint32(0):
+                                    tail_q = tid + cutlass.Int32(self.vecs * THREADS)
+                                    k0, k1, k2, k3 = _ld_smem_v4_u32(
+                                        keys_addr + (tail_q << cutlass.Int32(4))
+                                    )
+                                    ks = (k0, k1, k2, k3)
+                                    for j in cutlass.range_constexpr(4):
+                                        if (
+                                            (tail_mask >> cutlass.Uint32(j)) & cutlass.Uint32(1)
+                                        ) != cutlass.Uint32(0):
+                                            if cutlass.const_expr(lv == 0):
+                                                b = (
+                                                    ks[j] >> cutlass.Uint32(shift_now)
+                                                ) & cutlass.Uint32(mask_now)
+                                                _atom_add_smem_u32(
+                                                    hist_addr + cutlass.Int32(b) * cutlass.Int32(4),
+                                                    cutlass.Uint32(1),
+                                                )
+                                            else:
+                                                if (ks[j] >> cutlass.Uint32(shift_prev)) == prefix:
+                                                    b = (
+                                                        ks[j] >> cutlass.Uint32(shift_now)
+                                                    ) & cutlass.Uint32(mask_now)
+                                                    _atom_add_smem_u32(
+                                                        hist_addr
+                                                        + cutlass.Int32(b) * cutlass.Int32(4),
+                                                        cutlass.Uint32(1),
+                                                    )
                         cute.arch.barrier()
 
                         # Push cluster hist & multicast 32-bit bins + group totals (NVLink flight #1).
-                        mc_lv_ptr = mc_ptr + _hist_off(
+                        mc_lv_ptr = mc_ptr + self._hist_off(
                             buf, cutlass.Int32(lv), row, cutlass.Int32(self.rank)
                         ) * cutlass.Int64(4)
-                        uc_lv_ptr = uc_ptr + _hist_off(
+                        uc_lv_ptr = uc_ptr + self._hist_off(
                             buf, cutlass.Int32(lv), row, cutlass.Int32(0)
                         ) * cutlass.Int64(4)
                         self._push_and_send_iss(
@@ -3102,81 +3300,91 @@ class Ml4DsaHistTopkKernel:
                             i = i + cutlass.Int32(THREADS)
 
                         if cutlass.const_expr(lv == 0):
-                            bucket_bin = _ld_smem_u32(
-                                misc_addr + cutlass.Int32(_MISC_BUCKET_BIN * 4)
-                            )
-                            if bucket_bin < cutlass.Uint32(BINS):
-                                if _ld_smem_u32(
-                                    suff_addr + cutlass.Int32(bucket_bin) * cutlass.Int32(4)
-                                ) > cutlass.Uint32(_STAGE_CAP):
-                                    bucket_bin = cutlass.Uint32(BINS)
-                                    if tid == cutlass.Int32(0):
-                                        _st_smem_u32(
-                                            misc_addr + cutlass.Int32(_MISC_BUCKET_BIN * 4),
-                                            cutlass.Uint32(BINS),
+                            if use_streaming:
+                                if tid == cutlass.Int32(0):
+                                    _st_smem_u32(
+                                        misc_addr + cutlass.Int32(_MISC_BUCKET_BIN * 4),
+                                        cutlass.Uint32(BINS),
+                                    )
+                            else:
+                                bucket_bin = _ld_smem_u32(
+                                    misc_addr + cutlass.Int32(_MISC_BUCKET_BIN * 4)
+                                )
+                                if bucket_bin < cutlass.Uint32(BINS):
+                                    if _ld_smem_u32(
+                                        suff_addr + cutlass.Int32(bucket_bin) * cutlass.Int32(4)
+                                    ) > cutlass.Uint32(_STAGE_CAP):
+                                        bucket_bin = cutlass.Uint32(BINS)
+                                        if tid == cutlass.Int32(0):
+                                            _st_smem_u32(
+                                                misc_addr + cutlass.Int32(_MISC_BUCKET_BIN * 4),
+                                                cutlass.Uint32(BINS),
+                                            )
+                                if bucket_bin < cutlass.Uint32(BINS):
+                                    for k in cutlass.range_constexpr(self.vecs):
+                                        vm = (valid_mask >> cutlass.Uint32(4 * k)) & cutlass.Uint32(
+                                            0xF
                                         )
-                            if bucket_bin < cutlass.Uint32(BINS):
-                                for k in cutlass.range_constexpr(self.vecs):
-                                    vm = (valid_mask >> cutlass.Uint32(4 * k)) & cutlass.Uint32(0xF)
-                                    if vm != cutlass.Uint32(0):
-                                        q = tid + cutlass.Int32(k * THREADS)
-                                        k0, k1, k2, k3 = _ld_smem_v4_u32(
-                                            keys_addr + (q << cutlass.Int32(4))
-                                        )
-                                        ks = (k0, k1, k2, k3)
-                                        for j in cutlass.range_constexpr(4):
-                                            if (
-                                                (vm >> cutlass.Uint32(j)) & cutlass.Uint32(1)
-                                            ) != cutlass.Uint32(0):
-                                                b = ks[j] >> cutlass.Uint32(shift_now)
-                                                if b >= bucket_bin:
-                                                    pos = _ld_smem_u32(
-                                                        suff_addr
-                                                        + (cutlass.Int32(b) + cutlass.Int32(1))
-                                                        * cutlass.Int32(4)
-                                                    ) + _atom_add_smem_u32(
-                                                        rhist_addr
-                                                        + cutlass.Int32(b) * cutlass.Int32(4),
-                                                        cutlass.Uint32(1),
-                                                    )
-                                                    _st_smem_u16(
-                                                        bucket_addr
-                                                        + cutlass.Int32(pos) * cutlass.Int32(2),
-                                                        cutlass.Uint32(
-                                                            (q << cutlass.Int32(2))
-                                                            + cutlass.Int32(j)
-                                                        ),
-                                                    )
-                                if has_tail:
-                                    if tail_mask != cutlass.Uint32(0):
-                                        tail_q = tid + cutlass.Int32(self.vecs * THREADS)
-                                        k0, k1, k2, k3 = _ld_smem_v4_u32(
-                                            keys_addr + (tail_q << cutlass.Int32(4))
-                                        )
-                                        ks = (k0, k1, k2, k3)
-                                        for j in cutlass.range_constexpr(4):
-                                            if (
-                                                (tail_mask >> cutlass.Uint32(j)) & cutlass.Uint32(1)
-                                            ) != cutlass.Uint32(0):
-                                                b = ks[j] >> cutlass.Uint32(shift_now)
-                                                if b >= bucket_bin:
-                                                    pos = _ld_smem_u32(
-                                                        suff_addr
-                                                        + (cutlass.Int32(b) + cutlass.Int32(1))
-                                                        * cutlass.Int32(4)
-                                                    ) + _atom_add_smem_u32(
-                                                        rhist_addr
-                                                        + cutlass.Int32(b) * cutlass.Int32(4),
-                                                        cutlass.Uint32(1),
-                                                    )
-                                                    _st_smem_u16(
-                                                        bucket_addr
-                                                        + cutlass.Int32(pos) * cutlass.Int32(2),
-                                                        cutlass.Uint32(
-                                                            (tail_q << cutlass.Int32(2))
-                                                            + cutlass.Int32(j)
-                                                        ),
-                                                    )
+                                        if vm != cutlass.Uint32(0):
+                                            q = tid + cutlass.Int32(k * THREADS)
+                                            k0, k1, k2, k3 = _ld_smem_v4_u32(
+                                                keys_addr + (q << cutlass.Int32(4))
+                                            )
+                                            ks = (k0, k1, k2, k3)
+                                            for j in cutlass.range_constexpr(4):
+                                                if (
+                                                    (vm >> cutlass.Uint32(j)) & cutlass.Uint32(1)
+                                                ) != cutlass.Uint32(0):
+                                                    b = ks[j] >> cutlass.Uint32(shift_now)
+                                                    if b >= bucket_bin:
+                                                        pos = _ld_smem_u32(
+                                                            suff_addr
+                                                            + (cutlass.Int32(b) + cutlass.Int32(1))
+                                                            * cutlass.Int32(4)
+                                                        ) + _atom_add_smem_u32(
+                                                            rhist_addr
+                                                            + cutlass.Int32(b) * cutlass.Int32(4),
+                                                            cutlass.Uint32(1),
+                                                        )
+                                                        _st_smem_u16(
+                                                            bucket_addr
+                                                            + cutlass.Int32(pos) * cutlass.Int32(2),
+                                                            cutlass.Uint32(
+                                                                (q << cutlass.Int32(2))
+                                                                + cutlass.Int32(j)
+                                                            ),
+                                                        )
+                                    if has_tail:
+                                        if tail_mask != cutlass.Uint32(0):
+                                            tail_q = tid + cutlass.Int32(self.vecs * THREADS)
+                                            k0, k1, k2, k3 = _ld_smem_v4_u32(
+                                                keys_addr + (tail_q << cutlass.Int32(4))
+                                            )
+                                            ks = (k0, k1, k2, k3)
+                                            for j in cutlass.range_constexpr(4):
+                                                if (
+                                                    (tail_mask >> cutlass.Uint32(j))
+                                                    & cutlass.Uint32(1)
+                                                ) != cutlass.Uint32(0):
+                                                    b = ks[j] >> cutlass.Uint32(shift_now)
+                                                    if b >= bucket_bin:
+                                                        pos = _ld_smem_u32(
+                                                            suff_addr
+                                                            + (cutlass.Int32(b) + cutlass.Int32(1))
+                                                            * cutlass.Int32(4)
+                                                        ) + _atom_add_smem_u32(
+                                                            rhist_addr
+                                                            + cutlass.Int32(b) * cutlass.Int32(4),
+                                                            cutlass.Uint32(1),
+                                                        )
+                                                        _st_smem_u16(
+                                                            bucket_addr
+                                                            + cutlass.Int32(pos) * cutlass.Int32(2),
+                                                            cutlass.Uint32(
+                                                                (tail_q << cutlass.Int32(2))
+                                                                + cutlass.Int32(j)
+                                                            ),
+                                                        )
 
                         self._receive_cut_iss(
                             smem_base,
@@ -3231,42 +3439,19 @@ class Ml4DsaHistTopkKernel:
                 out_off_c = _ld_smem_u32(offs_addr + cutlass.Int32(_OFFS_OUT * 4))
                 bnd_off_c = _ld_smem_u32(offs_addr + cutlass.Int32(_OFFS_BND * 4))
                 mc_out_ptr = mc_ptr + (
-                    _out_off(buf, row) + cutlass.Int64(out_off_c)
+                    self._out_off(buf, row) + cutlass.Int64(out_off_c)
                 ) * cutlass.Int64(4)
                 mc_bnd_ptr = mc_ptr + (
-                    _bnd_off(buf, row) + cutlass.Int64(bnd_off_c) * cutlass.Int64(2)
+                    self._bnd_off(buf, row) + cutlass.Int64(bnd_off_c) * cutlass.Int64(2)
                 ) * cutlass.Int64(4)
 
                 # Multicast selected tokens + boundary pairs (NVLink flight #2).
-                use_l0_bucket = (final_level == cutlass.Int32(0)) & (
-                    _ld_smem_u32(misc_addr + cutlass.Int32(_MISC_BUCKET_BIN * 4))
-                    < cutlass.Uint32(BINS)
-                )
-                if use_l0_bucket:
-                    n_above = _ld_smem_u32(offs_addr + cutlass.Int32(_OFFS_ABOVE_CTA * 4))
-                    bnd_cnt = _ld_smem_u32(offs_addr + cutlass.Int32(_OFFS_BND_CTA * 4))
-                    sel_cnt = n_above
-                    if mode == cutlass.Int32(_MODE_FULL):
-                        sel_cnt = n_above + bnd_cnt
-                    tok_base = cutlass.Uint32(base_tok + cbase)
-                    self._store_bucket_tokens_mc(
-                        mc_out_ptr, bucket_addr, tok_base, cutlass.Int32(sel_cnt), tid
-                    )
-                    if mode == cutlass.Int32(_MODE_CAND):
-                        self._store_bucket_pairs_mc(
-                            mc_bnd_ptr,
-                            bucket_addr + cutlass.Int32(n_above) * cutlass.Int32(2),
-                            keys_addr,
-                            tok_base,
-                            cutlass.Int32(bnd_cnt),
-                            tid,
-                        )
-                else:
-                    self._classify_and_emit(
+                if use_streaming:
+                    self._classify_and_emit_streaming(
                         smem_base,
-                        valid_mask,
-                        has_tail,
-                        tail_mask,
+                        row_logits_ptr,
+                        chunk,
+                        v_cnt,
                         final_shift,
                         prefix,
                         mode,
@@ -3274,9 +3459,48 @@ class Ml4DsaHistTopkKernel:
                         cbase,
                         mc_out_ptr,
                         mc_bnd_ptr,
-                        True,
                         tid,
                     )
+                else:
+                    use_l0_bucket = (final_level == cutlass.Int32(0)) & (
+                        _ld_smem_u32(misc_addr + cutlass.Int32(_MISC_BUCKET_BIN * 4))
+                        < cutlass.Uint32(BINS)
+                    )
+                    if use_l0_bucket:
+                        n_above = _ld_smem_u32(offs_addr + cutlass.Int32(_OFFS_ABOVE_CTA * 4))
+                        bnd_cnt = _ld_smem_u32(offs_addr + cutlass.Int32(_OFFS_BND_CTA * 4))
+                        sel_cnt = n_above
+                        if mode == cutlass.Int32(_MODE_FULL):
+                            sel_cnt = n_above + bnd_cnt
+                        tok_base = cutlass.Uint32(base_tok + cbase)
+                        self._store_bucket_tokens_mc(
+                            mc_out_ptr, bucket_addr, tok_base, cutlass.Int32(sel_cnt), tid
+                        )
+                        if mode == cutlass.Int32(_MODE_CAND):
+                            self._store_bucket_pairs_mc(
+                                mc_bnd_ptr,
+                                bucket_addr + cutlass.Int32(n_above) * cutlass.Int32(2),
+                                keys_addr,
+                                tok_base,
+                                cutlass.Int32(bnd_cnt),
+                                tid,
+                            )
+                    else:
+                        self._classify_and_emit(
+                            smem_base,
+                            valid_mask,
+                            has_tail,
+                            tail_mask,
+                            final_shift,
+                            prefix,
+                            mode,
+                            base_tok,
+                            cbase,
+                            mc_out_ptr,
+                            mc_bnd_ptr,
+                            True,
+                            tid,
+                        )
 
                 # Advance per-row arrival count off the critical path while flight #2 travels.
                 if tid == cutlass.Int32(0):
@@ -3287,8 +3511,8 @@ class Ml4DsaHistTopkKernel:
                 resolver = (mode == cutlass.Int32(_MODE_CAND)) & (
                     c == cutlass.Int32(self.ctas_per_row - 1)
                 )
-                uc_bnd_ptr = uc_ptr + _bnd_off(buf, row) * cutlass.Int64(4)
-                uc_out_ptr = uc_ptr + _out_off(buf, row) * cutlass.Int64(4)
+                uc_bnd_ptr = uc_ptr + self._bnd_off(buf, row) * cutlass.Int64(4)
+                uc_out_ptr = uc_ptr + self._out_off(buf, row) * cutlass.Int64(4)
                 bv0_0 = cutlass.Uint32(0)
                 bv0_1 = cutlass.Uint32(0)
                 bv0_2 = cutlass.Uint32(0)
@@ -3454,6 +3678,72 @@ class Ml4DsaHistTopkKernel:
                         bnd_rec = nb
                     _st_relaxed_gpu_u32(row_state_ptr + cutlass.Int64(16), cutlass.Uint32(bnd_rec))
 
+    @cute.kernel
+    def kernel(
+        self,
+        logits: cute.Tensor,
+        kv_lens: cute.Tensor,
+        out: cute.Tensor,
+        local_bnd: cute.Tensor,
+        state: cute.Tensor,
+        mc_ptr: cutlass.Int64,
+        uc_ptr: cutlass.Int64,
+        l_thresh: cutlass.Int32,
+    ):
+        bid, _, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        grid_x, _, _ = cute.arch.grid_dim()
+        c = bid & cutlass.Int32(self.ctas_per_row - 1)
+        cid = bid >> cutlass.Int32(self.log2_ctas)
+        num_clusters = grid_x >> cutlass.Int32(self.log2_ctas)
+        total_rows = cute.size(logits, mode=[0])
+
+        smem = SmemAllocator()
+        s_mem = smem.allocate_tensor(cutlass.Uint32, cute.make_layout((self._smem_words,)), 128)
+        smem_base = s_mem.iterator.toint()
+
+        hist_addr = smem_base + cutlass.Int32(self._smem_hist * 4)
+        rhist_addr = smem_base + cutlass.Int32(self._smem_rhist * 4)
+
+        # Overlap initial SMEM zeroing with predecessor MQA tail (PDL).
+        i = tid
+        while i < cutlass.Int32(BINS):
+            _st_smem_u32(hist_addr + i * cutlass.Int32(4), cutlass.Uint32(0))
+            _st_smem_u32(rhist_addr + i * cutlass.Int32(4), cutlass.Uint32(0))
+            i = i + cutlass.Int32(THREADS)
+
+        row = cid
+        while row < total_rows:
+            is_first = row == cid
+            if not is_first:
+                i = tid
+                while i < cutlass.Int32(BINS):
+                    _st_smem_u32(hist_addr + i * cutlass.Int32(4), cutlass.Uint32(0))
+                    _st_smem_u32(rhist_addr + i * cutlass.Int32(4), cutlass.Uint32(0))
+                    i = i + cutlass.Int32(THREADS)
+            self._run_row(
+                smem_base,
+                logits,
+                kv_lens,
+                out,
+                local_bnd,
+                state,
+                mc_ptr,
+                uc_ptr,
+                l_thresh,
+                row,
+                c,
+                tid,
+                is_first,
+            )
+            next_row = row + num_clusters
+            if next_row < total_rows:
+                cute.arch.barrier()
+                cute.arch.sync_warp()
+                _cluster_arrive_release()
+                _cluster_wait()
+            row = next_row
+
     @cute.jit
     def __call__(
         self,
@@ -3468,8 +3758,11 @@ class Ml4DsaHistTopkKernel:
         stream: cuda.CUstream,
     ):
         rows = cute.size(logits, mode=[0])
+        num_clusters = rows
+        if num_clusters > cutlass.Int32(self.max_clusters):
+            num_clusters = cutlass.Int32(self.max_clusters)
         self.kernel(logits, kv_lens, out, local_bnd, state, mc_ptr, uc_ptr, l_thresh).launch(
-            grid=(rows * self.ctas_per_row, 1, 1),
+            grid=(num_clusters * self.ctas_per_row, 1, 1),
             block=(THREADS, 1, 1),
             cluster=(self.ctas_per_row, 1, 1),
             stream=stream,

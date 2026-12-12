@@ -175,14 +175,14 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.symm_logits_
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dsa.cute_hist_topk import (
     DG_SCHEDULE_BLOCK_KV,
-    ISS_DEFAULT_L_THRESH,
     ISS_MAX_BATCH_SIZE,
-    MAX_SHARD,
     SHARD_ALIGN,
     build_hist_topk_workspace,
     cute_hist_shard_meta,
     cute_hist_topk,
+    default_l_thresh,
     hist_topk_supported,
+    max_shard_for_world,
     shard_capacity,
     should_use_iss,
 )
@@ -776,7 +776,8 @@ class MistralLarge4TpModelingV2(DecoderModel):
             if self._hist_workspace is not None and self.tp_rank == 0:
                 logger.info(
                     f"[ML4-ISS-CuTe] initialized ISS-{self.tp_size} workspace "
-                    f"(max_shard={MAX_SHARD}, l_thresh={ISS_DEFAULT_L_THRESH})"
+                    f"(max_shard={max_shard_for_world(self.tp_size)}, "
+                    f"l_thresh={default_l_thresh(self.tp_size)})"
                 )
         self.tp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
         self._prefill = PrefillTarget(self)
@@ -860,16 +861,19 @@ class MistralLarge4TpModelingV2(DecoderModel):
                 contiguous: build_ix_k_cache(dev, is_neox=False, cache_contiguous=contiguous)
                 for contiguous in (False, True)
             }
+        max_shard = max_shard_for_world(self.tp_size)
+        l_thresh = default_l_thresh(self.tp_size)
         if (
             self._hist_workspace is not None
             and md.tokens_per_block > 0
             and SHARD_ALIGN % md.tokens_per_block == 0
-            and shard_capacity(self._max_ctx_len, self.tp_size) <= MAX_SHARD
+            and shard_capacity(self._max_ctx_len, self.tp_size) <= max_shard
         ):
-            cap = min(self._max_ctx_len, MAX_SHARD)
+            cap = min(self._max_ctx_len, max_shard)
             if cap > 0:
                 dev_t = torch.device("cuda", dev)
-                for b in range(1, ISS_MAX_BATCH_SIZE + 1):
+                max_b = min(ISS_MAX_BATCH_SIZE, md.max_num_requests or ISS_MAX_BATCH_SIZE)
+                for b in range(1, max_b + 1):
                     buf = self._ensure_hist_buffers(b, cap, md.tokens_per_block, dev_t)
                     dummy_lens = torch.ones(b, dtype=torch.int32, device=dev_t)
                     dummy_bt = torch.zeros(
@@ -883,7 +887,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
                         self.tp_size,
                         self.tp_rank,
                         md.tokens_per_block,
-                        ISS_DEFAULT_L_THRESH,
+                        l_thresh,
                     )
                     buf["schedule"].copy_(
                         get_paged_mqa_logits_metadata(
@@ -930,16 +934,18 @@ class MistralLarge4TpModelingV2(DecoderModel):
             skip_gen=skip_gen,
         ):
             return None
-        cap = min(self._max_ctx_len, MAX_SHARD)
+        cap = min(self._max_ctx_len, max_shard_for_world(self.tp_size))
+        l_thresh = default_l_thresh(self.tp_size)
         kv_lens_cuda = step["kv_lens_cuda"][:num_seqs]
         buffers = self._ensure_hist_buffers(num_seqs, cap, tokens_per_block, kv_lens_cuda.device)
+        buffers["l_thresh"] = l_thresh
         if torch.cuda.is_current_stream_capturing() and self.tp_rank == 0:
             if rows not in self._iss_logged_capture:
                 self._iss_logged_capture.add(rows)
                 logger.info(
                     f"[ML4-ISS-CuTe] captured ISS-{self.tp_size} decode graph: "
                     f"B={num_seqs}, rows={rows}, cap={cap}, max_ctx_len={self._max_ctx_len}, "
-                    f"l_thresh={ISS_DEFAULT_L_THRESH}, tpb={tokens_per_block}"
+                    f"l_thresh={l_thresh}, tpb={tokens_per_block}"
                 )
         cute_hist_shard_meta(
             kv_lens_cuda,
@@ -949,7 +955,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
             self.tp_size,
             self.tp_rank,
             tokens_per_block,
-            ISS_DEFAULT_L_THRESH,
+            l_thresh,
         )
         buffers["schedule"].copy_(
             get_paged_mqa_logits_metadata(
@@ -1941,7 +1947,7 @@ class DecodeTarget:
                 topk_buf,
                 core._hist_workspace,
                 next_n,
-                ISS_DEFAULT_L_THRESH,
+                iss["l_thresh"],
             )
             return
         logits = cute_dsl_fp8_paged_mqa_logits(
