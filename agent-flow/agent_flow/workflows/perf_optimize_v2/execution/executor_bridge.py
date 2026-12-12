@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import posixpath
+import shutil
 import threading
 import uuid
 from dataclasses import asdict, dataclass, replace
@@ -762,9 +763,12 @@ class AgentDrivenExecutor:
             else ""
         )
         entries = list(_coerce_mount_mapper(mount_map).entries)
-        for info in self._sites.values():
+        self._site_mappers: dict[str, MountPathMapper] = {}
+        for sid, info in self._sites.items():
             if info.get("mount_map"):
-                for pair in _coerce_mount_mapper(info["mount_map"]).entries:
+                site_mapper = _coerce_mount_mapper(info["mount_map"])
+                self._site_mappers[sid] = site_mapper
+                for pair in site_mapper.entries:
                     if pair not in entries:
                         entries.append(pair)
         self.mount_map = MountPathMapper(
@@ -791,18 +795,19 @@ class AgentDrivenExecutor:
         """Return the spool directory of the highest-priority healthy site."""
         health = self.ops_memory.all_site_health()
         fallback = ""
+        fallback_sid = ""
         for sid, info in self._sites.items():
             spool = str(info.get("spool_dir") or "").strip()
             if not spool:
                 continue
-            fallback = fallback or spool
+            if not fallback:
+                fallback = spool
+                fallback_sid = sid
             if not self._is_site_unavailable(sid, health):
-                return str(self.mount_map.to_local(spool, strict=False)) if local else spool
-        return (
-            str(self.mount_map.to_local(fallback, strict=False))
-            if (local and fallback)
-            else fallback
-        )
+                mapper = self._site_mappers.get(sid, self.mount_map)
+                return str(mapper.to_local(spool, strict=False)) if local else spool
+        mapper = self._site_mappers.get(fallback_sid, self.mount_map)
+        return str(mapper.to_local(fallback, strict=False)) if (local and fallback) else fallback
 
     @property
     def default_spool_dir(self) -> str:
@@ -1214,7 +1219,31 @@ class AgentDrivenExecutor:
             extra_env=extra_env,
         )
 
-    def _resolve_watch_context(self, task: Any, job_id: str, spool: str) -> tuple[str, str, str]:
+    def _candidate_local_paths(self, raw_path: str, *, site_id: str = "") -> list[Path]:
+        cleaned = str(raw_path or "").strip()
+        if not cleaned:
+            return []
+        candidates: list[Path] = []
+        seen: set[str] = set()
+
+        def _add(p: Path) -> None:
+            key = str(p)
+            if key not in seen:
+                seen.add(key)
+                candidates.append(p)
+
+        if site_id and site_id in self._site_mappers:
+            _add(self._site_mappers[site_id].to_local(cleaned, strict=False))
+        for sid, mapper in self._site_mappers.items():
+            if sid != site_id:
+                _add(mapper.to_local(cleaned, strict=False))
+        _add(self.mount_map.to_local(cleaned, strict=False))
+        _add(Path(cleaned))
+        return candidates
+
+    def _resolve_watch_context(
+        self, task: Any, job_id: str, spool: str
+    ) -> tuple[str, str, str, str]:
         with self._lock:
             rec = self._jobs.get(job_id)
         if rec is not None:
@@ -1222,16 +1251,28 @@ class AgentDrivenExecutor:
                 str(rec.get("watch_path") or ""),
                 str(rec.get("token") or ""),
                 str(rec.get("out_dir") or ""),
+                str(rec.get("site_id") or ""),
             )
         task_id = str(getattr(task, "id", "") or "").strip()
         if task_id:
             saved = _read_json_safe(self.workspace / "tasks" / task_id / "async_job.json")
             meta = saved.get("meta") if isinstance(saved, Mapping) else None
             if isinstance(meta, Mapping) and str(meta.get("job_id") or "").strip() == job_id:
+                wp = str(meta.get("watch_path") or "").strip()
+                if not wp:
+                    meta_spool = str(meta.get("spool") or spool or "").strip()
+                    if meta_spool:
+                        sp = Path(meta_spool)
+                        wp = (
+                            str(sp)
+                            if sp.suffix in (".rc", ".json")
+                            else str(sp / "done" / f"{job_id}.rc")
+                        )
                 return (
-                    str(meta.get("watch_path") or ""),
+                    wp,
                     str(meta.get("token") or ""),
-                    str(meta.get("out_dir") or ""),
+                    str(meta.get("out_dir") or meta.get("local_out_dir") or ""),
+                    str(meta.get("site_id") or ""),
                 )
         cleaned = str(spool or "").strip()
         if cleaned and job_id:
@@ -1240,12 +1281,13 @@ class AgentDrivenExecutor:
                 (str(sp) if sp.suffix in (".rc", ".json") else str(sp / "done" / f"{job_id}.rc")),
                 "",
                 "",
+                "",
             )
-        return "", "", ""
+        return "", "", "", ""
 
     def poll_job(self, task: Any, job_id: str, spool: str = "") -> ExecutorPollResult:
-        """Pure local 0-token completion poll for ``job_id``."""
-        watch_path, token, out_dir = self._resolve_watch_context(task, job_id, spool)
+        """Pure local 0-token completion poll for ``job_id`` across all configured site mounts."""
+        watch_path, token, out_dir, site_id = self._resolve_watch_context(task, job_id, spool)
         if not watch_path:
             return ExecutorPollResult(
                 done=False,
@@ -1254,19 +1296,58 @@ class AgentDrivenExecutor:
                 detail=f"no watch_path for {job_id!r}",
                 out_dir=out_dir,
             )
-        return poll_watch_path(
-            self.mount_map.to_local(watch_path, strict=False), token=token, out_dir=out_dir
+        candidates = self._candidate_local_paths(watch_path, site_id=site_id)
+        last_res: ExecutorPollResult | None = None
+        for cand in candidates:
+            res = poll_watch_path(cand, token=token, out_dir=out_dir)
+            if res.done:
+                return res
+            if last_res is None:
+                last_res = res
+        return last_res or ExecutorPollResult(
+            done=False, rc=None, reason="pending", detail="", watch_path=watch_path, out_dir=out_dir
         )
 
     def _collect_run(self, meta: Mapping[str, Any], *, rc: int | None = None) -> dict[str, Any]:
         job_id = str(meta.get("job_id") or "").strip()
-        out_raw = str(meta.get("out_dir") or "").strip()
-        local_out = self.mount_map.to_local(out_raw, strict=False) if out_raw else Path(".")
+        site_id = str(meta.get("site_id") or "").strip()
+        out_raw = str(meta.get("out_dir") or meta.get("local_out_dir") or "").strip()
+        remote_out_raw = str(meta.get("remote_out_dir") or "").strip()
+        local_out = Path(out_raw) if out_raw else Path(".")
+        for cand in self._candidate_local_paths(out_raw, site_id=site_id):
+            try:
+                if cand.is_dir():
+                    local_out = cand
+                    break
+            except OSError:
+                continue
+        if remote_out_raw:
+            for remote_cand in self._candidate_local_paths(remote_out_raw, site_id=site_id):
+                try:
+                    if remote_cand.is_dir() and remote_cand.resolve() != local_out.resolve():
+                        shutil.copytree(remote_cand, local_out, dirs_exist_ok=True)
+                        break
+                except OSError:
+                    continue
         watch_raw = str(meta.get("watch_path") or "").strip()
-        local_watch = self.mount_map.to_local(watch_raw, strict=False) if watch_raw else Path("")
+        if not watch_raw and job_id and meta.get("spool"):
+            watch_raw = str(Path(str(meta["spool"])) / "done" / f"{job_id}.rc")
+        watch_candidates = self._candidate_local_paths(watch_raw, site_id=site_id)
+        local_watch = watch_candidates[0] if watch_candidates else Path("")
         if rc is None:
-            polled = poll_watch_path(
-                local_watch, token=str(meta.get("token") or ""), out_dir=str(local_out)
+            polled: ExecutorPollResult | None = None
+            for cand in watch_candidates:
+                res = poll_watch_path(
+                    cand, token=str(meta.get("token") or ""), out_dir=str(local_out)
+                )
+                if res.done:
+                    polled = res
+                    local_watch = cand
+                    break
+                if polled is None:
+                    polled = res
+            polled = polled or ExecutorPollResult(
+                done=False, rc=None, reason="pending", detail="", out_dir=str(local_out)
             )
             done, eff_rc, detail = (
                 polled.done,
