@@ -125,10 +125,62 @@ void appendSplitInto(PlanBufs const& bufs, std::size_t& idx, std::uint64_t src, 
     ++idx;
 }
 
+struct DmaPlanBufs
+{
+    CUdeviceptr* srcs;
+    CUdeviceptr* dsts;
+    std::size_t* sizes;
+};
+
+DmaPlanBufs dmaPlanBufs(ExecCtx* ctx, std::size_t n)
+{
+    auto* host = static_cast<std::uint8_t*>(ctx->hostPinned);
+    std::size_t const bPtr = n * sizeof(CUdeviceptr);
+    return {reinterpret_cast<CUdeviceptr*>(host), reinterpret_cast<CUdeviceptr*>(host + bPtr),
+        reinterpret_cast<std::size_t*>(host + 2 * bPtr)};
+}
+
 // Number of plan entries an exec context's scratch can hold ([srcs|dsts|sizes] packed).
 std::size_t maxPlanEntries(ExecCtx const* ctx)
 {
-    return ctx->scratchBytes / (2 * sizeof(std::uint64_t) + sizeof(std::uint32_t));
+    return ctx->scratchBytes / (2 * sizeof(std::uint64_t) + sizeof(std::size_t));
+}
+
+// Submit a Zero-SM Copy-Engine DMA batch via cuMemcpyBatchAsync directly from the exec context's
+// pinned host buffer ([CUdeviceptr srcs(n)|CUdeviceptr dsts(n)|size_t sizes(n)]). Uses
+// CU_MEMCPY_SRC_ACCESS_ORDER_STREAM | CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE so gather (CTX)
+// and scatter (GEN) consume 0 GPU SMs and overlap cleanly with prefill/decode CUDA graphs.
+cudaError_t launchPreparedDma(ExecCtx* ctx, std::size_t n)
+{
+    if (n == 0)
+    {
+        return cudaSuccess;
+    }
+    if (n * (2 * sizeof(CUdeviceptr) + sizeof(std::size_t)) > ctx->scratchBytes)
+    {
+        return cudaErrorInvalidValue;
+    }
+    auto const bufs = dmaPlanBufs(ctx, n);
+    CUmemcpyAttributes attributes{};
+    attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+    attributes.flags = CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE;
+    constexpr std::size_t kMaxBatch = 16384;
+    for (std::size_t off = 0; off < n; off += kMaxBatch)
+    {
+        std::size_t const batchN = std::min(kMaxBatch, n - off);
+        std::size_t firstCopy = 0;
+        CUresult const cuErr = cuMemcpyBatchAsync(bufs.dsts + off, bufs.srcs + off, bufs.sizes + off, batchN,
+            &attributes, &firstCopy, 1, static_cast<CUstream>(ctx->stream));
+        if (cuErr != CUDA_SUCCESS)
+        {
+            char const* errName = nullptr;
+            (void) cuGetErrorName(cuErr, &errName);
+            TLLM_LOG_WARNING("launchPreparedDma: cuMemcpyBatchAsync(off=%zu batch=%zu total=%zu) failed: %d (%s)", off,
+                batchN, n, static_cast<int>(cuErr), errName != nullptr ? errName : "unknown");
+            return cudaErrorUnknown;
+        }
+    }
+    return cudaSuccess;
 }
 
 std::string makeKey(std::string const& peer, std::uint64_t rid)
@@ -806,21 +858,30 @@ void BounceReceiver::scatterWorkerLoop()
                         static_cast<unsigned long long>(job.rid), job.chunkIdx);
                     srcInBounds = false;
                 }
+                bool const useDma = mCtx.useCopyEngineDma;
                 std::size_t nTotal = 0;
                 std::uint64_t seen = 0;
-                for (std::uint32_t i = 0; i < n && srcInBounds; ++i)
+                if (useDma)
                 {
-                    auto const& e = job.entries[i];
-                    for (std::uint32_t p = 0; p < e.count; ++p)
+                    nTotal = static_cast<std::size_t>(rawPieces);
+                }
+                else
+                {
+                    for (std::uint32_t i = 0; i < n && srcInBounds; ++i)
                     {
-                        ++seen;
-                        nTotal += piecesFor(
-                            e.pieceSize, splitBudget(nTotal, static_cast<std::size_t>(rawPieces - seen), maxEntries));
+                        auto const& e = job.entries[i];
+                        for (std::uint32_t p = 0; p < e.count; ++p)
+                        {
+                            ++seen;
+                            nTotal += piecesFor(e.pieceSize,
+                                splitBudget(nTotal, static_cast<std::size_t>(rawPieces - seen), maxEntries));
+                        }
                     }
                 }
                 if (srcInBounds && nTotal > 0 && nTotal <= maxEntries)
                 {
-                    auto const bufs = planBufs(ctx, nTotal);
+                    auto const bufs = useDma ? PlanBufs{} : planBufs(ctx, nTotal);
+                    auto const dmaBufs = useDma ? dmaPlanBufs(ctx, nTotal) : DmaPlanBufs{};
                     std::size_t idx = 0;
                     seen = 0;
                     std::shared_lock<std::shared_mutex> slabsLock(mVerifiedSlabsMu);
@@ -893,16 +954,46 @@ void BounceReceiver::scatterWorkerLoop()
                         for (std::uint32_t p = 0; p < e.count; ++p)
                         {
                             ++seen;
-                            appendSplitInto(bufs, idx,
-                                regionBase + e.bounceOffset + static_cast<std::uint64_t>(p) * e.bounceStride,
-                                dstDevBase + static_cast<std::uint64_t>(p) * e.dstStride, e.pieceSize,
-                                splitBudget(idx, static_cast<std::size_t>(rawPieces - seen), maxEntries));
+                            std::uint64_t const srcAddr
+                                = regionBase + e.bounceOffset + static_cast<std::uint64_t>(p) * e.bounceStride;
+                            if (useDma)
+                            {
+                                dmaBufs.srcs[idx] = static_cast<CUdeviceptr>(srcAddr);
+                                dmaBufs.dsts[idx]
+                                    = static_cast<CUdeviceptr>(e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride);
+                                dmaBufs.sizes[idx] = static_cast<std::size_t>(e.pieceSize);
+                                ++idx;
+                            }
+                            else
+                            {
+                                appendSplitInto(bufs, idx, srcAddr,
+                                    dstDevBase + static_cast<std::uint64_t>(p) * e.dstStride, e.pieceSize,
+                                    splitBudget(idx, static_cast<std::size_t>(rawPieces - seen), maxEntries));
+                            }
                         }
                     }
                     slabsLock.unlock();
                     if (srcInBounds)
                     {
-                        launchErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments);
+                        if (useDma)
+                        {
+                            launchErr = launchPreparedDma(ctx, idx);
+                            if (launchErr == cudaSuccess)
+                            {
+                                mCtx.dmaCopyOps.fetch_add(1, std::memory_order_relaxed);
+                                if (!mCtx.loggedDmaScatter.exchange(true, std::memory_order_relaxed))
+                                {
+                                    TLLM_LOG_INFO(
+                                        "BounceTransport(%s): Zero-SM cuMemcpyBatchAsync DMA scatter active (first "
+                                        "chunk n=%zu)",
+                                        mCtx.selfName.c_str(), idx);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            launchErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments);
+                        }
                     }
                 }
                 else if (srcInBounds && nTotal == 0)
@@ -1246,11 +1337,19 @@ void BounceSender::pumpRequest(std::uint64_t rid, Request& req)
         // Two passes: an exact piece count first (the packed [srcs|dsts|sizes] pinned layout needs
         // the total before the first write), then fill the pinned buffer DIRECTLY — one write pass
         // instead of building std::vectors and memcpy'ing them in.
+        bool const useDma = mCtx.useCopyEngineDma;
         std::size_t const maxEntries = maxPlanEntries(ctx);
         std::size_t nTotal = 0;
-        for (std::uint32_t i = 0; i < nDesc; ++i)
+        if (useDma)
         {
-            nTotal += piecesFor(chunk.sizes[i], splitBudget(nTotal, nDesc - 1 - i, maxEntries));
+            nTotal = static_cast<std::size_t>(nDesc);
+        }
+        else
+        {
+            for (std::uint32_t i = 0; i < nDesc; ++i)
+            {
+                nTotal += piecesFor(chunk.sizes[i], splitBudget(nTotal, nDesc - 1 - i, maxEntries));
+            }
         }
         // Same capacity guard as the scatter path: planBufs is capacity-unchecked, so writing more
         // than maxEntries would overflow the pinned/scratch plan buffers. The bound holds by
@@ -1269,15 +1368,41 @@ void BounceSender::pumpRequest(std::uint64_t rid, Request& req)
             req.pendingCredits.clear();
             break;
         }
-        auto const bufs = planBufs(ctx, nTotal);
-        std::size_t idx = 0;
-        for (std::uint32_t i = 0; i < nDesc; ++i)
+        cudaError_t gatherErr = cudaSuccess;
+        if (useDma)
         {
-            appendSplitInto(bufs, idx, chunk.srcPtrs[i], regionBase + chunk.bounceOffsets[i], chunk.sizes[i],
-                splitBudget(idx, nDesc - 1 - i, maxEntries));
+            auto const dmaBufs = dmaPlanBufs(ctx, nDesc);
+            for (std::uint32_t i = 0; i < nDesc; ++i)
+            {
+                dmaBufs.srcs[i] = static_cast<CUdeviceptr>(chunk.srcPtrs[i]);
+                dmaBufs.dsts[i] = static_cast<CUdeviceptr>(regionBase + chunk.bounceOffsets[i]);
+                dmaBufs.sizes[i] = static_cast<std::size_t>(chunk.sizes[i]);
+            }
+            gatherErr = launchPreparedDma(ctx, nDesc);
+            if (gatherErr == cudaSuccess)
+            {
+                mCtx.dmaCopyOps.fetch_add(1, std::memory_order_relaxed);
+                if (!mCtx.loggedDmaGather.exchange(true, std::memory_order_relaxed))
+                {
+                    TLLM_LOG_INFO(
+                        "BounceTransport(%s): Zero-SM cuMemcpyBatchAsync DMA gather active (first chunk n=%u "
+                        "bytes=%llu)",
+                        mCtx.selfName.c_str(), nDesc, static_cast<unsigned long long>(chunk.packedBytes));
+                }
+            }
         }
-        // gather into the region (cfg.useZeroCopyArguments selects the H2D-vs-zero-copy plan-argument path)
-        cudaError_t const gatherErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments);
+        else
+        {
+            auto const bufs = planBufs(ctx, nTotal);
+            std::size_t idx = 0;
+            for (std::uint32_t i = 0; i < nDesc; ++i)
+            {
+                appendSplitInto(bufs, idx, chunk.srcPtrs[i], regionBase + chunk.bounceOffsets[i], chunk.sizes[i],
+                    splitBudget(idx, nDesc - 1 - i, maxEntries));
+            }
+            // gather into the region (cfg.useZeroCopyArguments selects the H2D-vs-zero-copy plan-argument path)
+            gatherErr = launchPrepared(ctx, nTotal, mCtx.cfg.useZeroCopyArguments);
+        }
         // Record an event for gather completion and DEFER the write. The gather must finish before
         // NIXL reads the region, but on a shared GPU the gather can be delayed behind model kernels
         // — blocking the IO thread on cudaStreamSynchronize here would stall the whole reactor

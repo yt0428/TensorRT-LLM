@@ -31,6 +31,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <memory>
@@ -645,6 +647,13 @@ TEST(BounceAgentE2E, VramToFragmented80kDeviceMappedDramStress)
     }
     auto const elapsedMs
         = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    double const totalGb = static_cast<double>(kSenders) * static_cast<double>(srcBytes) / 1e9;
+    double const gbPerSec = elapsedMs > 0 ? (totalGb / (static_cast<double>(elapsedMs) / 1000.0)) : 0.0;
+    char const* copyEngineEnv = std::getenv("TRTLLM_BOUNCE_USE_COPY_ENGINE");
+    std::printf("[BounceStress80k] use_copy_engine=%s total_gb=%.3f elapsed_ms=%lld eff_gb_s=%.2f\n",
+        (copyEngineEnv != nullptr && std::strcmp(copyEngineEnv, "0") == 0) ? "0(SM-kernel)" : "1(ZeroSM-DMA)",
+        totalGb, static_cast<long long>(elapsedMs), gbPerSec);
+    std::fflush(stdout);
     EXPECT_EQ(okCount.load(), kSenders);
     EXPECT_LT(elapsedMs, 5000) << "80K fragmented scatter took " << elapsedMs << " ms (expected < 5000 ms)";
 

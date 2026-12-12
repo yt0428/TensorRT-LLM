@@ -29,7 +29,7 @@ ExecPool::ExecPool(std::uint32_t count, std::size_t maxDescsPerChunk, int device
 {
     TLLM_CHECK_WITH_INFO(count > 0, "ExecPool: count must be > 0");
     TLLM_CUDA_CHECK(cudaSetDevice(mDeviceId));
-    std::size_t const scratchBytes = maxDescsPerChunk * (2 * sizeof(std::uint64_t) + sizeof(std::uint32_t));
+    std::size_t const scratchBytes = maxDescsPerChunk * (2 * sizeof(std::uint64_t) + sizeof(std::size_t));
     // Gather/scatter copies sit on the KV-transfer critical path but share the GPU with model
     // kernels (prefill/decode). At default priority a copy kernel queues behind those (measured
     // ~260us avg, >1ms tail, vs ~65us of actual copy time). Greatest priority lets its blocks be

@@ -31,6 +31,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <future>
@@ -157,6 +159,12 @@ public:
         // Receiver drain mode must give up well before the request timeout so a silent peer cannot
         // stall every other flow for the full lease + quarantine (see CreditScheduler::mDrainTimeout).
         scheduler.setDrainTimeout(std::chrono::milliseconds(std::max(1, cfg.requestTimeoutMs / 2)));
+        // Default to Zero-SM Copy-Engine DMA (cuMemcpyBatchAsync) to avoid SM contention with
+        // prefill/decode kernels; TRTLLM_BOUNCE_USE_COPY_ENGINE=0 falls back to batchedCopyKernel.
+        if (char const* env = std::getenv("TRTLLM_BOUNCE_USE_COPY_ENGINE"); env != nullptr && std::strcmp(env, "0") == 0)
+        {
+            useCopyEngineDma = false;
+        }
     }
 
     BounceContext(BounceContext const&) = delete;
@@ -176,6 +184,10 @@ public:
     ExecPool* exec{};          // gather/scatter exec contexts (streams/scratch), borrowed per kernel
     CreditScheduler scheduler; // shared region allocator; internally synchronized
     std::atomic<bool> stop{false};
+    bool useCopyEngineDma{true};
+    std::atomic<bool> loggedDmaGather{false};
+    std::atomic<bool> loggedDmaScatter{false};
+    std::atomic<std::uint64_t> dmaCopyOps{0};
 };
 
 /// Receiver role ([R]): WANT -> grant regions, DATA -> scatter into the caller's KV, then ACK. Owns
