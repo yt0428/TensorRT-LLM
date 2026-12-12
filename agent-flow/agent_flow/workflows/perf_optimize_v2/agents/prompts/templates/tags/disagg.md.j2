@@ -1,0 +1,8 @@
+{# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 -#}
+### Tag Guidance: `disagg`
+
+- Treat prefill (context) and decode (generation) worker pools, P:D ratios, KV transfer (NIXL/UCX/MPI), and concurrency `c` as coupled search variables on the Pareto plane.
+- Isolate whether bottlenecks reside in `ctx_only`, `gen_only`, KV cache transfer, or cross-pool rate matching before modifying serving topology or code.
+- Ensure cross-rank `resolvehook` provenance covers every prefill and decode rank; never override `CUDA_VISIBLE_DEVICES` or `MV2FLOW_*` variables in overlays or scripts.
+- Verify zero failed requests, zero NCCL/KV-transfer fatals, and bounded TTFT/ITL tail latency at the target concurrency.

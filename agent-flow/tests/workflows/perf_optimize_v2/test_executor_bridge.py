@@ -1,0 +1,1081 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pure-CPU unit and workflow tests for Executor-First ``execution/executor_bridge.py``."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable
+
+import pytest
+import yaml
+
+from agent_flow.backends.base import BackendClient, ResultEvent
+from agent_flow.backends.devin import DevinBackend
+from agent_flow.types import AgentTextEvent, SessionInitEvent
+from agent_flow.workflows.perf_optimize_v2.execution import (
+    CANONICAL_CONFIG_FILENAME,
+    DISAGG_SPEC_FILENAME,
+    ENV_MOUNT_MAP,
+    EXECUTOR_JOB_FILENAME,
+    RUN_REQUEST_FILENAME,
+    AgentDrivenExecutor,
+    ExecutorJobHandle,
+    ExecutorPollResult,
+    MountPathMapper,
+    OpsMemoryStore,
+    OverlayValidationError,
+    RunRequest,
+    build_run_spec,
+    compute_config_sha256,
+    inspect_collected_outputs,
+    poll_watch_path,
+)
+from agent_flow.workflows.perf_optimize_v2.gates.logits_check import (
+    LogitsSample,
+    save_logits_samples,
+)
+from agent_flow.workflows.perf_optimize_v2.gates.receipt import (
+    BenchReceipt,
+    read_receipt_json,
+    verify_receipt_digest,
+)
+from agent_flow.workflows.perf_optimize_v2.run.blackboard import FrontierState, OperatingPoint
+from agent_flow.workflows.perf_optimize_v2.run.graph import PerfGraph, PerfTask
+from agent_flow.workflows.perf_optimize_v2.run.workflow import PerfOptimizeV2Workflow
+from agent_flow.workflows.perf_optimize_v2.spec.task_schema import load_and_validate_task_yaml
+
+COMMIT_A = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+SCENARIO_SHA1 = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _make_signed_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "trtllm_repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test Engineer")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "models").mkdir()
+    (repo / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 2\n", encoding="utf-8"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-s", "-m", "initial commit")
+    return repo
+
+
+def _write_site_and_task(
+    tmp_path: Path,
+    repo: Path,
+    *,
+    spool_a: Path,
+    spool_b: Path | None = None,
+) -> tuple[Path, Path | None, Path]:
+    site_a_path = tmp_path / "site_alpha.yaml"
+    site_a_path.write_text(
+        yaml.safe_dump(
+            {
+                "trtllm_repo_path": str(repo),
+                "device": {
+                    "arch": "sm_103",
+                    "gpu_name": "B200",
+                    "gpus_per_node": 4,
+                    "interconnect": "nvlink",
+                },
+                "environment": {
+                    "kind": "slurm_lease_spool",
+                    "storage_mode": "shared_fs",
+                    "env": {"TRTLLM_LOCKED_MODE": "strict"},
+                    "sessions": [
+                        {
+                            "name": "bench-a",
+                            "spool": str(spool_a),
+                            "pool": "bench",
+                            "nodes": 2,
+                            "gpus_per_node": 4,
+                        }
+                    ],
+                    "lease": {
+                        "provider": "native_slurm",
+                        "partition": "gpu",
+                        "account": "perf",
+                        "max_nodes": 2,
+                        "storage_mode": "shared_fs",
+                    },
+                    "access": {
+                        "skill": "cluster-alpha-skill",
+                    },
+                },
+                "agents": {
+                    "defaults": {
+                        "backend": "devin",
+                        "model": "test-model",
+                        "reasoning_effort": "medium",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    site_b_path: Path | None = None
+    if spool_b is not None:
+        site_b_path = tmp_path / "site_beta.yaml"
+        site_b_path.write_text(
+            yaml.safe_dump(
+                {
+                    "trtllm_repo_path": str(repo),
+                    "device": {
+                        "arch": "sm_103",
+                        "gpu_name": "B200",
+                        "gpus_per_node": 4,
+                        "interconnect": "roce",
+                    },
+                    "environment": {
+                        "kind": "slurm_lease_spool",
+                        "storage_mode": "shared_fs",
+                        "sessions": [
+                            {
+                                "name": "bench-b",
+                                "spool": str(spool_b),
+                                "pool": "bench",
+                                "nodes": 4,
+                                "gpus_per_node": 4,
+                            }
+                        ],
+                        "lease": {
+                            "provider": "native_slurm",
+                            "partition": "gpu-b",
+                            "account": "perf",
+                            "max_nodes": 4,
+                            "storage_mode": "shared_fs",
+                        },
+                        "access": {
+                            "skill": "cluster-beta-skill",
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir(exist_ok=True)
+    (ckpt / "config.json").write_text(
+        json.dumps({"model_type": "mistral", "architectures": ["MistralForCausalLM"]}),
+        encoding="utf-8",
+    )
+    preset = tmp_path / "agentx_preset.yaml"
+    preset.write_text("profile: agentx_v2\nduration_s: 3600\n", encoding="utf-8")
+
+    task_path = tmp_path / "task.yaml"
+    task_path.write_text(
+        yaml.safe_dump(
+            {
+                "identity": {
+                    "checkpoint_path": str(ckpt),
+                    "arch": "sm_103",
+                    "trtllm_repo_path": str(repo),
+                    "base_ref": "HEAD",
+                },
+                "scenario": {
+                    "harness": "aiperf_agentx",
+                    "harness_config": {"config_file": str(preset), "duration_s": 3600},
+                    "invariants": {"precision": "fp8", "max_seq_len": 1048576},
+                    "metric_policy": {
+                        "x_axis": "interactivity_tok_s_user",
+                        "y_axis": "throughput_tok_s_gpu",
+                        "count_cached_tokens": True,
+                    },
+                },
+                "objective": {
+                    "mode": "full_pareto",
+                },
+                "search_space": {
+                    "deployments": ["agg", "disagg"],
+                    "approaches": ["config", "code", "kernel"],
+                    "code_policy": {
+                        "auto_allowed_paths": ["models/", "tests/", "candidate_overlay.yaml"],
+                        "approval_required_paths": ["cpp/"],
+                        "denied_paths": ["scripts/ci/"],
+                    },
+                    "bans": ["no_lossy_quant"],
+                    "seed_configs": [
+                        {
+                            "name": "agg_tp4",
+                            "tensor_parallel_size": 4,
+                            "pipeline_parallel_size": 1,
+                            "max_batch_size": 32,
+                        }
+                    ],
+                },
+                "gates": {
+                    "accuracy": {
+                        "l1_fast": {"enabled": True, "logits_kl_max": 0.05},
+                    },
+                    "noise": {"rule": "3se", "min_rel_pct": 1.0, "gray_zone_pct": 2.5},
+                    "hygiene": {"static_debt": True, "max_test_per_op": 3.0},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return site_a_path, site_b_path, task_path
+
+
+def _write_aiperf_summary(path: Path, *, x_value: float, y_value: float, num_gpus: int = 4) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "active_decode_throughput_per_user": x_value,
+        "throughput_tok_s_gpu": y_value,
+        "num_gpus": num_gpus,
+        "failed_requests": 0,
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
+class _FakeDevinClient(BackendClient):
+    def __init__(self, *, session_id: str, callback: Callable[[str], str]) -> None:
+        self.session_id = session_id
+        self._callback = callback
+
+    async def send_message(self, message: str) -> AsyncIterator[Any]:
+        yield SessionInitEvent(backend="devin", model="test-model", session_id=self.session_id)
+        reply = self._callback(message)
+        yield AgentTextEvent(text=reply)
+        yield ResultEvent(text=reply, session_id=self.session_id)
+
+
+class _FakeDevinBackend(DevinBackend):
+    """Minimal pure-CPU fake backend exercising real ``InProcessTurnExecutor`` turns."""
+
+    def __init__(self, handler: Callable[[dict[str, Any], str], str]) -> None:
+        super().__init__(reasoning_effort="medium")
+        self._handler = handler
+        self._seq = 0
+
+    @asynccontextmanager
+    async def create_client(
+        self,
+        system_prompt: str,
+        model: str,
+        tools: list | None = None,
+        hooks: dict | None = None,
+        disallowed_tools: list[str] | None = None,
+        extra_mcp_servers: dict[str, Any] | None = None,
+        cwd: Path | None = None,
+        fork_from: str | None = None,
+    ) -> AsyncIterator[BackendClient]:
+        del tools, hooks, disallowed_tools
+        self._seq += 1
+        sid = f"fake-sess-{self._seq}"
+        meta = {
+            "cwd": str(cwd or ""),
+            "system_prompt": system_prompt or "",
+            "model": model or "",
+            "extra_mcp_servers": dict(extra_mcp_servers or {}),
+            "fork_from": fork_from,
+            "role": _infer_role(system_prompt or ""),
+        }
+        yield _FakeDevinClient(
+            session_id=sid,
+            callback=lambda prompt: self._handler(meta, prompt),
+        )
+
+
+def _infer_role(system_prompt: str) -> str:
+    if "You are the **Executor**" in system_prompt:
+        return "executor"
+    if "You are the **Planner**" in system_prompt:
+        return "planner"
+    if "You are an **Optimizer**" in system_prompt or "Optimizer" in system_prompt[:200]:
+        return "optimizer"
+    if "You are the **Challenger**" in system_prompt or "Challenger" in system_prompt[:200]:
+        return "challenger"
+    return "analyst"
+
+
+def _extract_backtick_path(prompt: str, pattern: str) -> Path:
+    match = re.search(pattern, prompt)
+    assert match is not None, f"pattern {pattern!r} not found in prompt:\n{prompt}"
+    return Path(match.group(1).strip())
+
+
+# --------------------------------------------------------------- unit tests
+
+
+def test_mount_path_mapper_bidirectional_longest_prefix_and_idempotence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MountPathMapper maps remote<->local cleanly with longest-prefix match and no double-map."""
+    mapper = MountPathMapper.parse("/shared=/mnt/shared, /shared/fast=/mnt/nvme-fast")
+    assert bool(mapper) is True
+    assert mapper.has_remote("/shared/fast/spools/bench") is True
+    assert mapper.has_local("/mnt/nvme-fast/spools/bench") is True
+    assert mapper.to_local("/shared/fast/spools/bench") == Path("/mnt/nvme-fast/spools/bench")
+    assert mapper.to_local("/shared/spools/bench") == Path("/mnt/shared/spools/bench")
+    assert mapper.to_local("/mnt/nvme-fast/spools/bench") == Path("/mnt/nvme-fast/spools/bench")
+    assert mapper.to_remote("/mnt/nvme-fast/spools/bench") == "/shared/fast/spools/bench"
+    assert mapper.to_remote("/mnt/shared") == "/shared"
+    assert mapper.to_local("/unmapped/path", strict=False) == Path("/unmapped/path")
+    assert mapper.to_remote("/unmapped/path", strict=False) == "/unmapped/path"
+
+    with pytest.raises(ValueError, match="no mount mapping covers remote path"):
+        mapper.to_local("/unmapped/path", strict=True)
+    with pytest.raises(ValueError, match="absolute POSIX paths"):
+        MountPathMapper((("relative/path", "/mnt/x"),))
+
+    monkeypatch.setenv(ENV_MOUNT_MAP, "/cluster=/local/mnt")
+    env_mapper = MountPathMapper.from_env()
+    assert env_mapper.to_local("/cluster/runs/1") == Path("/local/mnt/runs/1")
+
+
+def test_run_request_and_job_handle_immutability_and_atomic_roundtrip(tmp_path: Path) -> None:
+    """RunRequest and ExecutorJobHandle are frozen, validated, and round-trip atomically."""
+    spec = build_run_spec(
+        run_id="req-01",
+        task_id="opt-moe",
+        expected_commit_sha=COMMIT_A,
+        config_payload={"tensor_parallel_size": 4, "max_batch_size": 32},
+        scenario_sha1=SCENARIO_SHA1,
+        exec_recipe_id="distilled_single_node_spool",
+        expected_gpus=4,
+        deployment="agg",
+        locked_env={"TRTLLM_LOCKED_MODE": "strict"},
+    )
+    out_dir = tmp_path / "out"
+    req = RunRequest(
+        request_id="req-01",
+        task_id="opt-moe",
+        phase="bench",
+        commit_sha=COMMIT_A,
+        repo_path=str(tmp_path / "repo"),
+        canonical_serving_config_path=str(out_dir / CANONICAL_CONFIG_FILENAME),
+        deployment="agg",
+        gpus=4,
+        concurrency=64,
+        point_id="agg_tp4_c64",
+        topology="tp4",
+        regime="mid_knee",
+        run_l1_logits=True,
+        runner_dir=str(tmp_path / "runner"),
+        out_dir=str(out_dir),
+        run_spec=spec,
+        site_config_paths=(str(tmp_path / "site_a.yaml"),),
+        reference_recipes_dir=str(tmp_path / "ref_recipes"),
+    )
+    assert req.executor_job_path == str(out_dir / EXECUTOR_JOB_FILENAME)
+    assert req.created_at
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        req.gpus = 8  # type: ignore[misc]
+
+    written = req.write_json()
+    assert written == out_dir / RUN_REQUEST_FILENAME
+    assert RunRequest.read_json(written) == req
+
+    with pytest.raises(ValueError, match="RunRequest.phase"):
+        RunRequest(
+            request_id="req-bad",
+            task_id="t1",
+            phase="invalid_phase",
+            commit_sha=COMMIT_A,
+            repo_path="/repo",
+            run_spec=spec,
+        )
+
+    handle = ExecutorJobHandle(
+        job_id="job-42",
+        watch_path=str(out_dir / "done.rc"),
+        out_dir=str(out_dir),
+        site_id="site-alpha",
+        slurm_job_id="554433",
+        exec_recipe_id="distilled_single_node_spool",
+        exec_recipe_sha1=spec.exec_recipe_sha1,
+        token="tok-abc",
+        spool=str(tmp_path / "spool"),
+    )
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        handle.job_id = "tampered"  # type: ignore[misc]
+
+    hj_path = handle.write_json(req.executor_job_path)
+    assert ExecutorJobHandle.read_json(hj_path) == handle
+
+
+def test_poll_watch_path_zero_token_oserror_safe_and_token_guarded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """poll_watch_path safely handles missing files, OSError, stale tokens, and rc/json receipts."""
+    rc_path = tmp_path / "done" / "job-1.rc"
+    sidecar = tmp_path / "done" / "job-1.json"
+
+    # 1. Missing marker -> done=False (pending).
+    pending = poll_watch_path(rc_path, token="tok-new")
+    assert pending.done is False
+    assert bool(pending) is False
+    assert pending.reason == "pending"
+
+    # 2. Half-written empty file -> done=False (unreadable_rc).
+    rc_path.parent.mkdir(parents=True)
+    rc_path.write_text("", encoding="utf-8")
+    unreadable = poll_watch_path(rc_path, token="tok-new")
+    assert unreadable.done is False
+    assert unreadable.reason == "unreadable_rc"
+
+    # 3. Stale token in adjacent JSON -> rejected (done=False, reason="stale_token").
+    rc_path.write_text("0\n", encoding="utf-8")
+    sidecar.write_text(json.dumps({"rc": 0, "token": "tok-old"}), encoding="utf-8")
+    stale = poll_watch_path(rc_path, token="tok-new")
+    assert stale.done is False
+    assert stale.reason == "stale_token"
+
+    # 4. Matching token -> done=True with exact integer rc.
+    sidecar.write_text(
+        json.dumps({"rc": 137, "token": "tok-new", "reason": "oom_killed"}), encoding="utf-8"
+    )
+    rc_path.write_text("137\n", encoding="utf-8")
+    done_res = poll_watch_path(rc_path, token="tok-new", out_dir=str(tmp_path))
+    assert done_res.done is True
+    assert bool(done_res) is True
+    assert done_res.rc == 137
+    assert done_res.reason == "oom_killed"
+    assert done_res.out_dir == str(tmp_path)
+
+    # 5. JSON watch_path directly supported.
+    json_marker = tmp_path / "done" / "job-2.json"
+    json_marker.write_text(json.dumps({"rc": 0, "token": "tok-j2"}), encoding="utf-8")
+    json_res = poll_watch_path(json_marker, token="tok-j2")
+    assert json_res.done is True
+    assert json_res.rc == 0
+
+    # 6. Transient OSError (e.g. Errno 521 / EIO on SSHFS) never crashes polling!
+    orig_stat = Path.stat
+
+    def _flaky_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == rc_path:
+            raise OSError(521, "Stale remote file handle")
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _flaky_stat)
+    os_err_res = poll_watch_path(rc_path, token="tok-new")
+    assert os_err_res.done is False
+    assert os_err_res.rc is None
+    assert os_err_res.reason == "os_error"
+    assert "521" in os_err_res.detail
+
+
+def test_inspect_collected_outputs_filters_summary_json_and_blocks_tcb_tampering(
+    tmp_path: Path,
+) -> None:
+    """inspect_collected_outputs filters non-summary files and catches every TCB violation."""
+    out_dir = tmp_path / "run_out"
+    out_dir.mkdir()
+
+    cfg = {"tensor_parallel_size": 4, "max_batch_size": 32}
+    spec = build_run_spec(
+        run_id="run-tcb-1",
+        task_id="opt-1",
+        expected_commit_sha=COMMIT_A,
+        config_payload=cfg,
+        scenario_sha1=SCENARIO_SHA1,
+        exec_recipe_id="distilled_single_node_spool",
+        expected_gpus=4,
+        deployment="agg",
+        locked_env={"TRTLLM_LOCKED_MODE": "strict"},
+    )
+
+    # Write valid summary JSON + distracting auxiliary files that must be excluded.
+    aiperf = _write_aiperf_summary(
+        out_dir / "bench" / "profile_export_aiperf.json", x_value=140.0, y_value=2400.0
+    )
+    (out_dir / "bench" / "profile_export_aiperf_timeslices.json").write_text("{}", encoding="utf-8")
+    (out_dir / "bench" / "profile_export_aiperf.jsonl").write_text("{}\n", encoding="utf-8")
+    (out_dir / "bench" / "profile_export_aiperf.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (out_dir / "bench" / "bench_meta.json").write_text('{"meta": true}', encoding="utf-8")
+    (out_dir / RUN_REQUEST_FILENAME).write_text("{}", encoding="utf-8")
+    (out_dir / EXECUTOR_JOB_FILENAME).write_text("{}", encoding="utf-8")
+    logits_file = out_dir / "l1" / "l1_logits_check.json"
+    logits_file.parent.mkdir(parents=True)
+    logits_file.write_text(json.dumps({"passed": True, "mean_kl": 0.001}), encoding="utf-8")
+    l2_file = out_dir / "l2" / "l2_accuracy_results.json"
+    l2_file.parent.mkdir(parents=True)
+    l2_file.write_text(json.dumps({"gsm8k": 94.0}), encoding="utf-8")
+
+    valid_prov = {
+        "ok": True,
+        "commit_sha": COMMIT_A,
+        "config_sha256": spec.expected_config_sha256,
+        "nonce": spec.nonce,
+        "actual_gpus": 4,
+        "exec_recipe_sha1": spec.exec_recipe_sha1,
+        "env": {"TRTLLM_LOCKED_MODE": "strict"},
+    }
+    prov_path = out_dir / "provenance.json"
+    prov_path.write_text(json.dumps(valid_prov), encoding="utf-8")
+
+    clean = inspect_collected_outputs(
+        out_dir,
+        run_spec=spec,
+        baseline_recipe_sha1=spec.exec_recipe_sha1,
+    )
+    assert clean["provenance_ok"] is True
+    assert clean["tcb_ok"] is True
+    assert clean["recipe_drifted"] is False
+    assert clean["raw_result_paths"][0] == str(aiperf)
+    assert all("timeslice" not in p for p in clean["raw_result_paths"])
+    assert all(
+        not p.endswith((".jsonl", ".csv", "bench_meta.json")) for p in clean["raw_result_paths"]
+    )
+    assert all(
+        Path(p).name not in (RUN_REQUEST_FILENAME, EXECUTOR_JOB_FILENAME, "provenance.json")
+        for p in clean["raw_result_paths"]
+    )
+    assert clean["logits_result_path"] == str(logits_file)
+    assert clean["l2_accuracy_path"] == str(l2_file)
+
+    # Tampered config_sha256 -> rejected.
+    prov_path.write_text(
+        json.dumps({**valid_prov, "config_sha256": "0" * 64}),
+        encoding="utf-8",
+    )
+    bad_cfg = inspect_collected_outputs(out_dir, run_spec=spec)
+    assert bad_cfg["provenance_ok"] is False
+    assert any("config_sha256" in v for v in bad_cfg["violations"])
+
+    # Tampered nonce -> rejected.
+    prov_path.write_text(
+        json.dumps({**valid_prov, "nonce": "replayed-nonce"}),
+        encoding="utf-8",
+    )
+    bad_nonce = inspect_collected_outputs(out_dir, run_spec=spec)
+    assert bad_nonce["provenance_ok"] is False
+    assert any("nonce" in v for v in bad_nonce["violations"])
+
+    # Tampered locked_env -> rejected.
+    prov_path.write_text(
+        json.dumps({**valid_prov, "env": {"TRTLLM_LOCKED_MODE": "relaxed"}}),
+        encoding="utf-8",
+    )
+    bad_env = inspect_collected_outputs(out_dir, run_spec=spec)
+    assert bad_env["provenance_ok"] is False
+    assert any("locked_env" in v for v in bad_env["violations"])
+
+    # Recipe drift vs baseline -> flagged NEED_AB_SANITY.
+    prov_path.write_text(json.dumps(valid_prov), encoding="utf-8")
+    drifted = inspect_collected_outputs(
+        out_dir,
+        run_spec=spec,
+        baseline_recipe_sha1="f" * 40,
+    )
+    assert drifted["provenance_ok"] is True
+    assert drifted["recipe_drifted"] is True
+    assert drifted["tcb_verification"]["recommended_action"] == "NEED_AB_SANITY"
+
+
+def test_agent_driven_executor_full_lifecycle_and_overlay_tcb_guard(tmp_path: Path) -> None:
+    """AgentDrivenExecutor freezes config+RunSpec, dispatches, polls at 0 tokens, and verifies TCB."""
+    ws = tmp_path / "ws"
+    ops = OpsMemoryStore(ws / "ops_memory")
+    repo = _make_signed_repo(tmp_path)
+    spool_a = tmp_path / "spool_a"
+    spool_b = tmp_path / "spool_b"
+    site_a_path, site_b_path, task_path = _write_site_and_task(
+        tmp_path, repo, spool_a=spool_a, spool_b=spool_b
+    )
+    spec_a = load_and_validate_task_yaml(task_path, site_path=site_a_path)
+    spec_b = load_and_validate_task_yaml(task_path, site_path=site_b_path)
+
+    dispatched: list[RunRequest] = []
+
+    def _fake_dispatch(request: RunRequest) -> ExecutorJobHandle:
+        dispatched.append(request)
+        watch_file = Path(request.out_dir) / "done.rc"
+        return ExecutorJobHandle(
+            job_id=f"exec-{len(dispatched)}",
+            watch_path=str(watch_file),
+            out_dir=request.out_dir,
+            site_id="site_alpha",
+            slurm_job_id="7001",
+            exec_recipe_id=request.run_spec.exec_recipe_id if request.run_spec else "",
+            exec_recipe_sha1=request.run_spec.exec_recipe_sha1 if request.run_spec else "",
+            token=f"tok-{len(dispatched)}",
+            spool=str(spool_a),
+        )
+
+    executor = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=_fake_dispatch,
+        task_spec=spec_a,
+        site_specs={"site_alpha": spec_a, "site_beta": spec_b},
+        site_config_paths=[site_a_path, site_b_path],  # type: ignore[list-item]
+        reference_recipes_dir=tmp_path / "local_refs",
+    )
+
+    # Health & capacity reflect both sites (2*4 + 4*4 = 24 GPUs), then react to maintenance block.
+    assert executor.free_gpus() == 24
+    assert executor.preferred_healthy_spool_dir() == str(spool_a)
+    ops.update_site_health("site_alpha", status="maintenance_blocked", reason="scheduled maint")
+    assert executor.free_gpus() == 16
+    assert executor.preferred_healthy_spool_dir() == str(spool_b)
+    snap = executor.resource_snapshot()
+    assert snap["executor"] == "agent_driven"
+    assert snap["preferred_healthy_site"] == "site_beta"
+    assert snap["unavailable_sites"] == ["site_alpha"]
+
+    # Overlay violating locked invariant fails fast BEFORE invoking dispatch_fn!
+    bad_overlay = tmp_path / "bad_overlay.yaml"
+    bad_overlay.write_text(
+        yaml.safe_dump({"serving_config_patch": {"precision": "int4"}}), encoding="utf-8"
+    )
+    with pytest.raises(OverlayValidationError):
+        executor.submit_bench_candidate(
+            PerfTask(id="opt-bad", kind="verify_and_land", goal="bad"),
+            commit_sha=COMMIT_A,
+            runner_dir=ws / "runner",
+            overlay_path=bad_overlay,
+            out_dir=ws / "tasks" / "opt-bad" / "bench",
+            serving_config={"tensor_parallel_size": 4},
+        )
+    assert dispatched == []
+
+    # Valid submit -> canonical config + run_request.json + executor_job.json -> 0-token poll -> TCB collect.
+    good_overlay = tmp_path / "good_overlay.yaml"
+    good_overlay.write_text(
+        yaml.safe_dump(
+            {"serving_config_patch": {"max_batch_size": 64}, "env": {"TRTLLM_OPT_A": "1"}}
+        ),
+        encoding="utf-8",
+    )
+    out_dir = ws / "tasks" / "opt-good" / "bench"
+    meta = executor.submit_bench_candidate(
+        PerfTask(id="opt-good", kind="verify_and_land", goal="good"),
+        commit_sha=COMMIT_A,
+        runner_dir=ws / "runner",
+        overlay_path=good_overlay,
+        out_dir=out_dir,
+        serving_config={"tensor_parallel_size": 4, "max_batch_size": 32},
+        concurrency=64,
+        point_id="agg_tp4_c64",
+        gpus=4,
+    )
+    assert len(dispatched) == 1
+    req = dispatched[0]
+    assert req.phase == "bench"
+    assert req.run_spec is not None
+    assert Path(req.canonical_serving_config_path).is_file()
+    canonical = yaml.safe_load(Path(req.canonical_serving_config_path).read_text(encoding="utf-8"))
+    assert canonical == {"tensor_parallel_size": 4, "max_batch_size": 64}
+    assert req.run_spec.expected_config_sha256 == compute_config_sha256(canonical)
+    assert dict(req.run_spec.locked_env)["TRTLLM_OPT_A"] == "1"
+    assert dict(req.run_spec.locked_env)["TRTLLM_LOCKED_MODE"] == "strict"
+    assert (out_dir / RUN_REQUEST_FILENAME).is_file()
+    assert (out_dir / EXECUTOR_JOB_FILENAME).is_file()
+
+    # Poll before completion -> done=False (0 tokens, no dispatch_fn calls).
+    p1 = executor.poll_job(
+        PerfTask(id="opt-good", kind="verify_and_land", goal="good"), meta["job_id"]
+    )
+    assert isinstance(p1, ExecutorPollResult)
+    assert p1.done is False
+
+    # Write outputs + valid TCB provenance + completion marker.
+    _write_aiperf_summary(
+        out_dir / "bench" / "profile_export_aiperf.json", x_value=150.0, y_value=2600.0
+    )
+    (out_dir / "provenance.json").write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "commit_sha": COMMIT_A,
+                "config_sha256": req.run_spec.expected_config_sha256,
+                "nonce": req.run_spec.nonce,
+                "actual_gpus": 4,
+                "exec_recipe_sha1": req.run_spec.exec_recipe_sha1,
+                "env": dict(req.run_spec.locked_env),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (out_dir / "done.json").write_text(json.dumps({"rc": 0, "token": "tok-1"}), encoding="utf-8")
+    (out_dir / "done.rc").write_text("0\n", encoding="utf-8")
+
+    p2 = executor.poll_job(
+        PerfTask(id="opt-good", kind="verify_and_land", goal="good"), meta["job_id"]
+    )
+    assert p2.done is True and p2.rc == 0
+
+    collected = executor.collect_bench_candidate(meta, rc=0)
+    assert collected["ok"] is True
+    assert collected["provenance_ok"] is True
+    assert collected["site_id"] == "site_alpha"
+    assert collected["slurm_job_id"] == "7001"
+    assert collected["concurrency"] == 64
+    assert len(collected["raw_result_paths"]) == 1
+
+    # Milestone reconcile strips forced accepted-length env var and supports Disagg spec freeze.
+    ms_out = ws / "milestones" / "ms-1"
+    ms_meta = executor.submit_milestone_reconcile(
+        PerfTask(id="ms-1", kind="milestone_reconcile", goal="l2"),
+        commit_sha=COMMIT_A,
+        runner_dir=ws / "runner",
+        out_dir=ms_out,
+        deployment="disagg",
+        disagg_spec={"ctx_instances": 1, "gen_instances": 1},
+        gpus=8,
+        extra_env={"TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "3", "SAFE_FLAG": "1"},
+    )
+    ms_req = dispatched[-1]
+    assert ms_req.phase == "milestone"
+    assert ms_req.disagg_spec_path == str(ms_out / DISAGG_SPEC_FILENAME)
+    assert Path(ms_req.disagg_spec_path).is_file()
+    assert ms_req.run_spec is not None
+    assert "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" not in dict(ms_req.run_spec.locked_env)
+    assert dict(ms_req.run_spec.locked_env)["SAFE_FLAG"] == "1"
+    assert ms_meta["deployment"] == "disagg"
+
+
+def test_workflow_executor_first_e2e_dispatch_zero_token_poll_and_infra_self_heal(
+    tmp_path: Path,
+) -> None:
+    """Full workflow auto-wires AgentDrivenExecutor: Executor dispatches JOB_SUBMITTED & heals INFRA_FAULT."""
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_exec_first"
+    spool_a = tmp_path / "spool_a"
+    spool_a.mkdir()
+    ref_dir = tmp_path / "reference_recipes"
+    ref_dir.mkdir()
+    (ref_dir / "sample_recipe.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+
+    site_a_path, _, task_path = _write_site_and_task(tmp_path, repo, spool_a=spool_a)
+    spec = load_and_validate_task_yaml(task_path, site_path=site_a_path)
+
+    logits_sample = LogitsSample(
+        prompt_id="p0", tokens=("a",), top_logprobs=({"a": -0.1, "b": -2.5},)
+    )
+
+    state: dict[str, Any] = {
+        "planner_turns": 0,
+        "executor_dispatch_turns": 0,
+        "executor_incident_turns": 0,
+        "dispatch_prompts": [],
+        "incident_prompts": [],
+        "bg_threads": [],
+    }
+
+    def _finish_job_async(req: RunRequest, *, job_id: str, token: str, fail_with_xid: bool) -> None:
+        out_dir = Path(req.out_dir)
+        time.sleep(0.03)
+        assert req.run_spec is not None
+        if fail_with_xid:
+            (out_dir / "stderr.log").write_text(
+                "NVRM: Xid 79: GPU has fallen off the bus\n", encoding="utf-8"
+            )
+            (out_dir / f"{job_id}.json").write_text(
+                json.dumps({"rc": 137, "token": token, "reason": "xid_79"}), encoding="utf-8"
+            )
+            (out_dir / f"{job_id}.rc").write_text("137\n", encoding="utf-8")
+            return
+
+        if req.phase in ("bench", "ab_sanity"):
+            _write_aiperf_summary(
+                out_dir / "bench" / "profile_export_aiperf.json",
+                x_value=145.0,
+                y_value=2800.0,
+                num_gpus=req.gpus,
+            )
+            l1_dir = out_dir / "l1"
+            l1_dir.mkdir(parents=True, exist_ok=True)
+            save_logits_samples(l1_dir / "ctrl.json", [logits_sample])
+            save_logits_samples(l1_dir / "cand.json", [logits_sample])
+            (l1_dir / "l1_logits_check.json").write_text(
+                json.dumps({"passed": True, "mean_kl": 0.001, "top1_match_rate": 1.0}),
+                encoding="utf-8",
+            )
+        elif req.phase == "milestone":
+            l2_dir = out_dir / "l2"
+            l2_dir.mkdir(parents=True, exist_ok=True)
+            (l2_dir / "l2_accuracy_results.json").write_text(
+                json.dumps({"results": {"gsm8k": {"exact_match,strict-match": 95.0}}}),
+                encoding="utf-8",
+            )
+
+        (out_dir / "provenance.json").write_text(
+            json.dumps(
+                {
+                    "ok": True,
+                    "commit_sha": req.run_spec.expected_commit_sha,
+                    "config_sha256": req.run_spec.expected_config_sha256,
+                    "nonce": req.run_spec.nonce,
+                    "actual_gpus": req.run_spec.expected_gpus,
+                    "exec_recipe_sha1": req.run_spec.exec_recipe_sha1,
+                    "env": dict(req.run_spec.locked_env),
+                }
+            ),
+            encoding="utf-8",
+        )
+        (out_dir / f"{job_id}.json").write_text(
+            json.dumps({"rc": 0, "token": token}), encoding="utf-8"
+        )
+        (out_dir / f"{job_id}.rc").write_text("0\n", encoding="utf-8")
+
+    def _agent(meta: dict[str, Any], prompt: str) -> str:
+        role = meta["role"]
+        dec_path = _extract_backtick_path(
+            prompt,
+            r"Write your decision YAML to exactly this path before ending your turn:\*\*\s*\n\s*`([^`]+)`",
+        )
+
+        if role == "planner":
+            state["planner_turns"] += 1
+            if state["planner_turns"] == 1:
+                gp = _extract_backtick_path(
+                    prompt,
+                    r"proposed task graph YAML \(when choosing `GRAPH_UPDATED`\) to:\s*`([^`]+)`",
+                )
+                gp.parent.mkdir(parents=True, exist_ok=True)
+                gp.write_text(
+                    yaml.safe_dump(
+                        {
+                            "tasks": [
+                                {
+                                    "id": "opt-ef",
+                                    "kind": "optimize",
+                                    "goal": "Speed up models/fast_op.py",
+                                },
+                                {
+                                    "id": "land-ef",
+                                    "kind": "verify_and_land",
+                                    "goal": "Verify and land opt-ef",
+                                    "depends_on": ["opt-ef"],
+                                    "ref": "opt-ef",
+                                },
+                                {
+                                    "id": "ms-ef",
+                                    "kind": "milestone_reconcile",
+                                    "goal": "Reconcile L2 milestone",
+                                    "depends_on": ["land-ef"],
+                                },
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "GRAPH_UPDATED",
+                            "summary": "dispatch optimize -> verify_and_land -> milestone",
+                            "graph_path": str(gp),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "planned"
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "DONE", "summary": "all executor-first gates green"}),
+                encoding="utf-8",
+            )
+            return "done"
+
+        if role == "optimizer":
+            wt = Path(meta["cwd"])
+            (wt / "models" / "fast_op.py").write_text(
+                "def run_op(x):\n    return x * 4\n", encoding="utf-8"
+            )
+            (wt / "tests").mkdir(exist_ok=True)
+            (wt / "tests" / "test_fast_op.py").write_text(
+                "from models.fast_op import run_op\n\ndef test_run_op():\n    assert run_op(2) == 8\n",
+                encoding="utf-8",
+            )
+            _git(wt, "add", "-A")
+            _git(wt, "commit", "-s", "-m", "optimize fast_op")
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "CANDIDATE_READY",
+                        "summary": "fast_op optimized",
+                        "deployment": "agg",
+                        "gpus": 4,
+                        "concurrency": 64,
+                        "point_id": "agg_tp4_c64",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "optimized"
+
+        if role == "challenger":
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "OK", "summary": "looks clean"}),
+                encoding="utf-8",
+            )
+            return "ok"
+
+        if role == "executor":
+            if "Mode: `dispatch" in prompt:
+                state["executor_dispatch_turns"] += 1
+                state["dispatch_prompts"].append(prompt)
+                req_path = _extract_backtick_path(
+                    prompt, r"Frozen `run_request\.json`:\s*`([^`]+)`"
+                )
+                req = RunRequest.read_json(req_path)
+                job_id = f"ef-job-{state['executor_dispatch_turns']}"
+                token = f"tok-{job_id}"
+                watch_path = Path(req.out_dir) / f"{job_id}.rc"
+
+                # First bench attempt hits Xid 79 INFRA_FAULT; second bench + milestone succeed!
+                fail_first_bench = req.phase == "bench" and state["executor_dispatch_turns"] == 1
+                t = threading.Thread(
+                    target=_finish_job_async,
+                    args=(req,),
+                    kwargs={"job_id": job_id, "token": token, "fail_with_xid": fail_first_bench},
+                    daemon=True,
+                )
+                t.start()
+                state["bg_threads"].append(t)
+
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "JOB_SUBMITTED",
+                            "summary": f"submitted {req.phase} job {job_id} on site_alpha",
+                            "job_id": job_id,
+                            "watch_path": str(watch_path),
+                            "token": token,
+                            "site_id": "site_alpha",
+                            "slurm_job_id": 88000 + state["executor_dispatch_turns"],
+                            "exec_recipe_id": req.run_spec.exec_recipe_id if req.run_spec else "",
+                            "exec_recipe_sha1": req.run_spec.exec_recipe_sha1
+                            if req.run_spec
+                            else "",
+                            "env_quirks": [
+                                {
+                                    "site_id": "site_alpha",
+                                    "key": "keepalive_timeout",
+                                    "symptom": "idle socket reset",
+                                    "mitigation": "set AIPERF_HTTP_KEEPALIVE_TIMEOUT=4",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "submitted"
+
+            # Incident self-healing turn triggered by TCB INFRA_FAULT attribution!
+            state["executor_incident_turns"] += 1
+            state["incident_prompts"].append(prompt)
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "OPS_ACTION_APPLIED",
+                        "summary": "Quarantined Xid-79 node on site_alpha",
+                        "bad_nodes": [
+                            {
+                                "site_id": "site_alpha",
+                                "node_name": "gpu-node-09",
+                                "reason": "Xid 79",
+                                "ttl_s": 7200,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "healed"
+
+        raise AssertionError(f"unexpected role {role!r}")
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=_FakeDevinBackend(_agent),
+        site_specs={"site_alpha": spec},
+        site_config_paths=[site_a_path],
+        reference_recipes_dir=ref_dir,
+        skip_access_check=True,
+        enable_challenger=True,
+        executor_cooldown_s=0.0,
+        poll_s=0.01,
+        event_window_s=0.0,
+        planner_retry_s=0.01,
+    )
+    # Workflow auto-assembled AgentDrivenExecutor when spool_executor was omitted!
+    assert isinstance(wf.spool_executor, AgentDrivenExecutor)
+
+    # Seed baseline operating point on frontier so single-arm bench beats cached baseline cleanly.
+    wf.blackboard.save_frontier(
+        FrontierState(
+            version=1,
+            commit_sha=_git(repo, "rev-parse", "HEAD"),
+            points=[
+                OperatingPoint(
+                    id="agg_tp4_c64",
+                    regime="mid_knee",
+                    deployment="agg",
+                    topology="agg_tp4",
+                    gpus=4,
+                    concurrency=64,
+                    config_hash="baseline01",
+                    x_value=110.0,
+                    y_value=2200.0,
+                    status="verified",
+                )
+            ],
+            pareto_front_ids=["agg_tp4_c64"],
+        )
+    )
+
+    result = wf.run()
+    for bg in state["bg_threads"]:
+        bg.join(timeout=5.0)
+
+    assert result.verdict == "done"
+    # 3 Executor dispatch turns: bench #1 (Xid 79) + bench #2 (pass) + milestone (pass).
+    # Zero extra Executor turns needed for successful TCB verification & HMAC receipt signing!
+    assert state["executor_dispatch_turns"] == 3
+    assert state["executor_incident_turns"] >= 1
+    assert any("cluster-alpha-skill" in p and str(ref_dir) in p for p in state["dispatch_prompts"])
+    assert any("INFRA_FAULT" in p and "Xid" in p for p in state["incident_prompts"])
+
+    # OpsMemory captured both JOB_SUBMITTED env_quirks and INFRA_FAULT bad_nodes quarantine!
+    assert wf.ops_memory.active_excluded_nodes("site_alpha") == ["gpu-node-09"]
+    assert any(q["key"] == "keepalive_timeout" for q in wf.ops_memory.quirks_for_site("site_alpha"))
+
+    # TCB signed a valid HMAC BenchReceipt for opt-ef!
+    receipt_path = ws / "receipts" / "opt-ef.json"
+    assert receipt_path.is_file()
+    receipt = read_receipt_json(receipt_path)
+    assert isinstance(receipt, BenchReceipt)
+    assert receipt.provenance_ok is True
+    assert wf._receipt_hmac_key is not None
+    assert verify_receipt_digest(receipt, hmac_key=wf._receipt_hmac_key) is True
+
+    # Optimizer attempts were NOT deducted by the INFRA_FAULT failure!
+    final_graph = PerfGraph.load(ws / "graph.yaml")
+    assert final_graph.by_id()["opt-ef"].attempts == 1
+    assert final_graph.by_id()["land-ef"].status == "done"
+    assert final_graph.by_id()["ms-ef"].status == "done"
+    assert os.path.isfile(ws / "optimization_report.md")
