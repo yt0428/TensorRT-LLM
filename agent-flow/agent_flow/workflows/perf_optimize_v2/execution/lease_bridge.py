@@ -375,6 +375,82 @@ def _mount_covers(existing_mounts: Sequence[str], target_path: str) -> bool:
     return False
 
 
+def _split_node_list_str(raw: str) -> list[str]:
+    """Split a comma-separated Slurm node list while preserving commas inside ``[...]``."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in raw:
+        if ch == "[":
+            depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            token = "".join(buf).strip()
+            if token:
+                parts.append(token)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _normalize_exclude_nodes(raw: Any) -> tuple[str, ...]:
+    """Normalize excluded node names from a string, comma-separated string, or sequence."""
+    if raw is None:
+        return ()
+    tokens: list[str] = []
+    if isinstance(raw, str):
+        tokens.extend(_split_node_list_str(raw))
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        for item in raw:
+            if item is None:
+                continue
+            tokens.extend(_split_node_list_str(str(item)))
+    else:
+        tokens.extend(_split_node_list_str(str(raw)))
+    out: list[str] = []
+    seen: set[str] = set()
+    for node in tokens:
+        if node and node not in seen:
+            seen.add(node)
+            out.append(node)
+    return tuple(out)
+
+
+def _merge_dynamic_exclude_nodes(
+    spec: LeaseSpec,
+    exclude_nodes_fn: Callable[[str], Sequence[str]] | None,
+    *,
+    site_id: str = "",
+) -> LeaseSpec:
+    """Return ``spec`` augmented with dynamic excluded nodes resolved for ``site_id``."""
+    if exclude_nodes_fn is None:
+        return spec
+    target_site = str(site_id or spec.cluster or "").strip()
+    try:
+        dynamic_raw = exclude_nodes_fn(target_site)
+    except Exception as exc:
+        logger.warning(
+            "exclude_nodes_fn(%r) failed (continuing with static exclude_nodes): %s",
+            target_site,
+            exc,
+        )
+        return spec
+    dynamic_nodes = _normalize_exclude_nodes(dynamic_raw)
+    if not dynamic_nodes:
+        return spec
+    merged = _normalize_exclude_nodes((*spec.exclude_nodes, *dynamic_nodes))
+    if merged == spec.exclude_nodes:
+        return spec
+    return replace(spec, exclude_nodes=merged)
+
+
 @dataclass(frozen=True)
 class LeaseSpec:
     """Static allocation contract for an outer Slurm compute lease."""
@@ -419,6 +495,7 @@ class LeaseSpec:
     idle_release_singlenode_s: float = DEFAULT_IDLE_RELEASE_SINGLENODE_S
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "exclude_nodes", _normalize_exclude_nodes(self.exclude_nodes))
         if self.role not in VALID_LEASE_ROLES:
             raise ValueError(
                 f"invalid lease role {self.role!r}; expected one of {sorted(VALID_LEASE_ROLES)}"
@@ -641,7 +718,7 @@ class LeaseSpec:
             scratch_mount=str(data.get("scratch_mount", DEFAULT_SCRATCH_MOUNT) or ""),
             container_workdir=str(data.get("container_workdir") or ""),
             container_name=str(data.get("container_name") or ""),
-            exclude_nodes=tuple(str(n) for n in (data.get("exclude_nodes") or ())),
+            exclude_nodes=_normalize_exclude_nodes(data.get("exclude_nodes")),
             exclusive=exclusive,
             cpus_per_task=cpus_per_task,
             mem=str(data.get("mem") or ""),
@@ -708,7 +785,7 @@ class LeaseSpec:
         raw_extra = [str(a).strip() for a in (lease_cfg.get("extra_args") or ()) if str(a).strip()]
         qos = ""
         constraint = ""
-        exclude_nodes: list[str] = []
+        exclude_nodes: list[str] = list(_normalize_exclude_nodes(lease_cfg.get("exclude_nodes")))
         cpus_per_task: int | None = None
         mem = ""
         parsed_job_name = ""
@@ -722,9 +799,10 @@ class LeaseSpec:
             elif arg.startswith("--constraint="):
                 constraint = arg.split("=", 1)[1]
             elif arg.startswith("--exclude="):
-                exclude_nodes.extend(
-                    n.strip() for n in arg.split("=", 1)[1].split(",") if n.strip()
-                )
+                exclude_nodes.extend(_normalize_exclude_nodes(arg.split("=", 1)[1]))
+            elif arg in ("--exclude", "-x") and idx + 1 < len(raw_extra):
+                exclude_nodes.extend(_normalize_exclude_nodes(raw_extra[idx + 1]))
+                idx += 1
             elif arg.startswith("--cpus-per-task="):
                 cpus_per_task = int(arg.split("=", 1)[1])
             elif arg.startswith("--mem="):
@@ -3889,6 +3967,8 @@ def ensure_capacity_for_pending(
     pending_queue_failover_s: float = DEFAULT_PENDING_QUEUE_FAILOVER_S,
     has_healthy_peer_site: bool = False,
     pending_first_seen: dict[str, float] | None = None,
+    exclude_nodes_fn: Callable[[str], Sequence[str]] | None = None,
+    site_id: str = "",
 ) -> LeaseDemandDecision:
     """Ensure active or queued Slurm capacity can serve pending spool jobs elastically.
 
@@ -4727,14 +4807,18 @@ def ensure_capacity_for_pending(
         if (needed_nodes >= 2 and spec.segment is not None and spec.segment != needed_nodes)
         else (None if needed_nodes < 2 else spec.segment)
     )
-    provision_spec = replace(
-        spec,
-        nodes=needed_nodes,
-        wall_time=target_wall_str,
-        job_name=unique_job_name,
-        container_name=unique_container_name,
-        use_segment=eff_use_segment,
-        segment=eff_segment,
+    provision_spec = _merge_dynamic_exclude_nodes(
+        replace(
+            spec,
+            nodes=needed_nodes,
+            wall_time=target_wall_str,
+            job_name=unique_job_name,
+            container_name=unique_container_name,
+            use_segment=eff_use_segment,
+            segment=eff_segment,
+        ),
+        exclude_nodes_fn,
+        site_id=site_id,
     )
     entry_str = str(session_entry_script).strip()
     if not entry_str:
@@ -5245,6 +5329,13 @@ class BrokerLeaseBackend:
             allowed_extra = _BROKER_ALLOWED_EXTRA_FLAGS - {"--segment"}
         else:
             allowed_extra = _BROKER_ALLOWED_EXTRA_FLAGS
+        if spec.exclude_nodes:
+            logger.warning(
+                "BrokerLeaseBackend job submit does not support --exclude; "
+                "skipping exclude_nodes=%s for job %s",
+                ",".join(spec.exclude_nodes),
+                job_name,
+            )
         _append_broker_extra_args(
             cmd,
             spec.extra_sbatch_args,
@@ -5289,6 +5380,13 @@ class BrokerLeaseBackend:
             allowed_steps_flags = _BROKER_SUBMIT_STEPS_VALUE_FLAGS - {"--segment"}
         else:
             allowed_steps_flags = _BROKER_SUBMIT_STEPS_VALUE_FLAGS
+        if spec.exclude_nodes:
+            logger.warning(
+                "BrokerLeaseBackend job submit-steps does not support --exclude; "
+                "skipping exclude_nodes=%s for job %s",
+                ",".join(spec.exclude_nodes),
+                job_name,
+            )
         _append_broker_extra_args(
             cmd,
             spec.extra_sbatch_args,
@@ -5545,6 +5643,8 @@ class LeaseSupervisor:
         stalled_idle_with_pending_s: float = DEFAULT_STALLED_IDLE_WITH_PENDING_S,
         pending_queue_failover_s: float = DEFAULT_PENDING_QUEUE_FAILOVER_S,
         clock: Callable[[], float] | None = None,
+        exclude_nodes_fn: Callable[[str], Sequence[str]] | None = None,
+        site_id: str = "",
     ) -> None:
         if (
             isinstance(maintenance_cooldown_s, bool)
@@ -5595,6 +5695,8 @@ class LeaseSupervisor:
         self.ending_threshold_s = ending_threshold_s
         self.maintenance_cooldown_s: float = float(maintenance_cooldown_s)
         self._clock: Callable[[], float] = clock or time.time
+        self.exclude_nodes_fn: Callable[[str], Sequence[str]] | None = exclude_nodes_fn
+        self.site_id: str = str(site_id or "").strip() or spec.cluster
         self._maintenance_blocked_until: float = 0.0
         self._maintenance_blocked_reason: str = ""
         self._maintenance_streak: int = 0
@@ -5753,11 +5855,19 @@ class LeaseSupervisor:
             return ack_path
         return _write_json_atomic(ack_path, payload)
 
+    def _effective_spec(self, *, site_id: str = "") -> LeaseSpec:
+        return _merge_dynamic_exclude_nodes(
+            self.spec,
+            self.exclude_nodes_fn,
+            site_id=site_id or self.site_id,
+        )
+
     def _submit_for_attempt(self, attempt_id: str) -> tuple[str, str, str]:
-        wall_s = _parse_positive_duration_seconds_lease(self.spec.wall_time) or 0
+        eff_spec = self._effective_spec()
+        wall_s = _parse_positive_duration_seconds_lease(eff_spec.wall_time) or 0
         if self.backend is not None:
             sub = self.backend.submit(
-                self.spec,
+                eff_spec,
                 self.session_entry_script,
                 attempt_id=attempt_id,
             )
@@ -5765,25 +5875,28 @@ class LeaseSupervisor:
                 self.local_spool,
                 self._submitted_leases,
                 job_id=sub.job_id,
-                nodes=self.spec.nodes,
+                nodes=eff_spec.nodes,
                 wall_s=wall_s,
                 submitted_at=float(self._clock()),
             )
             return sub.job_id, "", sub.container_name
-        job_id, sbatch_path = self._submit_sbatch_for_attempt(attempt_id)
+        job_id, sbatch_path = self._submit_sbatch_for_attempt(attempt_id, spec=eff_spec)
         _record_submitted_lease(
             self.local_spool,
             self._submitted_leases,
             job_id=job_id,
-            nodes=self.spec.nodes,
+            nodes=eff_spec.nodes,
             wall_s=wall_s,
             submitted_at=float(self._clock()),
         )
-        return job_id, str(sbatch_path), self.spec.container_name
+        return job_id, str(sbatch_path), eff_spec.container_name
 
-    def _submit_sbatch_for_attempt(self, attempt_id: str) -> tuple[str, Path]:
+    def _submit_sbatch_for_attempt(
+        self, attempt_id: str, *, spec: LeaseSpec | None = None
+    ) -> tuple[str, Path]:
+        eff_spec = spec if spec is not None else self._effective_spec()
         return _submit_slurm_sbatch_script(
-            self.spec,
+            eff_spec,
             self.session_entry_script,
             runner=self.runner,
             sbatch_dir=self.sbatch_dir,
@@ -6195,6 +6308,8 @@ class LeaseSupervisor:
         stalled_idle_with_pending_s: float | None = None,
         pending_queue_failover_s: float | None = None,
         has_healthy_peer_site: bool = False,
+        exclude_nodes_fn: Callable[[str], Sequence[str]] | None = None,
+        site_id: str | None = None,
     ) -> LeaseDemandDecision:
         """Reclaim idle leases and provision capacity when pending spool jobs need it."""
         now_ts = float(self._clock()) if now is None else float(now)
@@ -6281,6 +6396,10 @@ class LeaseSupervisor:
             pending_queue_failover_s=eff_pending_queue_failover_s,
             has_healthy_peer_site=has_healthy_peer_site,
             pending_first_seen=self._pending_first_seen,
+            exclude_nodes_fn=(
+                exclude_nodes_fn if exclude_nodes_fn is not None else self.exclude_nodes_fn
+            ),
+            site_id=self.site_id if site_id is None else str(site_id).strip(),
         )
         if decision.reclaimed:
             self._sync_reclaimed_state(decision.reclaimed)

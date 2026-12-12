@@ -290,6 +290,71 @@ DECISIONS: dict[str, tuple[Decision, ...]] = {
             optional_keys=("final_report_path", "note"),
         ),
     ),
+    "executor": (
+        Decision(
+            name="OPS_ACTION_APPLIED",
+            when=(
+                "concrete infrastructure actions were applied (quarantining faulty nodes in "
+                "`bad_nodes`, recording `env_quirks`, applying `site_cooldowns` or "
+                "`recipe_overrides`, cancelling wedged jobs, or requeuing unburned tasks)"
+            ),
+            then=(
+                "the Python control plane persists updates into `ops_memory/`, refreshes active "
+                "exclusions/site routing, and resumes affected tasks without deducting candidate "
+                "attempts"
+            ),
+            finishes=True,
+            urgent=False,
+            optional_keys=(
+                "bad_nodes",
+                "env_quirks",
+                "site_cooldowns",
+                "recipe_overrides",
+                "cancelled_jobs",
+                "requeue_tasks",
+                "note",
+                "artifacts",
+            ),
+        ),
+        Decision(
+            name="NEED_AB_SANITY",
+            when=(
+                "an execution recipe changed (`recipe_drifted=True`) or an unattributed startup "
+                "failure / anomalous perf drop requires a short same-recipe baseline A/B sanity "
+                "check before attributing deltas to candidate code"
+            ),
+            then=(
+                "the orchestrator schedules a paired baseline-vs-candidate sanity run under the "
+                "specified `site_id` / `recipe_id` without burning candidate attempts"
+            ),
+            finishes=True,
+            urgent=False,
+            optional_keys=("site_id", "recipe_id", "target_task_id", "note", "artifacts"),
+        ),
+        Decision(
+            name="INFRA_RESOLVED",
+            when=(
+                "the reported cluster/environment incident cleared on verification with no "
+                "further persistent exclusions or recipe mutations required"
+            ),
+            then="the incident closes cleanly and normal scheduling continues",
+            finishes=True,
+            urgent=False,
+            optional_keys=("note", "artifacts"),
+        ),
+        Decision(
+            name="INFRA_ESCALATE",
+            when=(
+                "cluster access, authentication, maintenance across all sites, or persistent "
+                "hardware/storage failure cannot be recovered autonomously; describe the exact "
+                "cause in `blocker`"
+            ),
+            then="the planner and operator are woken immediately (`urgent=True`) for intervention",
+            finishes=True,
+            urgent=True,
+            optional_keys=("blocker", "note", "artifacts"),
+        ),
+    ),
 }
 
 DECISIONS_BY_ROLE: dict[str, tuple[str, ...]] = {
@@ -462,11 +527,126 @@ def validate_decision_payload(role: str, payload: Any) -> dict[str, Any]:
             if isinstance(iv, bool) or not isinstance(iv, int) or iv <= 0:
                 errors.append(f"'{role}.{decision_name}.{int_key}' must be a positive integer")
 
-    for str_key in ("point_id", "topology", "regime"):
+    for str_key in (
+        "point_id",
+        "topology",
+        "regime",
+        "site_id",
+        "recipe_id",
+        "target_task_id",
+        "blocker",
+    ):
         if str_key in payload and payload[str_key] is not None:
             sv = payload[str_key]
             if not isinstance(sv, str) or not sv.strip():
                 errors.append(f"'{role}.{decision_name}.{str_key}' must be a non-empty string")
+
+    if "bad_nodes" in payload and payload["bad_nodes"] is not None:
+        raw_nodes = payload["bad_nodes"]
+        if not isinstance(raw_nodes, list):
+            errors.append(f"'{role}.{decision_name}.bad_nodes' must be a list")
+        else:
+            for idx, item in enumerate(raw_nodes):
+                if isinstance(item, str):
+                    if not item.strip():
+                        errors.append(
+                            f"'{role}.{decision_name}.bad_nodes[{idx}]' must be a non-empty string"
+                        )
+                elif isinstance(item, Mapping):
+                    if not item:
+                        errors.append(
+                            f"'{role}.{decision_name}.bad_nodes[{idx}]' mapping must be non-empty"
+                        )
+                    else:
+                        node_val = item.get("node_name", item.get("node"))
+                        if node_val is not None and (
+                            not isinstance(node_val, str) or not node_val.strip()
+                        ):
+                            errors.append(
+                                f"'{role}.{decision_name}.bad_nodes[{idx}].node_name' "
+                                "must be a non-empty string"
+                            )
+                        ttl_val = item.get("ttl_s")
+                        if ttl_val is not None and (
+                            isinstance(ttl_val, bool)
+                            or not isinstance(ttl_val, (int, float))
+                            or float(ttl_val) <= 0.0
+                        ):
+                            errors.append(
+                                f"'{role}.{decision_name}.bad_nodes[{idx}].ttl_s' "
+                                "must be a positive number"
+                            )
+                else:
+                    errors.append(
+                        f"'{role}.{decision_name}.bad_nodes[{idx}]' "
+                        "must be a non-empty string or mapping"
+                    )
+
+    if "env_quirks" in payload and payload["env_quirks"] is not None:
+        raw_quirks = payload["env_quirks"]
+        if not isinstance(raw_quirks, list) or not all(
+            isinstance(item, Mapping) and bool(item) for item in raw_quirks
+        ):
+            errors.append(
+                f"'{role}.{decision_name}.env_quirks' must be a list of non-empty mappings"
+            )
+
+    if "site_cooldowns" in payload and payload["site_cooldowns"] is not None:
+        raw_cd = payload["site_cooldowns"]
+        if not isinstance(raw_cd, Mapping):
+            errors.append(f"'{role}.{decision_name}.site_cooldowns' must be a mapping")
+        else:
+            for site_key, cd_val in raw_cd.items():
+                if not isinstance(site_key, str) or not site_key.strip():
+                    errors.append(
+                        f"'{role}.{decision_name}.site_cooldowns' keys must be non-empty strings"
+                    )
+                    continue
+                if isinstance(cd_val, Mapping):
+                    if not cd_val:
+                        errors.append(
+                            f"'{role}.{decision_name}.site_cooldowns.{site_key}' "
+                            "mapping must be non-empty"
+                        )
+                    elif "ttl_s" in cd_val and (
+                        isinstance(cd_val["ttl_s"], bool)
+                        or not isinstance(cd_val["ttl_s"], (int, float))
+                        or float(cd_val["ttl_s"]) <= 0.0
+                    ):
+                        errors.append(
+                            f"'{role}.{decision_name}.site_cooldowns.{site_key}.ttl_s' "
+                            "must be a positive number"
+                        )
+                elif (
+                    isinstance(cd_val, bool)
+                    or not isinstance(cd_val, (int, float))
+                    or float(cd_val) <= 0.0
+                ):
+                    errors.append(
+                        f"'{role}.{decision_name}.site_cooldowns.{site_key}' "
+                        "must be a positive duration or non-empty mapping"
+                    )
+
+    if "recipe_overrides" in payload and payload["recipe_overrides"] is not None:
+        if not isinstance(payload["recipe_overrides"], Mapping):
+            errors.append(f"'{role}.{decision_name}.recipe_overrides' must be a mapping")
+
+    for str_list_key in ("cancelled_jobs", "requeue_tasks"):
+        if str_list_key in payload and payload[str_list_key] is not None:
+            raw_list = payload[str_list_key]
+            if not isinstance(raw_list, list) or not all(
+                isinstance(item, str) and item.strip() for item in raw_list
+            ):
+                errors.append(
+                    f"'{role}.{decision_name}.{str_list_key}' must be a list of non-empty strings"
+                )
+
+    if role == "executor" and "artifacts" in payload and payload["artifacts"] is not None:
+        raw_arts = payload["artifacts"]
+        if not isinstance(raw_arts, list) or not all(
+            isinstance(item, str) and item.strip() for item in raw_arts
+        ):
+            errors.append(f"'{role}.{decision_name}.artifacts' must be a list of non-empty strings")
 
     if errors:
         raise DecisionValidationError(
@@ -489,9 +669,27 @@ def validate_decision_payload(role: str, payload: Any) -> dict[str, Any]:
             normalized["serving_config"] = normalized["serving_config"].strip()
     if "disagg_spec" in normalized and isinstance(normalized["disagg_spec"], Mapping):
         normalized["disagg_spec"] = dict(normalized["disagg_spec"])
-    for str_key in ("point_id", "topology", "regime"):
+    for str_key in (
+        "point_id",
+        "topology",
+        "regime",
+        "site_id",
+        "recipe_id",
+        "target_task_id",
+        "blocker",
+    ):
         if str_key in normalized and isinstance(normalized[str_key], str):
             normalized[str_key] = normalized[str_key].strip()
+    if "site_cooldowns" in normalized and isinstance(normalized["site_cooldowns"], Mapping):
+        normalized["site_cooldowns"] = {
+            str(k).strip(): (dict(v) if isinstance(v, Mapping) else v)
+            for k, v in normalized["site_cooldowns"].items()
+        }
+    if "recipe_overrides" in normalized and isinstance(normalized["recipe_overrides"], Mapping):
+        normalized["recipe_overrides"] = dict(normalized["recipe_overrides"])
+    for str_list_key in ("cancelled_jobs", "requeue_tasks"):
+        if str_list_key in normalized and isinstance(normalized[str_list_key], list):
+            normalized[str_list_key] = [str(item).strip() for item in normalized[str_list_key]]
     return normalized
 
 

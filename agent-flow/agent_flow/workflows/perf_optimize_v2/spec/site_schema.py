@@ -1168,7 +1168,7 @@ def validate_agents_block(
     block: Any,
     errors: list[str],
     *,
-    known_roles: Sequence[str] = ("planner", "analyst", "optimizer", "challenger"),
+    known_roles: Sequence[str] = ("planner", "analyst", "optimizer", "challenger", "executor"),
     where: str = "agents",
 ) -> dict[str, Any]:
     """Validate an ``agents`` block (closed keys, explicit backend names)."""

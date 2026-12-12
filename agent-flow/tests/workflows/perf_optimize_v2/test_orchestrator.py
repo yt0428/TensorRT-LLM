@@ -9,7 +9,7 @@ import json
 import threading
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import pytest
 
@@ -1731,3 +1731,162 @@ def test_concurrency_starvation_waiting_job_and_disabled_mode(tmp_path: Path) ->
     assert not any(
         ev.kind == CONCURRENCY_STARVATION_KIND for turn in off_turns for ev in turn.events
     )
+
+
+def test_ten_slot_budget_and_reserved_executor_slot_under_full_worker_load(tmp_path: Path) -> None:
+    """10-slot budget reserves 1 Planner + 1 Executor + 8 Workers without contention."""
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import (
+        DEFAULT_MAX_PARALLEL_TASKS,
+        post_feedback,
+    )
+
+    assert DEFAULT_MAX_PARALLEL_TASKS == 10
+
+    # 1. Backward compatibility: omitting on_executor_incident keeps 1 Planner + (N-1) Workers.
+    legacy_orch = PerfGraphOrchestrator(
+        CallbackPerfServices(
+            plan_fn=lambda _t: PlannerAnswer("DONE", "done"),
+            run_task_fn=lambda _task, _ctx: WorkerOutcome("CANDIDATE_READY", summary="ok"),
+        ),
+        tmp_path / "ws_legacy",
+        max_parallel=4,
+    )
+    assert legacy_orch.reserve_executor_slot is False
+    assert legacy_orch.slot_budget() == {
+        "max_parallel": 4,
+        "worker_slots": 3,
+        "planner_reserved": 1,
+        "executor_reserved": 0,
+    }
+
+    # 2. 10-slot budget with Executor enabled: 8 workers saturated simultaneously while
+    #    Executor and Planner BOTH execute immediately in their dedicated reserved slots.
+    ws = tmp_path / "ws_ten_slots"
+    all_eight_active = threading.Event()
+    release_workers = threading.Event()
+    executor_ran = threading.Event()
+    planner_woke_concurrently = threading.Event()
+
+    state_lock = threading.Lock()
+    active_workers = 0
+    peak_workers = 0
+    executor_batches: list[list[dict[str, Any]]] = []
+    planner_turns: list[PlannerTurn] = []
+    orch_ref: list[PerfGraphOrchestrator] = []
+
+    def on_executor(batch: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        with state_lock:
+            assert active_workers == 8, f"expected 8 saturated workers, saw {active_workers}"
+        executor_batches.append([dict(item) for item in batch])
+        executor_ran.set()
+        return {
+            "decision": "OPS_ACTION_APPLIED",
+            "summary": "quarantined node-bad-01",
+            "bad_nodes": [{"site_id": "site-a", "node_name": "node-bad-01"}],
+        }
+
+    def plan(turn: PlannerTurn) -> PlannerAnswer:
+        planner_turns.append(turn)
+        assert turn.max_parallel == 10
+        assert turn.worker_slots == 8
+        assert turn.planner_reserved == 1
+        assert turn.executor_reserved == 1
+        assert turn.resources["max_parallel"] == 10
+        assert turn.resources["worker_slots"] == 8
+        assert turn.resources["planner_reserved"] == 1
+        assert turn.resources["executor_reserved"] == 1
+
+        if len(planner_turns) == 1:
+            return PlannerAnswer(
+                "GRAPH_UPDATED",
+                "launch 9 independent workers to saturate 8 worker slots",
+                PerfGraph(
+                    tasks=[
+                        PerfTask(id=f"w{i}", kind="optimize", goal=f"worker {i}", gpus=1)
+                        for i in range(9)
+                    ]
+                ),
+            )
+        if any(ev.kind == "operator" for ev in turn.events):
+            with state_lock:
+                assert active_workers == 8
+            planner_woke_concurrently.set()
+            return PlannerAnswer("GRAPH_UPDATED", "ack operator steer", turn.graph)
+        return PlannerAnswer("DONE", "all 9 tasks completed")
+
+    def run_task(task: PerfTask, _ctx: Mapping[str, Any] | None) -> WorkerOutcome:
+        nonlocal active_workers, peak_workers
+        with state_lock:
+            active_workers += 1
+            peak_workers = max(peak_workers, active_workers)
+            reached_eight = active_workers == 8
+        if reached_eight:
+            all_eight_active.set()
+        if task.id != "w8":
+            assert release_workers.wait(timeout=5.0), f"worker {task.id} timed out"
+        with state_lock:
+            active_workers -= 1
+        return WorkerOutcome("CANDIDATE_READY", summary=f"{task.id} done")
+
+    def _trigger_concurrent_ops_and_planner() -> None:
+        assert all_eight_active.wait(timeout=5.0), "8 worker slots never saturated"
+        # Give the loop a brief beat to verify w8 does NOT steal a 9th worker slot.
+        time.sleep(0.05)
+        with state_lock:
+            assert peak_workers == 8
+        assert orch_ref[0].queue_executor_incident(
+            {"kind": "INFRA_FAULT", "site_id": "site-a", "reason": "Xid 79 on node-bad-01"}
+        )
+        post_feedback(ws, "urgent planner steer while 8 workers saturated", now=True)
+        assert executor_ran.wait(timeout=5.0), "Executor slot failed to wake under 8-worker load"
+        assert planner_woke_concurrently.wait(timeout=5.0), "Planner slot blocked under load"
+        release_workers.set()
+
+    driver = threading.Thread(target=_trigger_concurrent_ops_and_planner, daemon=True)
+    driver.start()
+
+    orch = PerfGraphOrchestrator(
+        CallbackPerfServices(plan_fn=plan, run_task_fn=run_task, free_gpus_fn=lambda: 16),
+        ws,
+        max_parallel=DEFAULT_MAX_PARALLEL_TASKS,
+        poll_s=0.01,
+        event_window_s=900.0,
+        on_executor_incident=on_executor,
+        executor_cooldown_s=0.0,
+    )
+    orch_ref.append(orch)
+    assert orch.slot_budget() == {
+        "max_parallel": 10,
+        "worker_slots": 8,
+        "planner_reserved": 1,
+        "executor_reserved": 1,
+    }
+    assert orch.run() == "done"
+    driver.join(timeout=5.0)
+    assert peak_workers == 8
+    assert len(executor_batches) == 1
+    assert executor_batches[0][0]["kind"] == "INFRA_FAULT"
+
+    # 3. Zero-token silent standby: when no incident is queued, Executor is never invoked.
+    silent_calls: list[Any] = []
+    silent_orch = PerfGraphOrchestrator(
+        CallbackPerfServices(
+            plan_fn=lambda t: (
+                PlannerAnswer(
+                    "GRAPH_UPDATED",
+                    "one task",
+                    PerfGraph(tasks=[PerfTask(id="solo", kind="optimize", goal="solo")]),
+                )
+                if not t.graph.tasks
+                else PlannerAnswer("DONE", "done")
+            ),
+            run_task_fn=lambda _task, _ctx: WorkerOutcome("CANDIDATE_READY", summary="ok"),
+        ),
+        tmp_path / "ws_silent_exec",
+        max_parallel=10,
+        poll_s=0.01,
+        event_window_s=0.0,
+        on_executor_incident=lambda b: silent_calls.append(b),
+    )
+    assert silent_orch.run() == "done"
+    assert silent_calls == []

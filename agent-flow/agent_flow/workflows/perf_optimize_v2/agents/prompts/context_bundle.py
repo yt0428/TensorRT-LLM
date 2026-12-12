@@ -15,6 +15,8 @@ Provides structured prompt builders backed by disk state:
   ``falsified.jsonl`` blacklist, ``blackboard/index.yaml`` pull guidance,
   ``WAITING_JOB`` async suspension rules, and ``resume_hint``.
 - :func:`build_challenger_prompt`: stateless fresh-eyes adversarial review packet.
+- :func:`build_executor_prompt`: operations incident & site-health bundle
+  backed by ``ops_memory/`` and registered distilled Python execution recipes.
 """
 
 from __future__ import annotations
@@ -27,6 +29,12 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 
+from ...execution.ops_memory import (
+    DEFAULT_SUMMARY_MAX_CHARS,
+    OPS_MEMORY_DIRNAME,
+    DistilledRecipe,
+    OpsMemoryStore,
+)
 from ...gates.ledger_roi import AttributionLedger
 from ...run.blackboard import BlackboardStore, FrontierState
 from ...run.graph import MAX_ATTEMPTS, PerfGraph, PerfTask, compute_blocker_summary, ready_tasks
@@ -1075,12 +1083,215 @@ def build_challenger_prompt(
     return "\n\n".join(sections).strip() + "\n"
 
 
+# ------------------------------------------------------------- executor prompt
+
+
+def _format_execution_incidents(incidents: Sequence[Mapping[str, Any] | str]) -> str:
+    if not incidents:
+        return "*(No active infrastructure incidents reported.)*"
+    lines: list[str] = []
+    for idx, item in enumerate(incidents, start=1):
+        if isinstance(item, str):
+            text = item.strip()
+            if text:
+                lines.append(f"{idx}. {text}")
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        kind = str(item.get("blame") or item.get("kind") or "INFRA_FAULT").strip()
+        site = str(item.get("site_id") or item.get("site") or "").strip()
+        task_id = str(item.get("task_id") or "").strip()
+        rc = item.get("rc")
+        stage = str(item.get("stage_reached") or item.get("stage") or "").strip()
+        reason = str(item.get("reason") or item.get("detail") or item.get("summary") or "").strip()
+        meta_parts: list[str] = [f"`{kind}`"]
+        if site:
+            meta_parts.append(f"site=`{site}`")
+        if task_id:
+            meta_parts.append(f"task=`{task_id}`")
+        if stage:
+            meta_parts.append(f"stage=`{stage}`")
+        if rc is not None:
+            meta_parts.append(f"rc=`{rc}`")
+        header = f"{idx}. " + " | ".join(meta_parts)
+        if reason:
+            header += f": {reason}"
+        lines.append(header)
+        stderr_tail = str(item.get("stderr_tail") or "").strip()
+        if stderr_tail:
+            lines.append(f"   - stderr_tail: `{stderr_tail[:300]}`")
+        log_path = str(item.get("log_path") or "").strip()
+        if log_path:
+            lines.append(f"   - log_path: `{log_path}`")
+    return "\n".join(lines) if lines else "*(No active infrastructure incidents reported.)*"
+
+
+def _format_blocked_tasks_for_ops(blocked_tasks: Sequence[PerfTask | Mapping[str, Any]]) -> str:
+    if not blocked_tasks:
+        return "*(No tasks currently blocked on infrastructure.)*"
+    lines = [
+        "| Task ID | Kind | Status | Pool/GPUs | Reason / Ref |",
+        "|---|---|---|---|---|",
+    ]
+    for item in blocked_tasks:
+        if isinstance(item, PerfTask):
+            tid = item.id
+            kind = item.kind
+            status = item.status
+            pool_gpus = f"`{item.pool}`/{item.gpus}"
+            detail = item.resume_hint or item.ref or item.goal[:80]
+        elif isinstance(item, Mapping):
+            tid = str(item.get("task_id") or item.get("id") or "unknown")
+            kind = str(item.get("kind") or "-")
+            status = str(item.get("status") or "blocked")
+            pool = str(item.get("pool") or "-")
+            gpus = item.get("gpus", "-")
+            pool_gpus = f"`{pool}`/{gpus}"
+            detail = str(item.get("reason") or item.get("detail") or item.get("goal") or "-")[:120]
+        else:
+            continue
+        lines.append(f"| `{tid}` | `{kind}` | `{status}` | {pool_gpus} | {detail} |")
+    return "\n".join(lines)
+
+
+def _format_site_health_table(
+    site_health: Mapping[str, Mapping[str, Any]],
+    *,
+    ops_store: OpsMemoryStore,
+) -> str:
+    if not site_health:
+        return "*(No per-site health telemetry recorded yet.)*"
+    lines = [
+        "| Site | Status | Avg Queue (s) | Recent Failures | Active Excluded Nodes | Reason |",
+        "|---|---|---:|---:|---|---|",
+    ]
+    for sid in sorted(site_health):
+        info = site_health[sid]
+        if not isinstance(info, Mapping):
+            continue
+        status = str(info.get("status") or "unknown")
+        q = info.get("avg_queue_s")
+        q_str = (
+            f"{float(q):.1f}" if isinstance(q, (int, float)) and not isinstance(q, bool) else "-"
+        )
+        failures = int(info.get("recent_failures", 0) or 0)
+        excluded = ops_store.active_excluded_nodes(sid)
+        excl_str = ", ".join(f"`{n}`" for n in excluded) if excluded else "-"
+        reason = str(info.get("reason") or "-")
+        lines.append(f"| `{sid}` | `{status}` | {q_str} | {failures} | {excl_str} | {reason} |")
+    return "\n".join(lines)
+
+
+def _format_distilled_recipes_table(
+    recipes: Sequence[DistilledRecipe | Mapping[str, Any]],
+) -> str:
+    if not recipes:
+        return "*(No distilled execution recipes registered.)*"
+    lines = [
+        "| Recipe ID | Mode | Origin | SHA-1 | Supported Topologies | Description |",
+        "|---|---|---|---|---|---|",
+    ]
+    for item in recipes:
+        if isinstance(item, DistilledRecipe):
+            rid = item.recipe_id
+            mode = item.mode
+            origin = "builtin" if item.builtin else "verified-custom"
+            sha = item.recipe_sha1[:12]
+            topos = ", ".join(item.supported_topologies[:4]) or "-"
+            desc = item.description
+        elif isinstance(item, Mapping):
+            rid = str(item.get("recipe_id") or "unknown")
+            mode = str(item.get("mode") or "-")
+            origin = "builtin" if item.get("builtin", False) else "verified-custom"
+            sha = str(item.get("recipe_sha1") or "")[:12] or "-"
+            raw_topos = item.get("supported_topologies") or ()
+            topos = ", ".join(str(t) for t in list(raw_topos)[:4]) or "-"
+            desc = str(item.get("description") or "-")
+        else:
+            continue
+        lines.append(f"| `{rid}` | `{mode}` | {origin} | `{sha}` | {topos} | {desc} |")
+    return "\n".join(lines)
+
+
+def build_executor_prompt(
+    *,
+    workspace: str | Path,
+    decision_path: str | Path,
+    ops_memory: OpsMemoryStore | None = None,
+    ops_memory_summary: str | None = None,
+    incidents: Sequence[Mapping[str, Any] | str] = (),
+    blocked_tasks: Sequence[PerfTask | Mapping[str, Any]] = (),
+    site_health: Mapping[str, Mapping[str, Any]] | None = None,
+    recipes: Sequence[DistilledRecipe | Mapping[str, Any]] | None = None,
+    run_request: Mapping[str, Any] | None = None,
+    extra_notes: Sequence[str] = (),
+    max_ops_summary_chars: int = DEFAULT_SUMMARY_MAX_CHARS,
+) -> str:
+    """Assemble an Executor operations prompt from ``ops_memory/`` and fault telemetry."""
+    ws = Path(workspace).resolve()
+    store = ops_memory if ops_memory is not None else OpsMemoryStore(ws / OPS_MEMORY_DIRNAME)
+    resolved_health = dict(site_health) if site_health is not None else store.all_site_health()
+    resolved_recipes: Sequence[DistilledRecipe | Mapping[str, Any]] = (
+        list(recipes) if recipes is not None else store.list_recipes(include_builtin=True)
+    )
+    resolved_summary = (
+        ops_memory_summary
+        if ops_memory_summary is not None
+        else store.format_summary(max_chars=max_ops_summary_chars)
+    )
+
+    sections: list[str] = [
+        "# Executor Operations Turn\n\n"
+        f"- Workspace: `{ws}`\n"
+        f"- Persistent ops memory directory: `{store.ops_dir}`\n"
+        "- Zero-Trust TCB reminder: do NOT alter target model code, `canonical_serving_config.yaml`, "
+        "`Eval Harness`, `locked_env`, or `<workspace>/receipts/`."
+    ]
+
+    if run_request:
+        req_yaml = yaml.safe_dump(dict(run_request), sort_keys=True, allow_unicode=True).strip()
+        sections.append(
+            f"## Structured RunRequest (Frozen TCB Contract)\n\n```yaml\n{req_yaml}\n```"
+        )
+
+    sections.append(
+        "## Infrastructure Incidents & Fault Events\n\n" + _format_execution_incidents(incidents)
+    )
+
+    sections.append(
+        "## Blocked / Impacted Tasks\n\n" + _format_blocked_tasks_for_ops(blocked_tasks)
+    )
+
+    sections.append(
+        "## Site Health & Active Exclusions\n\n"
+        + _format_site_health_table(resolved_health, ops_store=store)
+    )
+
+    sections.append(
+        "## Available Distilled Python Execution Recipes\n\n"
+        + _format_distilled_recipes_table(resolved_recipes)
+    )
+
+    sections.append(
+        f"## Persistent Operations Memory (`ops_memory/`)\n\n{resolved_summary.strip()}"
+    )
+
+    if extra_notes:
+        sections.append(
+            "## Additional Operations Context\n\n" + "\n".join(f"- {n}" for n in extra_notes)
+        )
+
+    sections.append(decision_file_instruction(decision_path))
+    return "\n\n".join(sections).strip() + "\n"
+
+
 __all__ = [
     "ALL_TAGS",
     "AnalysisContextBundle",
     "build_analyst_context_bundle",
     "build_analyst_prompt",
     "build_challenger_prompt",
+    "build_executor_prompt",
     "build_optimizer_prompt",
     "build_planner_prompt",
     "format_concurrency_telemetry",

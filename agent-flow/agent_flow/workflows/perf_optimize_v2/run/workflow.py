@@ -44,14 +44,16 @@ from ..agents.primers import PRIMED_ROLES, PrimerManager, PrimerRecord
 from ..agents.prompts import (
     build_analyst_context_bundle,
     build_challenger_prompt,
+    build_executor_prompt,
     build_optimizer_prompt,
     build_planner_prompt,
     build_system_prompts,
     format_frontier_summary,
     format_graph_summary,
     format_ledger_summary,
+    render_role_system_prompt,
 )
-from ..agents.roles import RoleAgentConfig, resolve_role_agents
+from ..agents.roles import EXECUTOR_ROLE, RoleAgentConfig, resolve_role_agents
 from ..agents.turns import (
     TASKS_DIRNAME,
     TURNS_DIRNAME,
@@ -67,11 +69,23 @@ from ..agents.turns import (
     register_turn_in_index,
 )
 from ..execution.harness_adapters import HarnessParseError, parse_harness_result
+from ..execution.ops_memory import (
+    BUILTIN_DISTILLED_RECIPES,
+    DEFAULT_BAD_NODE_TTL_S,
+    OPS_MEMORY_DIRNAME,
+    OpsMemoryStore,
+)
 from ..execution.runner_bootstrap import (
     RunnerManifest,
     RunnerValidationError,
     bootstrap_runner_manifest,
     check_adapter_unchanged,
+)
+from ..execution.tcb import (
+    EXCLUDED_RECIPE_MODEL_KEYS,
+    VALID_EXECUTION_STAGES,
+    FailureAttribution,
+    classify_failure_attribution,
 )
 from ..gates import receipt as receipt_mod
 from ..gates.hygiene import run_static_hygiene_gate
@@ -99,6 +113,7 @@ from ..spec.task_schema import (
     load_and_validate_task_yaml,
     verify_run_manifest,
 )
+from .archive import gc_terminal_worktrees
 from .blackboard import (
     BlackboardStore,
     OperatingPoint,
@@ -110,6 +125,8 @@ from .blackboard import (
 from .graph import GRAPH_FILENAME, MAX_ATTEMPTS, PerfGraph, PerfTask
 from .integration import (
     DEFAULT_DISTRIBUTED_ENV_VARS,
+    INTEGRATED_FILENAME,
+    WORKTREES_DIRNAME,
     IntegrationOutcome,
     PerfIntegration,
     PreIntegrateGateResult,
@@ -119,6 +136,7 @@ from .integration import (
 )
 from .orchestrator import (
     DEFAULT_EVENT_WINDOW_S,
+    DEFAULT_EXECUTOR_COOLDOWN_S,
     DEFAULT_LEASE_TICK_INTERVAL_S,
     DEFAULT_MAX_PARALLEL_TASKS,
     DEFAULT_POLL_S,
@@ -149,6 +167,25 @@ MILESTONES_DIRNAME = "milestones"
 DISPATCH_DIRNAME = "dispatch"
 HEARTBEAT_FILENAME = "orchestrator.heartbeat"
 EXIT_FILENAME = "orchestrator.exit"
+ESCALATIONS_FILENAME = "escalations.jsonl"
+_DEFAULT_SITE_COOLDOWN_TTL_S: float = 600.0
+_FORBIDDEN_RECIPE_OVERRIDE_KEYS: frozenset[str] = EXCLUDED_RECIPE_MODEL_KEYS | frozenset(
+    {
+        "harness",
+        "harness_config",
+        "metric_policy",
+        "invariants",
+        "scenario",
+        "scenario_sha1",
+        "concurrency",
+        "locked_env",
+        "expected_commit_sha",
+        "expected_config_sha256",
+        "nonce",
+        "model",
+        "weights",
+    }
+)
 _RECEIPT_SUFFIX = ".receipt.yaml"
 _SEED_METADATA_KEYS: frozenset[str] = frozenset({"name", "role"})
 _NON_BENCH_SUMMARY_JSON_NAMES: frozenset[str] = frozenset(
@@ -1487,6 +1524,9 @@ class PerfOptimizeV2Workflow:
         final_check_fn: FinalCheckFn | None = None,
         enable_primers: bool = False,
         enable_challenger: bool = True,
+        enable_executor: bool = True,
+        enable_worktree_gc: bool = True,
+        executor_cooldown_s: float = DEFAULT_EXECUTOR_COOLDOWN_S,
         enable_auto_lease: bool = False,
         lease_tick_fn: Callable[[], Mapping[str, Any] | None] | None = None,
         lease_tick_interval_s: float = DEFAULT_LEASE_TICK_INTERVAL_S,
@@ -1505,6 +1545,7 @@ class PerfOptimizeV2Workflow:
     ) -> None:
         self.task_spec = task_spec
         self.workspace = Path(workspace).resolve()
+        self.repo_path = Path(task_spec.identity.trtllm_repo_path)
         self.role_agents: dict[str, RoleAgentConfig] = (
             dict(role_agents) if role_agents is not None else resolve_role_agents(task_spec.raw)
         )
@@ -1520,6 +1561,9 @@ class PerfOptimizeV2Workflow:
         self._final_check_fn = final_check_fn
         self.enable_primers = enable_primers
         self.enable_challenger = enable_challenger
+        self.enable_executor = bool(enable_executor)
+        self.enable_worktree_gc = bool(enable_worktree_gc)
+        self.executor_cooldown_s = max(0.0, float(executor_cooldown_s))
         self.enable_auto_lease = bool(enable_auto_lease)
         self._lease_tick_fn = lease_tick_fn
         self.lease_tick_interval_s = max(0.0, float(lease_tick_interval_s))
@@ -1543,7 +1587,11 @@ class PerfOptimizeV2Workflow:
         self.log = log or (lambda msg: None)
 
         self.blackboard = BlackboardStore(self.workspace)
-        self.gate = AgentGate(capacity=max(2, self.max_parallel))
+        self.ops_memory = OpsMemoryStore(self.workspace / OPS_MEMORY_DIRNAME)
+        self._bootstrap_ops_memory_recipes()
+        self._bind_spool_exclude_nodes()
+        gate_min_capacity = 3 if self._executor_enabled() else 2
+        self.gate = AgentGate(capacity=max(gate_min_capacity, self.max_parallel))
         self.turn_executor = InProcessTurnExecutor(
             workspace=self.workspace,
             blackboard=self.blackboard,
@@ -1567,6 +1615,8 @@ class PerfOptimizeV2Workflow:
         self._approved_paths_lock = threading.RLock()
         self._approved_paths_by_task: dict[str, set[str]] = {}
         self._planner_seq: int = 0
+        self._executor_seq: int = 0
+        self._executor_turn_lock = threading.Lock()
         self._primer_futures: dict[str, Future[PrimerRecord | None]] = {}
         self._primer_pool: ThreadPoolExecutor | None = None
         self._stopped_event = threading.Event()
@@ -1583,6 +1633,806 @@ class PerfOptimizeV2Workflow:
         """Load and validate ``task.yaml`` (+ optional ``site.yaml``) and build a workflow."""
         spec = load_and_validate_task_yaml(task_path, site_path=site_path)
         return cls(spec, workspace, **kwargs)
+
+    # ---------------------------------------- ops_memory, TCB & executor plane
+    def _executor_enabled(self) -> bool:
+        return bool(self.enable_executor and self.role_agents.get(EXECUTOR_ROLE) is not None)
+
+    def _bootstrap_ops_memory_recipes(self) -> None:
+        """Persist built-in distilled Python execution recipes into ``ops_memory/recipes.yaml``."""
+        try:
+            with self.ops_memory._locked():
+                if not self.ops_memory.recipes_path.is_file():
+                    payload = {"recipes": [r.to_dict() for r in BUILTIN_DISTILLED_RECIPES]}
+                    write_text_atomic(
+                        self.ops_memory.recipes_path,
+                        yaml.safe_dump(payload, sort_keys=True, allow_unicode=True),
+                    )
+        except OSError as exc:
+            self.log(f"[ops-memory] skipped initial recipes bootstrap ({exc})")
+
+    def _bind_spool_exclude_nodes(self) -> None:
+        """Wire ``ops_memory.active_excluded_nodes`` into the configured spool executor."""
+        if self.spool_executor is None:
+            return
+        setter = getattr(self.spool_executor, "set_exclude_nodes_fn", None)
+        if callable(setter):
+            if getattr(self.spool_executor, "exclude_nodes_fn", None) is None:
+                setter(self.ops_memory.active_excluded_nodes)
+        elif (
+            hasattr(self.spool_executor, "exclude_nodes_fn")
+            and getattr(self.spool_executor, "exclude_nodes_fn", None) is None
+        ):
+            self.spool_executor.exclude_nodes_fn = self.ops_memory.active_excluded_nodes
+
+    def _default_site_id(self) -> str:
+        router = (
+            getattr(self.spool_executor, "router", None)
+            if self.spool_executor is not None
+            else None
+        )
+        endpoints = getattr(router, "endpoints", None) if router is not None else None
+        if isinstance(endpoints, Sequence) and endpoints:
+            first_sid = str(getattr(endpoints[0], "site_id", "") or "").strip()
+            if first_sid:
+                return first_sid
+        env_spec = self.task_spec.environment
+        if env_spec is not None and env_spec.lease is not None:
+            provider = str(env_spec.lease.provider or "").strip()
+            if provider:
+                return provider
+        return "primary"
+
+    def _dispatch_executor_incident(self, incident: Mapping[str, Any]) -> bool:
+        if not self._executor_enabled() or self.orchestrator is None:
+            return False
+        return self.orchestrator.queue_executor_incident(incident)
+
+    def _candidate_diff_files_for_task(self, target_task_id: str) -> tuple[str, ...]:
+        if self.integrator is None or not target_task_id.strip():
+            return ()
+        tree = self.integrator.tree(target_task_id)
+        if not tree.is_dir():
+            return ()
+        base_ref = (
+            self.preflight_result.base_commit
+            if self.preflight_result is not None and self.preflight_result.base_commit
+            else self._current_head()
+        )
+        diff_range = f"{base_ref}..HEAD" if base_ref else "HEAD~1..HEAD"
+        raw = _git_stdout(tree, "diff", "--name-only", diff_range)
+        if not raw and base_ref:
+            raw = _git_stdout(tree, "diff", "--name-only", "HEAD~1..HEAD")
+        return tuple(line.strip() for line in raw.splitlines() if line.strip())
+
+    @staticmethod
+    def _extract_failure_stderr_tail(raw_res: Mapping[str, Any]) -> str:
+        parts: list[str] = []
+        for key in ("stderr_tail", "stderr", "detail", "error", "summary"):
+            val = raw_res.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+        log_path_raw = str(raw_res.get("log_path") or "").strip()
+        if log_path_raw and not any(raw_res.get(k) for k in ("stderr_tail", "stderr")):
+            lp = Path(log_path_raw)
+            if lp.is_file():
+                try:
+                    tail = lp.read_text(encoding="utf-8", errors="replace")[-1600:].strip()
+                    if tail:
+                        parts.append(tail)
+                except OSError:
+                    pass
+        return "\n".join(parts)
+
+    def _attribute_and_maybe_dispatch_infra_failure(
+        self,
+        *,
+        task: PerfTask,
+        default_stage: str,
+        raw_res: Mapping[str, Any],
+        job_rc: int | None = None,
+        target_task_id: str = "",
+        meta: Mapping[str, Any] | None = None,
+    ) -> FailureAttribution:
+        raw_stage = (
+            str(raw_res.get("stage_reached") or raw_res.get("stage") or default_stage)
+            .strip()
+            .lower()
+        )
+        eff_stage = raw_stage if raw_stage in VALID_EXECUTION_STAGES else default_stage
+        if eff_stage not in VALID_EXECUTION_STAGES:
+            eff_stage = "bench"
+
+        eff_rc = job_rc
+        if eff_rc is None:
+            raw_rc = raw_res.get("rc")
+            if raw_rc is not None and not isinstance(raw_rc, bool):
+                try:
+                    eff_rc = int(raw_rc)
+                except (TypeError, ValueError):
+                    eff_rc = None
+        if eff_rc is None:
+            eff_rc = 1
+
+        stderr_tail = self._extract_failure_stderr_tail(raw_res)
+        cand_id = target_task_id.strip() or task.ref.strip() or task.id
+        candidate_diff_files = (
+            self._candidate_diff_files_for_task(cand_id)
+            if task.kind in ("optimize", "verify_and_land")
+            else ()
+        )
+        logits_ok = raw_res.get("logits_ok") if isinstance(raw_res.get("logits_ok"), bool) else None
+        recipe_drifted = bool(raw_res.get("recipe_drifted", False))
+        raw_drop = raw_res.get("perf_drop_pct")
+        perf_drop_pct = (
+            float(raw_drop)
+            if isinstance(raw_drop, (int, float)) and not isinstance(raw_drop, bool)
+            else None
+        )
+
+        attribution = classify_failure_attribution(
+            stage_reached=eff_stage,
+            rc=eff_rc,
+            stderr_tail=stderr_tail,
+            candidate_diff_files=candidate_diff_files,
+            logits_ok=logits_ok,
+            recipe_drifted=recipe_drifted,
+            perf_drop_pct=perf_drop_pct,
+        )
+
+        meta_map = meta if isinstance(meta, Mapping) else {}
+        site_id = (
+            str(
+                raw_res.get("site_id") or meta_map.get("site_id") or self._default_site_id()
+            ).strip()
+            or "primary"
+        )
+        job_id = str(raw_res.get("job_id") or meta_map.get("job_id") or "").strip()
+        log_path = str(raw_res.get("log_path") or meta_map.get("log_path") or "").strip()
+
+        if (
+            attribution.blame == "INFRA_FAULT"
+            and attribution.recommended_action == "dispatch_executor"
+        ):
+            try:
+                self.ops_memory.update_site_health(
+                    site_id,
+                    status="degraded",
+                    reason=attribution.reason,
+                    recent_failures=1,
+                )
+            except OSError:
+                pass
+            self._dispatch_executor_incident(
+                {
+                    "kind": "INFRA_FAULT",
+                    "blame": attribution.blame,
+                    "recommended_action": attribution.recommended_action,
+                    "site_id": site_id,
+                    "task_id": task.id,
+                    "job_id": job_id,
+                    "stage_reached": eff_stage,
+                    "rc": eff_rc,
+                    "reason": attribution.reason,
+                    "stderr_tail": stderr_tail[:600],
+                    **({"log_path": log_path} if log_path else {}),
+                }
+            )
+            self.log(
+                f"[tcb] attributed {task.id} failure to INFRA_FAULT (rc={eff_rc}, "
+                f"stage={eff_stage}, site={site_id}); dispatched executor without deducting attempts"
+            )
+        elif attribution.blame == "AMBIGUOUS_NEED_AB" and recipe_drifted:
+            self._dispatch_executor_incident(
+                {
+                    "kind": "NEED_AB_SANITY",
+                    "blame": attribution.blame,
+                    "recommended_action": attribution.recommended_action,
+                    "site_id": site_id,
+                    "task_id": task.id,
+                    "job_id": job_id,
+                    "stage_reached": eff_stage,
+                    "rc": eff_rc,
+                    "reason": attribution.reason,
+                    "stderr_tail": stderr_tail[:600],
+                    **({"log_path": log_path} if log_path else {}),
+                }
+            )
+        return attribution
+
+    def _observe_lease_tick_result(self, payload: Mapping[str, Any] | None) -> None:
+        """Sync lease health events into ``ops_memory`` and dispatch Executor on infra faults."""
+        if not isinstance(payload, Mapping) or not payload:
+            return
+        site_decisions = payload.get("site_decisions")
+        items: list[Mapping[str, Any]]
+        if (
+            isinstance(site_decisions, Sequence)
+            and not isinstance(site_decisions, (str, bytes))
+            and site_decisions
+        ):
+            items = [it for it in site_decisions if isinstance(it, Mapping)]
+        else:
+            items = [payload]
+
+        for item in items:
+            act = str(item.get("action") or "").strip().upper()
+            site_id = str(item.get("site_id") or self._default_site_id()).strip() or "primary"
+            reason = str(item.get("reason") or "").strip()
+            job_id = str(item.get("job_id") or "").strip()
+
+            if act in ("MAINTENANCE_BLOCKED", "QUEUE_FAILOVER", "SITE_UNREACHABLE"):
+                health_status = (
+                    "maintenance_blocked"
+                    if act == "MAINTENANCE_BLOCKED"
+                    else ("queue_failover" if act == "QUEUE_FAILOVER" else "unreachable")
+                )
+                try:
+                    self.ops_memory.update_site_health(
+                        site_id,
+                        status=health_status,
+                        reason=reason or act.lower(),
+                        recent_failures=1,
+                    )
+                except OSError:
+                    pass
+                self._dispatch_executor_incident(
+                    {
+                        "kind": act,
+                        "blame": "INFRA_FAULT",
+                        "site_id": site_id,
+                        "job_id": job_id,
+                        "reason": reason or f"lease tick reported {act}",
+                        "pending_jobs": list(item.get("pending_jobs") or ()),
+                    }
+                )
+            elif act == "PROVISIONED":
+                try:
+                    self.ops_memory.update_site_health(
+                        site_id,
+                        status="healthy",
+                        reason=reason,
+                        recent_failures=0,
+                    )
+                except OSError:
+                    pass
+
+            reclaimed_entries: list[Mapping[str, Any]] = []
+            nested = item.get("reclaimed")
+            if isinstance(nested, Sequence) and not isinstance(nested, (str, bytes)):
+                reclaimed_entries.extend(rec for rec in nested if isinstance(rec, Mapping))
+            elif act == "RECLAIMED":
+                reclaimed_entries.append(item)
+
+            for rec in reclaimed_entries:
+                rec_reason = str(rec.get("reason") or reason).strip()
+                is_stalled = bool(rec.get("stalled")) or ("stalled" in rec_reason.lower())
+                if not is_stalled:
+                    continue
+                rec_site = str(rec.get("site_id") or site_id).strip() or "primary"
+                rec_job = str(rec.get("job_id") or job_id).strip()
+                try:
+                    self.ops_memory.update_site_health(
+                        rec_site,
+                        status="degraded",
+                        reason=rec_reason or "stalled lease reclaimed",
+                        recent_failures=1,
+                    )
+                except OSError:
+                    pass
+                self._dispatch_executor_incident(
+                    {
+                        "kind": "STALLED_LEASE_RECLAIMED",
+                        "blame": "INFRA_FAULT",
+                        "site_id": rec_site,
+                        "job_id": rec_job,
+                        "reason": rec_reason or "stalled lease reclaimed",
+                    }
+                )
+
+    def _collect_site_health_snapshot(self) -> dict[str, dict[str, Any]]:
+        snapshot = self.ops_memory.all_site_health()
+        router = (
+            getattr(self.spool_executor, "router", None)
+            if self.spool_executor is not None
+            else None
+        )
+        endpoints = getattr(router, "endpoints", None) if router is not None else None
+        if router is not None and isinstance(endpoints, Sequence):
+            for ep in endpoints:
+                sid = str(getattr(ep, "site_id", "") or "").strip()
+                if not sid:
+                    continue
+                cached = router.cached_snapshot(sid) if hasattr(router, "cached_snapshot") else None
+                entry = dict(snapshot.get(sid) or {"site_id": sid})
+                if cached is not None:
+                    if getattr(cached, "maintenance_blocked", False):
+                        entry["status"] = "maintenance_blocked"
+                    elif not getattr(cached, "healthy", True):
+                        entry["status"] = "unhealthy"
+                    else:
+                        entry.setdefault("status", "healthy")
+                    detail = str(getattr(cached, "detail", "") or "").strip()
+                    if detail and not entry.get("reason"):
+                        entry["reason"] = detail
+                else:
+                    entry.setdefault("status", "unknown")
+                snapshot[sid] = entry
+        return snapshot
+
+    @classmethod
+    def _sanitize_recipe_override_params(cls, raw: Mapping[str, Any]) -> dict[str, Any]:
+        cleaned: dict[str, Any] = {}
+        for key, val in raw.items():
+            key_str = str(key).strip()
+            if not key_str or key_str.lower() in _FORBIDDEN_RECIPE_OVERRIDE_KEYS:
+                continue
+            if isinstance(val, Mapping):
+                nested = cls._sanitize_recipe_override_params(val)
+                if nested:
+                    cleaned[key_str] = nested
+            else:
+                cleaned[key_str] = copy.deepcopy(val)
+        return cleaned
+
+    def _apply_executor_ops_actions(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        fallback_site: str,
+    ) -> dict[str, int]:
+        """Apply strictly whitelisted Executor ops actions to ``ops_memory`` and site router."""
+        counts = {
+            "bad_nodes": 0,
+            "env_quirks": 0,
+            "site_cooldowns": 0,
+            "recipe_overrides": 0,
+        }
+        summary = str(payload.get("summary") or "").strip()
+
+        for entry in payload.get("bad_nodes") or ():
+            if isinstance(entry, str):
+                node_name = entry.strip()
+                site_id = fallback_site
+                reason = summary or "quarantined by executor"
+                ttl_s = DEFAULT_BAD_NODE_TTL_S
+            elif isinstance(entry, Mapping):
+                node_name = str(entry.get("node_name") or entry.get("node") or "").strip()
+                site_id = (
+                    str(entry.get("site_id") or entry.get("site") or fallback_site).strip()
+                    or fallback_site
+                )
+                reason = str(entry.get("reason") or summary or "quarantined by executor").strip()
+                raw_ttl = entry.get("ttl_s")
+                ttl_s = (
+                    float(raw_ttl)
+                    if isinstance(raw_ttl, (int, float))
+                    and not isinstance(raw_ttl, bool)
+                    and float(raw_ttl) > 0.0
+                    else DEFAULT_BAD_NODE_TTL_S
+                )
+            else:
+                continue
+            if node_name:
+                self.ops_memory.quarantine_node(
+                    site_id,
+                    node_name,
+                    reason=reason,
+                    ttl_s=ttl_s,
+                )
+                counts["bad_nodes"] += 1
+
+        for entry in payload.get("env_quirks") or ():
+            if not isinstance(entry, Mapping):
+                continue
+            site_id = (
+                str(entry.get("site_id") or entry.get("site") or fallback_site).strip()
+                or fallback_site
+            )
+            key = str(entry.get("key") or entry.get("id") or entry.get("name") or "").strip()
+            if not key:
+                continue
+            symptom = str(entry.get("symptom") or summary or "cluster quirk").strip()
+            mitigation = str(
+                entry.get("mitigation") or entry.get("fix") or summary or "applied mitigation"
+            ).strip()
+            raw_patch = entry.get("env_patch") or entry.get("env")
+            env_patch: dict[str, str] | None = None
+            if isinstance(raw_patch, Mapping):
+                env_patch = {
+                    str(k).strip(): str(v)
+                    for k, v in raw_patch.items()
+                    if str(k).strip()
+                    and str(k).strip().lower() not in _FORBIDDEN_RECIPE_OVERRIDE_KEYS
+                }
+            self.ops_memory.record_quirk(
+                site_id,
+                key,
+                symptom=symptom,
+                mitigation=mitigation,
+                env_patch=env_patch,
+            )
+            counts["env_quirks"] += 1
+
+        router = (
+            getattr(self.spool_executor, "router", None)
+            if self.spool_executor is not None
+            else None
+        )
+        raw_cooldowns = payload.get("site_cooldowns")
+        if isinstance(raw_cooldowns, Mapping):
+            for site_key, cd_val in raw_cooldowns.items():
+                site_id = str(site_key).strip()
+                if not site_id:
+                    continue
+                if isinstance(cd_val, Mapping):
+                    raw_ttl = cd_val.get("ttl_s", cd_val.get("seconds"))
+                    ttl_s = (
+                        float(raw_ttl)
+                        if isinstance(raw_ttl, (int, float))
+                        and not isinstance(raw_ttl, bool)
+                        and float(raw_ttl) > 0.0
+                        else _DEFAULT_SITE_COOLDOWN_TTL_S
+                    )
+                    reason = str(cd_val.get("reason") or summary or "executor cooldown").strip()
+                elif isinstance(cd_val, (int, float)) and not isinstance(cd_val, bool):
+                    ttl_s = max(1.0, float(cd_val))
+                    reason = summary or "executor cooldown"
+                else:
+                    continue
+                self.ops_memory.update_site_health(
+                    site_id,
+                    status="cooldown",
+                    reason=reason,
+                    recent_failures=1,
+                )
+                if router is not None and callable(getattr(router, "mark_site_unavailable", None)):
+                    try:
+                        router.mark_site_unavailable(site_id, reason=reason, ttl_s=ttl_s)
+                    except KeyError:
+                        self.log(
+                            f"[executor] site_cooldown target {site_id!r} not in site router; "
+                            "recorded in ops_memory only"
+                        )
+                counts["site_cooldowns"] += 1
+
+        raw_overrides = payload.get("recipe_overrides")
+        if isinstance(raw_overrides, Mapping) and raw_overrides:
+            override_items: list[tuple[str, Mapping[str, Any]]] = []
+            if (
+                isinstance(raw_overrides.get("recipe_id"), str)
+                and raw_overrides["recipe_id"].strip()
+            ):
+                override_items.append((raw_overrides["recipe_id"].strip(), raw_overrides))
+            else:
+                for rid_raw, spec_val in raw_overrides.items():
+                    rid = str(rid_raw).strip()
+                    if rid and isinstance(spec_val, Mapping):
+                        override_items.append((rid, spec_val))
+            for rid, spec_val in override_items:
+                existing = self.ops_memory.get_recipe(rid)
+                mode = str(
+                    spec_val.get("mode")
+                    or (existing.mode if existing is not None else "")
+                    or "ops_override"
+                ).strip()
+                desc = str(
+                    spec_val.get("description")
+                    or (existing.description if existing is not None else "")
+                    or summary
+                    or f"Executor override for {rid}"
+                ).strip()
+                raw_topos = spec_val.get("supported_topologies")
+                topos = (
+                    tuple(str(t).strip() for t in raw_topos if str(t).strip())
+                    if isinstance(raw_topos, Sequence) and not isinstance(raw_topos, (str, bytes))
+                    else (existing.supported_topologies if existing is not None else ())
+                )
+                raw_guar = spec_val.get("guarantees")
+                guarantees = (
+                    tuple(str(g).strip() for g in raw_guar if str(g).strip())
+                    if isinstance(raw_guar, Sequence) and not isinstance(raw_guar, (str, bytes))
+                    else (existing.guarantees if existing is not None else ())
+                )
+                if isinstance(spec_val.get("parameters"), Mapping):
+                    raw_params = dict(spec_val["parameters"])
+                else:
+                    raw_params = {
+                        k: v
+                        for k, v in spec_val.items()
+                        if str(k)
+                        not in (
+                            "recipe_id",
+                            "mode",
+                            "description",
+                            "supported_topologies",
+                            "guarantees",
+                            "verified_site",
+                        )
+                    }
+                safe_params = self._sanitize_recipe_override_params(raw_params)
+                verified_site = str(spec_val.get("verified_site") or fallback_site).strip()
+                self.ops_memory.record_recipe(
+                    rid,
+                    mode=mode,
+                    description=desc,
+                    supported_topologies=topos,
+                    guarantees=guarantees,
+                    parameters=safe_params,
+                    verified_site=verified_site,
+                )
+                counts["recipe_overrides"] += 1
+
+        return counts
+
+    def _run_executor_turn(
+        self,
+        incidents: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Run one TCB-isolated Executor ops turn in its dedicated reserved slot."""
+        if not self._executor_enabled():
+            return None
+        agent = self.role_agents.get(EXECUTOR_ROLE)
+        if agent is None:
+            return None
+
+        allowed_incident_keys = (
+            "kind",
+            "blame",
+            "recommended_action",
+            "site_id",
+            "site",
+            "task_id",
+            "job_id",
+            "stage_reached",
+            "stage",
+            "rc",
+            "reason",
+            "detail",
+            "stderr_tail",
+            "log_path",
+            "pending_jobs",
+            "queued_at",
+        )
+        sanitized_incidents: list[dict[str, Any]] = []
+        incident_task_ids: set[str] = set()
+        fallback_site = ""
+        for raw_inc in incidents:
+            if not isinstance(raw_inc, Mapping):
+                continue
+            item = {k: copy.deepcopy(raw_inc[k]) for k in allowed_incident_keys if k in raw_inc}
+            if not item:
+                continue
+            sanitized_incidents.append(item)
+            tid = str(item.get("task_id") or "").strip()
+            if tid:
+                incident_task_ids.add(tid)
+            if not fallback_site:
+                cand_site = str(item.get("site_id") or item.get("site") or "").strip()
+                if cand_site:
+                    fallback_site = cand_site
+        if not sanitized_incidents:
+            return None
+        fallback_site = fallback_site or self._default_site_id()
+
+        with self._executor_turn_lock:
+            self._executor_seq += 1
+            seq = self._executor_seq
+
+        system_prompt = self.system_prompts.get(EXECUTOR_ROLE)
+        if not system_prompt:
+            system_prompt = render_role_system_prompt(
+                EXECUTOR_ROLE,
+                self.task_spec,
+                self.workspace,
+                host_facts_path=self.workspace / HOST_FACTS_FILENAME,
+                max_attempts=self.max_attempts,
+            )
+            self.system_prompts[EXECUTOR_ROLE] = system_prompt
+
+        decision_path, dispatch_path = allocate_decision_path(
+            self.workspace,
+            EXECUTOR_ROLE,
+            EXECUTOR_ROLE,
+            attempt=seq,
+        )
+
+        # Build strictly structured blocked-task metadata (no Planner/Optimizer free text).
+        impacted_tasks: list[dict[str, Any]] = []
+        if self.orchestrator is not None:
+            try:
+                for t in list(self.orchestrator.graph.tasks):
+                    if t.status == "waiting_job" or t.id in incident_task_ids:
+                        impacted_tasks.append(
+                            {
+                                "task_id": t.id,
+                                "kind": t.kind,
+                                "status": t.status,
+                                "pool": t.pool,
+                                "gpus": t.gpus,
+                                "reason": (
+                                    f"waiting_job={t.waiting_job_id}"
+                                    if t.waiting_job_id
+                                    else "impacted_by_infra_incident"
+                                ),
+                            }
+                        )
+            except Exception:
+                pass
+
+        site_health = self._collect_site_health_snapshot()
+        prompt = build_executor_prompt(
+            workspace=self.workspace,
+            decision_path=decision_path,
+            ops_memory=self.ops_memory,
+            ops_memory_summary=self.ops_memory.format_summary(),
+            incidents=sanitized_incidents,
+            blocked_tasks=impacted_tasks,
+            site_health=site_health,
+        )
+
+        self.turn_executor.run(
+            TurnRequest(
+                role=EXECUTOR_ROLE,
+                task_id=EXECUTOR_ROLE,
+                task_kind=EXECUTOR_ROLE,
+                what=f"executor ops turn {seq} ({len(sanitized_incidents)} incident(s))",
+                prompt=prompt,
+                system_prompt=system_prompt,
+                backend=agent.backend,
+                model=agent.model,
+                reasoning_effort=agent.reasoning_effort,
+                extra_mcp_servers=agent.extra_mcp_servers,
+                cwd=self.workspace,
+                decision_file=decision_path,
+                dispatch_file=dispatch_path,
+                attempt=seq,
+                priority=Priority.CRITICAL,
+            )
+        )
+
+        try:
+            payload = read_and_validate_decision(
+                EXECUTOR_ROLE,
+                decision_path,
+                dispatch_path,
+                strict=True,
+            )
+        except DecisionValidationError as exc:
+            self.log(f"[executor] rejected invalid executor decision: {exc}")
+            return None
+        if payload is None:
+            self.log(f"[executor] wrote no fresh decision file at {decision_path}")
+            return None
+        mark_decision_consumed(decision_path)
+
+        decision = str(payload["decision"])
+        summary = str(payload["summary"])
+        if decision == "OPS_ACTION_APPLIED":
+            applied = self._apply_executor_ops_actions(payload, fallback_site=fallback_site)
+            self.log(f"[executor] OPS_ACTION_APPLIED ({applied}): {summary}")
+            try:
+                append_campaign_milestone(
+                    self.workspace,
+                    "EXECUTOR_OPS_ACTION_APPLIED",
+                    reason=summary,
+                    extra={"applied": applied, "incidents": len(sanitized_incidents)},
+                )
+            except OSError:
+                pass
+        elif decision == "NEED_AB_SANITY":
+            self.log(
+                f"[executor] NEED_AB_SANITY (site={payload.get('site_id', '')}, "
+                f"recipe={payload.get('recipe_id', '')}, "
+                f"target={payload.get('target_task_id', '')}): {summary}"
+            )
+            try:
+                append_campaign_milestone(
+                    self.workspace,
+                    "EXECUTOR_NEED_AB_SANITY",
+                    reason=summary,
+                    task_id=str(payload.get("target_task_id") or ""),
+                    extra={
+                        "site_id": str(payload.get("site_id") or fallback_site),
+                        "recipe_id": str(payload.get("recipe_id") or ""),
+                    },
+                )
+            except OSError:
+                pass
+        elif decision == "INFRA_RESOLVED":
+            self.log(f"[executor] INFRA_RESOLVED: {summary}")
+            try:
+                append_campaign_milestone(
+                    self.workspace,
+                    "EXECUTOR_INFRA_RESOLVED",
+                    reason=summary,
+                )
+            except OSError:
+                pass
+        elif decision == "INFRA_ESCALATE":
+            blocker = str(payload.get("blocker") or summary).strip()
+            self.log(f"[executor] INFRA_ESCALATE: {blocker}")
+            esc_record = {
+                "at": utc_now(),
+                "decision": decision,
+                "blocker": blocker,
+                "summary": summary,
+                "incidents": sanitized_incidents,
+            }
+            try:
+                self.ops_memory.ops_dir.mkdir(parents=True, exist_ok=True)
+                esc_path = self.ops_memory.ops_dir / ESCALATIONS_FILENAME
+                with esc_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(esc_record, sort_keys=True, ensure_ascii=False) + "\n")
+                    handle.flush()
+            except OSError:
+                pass
+            try:
+                append_campaign_milestone(
+                    self.workspace,
+                    "EXECUTOR_INFRA_ESCALATE",
+                    reason=blocker,
+                    extra={"summary": summary},
+                )
+            except OSError:
+                pass
+
+        return payload
+
+    def _maybe_gc_terminal_worktree(self, task: PerfTask, outcome: WorkerOutcome) -> None:
+        """Archive refs/patches and remove worktrees when tasks reach terminal state."""
+        if not self.enable_worktree_gc:
+            return
+        if task.status not in ("done", "failed", "abandoned"):
+            return
+
+        worktrees_root = self.workspace / WORKTREES_DIRNAME
+        if not worktrees_root.is_dir():
+            return
+
+        integrated_map = read_json(worktrees_root / INTEGRATED_FILENAME) or {}
+        candidate_ids: list[str] = []
+
+        own_wt = worktrees_root / task.id
+        if own_wt.exists() and not own_wt.is_symlink():
+            if task.status == "done":
+                is_integrated = bool(outcome.landed or task.id in integrated_map)
+                if is_integrated and not self._has_downstream_verify_task(task.id):
+                    candidate_ids.append(task.id)
+            else:
+                candidate_ids.append(task.id)
+
+        if task.kind == "verify_and_land" and task.status == "done" and outcome.landed:
+            target_id = (task.ref or (task.depends_on[0] if task.depends_on else "")).strip()
+            if target_id and target_id not in candidate_ids:
+                target_wt = worktrees_root / target_id
+                if (
+                    target_wt.exists()
+                    and not target_wt.is_symlink()
+                    and not self._has_downstream_verify_task(target_id)
+                ):
+                    candidate_ids.append(target_id)
+
+        if not candidate_ids:
+            return
+
+        try:
+            report = gc_terminal_worktrees(
+                self.workspace,
+                self.repo_path,
+                task_ids=candidate_ids,
+            )
+        except Exception as exc:
+            self.log(f"[worktree-gc] auto GC failed for {candidate_ids} (ignored): {exc}")
+            return
+        if report.removed:
+            self.log(
+                f"[worktree-gc] archived & removed terminal worktree(s): "
+                f"{', '.join(report.removed)} (refs={len(report.archived_refs)}, "
+                f"patches={len(report.patch_paths)})"
+            )
+        if report.errors:
+            self.log(f"[worktree-gc] warnings for {candidate_ids}: {'; '.join(report.errors)}")
 
     # ------------------------------------------------------------ heartbeats
     def _write_heartbeat(self) -> None:
@@ -1698,6 +2548,8 @@ class PerfOptimizeV2Workflow:
         self.workspace.mkdir(parents=True, exist_ok=True)
         for dirname in (RECEIPTS_DIRNAME, MILESTONES_DIRNAME, DISPATCH_DIRNAME, TASKS_DIRNAME):
             (self.workspace / dirname).mkdir(parents=True, exist_ok=True)
+        self._bootstrap_ops_memory_recipes()
+        self._bind_spool_exclude_nodes()
 
         repo_path = Path(self.task_spec.identity.trtllm_repo_path)
         base_commit = _git_stdout(repo_path, "rev-parse", "HEAD")
@@ -4099,7 +4951,16 @@ class PerfOptimizeV2Workflow:
                 raw_res[prov_key] = prov_val
         if str(raw_res.get("decision", "")).upper() == "BLOCKED":
             self._clear_async_job(task.id)
-            return WorkerOutcome.from_raw(raw_res), None, ctx
+            attribution = self._attribute_and_maybe_dispatch_infra_failure(
+                task=task,
+                default_stage="bench",
+                raw_res=raw_res,
+                job_rc=job_rc,
+                target_task_id=target_id,
+                meta=async_rec.get("meta") if isinstance(async_rec.get("meta"), Mapping) else None,
+            )
+            blocked_payload = {**dict(raw_res), "failure_attribution": attribution.to_dict()}
+            return WorkerOutcome.from_raw(blocked_payload), None, ctx
 
         has_any_bench_output = bool(
             raw_res.get("raw_result_paths")
@@ -4123,9 +4984,18 @@ class PerfOptimizeV2Workflow:
             detail = str(
                 raw_res.get("detail") or raw_res.get("error") or f"exit rc={job_rc}"
             ).strip()
+            attribution = self._attribute_and_maybe_dispatch_infra_failure(
+                task=task,
+                default_stage="bench",
+                raw_res=raw_res,
+                job_rc=job_rc,
+                target_task_id=target_id,
+                meta=async_rec.get("meta") if isinstance(async_rec.get("meta"), Mapping) else None,
+            )
             self.log(
                 f"[check-runner] transient bench failure/timeout for {target_id} "
-                f"(job={rec_job_id}, rc={job_rc}): {detail}; returning BLOCKED(environment)"
+                f"(job={rec_job_id}, rc={job_rc}, blame={attribution.blame}): {detail}; "
+                "returning BLOCKED(environment)"
             )
             return (
                 WorkerOutcome(
@@ -4135,7 +5005,7 @@ class PerfOptimizeV2Workflow:
                         f"async bench job {rec_job_id or target_id} did not produce benchmark "
                         f"outputs (rc={job_rc}): {detail}"
                     ),
-                    payload=dict(raw_res),
+                    payload={**dict(raw_res), "failure_attribution": attribution.to_dict()},
                 ),
                 None,
                 ctx,
@@ -4226,6 +5096,18 @@ class PerfOptimizeV2Workflow:
         raw_res = _as_result_mapping(raw_out)
         if not raw_res:
             return None
+        raw_rc = raw_res.get("rc")
+        if task is not None and (
+            raw_res.get("ok") is False
+            or str(raw_res.get("decision", "")).upper() == "BLOCKED"
+            or (isinstance(raw_rc, int) and not isinstance(raw_rc, bool) and raw_rc != 0)
+        ):
+            self._attribute_and_maybe_dispatch_infra_failure(
+                task=task,
+                default_stage="bench",
+                raw_res=raw_res,
+                target_task_id=target_task_id,
+            )
 
         receipt, _ = self._build_and_sign_bench_receipt(
             task,
@@ -4727,6 +5609,22 @@ class PerfOptimizeV2Workflow:
             blackboard_index_path=self.blackboard.index_path,
             max_attempts=self.max_attempts,
         )
+        eff_planner_res = int(getattr(turn, "planner_reserved", 1))
+        eff_exec_res = int(getattr(turn, "executor_reserved", 0))
+        eff_worker_slots = (
+            int(turn.worker_slots)
+            if getattr(turn, "worker_slots", None) is not None
+            else max(1, int(turn.max_parallel) - (eff_planner_res + eff_exec_res))
+        )
+        telemetry_hdr = "## Concurrency & Bottleneck Telemetry\n\n"
+        if telemetry_hdr in raw_prompt:
+            slot_line = (
+                f"- Slot budget: `max_parallel={turn.max_parallel}`, "
+                f"`worker_slots={eff_worker_slots}`, "
+                f"`planner_reserved={eff_planner_res}`, "
+                f"`executor_reserved={eff_exec_res}`\n"
+            )
+            raw_prompt = raw_prompt.replace(telemetry_hdr, telemetry_hdr + slot_line, 1)
         prepared = self.primers.prepare_prompt(
             "planner",
             raw_prompt,
@@ -5034,6 +5932,8 @@ class PerfOptimizeV2Workflow:
         sweep_raw: Any,
         decision_path: Path | None = None,
         turn_dir: Path | None = None,
+        job_rc: int | None = None,
+        meta: Mapping[str, Any] | None = None,
     ) -> WorkerOutcome:
         sweep_res = _as_result_mapping(sweep_raw)
         if isinstance(sweep_raw, WorkerOutcome) and sweep_raw.decision not in (
@@ -5043,6 +5943,13 @@ class PerfOptimizeV2Workflow:
         ):
             return sweep_raw
         if sweep_res.get("ok") is False or str(sweep_res.get("decision", "")).upper() == "BLOCKED":
+            attribution = self._attribute_and_maybe_dispatch_infra_failure(
+                task=task,
+                default_stage="bench",
+                raw_res=sweep_res,
+                job_rc=job_rc,
+                meta=meta,
+            )
             return WorkerOutcome(
                 decision="BLOCKED",
                 blocked_reason=str(sweep_res.get("blocked_reason") or "environment"),
@@ -5052,7 +5959,11 @@ class PerfOptimizeV2Workflow:
                     or sweep_res.get("error")
                     or f"frontier_scout sweep_plan failed for {task.id}"
                 ),
-                payload={**dict(payload), "sweep_result": sweep_res},
+                payload={
+                    **dict(payload),
+                    "sweep_result": sweep_res,
+                    "failure_attribution": attribution.to_dict(),
+                },
             )
         head_sha = self._current_head()
         site_prov = _extract_site_provenance(sweep_res)
@@ -5302,6 +6213,10 @@ class PerfOptimizeV2Workflow:
                     sweep_raw=sweep_raw,
                     decision_path=Path(dec_path_str) if dec_path_str else None,
                     turn_dir=Path(turn_dir_str) if turn_dir_str else None,
+                    job_rc=job_rc,
+                    meta=async_rec.get("meta")
+                    if isinstance(async_rec.get("meta"), Mapping)
+                    else None,
                 )
 
         adopted = find_adoptable_decision(self.workspace, task.id, "analyst", attempt=task.attempts)
@@ -5724,13 +6639,25 @@ class PerfOptimizeV2Workflow:
         self,
         task: PerfTask,
         raw: Any,
+        *,
+        job_rc: int | None = None,
+        meta: Mapping[str, Any] | None = None,
     ) -> WorkerOutcome | None:
         assert self.preflight_result is not None
         if isinstance(raw, WorkerOutcome) and raw.decision not in ("DONE", ""):
             return raw
         raw_map = _as_result_mapping(raw)
         if str(raw_map.get("decision", "")).upper() == "BLOCKED":
-            return WorkerOutcome.from_raw(raw_map)
+            attribution = self._attribute_and_maybe_dispatch_infra_failure(
+                task=task,
+                default_stage="accuracy",
+                raw_res=raw_map,
+                job_rc=job_rc,
+                meta=meta,
+            )
+            return WorkerOutcome.from_raw(
+                {**dict(raw_map), "failure_attribution": attribution.to_dict()}
+            )
 
         if isinstance(raw, MilestoneReceipt):
             signed_ms = _sign_receipt_compat(raw, hmac_key=self._receipt_hmac_key)
@@ -5745,14 +6672,21 @@ class PerfOptimizeV2Workflow:
                 search_dirs=(self.workspace / MILESTONES_DIRNAME / task.id,),
             )
             raw_rc = raw_map.get("rc")
-            rc_val: int | None = None
+            rc_val: int | None = job_rc
             if raw_rc is not None and not isinstance(raw_rc, bool):
                 try:
                     rc_val = int(raw_rc)
                 except (TypeError, ValueError):
-                    rc_val = None
+                    rc_val = job_rc
             job_failed = (raw_map.get("ok") is False) or (rc_val is not None and rc_val != 0)
             if job_failed and not accuracy_scores:
+                attribution = self._attribute_and_maybe_dispatch_infra_failure(
+                    task=task,
+                    default_stage="accuracy",
+                    raw_res=raw_map,
+                    job_rc=rc_val,
+                    meta=meta,
+                )
                 detail = str(raw_map.get("detail") or raw_map.get("summary") or "").strip()
                 summary = (
                     f"milestone_reconcile {task.id} failed without valid L2 accuracy results "
@@ -5770,6 +6704,7 @@ class PerfOptimizeV2Workflow:
                         "ok": False,
                         "rc": rc_val,
                         "l2_results_missing": True,
+                        "failure_attribution": attribution.to_dict(),
                         **({"detail": detail} if detail else {}),
                     },
                 )
@@ -5854,7 +6789,12 @@ class PerfOptimizeV2Workflow:
                 )
             raw = _call_collect_method(collect_fn, async_rec.get("meta") or {}, rc=job_rc)
             self._clear_async_job(task.id)
-            early = self._materialize_milestone_receipt_from_raw(task, raw)
+            early = self._materialize_milestone_receipt_from_raw(
+                task,
+                raw,
+                job_rc=job_rc,
+                meta=async_rec.get("meta") if isinstance(async_rec.get("meta"), Mapping) else None,
+            )
             if early is not None:
                 return early
 
@@ -6095,7 +7035,14 @@ class PerfOptimizeV2Workflow:
             },
         )
 
-    def _finalize_profile_capture_result(self, task: PerfTask, raw: Any) -> WorkerOutcome:
+    def _finalize_profile_capture_result(
+        self,
+        task: PerfTask,
+        raw: Any,
+        *,
+        job_rc: int | None = None,
+        meta: Mapping[str, Any] | None = None,
+    ) -> WorkerOutcome:
         if isinstance(raw, WorkerOutcome):
             outcome = raw
         elif isinstance(raw, Mapping) and "decision" in raw:
@@ -6120,12 +7067,32 @@ class PerfOptimizeV2Workflow:
                     payload={"artifacts": arts, **raw_map},
                 )
             else:
+                attribution = self._attribute_and_maybe_dispatch_infra_failure(
+                    task=task,
+                    default_stage="bench",
+                    raw_res=raw_map,
+                    job_rc=job_rc,
+                    meta=meta,
+                )
                 outcome = WorkerOutcome(
                     decision="BLOCKED",
                     blocked_reason=str(raw_map.get("blocked_reason") or "environment"),
                     summary=detail,
-                    payload={"artifacts": arts, **raw_map},
+                    payload={
+                        "artifacts": arts,
+                        **raw_map,
+                        "failure_attribution": attribution.to_dict(),
+                    },
                 )
+        if outcome.decision == "BLOCKED" and "failure_attribution" not in outcome.payload:
+            attribution = self._attribute_and_maybe_dispatch_infra_failure(
+                task=task,
+                default_stage="bench",
+                raw_res=outcome.payload or {"detail": outcome.summary or outcome.note},
+                job_rc=job_rc,
+                meta=meta,
+            )
+            outcome.payload["failure_attribution"] = attribution.to_dict()
         if outcome.decision in ("DONE", "ANALYSIS_READY"):
             self._write_task_receipt(
                 task,
@@ -6167,7 +7134,12 @@ class PerfOptimizeV2Workflow:
                 )
             raw = _call_collect_method(collect_fn, async_rec.get("meta") or {}, rc=job_rc)
             self._clear_async_job(task.id)
-            return self._finalize_profile_capture_result(task, raw)
+            return self._finalize_profile_capture_result(
+                task,
+                raw,
+                job_rc=job_rc,
+                meta=async_rec.get("meta") if isinstance(async_rec.get("meta"), Mapping) else None,
+            )
 
         def _profile_invoke_kwargs(profile_out_dir: Path) -> dict[str, Any]:
             ref_id = task.ref.strip() if task.ref else ""
@@ -6373,6 +7345,7 @@ class PerfOptimizeV2Workflow:
                     summary=outcome.summary or outcome.note,
                     artifact_paths=artifacts,
                 )
+        self._maybe_gc_terminal_worktree(task, outcome)
 
     # --------------------------------------------------------------- deliver
     def deliver(self, verdict: str) -> Path:
@@ -6652,7 +7625,16 @@ class PerfOptimizeV2Workflow:
     ) -> Callable[[], Mapping[str, Any] | None] | None:
         """Build the periodic background lease supervision callback for ``PerfGraphOrchestrator``."""
         if self._lease_tick_fn is not None:
-            return self._lease_tick_fn
+            custom_tick = self._lease_tick_fn
+
+            def _observed_custom_lease_tick() -> Mapping[str, Any] | None:
+                raw = custom_tick()
+                payload = _normalize_lease_decision_payload(raw)
+                if payload:
+                    self._observe_lease_tick_result(payload)
+                return raw
+
+            return _observed_custom_lease_tick
         if not self.enable_auto_lease:
             return None
 
@@ -6736,6 +7718,7 @@ class PerfOptimizeV2Workflow:
                             self._record_lease_reclaimed_milestone(payload)
                     else:
                         self._record_nested_reclaimed_milestones(payload)
+                self._observe_lease_tick_result(payload)
                 return payload
 
             return _delegated_lease_tick
@@ -6789,6 +7772,16 @@ class PerfOptimizeV2Workflow:
         lease_idle_since: dict[str, float] = {}
 
         def _lease_tick() -> dict[str, Any] | None:
+            site_id = self._default_site_id()
+            eff_lease_spec = lease_spec
+            try:
+                dyn_excluded = self.ops_memory.active_excluded_nodes(site_id)
+                if dyn_excluded:
+                    merged_excl = tuple(dict.fromkeys((*lease_spec.exclude_nodes, *dyn_excluded)))
+                    if merged_excl != lease_spec.exclude_nodes:
+                        eff_lease_spec = replace(lease_spec, exclude_nodes=merged_excl)
+            except Exception:
+                pass
             call_kwargs: dict[str, Any] = {}
             if _fn_accepts_param(ensure_fn, "broker_backend"):
                 call_kwargs["broker_backend"] = broker_backend
@@ -6796,6 +7789,10 @@ class PerfOptimizeV2Workflow:
                 call_kwargs["session_entry_script"] = session_entry_script
             if _fn_accepts_param(ensure_fn, "idle_since"):
                 call_kwargs["idle_since"] = lease_idle_since
+            if _fn_accepts_param(ensure_fn, "exclude_nodes_fn"):
+                call_kwargs["exclude_nodes_fn"] = self.ops_memory.active_excluded_nodes
+            if _fn_accepts_param(ensure_fn, "site_id"):
+                call_kwargs["site_id"] = site_id
             if env_spec.lease is not None:
                 if env_spec.lease.max_nodes is not None and _fn_accepts_param(
                     ensure_fn, "max_nodes"
@@ -6805,11 +7802,11 @@ class PerfOptimizeV2Workflow:
                     ensure_fn, "max_concurrent_leases"
                 ):
                     call_kwargs["max_concurrent_leases"] = env_spec.lease.max_concurrent_leases
-            decision = ensure_fn(lease_spec, spool_local_dir, **call_kwargs)
+            decision = ensure_fn(eff_lease_spec, spool_local_dir, **call_kwargs)
             payload = _normalize_lease_decision_payload(
                 decision,
-                default_nodes=lease_spec.nodes,
-                default_wall_time=lease_spec.wall_time,
+                default_nodes=eff_lease_spec.nodes,
+                default_wall_time=eff_lease_spec.wall_time,
             )
             if payload:
                 act_upper = str(payload.get("action") or "").strip().upper()
@@ -6822,6 +7819,7 @@ class PerfOptimizeV2Workflow:
                         self._record_lease_reclaimed_milestone(payload)
                 else:
                     self._record_nested_reclaimed_milestones(payload)
+                self._observe_lease_tick_result(payload)
             return payload
 
         return _lease_tick
@@ -6880,6 +7878,8 @@ class PerfOptimizeV2Workflow:
             on_heartbeat=self._write_heartbeat,
             on_lease_tick=lease_tick_fn,
             lease_tick_interval_s=self.lease_tick_interval_s,
+            on_executor_incident=(self._run_executor_turn if self._executor_enabled() else None),
+            executor_cooldown_s=self.executor_cooldown_s,
         )
 
         self._stopped_event.clear()

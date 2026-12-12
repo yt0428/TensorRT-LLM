@@ -3,10 +3,11 @@
 
 """Explicit per-role agent routing for ``perf_optimize_v2``.
 
-Every role (``planner``, ``analyst``, ``optimizer``, ``challenger``) resolves its
-backend, model, and reasoning effort strictly from ``agents.defaults`` and
-``agents.roles.<role>`` in the merged task/site spec. Nothing is inferred from
-host environment variables so runs remain reproducible across machines.
+Every role (``planner``, ``analyst``, ``optimizer``, ``challenger``, and the reserved
+infrastructure operations role ``executor``) resolves its backend, model, and
+reasoning effort strictly from ``agents.defaults`` and ``agents.roles.<role>`` in the
+merged task/site spec. Nothing is inferred from host environment variables so runs remain
+reproducible across machines.
 """
 
 from __future__ import annotations
@@ -16,7 +17,11 @@ from typing import Any, Mapping, Sequence
 
 from ..spec.site_schema import AGENT_BACKENDS, validate_agents_block
 
-ROLES: tuple[str, ...] = ("planner", "analyst", "optimizer", "challenger")
+EXECUTOR_ROLE: str = "executor"
+PLANNER_ROLES: frozenset[str] = frozenset({"planner"})
+WORKER_ROLES: tuple[str, ...] = ("analyst", "optimizer", "challenger")
+RESERVED_OPS_ROLES: frozenset[str] = frozenset({EXECUTOR_ROLE})
+ROLES: tuple[str, ...] = ("planner", "analyst", "optimizer", "challenger", EXECUTOR_ROLE)
 READ_ONLY_ROLES: frozenset[str] = frozenset({"analyst", "challenger"})
 STATELESS_ROLES: frozenset[str] = frozenset({"challenger"})
 AGENTS_FIELD = "agents"
@@ -152,10 +157,14 @@ def resolve_role_agent(task_data: Mapping[str, Any], role: str) -> RoleAgentConf
 __all__ = [
     "AGENTS_FIELD",
     "AgentConfigError",
+    "EXECUTOR_ROLE",
+    "PLANNER_ROLES",
     "READ_ONLY_ROLES",
+    "RESERVED_OPS_ROLES",
     "ROLES",
     "RoleAgentConfig",
     "STATELESS_ROLES",
+    "WORKER_ROLES",
     "resolve_role_agent",
     "resolve_role_agents",
 ]

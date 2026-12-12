@@ -17,6 +17,7 @@ from agent_flow.workflows.perf_optimize_v2.agents.prompts import (
     ALL_TAGS,
     build_analyst_context_bundle,
     build_challenger_prompt,
+    build_executor_prompt,
     build_optimizer_prompt,
     build_planner_prompt,
     build_system_prompts,
@@ -614,3 +615,100 @@ def test_build_optimizer_prompt_injects_healthy_spool_and_cold_spool_auto_lease_
     assert f'spool: "{remote_a}"' in prompt_from_res
     assert "`site-b`" in prompt_from_res
     assert "PERFOPT_ALLOW_COLD_SPOOL=1" in prompt_from_res
+
+
+def test_executor_system_prompt_and_turn_prompt_bundle(tmp_path: Path) -> None:
+    """Executor renders strict TCB red lines and builds an ops_memory-backed turn prompt."""
+    from agent_flow.workflows.perf_optimize_v2.execution.ops_memory import OpsMemoryStore
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    spec = _make_task_spec(repo)
+
+    sys_prompt = render_role_system_prompt("executor", spec, ws)
+    assert "You are the **Executor**" in sys_prompt
+    assert "Four-Branch Separation of Powers" in sys_prompt
+    assert "Zero-Trust TCB" in sys_prompt
+    assert "canonical_serving_config.yaml" in sys_prompt
+    assert "Eval Harness" in sys_prompt
+    assert "BenchReceipt" in sys_prompt
+    assert "NEED_AB_SANITY" in sys_prompt
+    assert "OPS_ACTION_APPLIED" in sys_prompt
+    assert "INFRA_RESOLVED" in sys_prompt
+    assert "INFRA_ESCALATE" in sys_prompt
+    assert "distilled_single_node_spool" in sys_prompt
+    assert "distilled_nvl72_gang_py_rsh" in sys_prompt
+    assert "distilled_multistep_broker" in sys_prompt
+    assert "distilled_multistep_slurm" in sys_prompt
+    assert str((ws / "ops_memory").resolve()) in sys_prompt
+
+    ops_store = OpsMemoryStore(ws / "ops_memory")
+    ops_store.quarantine_node("site-a", "gpu-node-04", reason="Xid 79", ttl_s=7200.0)
+    ops_store.record_quirk(
+        "site-a",
+        "triton_local_tmp",
+        symptom="Errno 521 on shared cache",
+        mitigation="Pin TRITON_CACHE_DIR under /tmp",
+        env_patch={"TRITON_CACHE_DIR": "/tmp/triton"},
+    )
+    ops_store.update_site_health(
+        "site-a",
+        status="degraded",
+        reason="1 quarantined node",
+        avg_queue_s=45.0,
+        recent_failures=1,
+    )
+
+    blocked = PerfTask(
+        id="opt-moe-1",
+        kind="optimize",
+        goal="Optimize MoE dispatch overlap",
+        status="pending",
+        pool="bench",
+        gpus=8,
+    )
+    turn_prompt = build_executor_prompt(
+        workspace=ws,
+        decision_path=ws / "tasks" / "ops-001" / "decisions" / "executor-a1-001.yaml",
+        ops_memory=ops_store,
+        incidents=[
+            {
+                "blame": "INFRA_FAULT",
+                "site_id": "site-a",
+                "task_id": "opt-moe-1",
+                "stage_reached": "startup",
+                "rc": 137,
+                "reason": "GPU Xid 79 during NCCL init",
+                "stderr_tail": "NVRM: Xid 79, GPU has fallen off the bus",
+                "log_path": "/shared/logs/job-99.log",
+            }
+        ],
+        blocked_tasks=[blocked],
+        run_request={
+            "run_id": "run-99",
+            "task_id": "opt-moe-1",
+            "exec_recipe_id": "distilled_nvl72_gang_py_rsh",
+            "expected_gpus": 8,
+        },
+        extra_notes=["Verify peer site queue depth before failover."],
+    )
+
+    assert "# Executor Operations Turn" in turn_prompt
+    assert "## Structured RunRequest (Frozen TCB Contract)" in turn_prompt
+    assert "run_id: run-99" in turn_prompt
+    assert "## Infrastructure Incidents & Fault Events" in turn_prompt
+    assert "GPU Xid 79 during NCCL init" in turn_prompt
+    assert "## Blocked / Impacted Tasks" in turn_prompt
+    assert "`opt-moe-1`" in turn_prompt
+    assert "## Site Health & Active Exclusions" in turn_prompt
+    assert "`gpu-node-04`" in turn_prompt
+    assert "## Available Distilled Python Execution Recipes" in turn_prompt
+    assert "distilled_single_node_spool" in turn_prompt
+    assert "distilled_nvl72_gang_py_rsh" in turn_prompt
+    assert "distilled_multistep_broker" in turn_prompt
+    assert "distilled_multistep_slurm" in turn_prompt
+    assert "## Persistent Operations Memory (`ops_memory/`)" in turn_prompt
+    assert "triton_local_tmp" in turn_prompt
+    assert "executor-a1-001.yaml" in turn_prompt

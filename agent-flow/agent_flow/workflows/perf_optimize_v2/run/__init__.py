@@ -1,8 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Runtime control plane (graph, blackboard, orchestrator, integration) for ``perf_optimize_v2``."""
+"""Runtime control plane (graph, blackboard, orchestrator, integration, archive) for ``perf_optimize_v2``."""
 
+from .archive import (
+    ARCHIVE_DIRNAME,
+    ARCHIVE_MANIFEST_FILENAME,
+    ARCHIVE_REF_PREFIX,
+    GIT_BUNDLE_FILENAME,
+    TERMINAL_TASK_STATUSES,
+    CampaignArchiveReport,
+    LargeArtifactRecord,
+    WorktreeGcReport,
+    archive_campaign_workspace,
+    gc_terminal_worktrees,
+)
 from .blackboard import (
     BLACKBOARD_DIRNAME,
     BlackboardStore,
@@ -56,17 +68,23 @@ from .orchestrator import (
 )
 
 __all__ = [
+    "ARCHIVE_DIRNAME",
+    "ARCHIVE_MANIFEST_FILENAME",
+    "ARCHIVE_REF_PREFIX",
     "BLACKBOARD_DIRNAME",
     "BlackboardStore",
     "CallbackPerfServices",
+    "CampaignArchiveReport",
     "DEFAULT_MAX_REBASE_RETRIES",
     "FalsifiedEntry",
     "FinalCheckResult",
     "FrontierState",
+    "GIT_BUNDLE_FILENAME",
     "GRAPH_FILENAME",
     "GraphRevision",
     "IntegrationOutcome",
     "JobPollResult",
+    "LargeArtifactRecord",
     "MAX_ATTEMPTS",
     "NOTIFY_MODES",
     "ORCHESTRATOR_STATUSES",
@@ -84,10 +102,14 @@ __all__ = [
     "PreIntegrateGateResult",
     "STATUSES",
     "TASK_KINDS",
+    "TERMINAL_TASK_STATUSES",
     "WorkerOutcome",
+    "WorktreeGcReport",
     "apply_revision",
+    "archive_campaign_workspace",
     "critical_path_minutes",
     "find_cycle",
+    "gc_terminal_worktrees",
     "next_to_start",
     "post_feedback",
     "read_json",
