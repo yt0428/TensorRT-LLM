@@ -1321,6 +1321,30 @@ def build_executor_prompt(
     )
     sections: list[str] = ["\n".join(header_lines)]
 
+    budget_line = (
+        "1. **Strict Time Budget**: complete this `dispatch` turn in **< 2-3 minutes** "
+        "(hard timeout **8m** / 480s; `incident` turns: < 3-4 minutes / hard timeout 10m).\n"
+        if clean_mode == "dispatch"
+        else "1. **Strict Time Budget**: complete this `incident` turn in **< 3-4 minutes** "
+        "(hard timeout **10m** / 600s; `dispatch` turns: < 2-3 minutes / hard timeout 8m).\n"
+    )
+    sections.append(
+        "## Fast-Turn Operational Discipline\n\n"
+        + budget_line
+        + "2. **Submit & Yield Immediately (Zero Polling)**: NEVER `sleep` or poll waiting "
+        "for Slurm jobs to enter `RUNNING` or benchmarks to finish inside an Executor turn — "
+        "write the spool/job script, ensure or submit at most one Slurm lease if needed, write "
+        "`executor_job.json`, and **IMMEDIATELY write `JOB_SUBMITTED`** so the 0-token Python "
+        "watcher takes over.\n"
+        "3. **Zero Source-Tree Wandering**: NEVER grep or explore `agent-flow/` or target "
+        "model source code during Executor turns — read ONLY `run_request.json`, "
+        "`ops_memory/`, `site*.yaml`, and `reference_recipes/README.md` (use `README.md` "
+        "first instead of reading large reference `.py` files line by line).\n"
+        "4. **Batch Cluster Calls**: combine cluster status checks into a single shell call "
+        "and respect cluster CLI rate limits (never call rate-limited helpers in a tight "
+        "retry loop)."
+    )
+
     if req_map:
         req_yaml = yaml.safe_dump(req_map, sort_keys=True, allow_unicode=True).strip()
         sections.append(

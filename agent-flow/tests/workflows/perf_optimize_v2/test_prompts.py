@@ -622,6 +622,13 @@ def test_executor_system_prompt_and_turn_prompt_bundle(tmp_path: Path) -> None:
     assert "distilled_multistep_broker" in sys_prompt
     assert "distilled_multistep_slurm" in sys_prompt
     assert str((ws / "ops_memory").resolve()) in sys_prompt
+    assert "## Fast-Turn Operational Discipline" in sys_prompt
+    assert "Strict Time Budget" in sys_prompt
+    assert "8m" in sys_prompt and "10m" in sys_prompt
+    assert "NEVER `sleep` or poll" in sys_prompt
+    assert "NEVER grep or explore `agent-flow/`" in sys_prompt
+    assert "reference_recipes/README.md" in sys_prompt
+    assert "Batch Cluster Calls" in sys_prompt
 
     ops_store = OpsMemoryStore(ws / "ops_memory")
     ops_store.quarantine_node("site-a", "gpu-node-04", reason="Xid 79", ttl_s=7200.0)
@@ -691,6 +698,12 @@ def test_executor_system_prompt_and_turn_prompt_bundle(tmp_path: Path) -> None:
     assert "## Persistent Operations Memory (`ops_memory/`)" in turn_prompt
     assert "triton_local_tmp" in turn_prompt
     assert "executor-a1-001.yaml" in turn_prompt
+    assert "## Fast-Turn Operational Discipline" in turn_prompt
+    assert "Strict Time Budget" in turn_prompt
+    assert "NEVER `sleep` or poll" in turn_prompt
+    assert "NEVER grep or explore `agent-flow/`" in turn_prompt
+    assert "reference_recipes/README.md" in turn_prompt
+    assert "Batch Cluster Calls" in turn_prompt
 
     # Dispatch mode renders RunRequest, site configs, cluster skills, reference_recipes_dir, and JOB_SUBMITTED rules.
     dispatch_prompt = build_executor_prompt(
@@ -711,6 +724,13 @@ def test_executor_system_prompt_and_turn_prompt_bundle(tmp_path: Path) -> None:
         reference_recipes_dir=tmp_path / "reference_recipes",
     )
     assert "Mode: `dispatch" in dispatch_prompt
+    assert "## Fast-Turn Operational Discipline" in dispatch_prompt
+    assert "Strict Time Budget" in dispatch_prompt
+    assert "8m" in dispatch_prompt and "480s" in dispatch_prompt
+    assert "NEVER `sleep` or poll" in dispatch_prompt
+    assert "NEVER grep or explore `agent-flow/`" in dispatch_prompt
+    assert "reference_recipes/README.md" in dispatch_prompt
+    assert "Batch Cluster Calls" in dispatch_prompt
     assert "## Dispatch Execution Protocol (0-Token Suspension)" in dispatch_prompt
     assert "JOB_SUBMITTED" in dispatch_prompt
     assert "run_request.json" in dispatch_prompt
