@@ -1185,3 +1185,102 @@ def test_inspect_collected_outputs_reads_sibling_compute_env_and_skips_infra_key
     bad = inspect_collected_outputs(out_dir, run_spec=spec)
     assert bad["provenance_ok"] is False
     assert any("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" in v for v in bad["violations"])
+
+
+def test_per_recipe_id_baseline_no_cross_deployment_drift_and_done_sh_env_fallback(
+    tmp_path: Path,
+) -> None:
+    """Disagg followed by Agg must not trip recipe_drifted, and 1N done/<job>.sh supplies compute env."""
+    ws = tmp_path / "ws_recipe"
+    ops = OpsMemoryStore(ws / "ops_memory")
+    spool = tmp_path / "spool"
+    (spool / "done").mkdir(parents=True)
+
+    dispatched: list[RunRequest] = []
+
+    def _dispatch(req: RunRequest) -> ExecutorJobHandle:
+        dispatched.append(req)
+        jid = req.request_id
+        return ExecutorJobHandle(
+            job_id=jid,
+            watch_path=str(spool / "done" / f"{jid}.rc"),
+            out_dir=req.out_dir,
+            site_id="site_a",
+            exec_recipe_id=req.run_spec.exec_recipe_id if req.run_spec else "",
+            exec_recipe_sha1=req.run_spec.exec_recipe_sha1 if req.run_spec else "",
+        )
+
+    exec_bridge = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=_dispatch,
+        site_specs={"site_a": {"gpus_per_node": 4, "max_nodes": 8, "spool_dir": str(spool)}},
+    )
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    base_cfg = tmp_path / "base.yaml"
+    base_cfg.write_text("tensor_parallel_size: 4\n", encoding="utf-8")
+
+    # 1. First submit a 16-GPU Disagg run -> latches distilled_nvl72_gang_py_rsh baseline.
+    disagg_out = ws / "disagg_out"
+    d_meta = exec_bridge.submit_sweep_plan(
+        PerfTask(id="scout-disagg", kind="frontier_scout", goal="disagg"),
+        sweep_points=[{"point_id": "p_disagg", "concurrency": 280, "gpus": 16}],
+        runner_dir=runner_dir,
+        out_dir=disagg_out,
+        base_config_path=base_cfg,
+        deployment="disagg",
+        disagg_spec={"ctx_instances": 2, "gen_instances": 1},
+        gpus=16,
+        commit_sha=COMMIT_A,
+    )
+    assert d_meta["exec_recipe_id"] == "distilled_nvl72_gang_py_rsh"
+
+    # 2. Next submit a 4-GPU 1N Agg run -> uses distilled_single_node_spool (distinct recipe_id!).
+    agg_out = ws / "agg_out"
+    a_meta = exec_bridge.submit_sweep_plan(
+        PerfTask(id="scout-agg-4g", kind="frontier_scout", goal="agg"),
+        sweep_points=[{"point_id": "p_agg", "concurrency": 12, "gpus": 4}],
+        runner_dir=runner_dir,
+        out_dir=agg_out,
+        base_config_path=base_cfg,
+        deployment="agg",
+        gpus=4,
+        commit_sha=COMMIT_A,
+        extra_env={"TRTLLM_MODELING_V2": "require"},
+    )
+    assert a_meta["exec_recipe_id"] == "distilled_single_node_spool"
+
+    # 3. 8-GPU 2N Agg on 4-GPU/node site cleanly maps to multi-node Gang recipe!
+    agg8_out = ws / "agg8_out"
+    a8_meta = exec_bridge.submit_sweep_plan(
+        PerfTask(id="scout-agg-8g", kind="frontier_scout", goal="agg8"),
+        sweep_points=[{"point_id": "p_agg8", "concurrency": 4, "gpus": 8}],
+        runner_dir=runner_dir,
+        out_dir=agg8_out,
+        base_config_path=base_cfg,
+        deployment="agg",
+        gpus=8,
+        commit_sha=COMMIT_A,
+    )
+    assert a8_meta["exec_recipe_id"] == "distilled_nvl72_gang_py_rsh"
+
+    # 4. Complete the 4G Agg run with 5-key provenance.json + archived done/<job>.sh ->
+    #    passes TCB with ZERO cross-deployment recipe_drifted false positive!
+    _write_aiperf_summary(agg_out / "profile_export_aiperf.json", x_value=181.9, y_value=15463.4)
+    (agg_out / "provenance.json").write_text(
+        json.dumps({"ok": True, "staged_commit_sha": COMMIT_A}),
+        encoding="utf-8",
+    )
+    (spool / "done" / f"{a_meta['job_id']}.sh").write_text(
+        "#!/bin/bash\nexport TRTLLM_MODELING_V2=require\n",
+        encoding="utf-8",
+    )
+    (spool / "done" / f"{a_meta['job_id']}.rc").write_text("0\n", encoding="utf-8")
+
+    collected = exec_bridge.collect_sweep_plan(a_meta, rc=0)
+    assert collected["provenance_ok"] is True
+    assert collected["ok"] is True
+    assert collected["tcb_verification"]["ok"] is True
+    assert collected["recipe_drifted"] is False
+    assert collected["tcb_verification"]["violations"] == []
