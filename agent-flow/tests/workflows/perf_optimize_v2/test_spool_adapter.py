@@ -17,6 +17,7 @@ import pytest
 
 from agent_flow.workflows.perf_optimize_v2.execution.spool_adapter import (
     COMPUTE_RUNTIME_DIRNAME,
+    ENV_ALLOW_UNDERSIZED_GANG,
     ENV_DISABLE_SELF_RELOAD,
     ENV_ELASTIC_POOL,
     SPOOL_STANDARD_SUBDIRS,
@@ -906,7 +907,8 @@ def test_staged_scheduler_multinode_1n_guard_and_idle_self_exit(tmp_path: Path) 
     sched_4n.tick()
     assert not sched_4n.jobs
 
-    # 6. Partial-running 4N lease (2 busy peer nodes): 1x 1N (2+1=3<4) held; 2x 1N (2+2=4) claimed!
+    # 6. Partial-running 4N lease (2 busy peer nodes): defense-in-depth immediately admits a
+    #    full-node 1N job to fill an idle node and prevent cluster idle-node kills!
     for peer_idx in (1, 2):
         _write_peer_watcher(
             spool,
@@ -929,16 +931,7 @@ def test_staged_scheduler_multinode_1n_guard_and_idle_self_exit(tmp_path: Path) 
     )
     now[0] += 5.0
     sched_4n.tick()
-    assert not sched_4n.jobs
-    assert "running_nodes=2 + eligible_pending_1n=1 < required_nodes=4" in (
-        sched_4n.pending_reasons.get("fill-a", "")
-    )
-    (spool / "pending" / "fill-b.sh").write_text(
-        "#!/bin/bash\n#spool: gpus=4 wall=1800\nexit 0\n", encoding="utf-8"
-    )
-    now[0] += 5.0
-    sched_4n.tick()
-    assert len(sched_4n.jobs) == 1
+    assert "fill-a" in sched_4n.jobs
     for job in list(sched_4n.jobs.values()):
         job.proc.wait(timeout=5.0)
     for p in (spool / "pending").glob("*.sh"):
@@ -1723,12 +1716,16 @@ def test_staged_scheduler_multilease_parallel_gang_isolation_and_intra_lease_mut
                     except subprocess.TimeoutExpired:
                         job.proc.kill()
 
-    # Intra-lease mutex also holds on a 4N lease: idle nodes h3/h4 of slurm_job=2001
-    # must NOT launch a second 2N gang while h1/h2 of slurm_job=2001 run a 2N gang.
+    # Intra-lease mutex also holds on a 4N lease (with PERFOPT_ALLOW_UNDERSIZED_GANG=1 opt-in):
+    # idle nodes n3/n4 of slurm_job=2001 must NOT launch a second 2N gang while n1/n2 run one.
     spool_4n = tmp_path / "spool-4n-mutex"
     stage_compute_runtime(spool_4n)
     lease_4n = _make_multinode_lease_watchers(
-        mod, spool_4n, slurm_job="2001", hosts=("n1", "n2", "n3", "n4")
+        mod,
+        spool_4n,
+        slurm_job="2001",
+        hosts=("n1", "n2", "n3", "n4"),
+        extra_env={ENV_ALLOW_UNDERSIZED_GANG: "1"},
     )
     gate_4n = tmp_path / "release-4n.gate"
     (spool_4n / "pending" / "gang-2n-one.sh").write_text(
@@ -1933,7 +1930,8 @@ def test_staged_scheduler_multilease_gang_hol_skip_race_and_legacy_fallback(
     )
     del off_a
 
-    # 5. Idle 3N lease yields a lone 2N gang job to an idle 2N lease on the first tick.
+    # 5. Idle 3N lease strictly skips a 2N gang by default (exact-size match) so the idle 2N
+    #    lease claims it cleanly; with PERFOPT_ALLOW_UNDERSIZED_GANG=1 it falls back to yielding.
     spool_yield = tmp_path / "spool-gang-yield"
     stage_compute_runtime(spool_yield)
     yield_3n = _make_multinode_lease_watchers(
@@ -1948,13 +1946,33 @@ def test_staged_scheduler_multilease_gang_hol_skip_race_and_legacy_fallback(
     yield_3n[0].tick()  # type: ignore[attr-defined]
     assert not (spool_yield / "gangs" / "only-2n").exists()
     assert (
-        "yielding 2-node gang only-2n to idle 2-node lease 4002"
-        in yield_3n[0].pending_reasons.get("only-2n", "")  # type: ignore[attr-defined]
+        "exact-size gang match required: 3-node lease skips 2-node gang only-2n "
+        "to prevent idle-node kill" in yield_3n[0].pending_reasons.get("only-2n", "")  # type: ignore[attr-defined]
     )
     yield_2n[0].tick()  # type: ignore[attr-defined]
     rec_y = json.loads((spool_yield / "gangs" / "only-2n" / "record.json").read_text("utf-8"))
     assert rec_y["slurm_job"] == "4002"
     assert rec_y["leader"] == "h4-4002"
+
+    spool_yield_opt = tmp_path / "spool-gang-yield-optin"
+    stage_compute_runtime(spool_yield_opt)
+    yield_3n_opt = _make_multinode_lease_watchers(
+        mod,
+        spool_yield_opt,
+        slurm_job="4003",
+        hosts=("h1", "h2", "h3"),
+        extra_env={ENV_ALLOW_UNDERSIZED_GANG: "1"},
+    )
+    _make_multinode_lease_watchers(mod, spool_yield_opt, slurm_job="4004", hosts=("h4", "h5"))
+    (spool_yield_opt / "pending" / "only-2n-opt.sh").write_text(
+        "#!/bin/bash\n#spool: nodes=2 wall=60\nexit 0\n", encoding="utf-8"
+    )
+    yield_3n_opt[0].tick()  # type: ignore[attr-defined]
+    assert not (spool_yield_opt / "gangs" / "only-2n-opt").exists()
+    assert (
+        "yielding 2-node gang only-2n-opt to idle 2-node lease 4004"
+        in yield_3n_opt[0].pending_reasons.get("only-2n-opt", "")  # type: ignore[attr-defined]
+    )
 
 
 def test_staged_scheduler_idle_hot_reload_via_execv(
@@ -2512,3 +2530,216 @@ def test_staged_scheduler_duplicate_running_job_admission_guard(tmp_path: Path) 
         "job dup-gang is already running on another live watcher"
         in lease_b_2n[0].pending_reasons.get("dup-gang", "")  # type: ignore[attr-defined]
     )
+
+
+def test_staged_scheduler_exact_size_gang_matching_and_partial_running_1n_fill(
+    tmp_path: Path,
+) -> None:
+    """Enforce exact-size multi-node gang matching without HoL block and partial-running 1N fill."""
+    assert ENV_ALLOW_UNDERSIZED_GANG == "PERFOPT_ALLOW_UNDERSIZED_GANG"
+
+    # 1. 4N lease with [3N gang (older), 4N gang (newer)] in pending/ skips 3N gang without
+    #    HoL blocking and runs the exact-matching 4N gang across all 4 nodes (0 idle nodes).
+    spool = tmp_path / "spool-exact-gang-hol"
+    mod = _load_staged_scheduler_module(spool, "perfopt_staged_exact_gang_test")
+    lease_4n = _make_multinode_lease_watchers(
+        mod, spool, slurm_job="6101", hosts=("n1", "n2", "n3", "n4")
+    )
+    gang_3n_path = spool / "pending" / "a-gang-3n.sh"
+    gang_4n_path = spool / "pending" / "b-gang-4n.sh"
+    gang_3n_path.write_text("#!/bin/bash\n#spool: nodes=3 wall=60\nexit 0\n", encoding="utf-8")
+    gang_4n_path.write_text("#!/bin/bash\n#spool: nodes=4 wall=60\nexit 0\n", encoding="utf-8")
+    t_base = time.time() - 20.0
+    os.utime(gang_3n_path, (t_base, t_base))
+    os.utime(gang_4n_path, (t_base + 5.0, t_base + 5.0))
+
+    try:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            for watcher in lease_4n:
+                watcher.tick()  # type: ignore[attr-defined]
+            if (spool / "done" / "b-gang-4n.rc").is_file() and all(
+                not w.jobs
+                for w in lease_4n  # type: ignore[attr-defined]
+            ):
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError(
+                f"4N lease failed to skip 3N gang and finish 4N gang: "
+                f"{[w.pending_reasons for w in lease_4n]}"  # type: ignore[attr-defined]
+            )
+
+        assert (spool / "done" / "b-gang-4n.rc").read_text(encoding="utf-8").strip() == "0"
+        assert gang_3n_path.is_file()
+        assert not (spool / "gangs" / "a-gang-3n").exists()
+        assert not (spool / "done" / "a-gang-3n.rc").exists()
+        assert (
+            "exact-size gang match required: 4-node lease skips 3-node gang a-gang-3n "
+            "to prevent idle-node kill" in lease_4n[0].pending_reasons.get("a-gang-3n", "")  # type: ignore[attr-defined]
+        )
+
+        # 2. 4N lease with ONLY a 3N gang in pending/ strictly refuses to claim it across ticks,
+        #    even when only 3 of 4 watchers have booted (SLURM_JOB_NUM_NODES=4).
+        for _ in range(3):
+            for watcher in lease_4n:
+                watcher.tick()  # type: ignore[attr-defined]
+        assert gang_3n_path.is_file()
+        assert not (spool / "gangs" / "a-gang-3n").exists()
+        assert all(not w.jobs for w in lease_4n)  # type: ignore[attr-defined]
+
+        spool_boot = tmp_path / "spool-exact-gang-boot"
+        stage_compute_runtime(spool_boot)
+        boot_watchers = _make_multinode_lease_watchers(
+            mod,
+            spool_boot,
+            slurm_job="6102",
+            hosts=("b1", "b2", "b3"),
+            extra_env={"SLURM_JOB_NUM_NODES": "4"},
+        )
+        (spool_boot / "pending" / "only-3n.sh").write_text(
+            "#!/bin/bash\n#spool: nodes=3 wall=60\nexit 0\n", encoding="utf-8"
+        )
+        for _ in range(2):
+            for watcher in boot_watchers:
+                watcher.tick()  # type: ignore[attr-defined]
+        assert not (spool_boot / "gangs" / "only-3n").exists()
+        assert (
+            "exact-size gang match required: 4-node lease skips 3-node gang only-3n "
+            "to prevent idle-node kill" in boot_watchers[0].pending_reasons.get("only-3n", "")  # type: ignore[attr-defined]
+        )
+
+        # 3. Exact-size `reserved for pending gang work`: a 3N gang in pending/ does NOT reserve
+        #    an idle 4N lease (4x 1N runs immediately; 1x 1N stays deferred without counting 3N).
+        spool_res = tmp_path / "spool-exact-gang-reserve"
+        stage_compute_runtime(spool_res)
+        res_4n = _make_multinode_lease_watchers(
+            mod, spool_res, slurm_job="6103", hosts=("r1", "r2", "r3", "r4")
+        )
+        (spool_res / "pending" / "gang-3n-other.sh").write_text(
+            "#!/bin/bash\n#spool: nodes=3 wall=60\nexit 0\n", encoding="utf-8"
+        )
+        (spool_res / "pending" / "solo-1n.sh").write_text(
+            "#!/bin/bash\n#spool: gpus=4 wall=60\nexit 0\n", encoding="utf-8"
+        )
+        res_4n[0].tick()  # type: ignore[attr-defined]
+        assert not res_4n[0].jobs  # type: ignore[attr-defined]
+        assert "defers 1N job solo-1n" in res_4n[0].pending_reasons.get("solo-1n", "")  # type: ignore[attr-defined]
+        assert "fitting_gang_nodes" not in res_4n[0].pending_reasons.get("solo-1n", "")  # type: ignore[attr-defined]
+
+        for idx in range(3):
+            (spool_res / "pending" / f"extra-1n-{idx}.sh").write_text(
+                "#!/bin/bash\n#spool: gpus=4 wall=60\nexit 0\n", encoding="utf-8"
+            )
+        res_4n[0].tick()  # type: ignore[attr-defined]
+        assert len(res_4n[0].jobs) == 1  # type: ignore[attr-defined]
+        assert "reserved for pending gang work" not in res_4n[0].pending_reasons.get(  # type: ignore[attr-defined]
+            "solo-1n", ""
+        )
+        for job in list(res_4n[0].jobs.values()):  # type: ignore[attr-defined]
+            job.proc.wait(timeout=5.0)
+        res_4n[0].tick()  # type: ignore[attr-defined]
+
+        # 3b. Control: an exact-size 4N gang in pending/ DOES reserve an idle 4N lease against 1N jobs.
+        spool_res4 = tmp_path / "spool-exact-gang-reserve-4n"
+        stage_compute_runtime(spool_res4)
+        res4_4n = _make_multinode_lease_watchers(
+            mod, spool_res4, slurm_job="6106", hosts=("q1", "q2", "q3", "q4")
+        )
+        t_res4 = time.time() - 20.0
+        for idx in range(4):
+            p1n = spool_res4 / "pending" / f"a-job-1n-{idx}.sh"
+            p1n.write_text("#!/bin/bash\n#spool: gpus=4 wall=60\nexit 0\n", encoding="utf-8")
+            os.utime(p1n, (t_res4, t_res4))
+        p4n = spool_res4 / "pending" / "z-gang-4n.sh"
+        p4n.write_text("#!/bin/bash\n#spool: nodes=4 wall=60\nexit 0\n", encoding="utf-8")
+        os.utime(p4n, (t_res4 + 5.0, t_res4 + 5.0))
+        res4_4n[0].tick()  # type: ignore[attr-defined]
+        assert not res4_4n[0].jobs  # type: ignore[attr-defined]
+        assert "reserved for pending gang work" in res4_4n[0].pending_reasons.get(  # type: ignore[attr-defined]
+            "a-job-1n-0", ""
+        )
+        assert (spool_res4 / "gangs" / "z-gang-4n" / "record.json").is_file()
+
+        # 4. Defense-in-depth: 4N lease already at running_nodes == 3 immediately admits a single
+        #    pending full-node 1N job to fill the 4th idle node (no defer!), while still rejecting
+        #    sub-node (gpus=1) jobs.
+        spool_partial = tmp_path / "spool-partial-3of4"
+        stage_compute_runtime(spool_partial)
+        t_part = [50_000.0]
+        cfg_part = mod.SchedulerConfig(
+            devices=("0", "1", "2", "3"),
+            session="bench",
+            ends_at=t_part[0] + 10_000.0,
+            leftover_grace_s=0.0,
+        )
+        sched_idle_node = mod.PerfOptScheduler(
+            spool_partial,
+            cfg_part,
+            clock=lambda: t_part[0],
+            environ={
+                "SLURM_JOB_ID": "6104",
+                "SLURM_JOB_NUM_NODES": "4",
+                "SLURM_NODEID": "0",
+                "PERFOPT_IDLE_EXIT_S": "0",
+            },
+            watcher_id="p0-6104",
+        )
+        sched_idle_node.device_memory_mib = lambda: None  # type: ignore[method-assign]
+        for idx in (1, 2, 3):
+            (spool_partial / "watchers" / f"p{idx}-6104.json").write_text(
+                json.dumps(
+                    {
+                        "watcher": f"p{idx}-6104",
+                        "host": f"p{idx}",
+                        "pid": 2000 + idx,
+                        "slurm_job": "6104",
+                        "lead": False,
+                        "alive_epoch": t_part[0] - 1.0,
+                        "ends_at_epoch": t_part[0] + 10_000.0,
+                        "devices": ["0", "1", "2", "3"],
+                        "free": [],
+                        "quarantined": [],
+                        "running": [{"name": f"busy-job-{idx}", "gpus": 4}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+        (spool_partial / "pending" / "sub-1g.sh").write_text(
+            "#!/bin/bash\n#spool: gpus=1 wall=60\nexit 0\n", encoding="utf-8"
+        )
+        (spool_partial / "pending" / "fill-fourth.sh").write_text(
+            "#!/bin/bash\n#spool: gpus=4 wall=60\nexit 0\n", encoding="utf-8"
+        )
+        sched_idle_node.tick()
+        assert "sub-1g" not in sched_idle_node.jobs
+        assert "rejects sub-node job" in sched_idle_node.pending_reasons.get("sub-1g", "")
+        assert "fill-fourth" in sched_idle_node.jobs
+        for job in list(sched_idle_node.jobs.values()):
+            job.proc.wait(timeout=5.0)
+        t_part[0] += 2.0
+        sched_idle_node.tick()
+        assert (spool_partial / "done" / "fill-fourth.rc").read_text(
+            encoding="utf-8"
+        ).strip() == "0"
+
+        # 5. Explicit opt-in escape hatch: PERFOPT_ELASTIC_POOL=0 allows 4N lease to claim 3N gang.
+        spool_legacy = tmp_path / "spool-exact-gang-legacy-off"
+        stage_compute_runtime(spool_legacy)
+        legacy_4n = _make_multinode_lease_watchers(
+            mod,
+            spool_legacy,
+            slurm_job="6105",
+            hosts=("l1", "l2", "l3", "l4"),
+            extra_env={ENV_ELASTIC_POOL: "0"},
+        )
+        (spool_legacy / "pending" / "legacy-3n.sh").write_text(
+            "#!/bin/bash\n#spool: nodes=3 wall=60\nexit 0\n", encoding="utf-8"
+        )
+        legacy_4n[0].tick()  # type: ignore[attr-defined]
+        assert (spool_legacy / "gangs" / "legacy-3n" / "record.json").is_file()
+    finally:
+        for watcher in lease_4n:
+            for job in list(watcher.jobs.values()):  # type: ignore[attr-defined]
+                if job.proc.poll() is None:
+                    job.proc.kill()
