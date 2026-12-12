@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import os
 import sys
 import time
 from abc import ABC, abstractmethod
@@ -30,7 +31,9 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.working_set_routing import (
     DEFAULT_L1_UNC_DECAY, DEFAULT_L1_WINDOW_REQS, ROUTING_MODE_GEN_A,
     WorkingSetTracker)
-from tensorrt_llm.serve.conversation_id import get_request_routing_id
+from tensorrt_llm.serve.conversation_id import (
+    get_request_conversation_id, get_request_routing_id,
+    get_request_subagent_affinity_id)
 from tensorrt_llm.serve.metadata_server import JsonDictionary
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionRequest,
                                                 ResponsesRequest)
@@ -1845,6 +1848,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                  new_conversation_min_match_blocks: int = 32,
                  new_conversation_follow: str = "specific",
                  active_window_reqs: int = DEFAULT_L1_WINDOW_REQS,
+                 placement_mode: str = "",
+                 subagent_spill_ratio: float = 0.0,
+                 subagent_spill_margin: int = 1,
                  **kwargs):
         super().__init__(server_role, servers, metadata_server_cfg,
                          metadata_server, **kwargs)
@@ -1868,6 +1874,38 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         self._follow_every_match = (new_conversation_min_match_blocks > 0
                                     and new_conversation_follow == "always")
         self._disagg_node_id = kwargs.get("disagg_node_id", 0)
+        eff_mode = (placement_mode or os.environ.get(
+            "TRTLLM_L1_PLACEMENT_MODE", "")).strip().lower()
+        self._placement_mode = (eff_mode if eff_mode in
+                                ("working_set", "least_inflight") else
+                                "working_set")
+        if subagent_spill_ratio <= 0.0:
+            raw_ratio = os.environ.get("TRTLLM_L1_SUBAGENT_SPILL_RATIO", "")
+            if raw_ratio:
+                try:
+                    subagent_spill_ratio = float(raw_ratio)
+                except ValueError:
+                    subagent_spill_ratio = 0.0
+        self._subagent_spill_ratio = max(0.0, float(subagent_spill_ratio))
+        raw_margin = os.environ.get("TRTLLM_L1_SUBAGENT_SPILL_MARGIN", "")
+        if raw_margin:
+            try:
+                subagent_spill_margin = int(raw_margin)
+            except ValueError:
+                pass
+        self._subagent_spill_margin = max(0, int(subagent_spill_margin))
+        self._coord_active_reqs: dict[str, int] = {
+            s: 0
+            for s in (servers or [])
+        }
+        if (self._placement_mode == "least_inflight"
+                or self._subagent_spill_ratio > 0.0):
+            logger.info(
+                "ConversationRouter: overload-aware placement active "
+                f"(placement_mode={self._placement_mode}, "
+                f"subagent_spill_ratio={self._subagent_spill_ratio}, "
+                f"subagent_spill_margin={self._subagent_spill_margin}, "
+                f"min_match_blocks={self._new_conv_min_match_blocks})")
         self._ws_tracker: WorkingSetTracker[str] = WorkingSetTracker(
             servers or [],
             window_reqs=active_window_reqs,
@@ -1985,6 +2023,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 server, set())
             if server not in self._server_content_load:
                 self._server_content_load[server] = 0
+            if server not in self._coord_active_reqs:
+                self._coord_active_reqs[server] = 0
         self._ws_tracker.ensure_targets(new_servers)
 
         # Evict sessions pointing to removed servers
@@ -2001,23 +2041,33 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
 
         self._server_sessions = new_server_sessions
 
+    def _active_req_load(self, server: str) -> int:
+        state = self._server_state.get(server)
+        direct = state._num_active_requests if state is not None else 0
+        return direct + self._coord_active_reqs.get(server, 0)
+
     def _select_working_set_server(
             self, exclude_server: Optional[str] = None) -> Optional[str]:
-        """Select server via scale-free Gen-A-KVheavy working-set scoring."""
+        """Select server via least-inflight or scale-free Gen-A-KVheavy scoring."""
         candidates = [s for s in self._servers if s != exclude_server]
         if not candidates:
             return None
+        n = len(candidates)
+        rr_base = self._rr_counter % n
+        if self._placement_mode == "least_inflight":
+            best_idx = min(
+                range(n),
+                key=lambda i: (self._active_req_load(candidates[i]),
+                               self._get_content_load(candidates[i]),
+                               (i - rr_base) % n))
+            self._rr_counter = (best_idx + 1) % n
+            return candidates[best_idx]
         self._ws_tracker.expire()
         if not self._ws_tracker.has_live_sessions:
             return self._select_least_loaded(exclude_server)
-        n = len(candidates)
-        q_vals = [
-            float(self._server_state[s]._num_active_requests)
-            for s in candidates
-        ]
-        rr_base = self._rr_counter % n
+        q_vals = [float(self._active_req_load(s)) for s in candidates]
         secondary = [(self._get_content_load(candidates[i]),
-                      self._server_state[candidates[i]]._num_active_requests,
+                      self._active_req_load(candidates[i]),
                       (i - rr_base) % n) for i in range(n)]
         best_idx = self._ws_tracker.select_best_index(
             candidates,
@@ -2141,7 +2191,15 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
     # ── routing helpers ──
 
     def _get_conversation_id(self, request: OpenAIRequest) -> Optional[str]:
+        if self._subagent_spill_ratio > 0.0:
+            return (get_request_conversation_id(request)
+                    or get_request_subagent_affinity_id(request))
         return get_request_routing_id(request)
+
+    def _get_parent_affinity_id(self, request: OpenAIRequest) -> Optional[str]:
+        if self._subagent_spill_ratio <= 0.0:
+            return None
+        return get_request_subagent_affinity_id(request)
 
     def _generate_implicit_id(self) -> str:
         self._implicit_id_counter += 1
@@ -2320,15 +2378,18 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             content_hashes: Optional[list[int]],
             exclude_server: Optional[str],
             num_tokens: Optional[int] = None,
-            block_tokens: Optional[float] = None) -> tuple[str, Optional[int]]:
+            block_tokens: Optional[float] = None,
+            parent_id: Optional[str] = None) -> tuple[str, Optional[int]]:
         """Pin *conv_id*, which has no routable server, to a server.
 
         It follows the earlier conversation whose first request shares the
         longest prefix with *content_hashes* when that prefix covers at least
         ``new_conversation_min_match_blocks`` blocks and
         ``new_conversation_follow`` allows it (see the class docstring), else
-        goes to the least-loaded server.  Returns the server and the request's
-        backlog (None without *num_tokens*).  Call with ``self._lock`` held.
+        goes to the least-loaded server (with overload-aware parent affinity
+        when ``subagent_spill_ratio > 0``).  Returns the server and the
+        request's backlog (None without *num_tokens*).  Call with
+        ``self._lock`` held.
         """
         self._forget_conversation_content(conv_id)
         match_id, depth = None, 0
@@ -2350,7 +2411,23 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if follow:
             server = self._session_table[match_id][0]
         else:
-            server = self._select_working_set_server(exclude_server)
+            server = None
+            if (self._subagent_spill_ratio > 0.0 and parent_id
+                    and parent_id != conv_id
+                    and self._is_routable_session(parent_id, exclude_server)):
+                p_srv = self._session_table[parent_id][0]
+                candidates = [
+                    s for s in self._servers if s != exclude_server
+                ]
+                if candidates:
+                    min_infl = min(
+                        self._active_req_load(s) for s in candidates)
+                    if self._active_req_load(p_srv) <= max(
+                            min_infl * self._subagent_spill_ratio,
+                            min_infl + self._subagent_spill_margin):
+                        server = p_srv
+            if server is None:
+                server = self._select_working_set_server(exclude_server)
             if server is None:
                 raise ValueError(
                     f"No available servers after excluding {exclude_server}")
@@ -2390,6 +2467,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         self._validate_servers_available()
 
         conv_id = self._get_conversation_id(request)
+        parent_id = self._get_parent_affinity_id(request)
 
         # Explicit conversation_id: a pinned session is routed by the session
         # table alone and never touches request content, because the GIL-bound
@@ -2419,8 +2497,12 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                     # Placing it drops its entry: the server holds none of it.
                     previous = None
                     server, load = self._place_conversation(
-                        conv_id, content_hashes, exclude_server, num_tokens,
-                        block_tokens)
+                        conv_id,
+                        content_hashes,
+                        exclude_server,
+                        num_tokens,
+                        block_tokens,
+                        parent_id=parent_id)
                 if num_tokens is not None:
                     self._record_conversation_tokens_setter(
                         id(request), conv_id, previous)
@@ -2499,10 +2581,18 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         conversation_id, so that every request counts in tokens.
         """
         conv_id = self._get_conversation_id(request)
-        if not self._follow_every_match:
+        parent_id = self._get_parent_affinity_id(request)
+        if (not self._follow_every_match and self._subagent_spill_ratio <= 0.0
+                and self._placement_mode != "least_inflight"):
             return conv_id
-        num_tokens, _ = self._request_tokens(request)
-        return {"conversation_id": conv_id, "num_tokens": num_tokens}
+        if self._follow_every_match:
+            num_tokens, _ = self._request_tokens(request)
+        else:
+            num_tokens = self._estimate_content_weight(request)
+        key = {"conversation_id": conv_id, "num_tokens": num_tokens}
+        if parent_id:
+            key["parent_id"] = parent_id
+        return key
 
     def content_routing_key(self, request: OpenAIRequest) -> dict:
         """Routing key carrying the content needed to place a new conversation."""
@@ -2510,9 +2600,15 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             "conversation_id": self._get_conversation_id(request),
             "block_hashes": self._conversation_content_hashes(request),
         }
+        parent_id = self._get_parent_affinity_id(request)
+        if parent_id:
+            key["parent_id"] = parent_id
         if self._follow_every_match:
             key["num_tokens"], key["block_tokens"] = self._request_tokens(
                 request)
+        elif (self._subagent_spill_ratio > 0.0
+              or self._placement_mode == "least_inflight"):
+            key["num_tokens"] = self._estimate_content_weight(request)
         return key
 
     async def get_next_server_by_key(self,
@@ -2526,9 +2622,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         placement needs the request content.
         """
         conv_id = routing_key
-        content_hashes = num_tokens = block_tokens = None
+        parent_id = content_hashes = num_tokens = block_tokens = None
         if isinstance(routing_key, dict):
             conv_id = routing_key.get("conversation_id")
+            parent_id = routing_key.get("parent_id")
             content_hashes = routing_key.get("block_hashes")
             num_tokens = routing_key.get("num_tokens")
             block_tokens = routing_key.get("block_tokens")
@@ -2549,7 +2646,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 server, load = self._place_conversation(conv_id, content_hashes,
                                                         exclude_server,
                                                         num_tokens,
-                                                        block_tokens)
+                                                        block_tokens,
+                                                        parent_id=parent_id)
                 self._ws_tracker.record_turn(conv_id, server,
                                              float(num_tokens or 0))
             else:
@@ -2566,6 +2664,8 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             load = 1 if load is None else load
             self._server_content_load[server] = (
                 self._server_content_load.get(server, 0) + load)
+            self._coord_active_reqs[server] = (
+                self._coord_active_reqs.get(server, 0) + 1)
             if req_id is not None:
                 self._coord_pending[req_id] = (server, load)
                 if conv_id and num_tokens is not None:
@@ -2587,6 +2687,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             if server in self._server_content_load:
                 self._server_content_load[server] = max(
                     0, self._server_content_load[server] - load)
+            if server in self._coord_active_reqs:
+                self._coord_active_reqs[server] = max(
+                    0, self._coord_active_reqs[server] - 1)
 
 
 class _CoordinatorFinishError(RuntimeError):

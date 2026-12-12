@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import os
 import random
 from abc import ABC, abstractmethod
 from collections import OrderedDict, namedtuple
@@ -1333,12 +1334,38 @@ class ConversationAwareADPRouter(ADPRouter):
         self._new_conv_placement = (
             new_conv_placement if new_conv_placement in _NEW_CONV_PLACEMENTS else "round_robin"
         )
+        raw_ctx_mode = str(
+            routing_mode if routing_mode is not None else os.environ.get("TLLM_CTX_ROUTING_MODE", "")
+        ).strip().lower()
+        self._use_least_inflight = raw_ctx_mode == "least_inflight"
         self._uses_working_set = self._new_conv_placement in ("least_tokens", "working_set")
         self._routing_mode = resolve_routing_mode(routing_mode)
-        self.needs_physical_feedback = self._uses_working_set and self._routing_mode in (
-            ROUTING_MODE_GEN_AB,
-            ROUTING_MODE_GEN_AB_PHYS_UNC,
+        self.needs_physical_feedback = (
+            self._uses_working_set
+            and not self._use_least_inflight
+            and self._routing_mode
+            in (
+                ROUTING_MODE_GEN_AB,
+                ROUTING_MODE_GEN_AB_PHYS_UNC,
+            )
         )
+        raw_spill = os.environ.get("TRTLLM_L2_SUBAGENT_SPILL_RATIO", "")
+        try:
+            self._subagent_spill_ratio = max(0.0, float(raw_spill)) if raw_spill else 0.0
+        except ValueError:
+            self._subagent_spill_ratio = 0.0
+        raw_margin = os.environ.get("TRTLLM_L2_SUBAGENT_SPILL_MARGIN", "")
+        try:
+            self._subagent_spill_margin = max(0, int(raw_margin)) if raw_margin else 1
+        except ValueError:
+            self._subagent_spill_margin = 1
+        if self._use_least_inflight or self._subagent_spill_ratio > 0.0:
+            logger.info(
+                "ConversationAwareADPRouter: overload-aware L2 placement active "
+                f"(least_inflight={self._use_least_inflight}, "
+                f"subagent_spill_ratio={self._subagent_spill_ratio}, "
+                f"subagent_spill_margin={self._subagent_spill_margin})"
+            )
         # (prompt length, rank) of each conversation's last turn on its rank, under the same
         # LRU cap; kept only while least_prefill placement or the V2 scheduler's long-prefill
         # demotion consumes the estimate (set_publish_uncached_estimate).
@@ -1385,6 +1412,21 @@ class ConversationAwareADPRouter(ADPRouter):
             return None
         return conversation_params.conversation_id
 
+    def _conversation_and_parent_ids(self, req_item) -> "tuple[str | None, str | None]":
+        if self._subagent_spill_ratio <= 0.0:
+            return self._conversation_id(req_item), None
+        req = req_item.request
+        if req is None:
+            return None, None
+        scheduling_params = getattr(req, "py_scheduling_params", None)
+        parent_id = getattr(scheduling_params, "subagent_affinity_id", None) or None
+        conversation_params = req.py_conversation_params
+        actual_id = None if conversation_params is None else conversation_params.conversation_id
+        return (actual_id or parent_id), parent_id
+
+    def _effective_conv_id(self, req_item) -> "str | None":
+        return self._conversation_and_parent_ids(req_item)[0]
+
     def admission_rank(self, req_item: RequestQueueItem) -> Optional[int]:
         """Under strict affinity, the rank of the request's conversation."""
         if not self._strict_affinity or (
@@ -1392,7 +1434,7 @@ class ConversationAwareADPRouter(ADPRouter):
             and req_item.admission_wait_iters >= self._strict_affinity_max_wait_iters
         ):
             return None
-        conv_id = self._conversation_id(req_item)
+        conv_id = self._effective_conv_id(req_item)
         return None if conv_id is None else self._conv_to_rank.get(conv_id)
 
     def _ensure_ws_ranks(self, tp_size: int) -> None:
@@ -1516,7 +1558,7 @@ class ConversationAwareADPRouter(ADPRouter):
                 if need > budget or passed >= self.HOME_WAIT_MAX_PASSED:
                     stopped = True
                     break
-                conv_id = self._conversation_id(item)
+                conv_id = self._effective_conv_id(item)
                 home = None if conv_id is None else self._conv_to_rank.get(conv_id)
                 if home is None:
                     # Not bound: admitted as without home-wait (an explicit strict rank needs room; without it, set
@@ -1588,6 +1630,17 @@ class ConversationAwareADPRouter(ADPRouter):
         tp_size = len(num_active)
         preferred = [r for r in range(tp_size) if num_active[r] < soft_cap]
         cands = preferred or list(range(tp_size))
+        if self._use_least_inflight:
+            rank = min(
+                cands,
+                key=lambda r: (
+                    num_active[r],
+                    token_load[r] if token_load else 0,
+                    (r - self._round_robin_cursor) % tp_size,
+                ),
+            )
+            self._round_robin_cursor = (rank + 1) % tp_size
+            return rank
         if self._uses_working_set:
             self._ws_tracker.expire()
             has_phys = (
@@ -1667,7 +1720,7 @@ class ConversationAwareADPRouter(ADPRouter):
         """
         remaining: List["RequestQueueItem"] = []
         for req_item in requests:
-            conv_id = self._conversation_id(req_item)
+            conv_id = self._effective_conv_id(req_item)
             if conv_id is not None and conv_id in self._conv_to_rank:
                 remaining.append(req_item)
                 continue
@@ -1715,7 +1768,7 @@ class ConversationAwareADPRouter(ADPRouter):
                 unplanned.append(req_item)
                 continue
             self._record_target_rank(
-                self._conversation_id(req_item), rank, _item_num_input_tokens(req_item)
+                self._effective_conv_id(req_item), rank, _item_num_input_tokens(req_item)
             )  # LRU touch
             self._publish_uncached_prefill_estimate(req_item, rank, rank)
             all_ranks_new_requests[rank].append(req_item)
@@ -1741,7 +1794,7 @@ class ConversationAwareADPRouter(ADPRouter):
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
             self._record_target_rank(
-                self._conversation_id(req_item), rank, _item_num_input_tokens(req_item)
+                self._effective_conv_id(req_item), rank, _item_num_input_tokens(req_item)
             )
 
         # 1) Honour an explicit attention_dp_rank for a new conversation and
@@ -1789,7 +1842,7 @@ class ConversationAwareADPRouter(ADPRouter):
         )
 
         for req_item in remaining_unscheduled:
-            conv_id = self._conversation_id(req_item)
+            conv_id, parent_id = self._conversation_and_parent_ids(req_item)
             req_tokens = _item_num_input_tokens(req_item)
             rank = None
             home_rank = None if conv_id is None else self._conv_to_rank.get(conv_id)
@@ -1811,6 +1864,25 @@ class ConversationAwareADPRouter(ADPRouter):
                     self._record_target_rank(conv_id, target_rank, req_tokens)  # LRU touch
                 # else: target saturated this batch -> fall through to overflow
                 # WITHOUT rebinding, so the conversation returns next batch.
+            elif (
+                self._subagent_spill_ratio > 0.0
+                and conv_id is not None
+                and parent_id is not None
+                and parent_id != conv_id
+                and parent_id in self._conv_to_rank
+            ):
+                p_rank = self._conv_to_rank[parent_id]
+                if (
+                    all_ranks_num_active_requests[p_rank] < max_num_active_requests
+                    and p_rank not in avoid
+                ):
+                    min_active = min(all_ranks_num_active_requests)
+                    if all_ranks_num_active_requests[p_rank] <= max(
+                        min_active * self._subagent_spill_ratio,
+                        min_active + self._subagent_spill_margin,
+                    ):
+                        rank = p_rank
+                        self._record_target_rank(conv_id, p_rank, req_tokens)
 
             if rank is None:
                 # First turn of a new conversation, sticky-overflow, or no
