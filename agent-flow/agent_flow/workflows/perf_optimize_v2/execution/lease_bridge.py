@@ -3070,7 +3070,11 @@ def _lease_covers_job(
     req_nodes = int(job["needed_nodes"])
     if eff_max_nodes is not None:
         req_nodes = min(eff_max_nodes, req_nodes)
-    if int(lease["nodes"]) < req_nodes:
+    lease_nodes = int(lease["nodes"])
+    if req_nodes >= 2:
+        if lease_nodes != req_nodes:
+            return False
+    elif lease_nodes < req_nodes:
         return False
     req_wall_s = int(job["needed_wall_s"])
     if req_wall_s > 0 and int(lease["wall_s"]) < req_wall_s:
@@ -3402,7 +3406,7 @@ def _lease_has_matching_pending(
         req_wall_s = int(job["wall_s"])
         if req_needed_nodes >= 2:
             if (
-                lease_nodes >= req_needed_nodes
+                lease_nodes == req_needed_nodes
                 and total_gpus >= req_gpus
                 and _lease_wall_fits(lease_rem, req_wall_s, margin)
             ):
@@ -4006,7 +4010,7 @@ def ensure_capacity_for_pending(
         best_idle_nodes: list[int] = []
         best_gang_key: tuple[int, int, float] | None = None
         for idx, alloc in enumerate(allocations):
-            if int(alloc["nodes"]) < req_needed_nodes:
+            if int(alloc["nodes"]) != req_needed_nodes:
                 continue
             alloc_rem = alloc["remaining_s"]
             if not _lease_wall_fits(alloc_rem, req_wall_s, margin):
@@ -4065,9 +4069,10 @@ def ensure_capacity_for_pending(
         else:
             remaining_1n_gpu.append(job)
 
-    # Multi-node leases reject sub-node jobs (req_gpus < node_total_gpus) and only absorb
-    # remaining full-node 1N jobs when busy + fitting full-node 1N jobs fill 100% of the
-    # lease's nodes (busy_nodes + fittable_fullnode_1n >= alloc_nodes).
+    # Multi-node leases reject sub-node jobs (req_gpus < node_total_gpus), immediately absorb
+    # full-node 1N jobs when partially busy (0 < busy_nodes < alloc_nodes) to prevent idle-node
+    # kills, and when completely idle only absorb full-node 1N jobs at 100% occupancy
+    # (fittable_fullnode_1n >= alloc_nodes).
     eligible_multinode_1n_allocs: set[int] = set()
     unplaced_1n_gpu: list[dict[str, Any]] = list(remaining_1n_gpu)
     multinode_order = sorted(
@@ -4114,7 +4119,9 @@ def ensure_capacity_for_pending(
             if chosen_ni is not None:
                 used_idle_slots.add(chosen_ni)
                 candidate_pairs.append((j_pos, chosen_ni))
-        if busy_nodes + len(candidate_pairs) >= alloc_nodes:
+        if (busy_nodes > 0 and candidate_pairs) or (
+            busy_nodes + len(candidate_pairs) >= alloc_nodes
+        ):
             eligible_multinode_1n_allocs.add(idx)
             placed_positions: set[int] = set()
             for j_pos, chosen_ni in candidate_pairs:
@@ -4525,9 +4532,13 @@ def ensure_capacity_for_pending(
         req_wall_s = int(job["wall_s"])
         fits_after_running = False
         for idx, alloc in enumerate(allocations):
-            if int(alloc["nodes"]) < req_nodes or int(alloc["gpus"]) < req_gpus:
+            alloc_nodes = int(alloc["nodes"])
+            if req_nodes >= 2:
+                if alloc_nodes != req_nodes or int(alloc["gpus"]) < req_gpus:
+                    continue
+            elif alloc_nodes < req_nodes or int(alloc["gpus"]) < req_gpus:
                 continue
-            if req_nodes == 1 and req_gpus > 0 and int(alloc["nodes"]) >= 2:
+            if req_nodes == 1 and req_gpus > 0 and alloc_nodes >= 2:
                 max_node_gpus = max((int(g) for g in alloc["node_total_gpus"]), default=gpn)
                 if idx not in eligible_multinode_1n_allocs or (
                     max_node_gpus > 0 and req_gpus < max_node_gpus
@@ -4558,23 +4569,33 @@ def ensure_capacity_for_pending(
     )
 
     criterion_a_triggered = bool(uncovered_overflow_jobs)
-    criterion_b_triggered = len(blocked_pending) > incoming_leases_count
+    criterion_b_triggered = bool(unmatched_blocked)
 
     target_pool = uncovered_overflow_jobs or unmatched_blocked or blocked_pending
     configured_wall_s = min(spec_wall_s, eff_max_wall_s)
 
     def _compute_lease_shape(pool: Sequence[Mapping[str, Any]]) -> tuple[int, int, str]:
-        pool_max_gpus = max(int(d["gpus"]) for d in pool)
-        pool_max_nodes = max(int(d["nodes"]) for d in pool)
-        pool_max_wall_s = max(int(d["wall_s"]) for d in pool)
+        raw_req_nodes = max(int(d["needed_nodes"]) for d in pool)
+        req_nodes = (
+            min(eff_max_nodes, raw_req_nodes) if eff_max_nodes is not None else raw_req_nodes
+        )
 
-        req_nodes = max(1, pool_max_nodes, math.ceil(pool_max_gpus / gpn))
-        if eff_max_nodes is not None:
-            req_nodes = min(eff_max_nodes, req_nodes)
+        if req_nodes >= 2:
+            matching_jobs = [
+                d
+                for d in pool
+                if (
+                    min(eff_max_nodes, int(d["needed_nodes"]))
+                    if eff_max_nodes is not None
+                    else int(d["needed_nodes"])
+                )
+                == req_nodes
+            ]
+        else:
+            matching_jobs = list(pool)
 
-        multinode_jobs = [d for d in pool if int(d["needed_nodes"]) >= 2]
-        if req_nodes >= 2 and multinode_jobs and all(int(d["wall_s"]) > 0 for d in multinode_jobs):
-            max_multinode_wall_s = max(int(d["wall_s"]) for d in multinode_jobs)
+        if req_nodes >= 2 and matching_jobs and all(int(d["wall_s"]) > 0 for d in matching_jobs):
+            max_multinode_wall_s = max(int(d["wall_s"]) for d in matching_jobs)
             if max_multinode_wall_s <= SHORT_MULTINODE_WALL_THRESHOLD_S:
                 wall_s = min(
                     configured_wall_s,
@@ -4585,6 +4606,7 @@ def ensure_capacity_for_pending(
                 )
                 return req_nodes, wall_s, _format_slurm_wall_time(wall_s)
 
+        pool_max_wall_s = max(int(d["wall_s"]) for d in matching_jobs)
         wall_s = min(
             eff_max_wall_s,
             max(
@@ -4682,6 +4704,11 @@ def ensure_capacity_for_pending(
     if criterion_b_triggered:
         scale_reasons.append(
             f"parallel_scaleout(blocked_pending={len(blocked_pending)}>incoming={incoming_leases_count})"
+            if len(blocked_pending) > incoming_leases_count
+            else (
+                f"parallel_scaleout(unmatched_blocked={len(unmatched_blocked)},"
+                f"matched_incoming={len(matched_lease_ids)})"
+            )
         )
     if hol_fit_budget is not None:
         scale_reasons.append(f"hol_fit(budget={hol_fit_budget})")
@@ -4694,11 +4721,11 @@ def ensure_capacity_for_pending(
     unique_container_name = _sanitize_broker_name(
         f"{container_base}-{needed_nodes}n-{attempt_id[-8:]}"
     )
-    eff_use_segment = True if needed_nodes >= 2 else spec.use_segment
+    eff_use_segment = needed_nodes >= 2
     eff_segment = (
         needed_nodes
-        if (needed_nodes >= 2 and spec.segment is not None and spec.segment < needed_nodes)
-        else spec.segment
+        if (needed_nodes >= 2 and spec.segment is not None and spec.segment != needed_nodes)
+        else (None if needed_nodes < 2 else spec.segment)
     )
     provision_spec = replace(
         spec,

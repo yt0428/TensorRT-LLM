@@ -89,6 +89,9 @@ ENV_ALLOW_COLD_SPOOL: str = "PERFOPT_ALLOW_COLD_SPOOL"
 #: Environment variable disabling idle in-place ``os.execv`` scheduler hot-reload.
 ENV_DISABLE_SELF_RELOAD: str = "PERFOPT_DISABLE_SELF_RELOAD"
 
+#: Environment variable opting back into running smaller multi-node gangs on larger leases.
+ENV_ALLOW_UNDERSIZED_GANG: str = "PERFOPT_ALLOW_UNDERSIZED_GANG"
+
 _COMPUTE_RUNTIME_FILES: tuple[tuple[str, int], ...] = (
     ("provenance.py", 0o644),
     ("rebuild.py", 0o755),
@@ -106,16 +109,19 @@ Adds seven multi-lease pool guards on top of the stdlib compute scheduler:
    spool, only setting ``handover={"since": ...}`` (without ``successor``) once this lease is
    within ``handover_lead_s`` of ``ends_at`` so short jobs can still finish. Set
    ``PERFOPT_ELASTIC_POOL=0`` to use single-lease successor handover.
-2. Per-lease gang isolation (under ``PERFOPT_ELASTIC_POOL=1``): scopes ``gangs/`` mutual
-   exclusion and simultaneous-formation tie-breaking to the watcher's own ``slurm_job``
-   (plus member/live-watcher fallback) and skips gangs already claimed by another live lease,
-   allowing independent multi-node leases on the same spool to run gang jobs in parallel while
-   preserving strict intra-lease mutual exclusion.
+2. Per-lease gang isolation and exact-size matching (under ``PERFOPT_ELASTIC_POOL=1``):
+   scopes ``gangs/`` mutual exclusion and simultaneous-formation tie-breaking to the
+   watcher's own ``slurm_job`` (plus member/live-watcher fallback), skips gangs already
+   claimed by another live lease, and requires exact multi-node gang sizing
+   (``spec.nodes == lease_nodes``) unless ``PERFOPT_ALLOW_UNDERSIZED_GANG=1`` so a larger
+   lease never runs a smaller gang with idle nodes that trigger cluster idle-node kills.
 3. Multi-node 1N admission guard: rejects sub-node GPU jobs (``req_gpus < gpus_per_node``)
-   on multi-node leases (``lease_nodes >= 2``), yields full-node 1N GPU jobs to idle 1N
-   leases for one poll cycle, and enforces strict 100% full-node occupancy before breaking
-   a multi-node lease for 1N jobs (``running_nodes + fitting_gang_nodes +
-   eligible_pending_1n_jobs >= lease_nodes``).
+   on multi-node leases (``lease_nodes >= 2``); when a multi-node lease already has partial
+   running nodes (``0 < running_nodes < lease_nodes``), immediately admits full-node 1N jobs
+   to fill remaining idle nodes; when completely idle (``running_nodes == 0``), yields
+   full-node 1N jobs to idle 1N leases for one poll cycle, reserves for exact-matching
+   pending gang work, and enforces 100% full-node occupancy (``eligible_pending_1n_jobs >=
+   lease_nodes``).
 4. Container-side idle self-exit guard (``PERFOPT_IDLE_EXIT_S``, default 420s for
    multi-node leases / 720s for single-node leases): when all watchers of a Slurm
    lease remain 100% idle with an empty pending queue, the coordinator writes
@@ -175,12 +181,14 @@ from _base_scheduler import (  # noqa: E402
 ENV_IDLE_EXIT_S = "PERFOPT_IDLE_EXIT_S"
 ENV_ELASTIC_POOL = "PERFOPT_ELASTIC_POOL"
 ENV_DISABLE_SELF_RELOAD = "PERFOPT_DISABLE_SELF_RELOAD"
+ENV_ALLOW_UNDERSIZED_GANG = "PERFOPT_ALLOW_UNDERSIZED_GANG"
 DEFAULT_IDLE_EXIT_MULTINODE_S = 420.0
 DEFAULT_IDLE_EXIT_SINGLENODE_S = 720.0
 ORPHAN_LIVE_LOG_S = 600.0
 _IDLE_EXIT_DISABLE_TOKENS = frozenset({"0", "0s", "off", "false", "no", "none", "disabled"})
 _ELASTIC_POOL_DISABLE_TOKENS = frozenset({"0", "off", "false", "no", "none", "disabled"})
 _SELF_RELOAD_DISABLE_TOKENS = frozenset({"1", "true", "yes", "on", "y"})
+_ALLOW_UNDERSIZED_GANG_TRUE_TOKENS = frozenset({"1", "true", "yes", "on", "y"})
 
 
 def _normalize_slurm_job(value: object) -> str:
@@ -828,6 +836,56 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                 return True
         return False
 
+    def _allow_undersized_gang(self) -> bool:
+        if not self._is_elastic_pool_enabled():
+            return True
+        raw = str(self.environ.get(ENV_ALLOW_UNDERSIZED_GANG, "")).strip().lower()
+        return raw in _ALLOW_UNDERSIZED_GANG_TRUE_TOKENS
+
+    def _lease_nodes_for_self(self, live_watchers: list[dict[str, Any]]) -> int:
+        env_nodes = self._env_lease_nodes()
+        self_job = _normalize_slurm_job(self.slurm_job)
+        if not self_job:
+            return env_nodes
+        own_gpu = [
+            w
+            for w in live_watchers
+            if _normalize_slurm_job(w.get("slurm_job")) == self_job and not w.get("lead")
+        ]
+        return max(len(own_gpu), env_nodes)
+
+    def _gang_fits_lease(self, spec_nodes: int, lease_nodes: int) -> bool:
+        if int(spec_nodes) < 2 or int(lease_nodes) < 2:
+            return False
+        if self._allow_undersized_gang():
+            return int(spec_nodes) <= int(lease_nodes)
+        return int(spec_nodes) == int(lease_nodes)
+
+    def _exact_size_gang_hold(
+        self,
+        spec: JobSpec,
+        now: float,
+        *,
+        live_watchers: list[dict[str, Any]] | None = None,
+    ) -> Hold | None:
+        if not spec.gang or not self._is_elastic_pool_enabled():
+            return None
+        watchers = self._live_watchers_with_self(now) if live_watchers is None else live_watchers
+        lease_nodes = self._lease_nodes_for_self(watchers)
+        if lease_nodes < 2 or int(spec.nodes) == lease_nodes:
+            return None
+        if int(spec.nodes) < lease_nodes:
+            if self._allow_undersized_gang():
+                return None
+            return Hold(
+                f"exact-size gang match required: {lease_nodes}-node lease skips "
+                f"{spec.nodes}-node gang {spec.name} to prevent idle-node kill"
+            )
+        return Hold(
+            f"asks for {spec.nodes} nodes; allocation {self.slurm_job} has "
+            f"{lease_nodes} live on this spool"
+        )
+
     def _gang_step(self, spec: JobSpec, now: float) -> Hold | None:
         if not self._is_elastic_pool_enabled():
             return super()._gang_step(spec, now)
@@ -856,6 +914,9 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                 return Hold("another watcher is forming it")
 
         if record is None:
+            exact_hold = self._exact_size_gang_hold(spec, now, live_watchers=live_watchers)
+            if exact_hold is not None:
+                return exact_hold
             others: list[str] = []
             for other in sorted(p for p in self.paths.gangs.iterdir() if p.is_dir()):
                 if other.name == spec.name:
@@ -896,7 +957,12 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                     f"asks for {spec.nodes} nodes; allocation {self.slurm_job} has "
                     f"{spec.nodes - others_needed + len(peers)} live on this spool"
                 )
-            own_gpu_nodes = len(all_peers) + (0 if once else 1)
+            own_gpu_nodes = max(len(all_peers) + (0 if once else 1), self._env_lease_nodes())
+            if int(spec.nodes) < own_gpu_nodes and not self._allow_undersized_gang():
+                return Hold(
+                    f"exact-size gang match required: {own_gpu_nodes}-node lease skips "
+                    f"{spec.nodes}-node gang {spec.name} to prevent idle-node kill"
+                )
             smaller_hold = self._smaller_gang_hold(
                 spec,
                 now,
@@ -1010,6 +1076,14 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
             )
             if other_gang_hold is not None:
                 return other_gang_hold
+            if not self._leads(spec.name):
+                exact_gang_hold = self._exact_size_gang_hold(
+                    spec,
+                    now,
+                    live_watchers=live_watchers,
+                )
+                if exact_gang_hold is not None:
+                    return exact_gang_hold
         return self._multinode_1n_hold(spec, now)
 
     def _multinode_1n_hold(self, spec: JobSpec, now: float) -> Hold | None:
@@ -1043,6 +1117,22 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                 f"multi-node {lease_nodes}-node lease rejects sub-node job {spec.name} "
                 f"(req_gpus={req_gpus} < gpus_per_node={gpus_per_node})"
             )
+
+        live_ids = {str(w.get("watcher") or "") for w in live_watchers}
+        busy_watchers = self._running_watchers_for_job(self.slurm_job, live_ids)
+        for watcher in own_gpu:
+            if watcher.get("running") or len(watcher.get("free") or []) < len(
+                watcher.get("devices") or []
+            ):
+                wid = str(watcher.get("watcher") or "")
+                if wid:
+                    busy_watchers.add(wid)
+        if any(job.spec.holds_gpus for job in self.jobs.values()):
+            busy_watchers.add(self.watcher_id)
+
+        running_nodes = len(busy_watchers)
+        if 0 < running_nodes < lease_nodes:
+            return None
 
         for other_job, other_watchers in sorted(by_job.items()):
             if other_job == self.slurm_job or len(other_watchers) != 1:
@@ -1111,7 +1201,7 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                     is not None
                 ):
                     continue
-                if int(s.nodes) <= lease_nodes:
+                if self._gang_fits_lease(int(s.nodes), lease_nodes):
                     fitting_gang_nodes += int(s.nodes)
                 continue
             if not s.holds_gpus:
@@ -1121,19 +1211,6 @@ class PerfOptScheduler(_base_scheduler.Scheduler):
                 continue
             eligible_pending_1n_jobs += 1
 
-        live_ids = {str(w.get("watcher") or "") for w in live_watchers}
-        busy_watchers = self._running_watchers_for_job(self.slurm_job, live_ids)
-        for watcher in own_gpu:
-            if watcher.get("running") or len(watcher.get("free") or []) < len(
-                watcher.get("devices") or []
-            ):
-                wid = str(watcher.get("watcher") or "")
-                if wid:
-                    busy_watchers.add(wid)
-        if any(job.spec.holds_gpus for job in self.jobs.values()):
-            busy_watchers.add(self.watcher_id)
-
-        running_nodes = len(busy_watchers)
         idle_nodes = max(0, lease_nodes - running_nodes)
         if idle_nodes > 0 and fitting_gang_nodes >= idle_nodes:
             return Hold(
@@ -2870,6 +2947,7 @@ __all__ = [
     "DEFAULT_IDLE_EXIT_SINGLENODE_S",
     "DEFAULT_WATCHER_STALE_S",
     "ENV_ALLOW_COLD_SPOOL",
+    "ENV_ALLOW_UNDERSIZED_GANG",
     "ENV_DISABLE_SELF_RELOAD",
     "ENV_ELASTIC_POOL",
     "ENV_IDLE_EXIT_S",
