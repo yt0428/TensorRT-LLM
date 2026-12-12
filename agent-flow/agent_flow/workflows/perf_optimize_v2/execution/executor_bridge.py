@@ -690,10 +690,12 @@ def inspect_collected_outputs(
                 and str(prov_norm.get("staged_commit_sha") or "").strip()
             ):
                 prov_norm["commit_sha"] = str(prov_norm["staged_commit_sha"]).strip()
-            if not isinstance(prov_norm.get("env"), Mapping):
-                sibling_env = _read_sibling_compute_env(root)
-                if sibling_env is not None:
-                    prov_norm["env"] = sibling_env
+            sibling_env = _read_sibling_compute_env(root)
+            if sibling_env is not None:
+                existing_env = (
+                    dict(prov_norm["env"]) if isinstance(prov_norm.get("env"), Mapping) else {}
+                )
+                prov_norm["env"] = {**sibling_env, **existing_env}
             eff_run_spec = run_spec
             if run_spec.locked_env and any(
                 _is_non_locked_infra_env_key(k) for k, _ in run_spec.locked_env

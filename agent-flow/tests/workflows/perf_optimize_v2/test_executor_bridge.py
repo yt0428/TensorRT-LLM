@@ -1137,7 +1137,47 @@ def test_inspect_collected_outputs_reads_sibling_compute_env_and_skips_infra_key
     assert len(res["raw_result_paths"]) == 1
     assert res["raw_result_paths"][0].endswith("profile_export_aiperf.json")
 
+    # Partial inline provenance["env"] (e.g. outer shell missing gang_common_env.sh vars)
+    # fills ONLY missing keys from gang_common_env.sh without overriding tampered inline keys!
+    (cfg_dir / "gang_common_env.sh").write_text(
+        "export TRTLLM_MODELING_V2=require\nexport TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=1.772\n",
+        encoding="utf-8",
+    )
+    (out_dir / "provenance.json").write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "commit_sha": COMMIT_A,
+                "env": {"TRTLLM_MODELING_V2": "require"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    partial_ok = inspect_collected_outputs(out_dir, run_spec=spec)
+    assert partial_ok["provenance_ok"] is True
+    assert partial_ok["tcb_ok"] is True
+    assert partial_ok["violations"] == []
+
+    # Inline tampered key STILL fails even if gang_common_env.sh has the expected value!
+    (out_dir / "provenance.json").write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "commit_sha": COMMIT_A,
+                "env": {"TRTLLM_MODELING_V2": "off"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    tampered_inline = inspect_collected_outputs(out_dir, run_spec=spec)
+    assert tampered_inline["provenance_ok"] is False
+    assert any("TRTLLM_MODELING_V2" in v for v in tampered_inline["violations"])
+
     # Tampered fairness env key in gang_common_env.sh MUST still be rejected!
+    (out_dir / "provenance.json").write_text(
+        json.dumps({"ok": True, "staged_commit_sha": COMMIT_A}),
+        encoding="utf-8",
+    )
     (cfg_dir / "gang_common_env.sh").write_text(
         "export TRTLLM_MODELING_V2=require\nexport TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=9.999\n",
         encoding="utf-8",
