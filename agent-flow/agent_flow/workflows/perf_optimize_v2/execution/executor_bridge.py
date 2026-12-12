@@ -1025,6 +1025,25 @@ class AgentDrivenExecutor:
                 if isinstance(cand, (str, Path)) and str(cand).strip():
                     base_input = Path(str(cand))
                     break
+        if base_input is None and str(deployment or "").strip().lower() != "disagg":
+            search_space = _field(self.task_spec, "search_space")
+            seeds = _field(search_space, "seed_configs") or _field(self.task_spec, "seed_configs")
+            if isinstance(seeds, Sequence) and not isinstance(seeds, (str, bytes)):
+                want_g = _positive_int(gpus) or _positive_int(_field(task, "gpus")) or 4
+                fallback_seed: dict[str, Any] | None = None
+                for sc in seeds:
+                    if not isinstance(sc, Mapping) or sc.get("deployment") == "disagg":
+                        continue
+                    cleaned_sc = {str(k): v for k, v in sc.items() if str(k) != "name"}
+                    if fallback_seed is None:
+                        fallback_seed = cleaned_sc
+                    tp_s = int(cleaned_sc.get("tensor_parallel_size") or 1)
+                    pp_s = int(cleaned_sc.get("pipeline_parallel_size") or 1)
+                    if tp_s * pp_s == want_g:
+                        fallback_seed = cleaned_sc
+                        break
+                if fallback_seed:
+                    base_input = fallback_seed
 
         ov_input = (
             Path(overlay_path) if (overlay_path is not None and str(overlay_path).strip()) else None
