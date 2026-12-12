@@ -14,6 +14,8 @@ explicit role routing, ``flock(.orchestrator.lock)`` workspace claim,
 - ``perf-opt-v2 monitor  status|wait --workspace ws``
 - ``perf-opt-v2 feedback --workspace ws [--now] "<message>"``
 - ``perf-opt-v2 metrics  --workspace ws``
+- ``perf-opt-v2 gc       --workspace ws [--repo path] [--dry-run] [--json]``
+- ``perf-opt-v2 archive  --workspace ws --dest dir [--repo path] [--no-gc] [--no-bundle] [--dry-run] [--json]``
 """
 
 from __future__ import annotations
@@ -36,7 +38,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import IO, Any, Callable, Mapping, Sequence
 
-from .agents.roles import AgentConfigError, resolve_role_agents
+from .agents.roles import EXECUTOR_ROLE, ROLES, AgentConfigError, resolve_role_agents
+from .run.archive import archive_campaign_workspace, gc_terminal_worktrees
 from .run.blackboard import BlackboardStore, read_json
 from .run.graph import GRAPH_FILENAME, MAX_ATTEMPTS, PerfGraph
 from .run.orchestrator import (
@@ -892,6 +895,129 @@ def _subcmd_metrics(argv: list[str]) -> int:
     return 0
 
 
+def _subcmd_gc(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="perf-opt-v2 gc",
+        description=(
+            "Archive terminal task worktree commits/patches and remove terminal worktrees "
+            "while protecting active tasks and in-flight async jobs."
+        ),
+    )
+    parser.add_argument("--workspace", type=Path, required=True, help="Campaign workspace.")
+    parser.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="Optional git repository path (inferred from run_manifest.json when omitted).",
+    )
+    parser.add_argument(
+        "--campaign-name",
+        default="",
+        help="Optional campaign name override for refs/perf-opt-archive/<campaign>/.",
+    )
+    parser.add_argument(
+        "--task-id",
+        action="append",
+        dest="task_ids",
+        default=None,
+        help="Restrict GC to specific task ID(s); may be repeated.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview worktree GC actions without modifying git refs or files.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+    args = parser.parse_args(argv)
+
+    report = gc_terminal_worktrees(
+        args.workspace,
+        repo_path=args.repo,
+        campaign_name=args.campaign_name,
+        dry_run=bool(args.dry_run),
+        task_ids=args.task_ids,
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    else:
+        mode = "dry-run" if report.dry_run else "applied"
+        print(
+            f"worktree gc ({mode}): removed={len(report.removed)}, "
+            f"skipped_active={len(report.skipped_active)}, "
+            f"archived_refs={len(report.archived_refs)}, "
+            f"patches={len(report.patch_paths)}, "
+            f"errors={len(report.errors)}"
+        )
+        if report.removed:
+            print(f"  removed: {', '.join(report.removed)}")
+        if report.skipped_active:
+            print(f"  skipped_active: {', '.join(report.skipped_active)}")
+        for err in report.errors:
+            print(f"  error: {err}", file=sys.stderr)
+    return 0 if not report.errors else 1
+
+
+def _subcmd_archive(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="perf-opt-v2 archive",
+        description=(
+            "Package lightweight campaign knowledge assets, patches, and offline git bundle "
+            "while excluding secrets and indexing heavy profiling artifacts."
+        ),
+    )
+    parser.add_argument("--workspace", type=Path, required=True, help="Campaign workspace.")
+    parser.add_argument("--dest", type=Path, required=True, help="Destination archive directory.")
+    parser.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="Optional git repository path (inferred from run_manifest.json when omitted).",
+    )
+    parser.add_argument(
+        "--no-gc",
+        action="store_true",
+        help="Skip terminal worktree GC before archiving.",
+    )
+    parser.add_argument(
+        "--no-bundle",
+        action="store_true",
+        help="Skip creating offline git-refs.bundle.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview archive manifest and exclusions without writing files.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+    args = parser.parse_args(argv)
+
+    report = archive_campaign_workspace(
+        args.workspace,
+        args.dest,
+        repo_path=args.repo,
+        run_gc_first=not args.no_gc,
+        include_git_bundle=not args.no_bundle,
+        dry_run=bool(args.dry_run),
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    else:
+        mode = "dry-run" if report.dry_run else "archived"
+        print(
+            f"campaign archive ({mode}): campaign={report.campaign_name}, "
+            f"files={len(report.copied_files)} ({report.total_copied_bytes} bytes), "
+            f"excluded_secrets={len(report.excluded_secret_files)}, "
+            f"large_artifacts_indexed={len(report.large_artifact_index)}, "
+            f"errors={len(report.errors)}"
+        )
+        print(f"  manifest: {report.manifest_path}")
+        if report.git_bundle_path:
+            print(f"  git_bundle: {report.git_bundle_path} ({len(report.bundled_refs)} ref(s))")
+        for err in report.errors:
+            print(f"  error: {err}", file=sys.stderr)
+    return 0 if not report.errors else 1
+
+
 #: Unified CLI subcommands routed before campaign arguments are parsed.
 SUBCOMMANDS: dict[str, Callable[[list[str]], int]] = {
     "gate": _subcmd_gate,
@@ -903,6 +1029,8 @@ SUBCOMMANDS: dict[str, Callable[[list[str]], int]] = {
     "monitor": _subcmd_monitor,
     "feedback": _subcmd_feedback,
     "metrics": _subcmd_metrics,
+    "gc": _subcmd_gc,
+    "archive": _subcmd_archive,
     "approve": _subcmd_approve,
     "pause": _subcmd_pause,
     "resume": _subcmd_resume,
@@ -957,7 +1085,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-parallel-tasks",
         type=int,
         default=DEFAULT_MAX_PARALLEL_TASKS,
-        help=f"Maximum concurrent tasks including planner slot (default {DEFAULT_MAX_PARALLEL_TASKS}).",
+        help=(
+            "Maximum concurrent slots including reserved planner and executor slots "
+            f"(default {DEFAULT_MAX_PARALLEL_TASKS}: 1 Planner + 1 Executor + 8 Workers)."
+        ),
     )
     parser.add_argument(
         "--revision-cap",
@@ -1015,6 +1146,19 @@ def build_parser() -> argparse.ArgumentParser:
             "Disable automatic background Slurm lease capacity provisioning during "
             "slurm_lease_spool execution."
         ),
+    )
+    parser.add_argument(
+        "--no-executor",
+        action="store_true",
+        help=(
+            "Disable the reserved event-driven Executor ops role "
+            "(allocates 1 Planner + N-1 Workers)."
+        ),
+    )
+    parser.add_argument(
+        "--no-worktree-gc",
+        action="store_true",
+        help="Disable automatic terminal task worktree archival and garbage collection.",
     )
     parser.add_argument(
         "--spawn-monitor",
@@ -2069,8 +2213,11 @@ def run_cli(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
+    target_roles = (
+        tuple(role for role in ROLES if role != EXECUTOR_ROLE) if args.no_executor else ROLES
+    )
     try:
-        role_agents = resolve_role_agents(effective_task_spec.raw)
+        role_agents = resolve_role_agents(effective_task_spec.raw, roles=target_roles)
     except AgentConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -2177,6 +2324,8 @@ def run_cli(argv: list[str] | None = None) -> int:
         "role_agents": role_agents,
         "spool_executor": spool_executor,
         "enable_primers": args.enable_primers,
+        "enable_executor": not args.no_executor,
+        "enable_worktree_gc": not args.no_worktree_gc,
         "enable_auto_lease": bool(has_slurm_lease and not args.no_auto_lease),
         "autonomy_override": effective_autonomy,
         "skip_access_check": args.skip_access_check,
@@ -2220,6 +2369,7 @@ def main(argv: list[str] | None = None) -> None:
 __all__ = [
     "CommitIdentity",
     "CommitPolicyError",
+    "DEFAULT_MAX_PARALLEL_TASKS",
     "ENV_GIT_EMAIL",
     "ENV_GIT_NAME",
     "ENV_LEASE_JOB_ID",

@@ -44,6 +44,7 @@ from .lease_bridge import (
     RC_MAINTENANCE_BLOCKED,
     SITE_MAINTENANCE_FILENAME,
     _is_mount_unreachable_oserror,
+    _merge_dynamic_exclude_nodes,
     clear_site_maintenance,
     compute_maintenance_backoff_s,
     failover_pending_jobs_for_maintenance,
@@ -2120,6 +2121,7 @@ class MultiSiteSpoolExecutor:
         default_gpus: int | None = None,
         default_wall_s: int = DEFAULT_STANDARD_JOB_WALL_S,
         lease_ensure_fn: Callable[..., Any] | None = None,
+        exclude_nodes_fn: Callable[[str], Sequence[str]] | None = None,
     ) -> None:
         self.router = router
         self.default_preferred_site = (default_preferred_site or "").strip() or None
@@ -2127,6 +2129,7 @@ class MultiSiteSpoolExecutor:
         self.default_gpus = int(default_gpus) if default_gpus is not None else None
         self.default_wall_s = max(1, int(default_wall_s))
         self._lease_ensure_fn = lease_ensure_fn or lease_ensure_capacity_for_pending
+        self.exclude_nodes_fn: Callable[[str], Sequence[str]] | None = exclude_nodes_fn
         self._lock = threading.RLock()
         self._job_site_map: dict[str, str] = {}
         self._spool_site_map: dict[str, set[str]] = {}
@@ -2151,6 +2154,19 @@ class MultiSiteSpoolExecutor:
                 and getattr(ep.spool_executor, "lease_spec", None) is None
             ):
                 ep.spool_executor.lease_spec = ep.lease_spec
+        if self.exclude_nodes_fn is not None:
+            self.set_exclude_nodes_fn(self.exclude_nodes_fn)
+
+    def set_exclude_nodes_fn(self, exclude_nodes_fn: Callable[[str], Sequence[str]] | None) -> None:
+        """Bind a dynamic excluded-node provider (e.g. ``OpsMemoryStore.active_excluded_nodes``)."""
+        self.exclude_nodes_fn = exclude_nodes_fn
+        for ep in self.router.endpoints:
+            sup = ep.lease_supervisor
+            if sup is not None and hasattr(sup, "exclude_nodes_fn"):
+                if exclude_nodes_fn is not None or getattr(sup, "exclude_nodes_fn", None) is None:
+                    sup.exclude_nodes_fn = exclude_nodes_fn
+                if hasattr(sup, "site_id") and not getattr(sup, "site_id", ""):
+                    sup.site_id = ep.site_id
 
     def _invalidate_site_compute_runtime(self, site_id: str) -> None:
         cleaned = str(site_id or "").strip()
@@ -3701,6 +3717,8 @@ class MultiSiteSpoolExecutor:
                             max_concurrent_leases=ep.max_concurrent_leases,
                             now=now,
                             has_healthy_peer_site=has_healthy_peer,
+                            exclude_nodes_fn=self.exclude_nodes_fn,
+                            site_id=ep.site_id,
                         )
                         decisions.append(self._apply_lease_decision(ep, raw, now_ts=now_ts))
                     except OSError as exc:
@@ -3741,6 +3759,8 @@ class MultiSiteSpoolExecutor:
                             exec_ensure,
                             now=now,
                             has_healthy_peer_site=has_healthy_peer,
+                            exclude_nodes_fn=self.exclude_nodes_fn,
+                            site_id=ep.site_id,
                         )
                         decisions.append(self._apply_lease_decision(ep, raw, now_ts=now_ts))
                     except OSError as exc:
@@ -3793,10 +3813,15 @@ class MultiSiteSpoolExecutor:
                 entry_script = ep.session_entry_script or (
                     f"{remote_spool}/session_entry.sh" if remote_spool else ""
                 )
+                eff_lease_spec = _merge_dynamic_exclude_nodes(
+                    ep.lease_spec,
+                    self.exclude_nodes_fn,
+                    site_id=ep.site_id,
+                )
                 try:
                     raw = _call_filtered(
                         self._lease_ensure_fn,
-                        ep.lease_spec,
+                        eff_lease_spec,
                         local_spool,
                         broker_backend=ep.broker_backend,
                         session_entry_script=entry_script,
@@ -3807,6 +3832,8 @@ class MultiSiteSpoolExecutor:
                         pending_first_seen=self._site_pending_first_seen.setdefault(ep.site_id, {}),
                         has_healthy_peer_site=has_healthy_peer,
                         now=now,
+                        exclude_nodes_fn=self.exclude_nodes_fn,
+                        site_id=ep.site_id,
                     )
                     decisions.append(self._apply_lease_decision(ep, raw, now_ts=now_ts))
                 except OSError as exc:

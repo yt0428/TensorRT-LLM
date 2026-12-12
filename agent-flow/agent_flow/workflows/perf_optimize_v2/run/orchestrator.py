@@ -72,7 +72,8 @@ DONE = "DONE"
 ESCALATE = "ESCALATE"
 GRAPH_UPDATED = "GRAPH_UPDATED"
 
-DEFAULT_MAX_PARALLEL_TASKS = 8
+DEFAULT_MAX_PARALLEL_TASKS = 10
+DEFAULT_EXECUTOR_COOLDOWN_S = 120.0
 DEFAULT_REVISION_CAP = 5
 DEFAULT_EVENT_WINDOW_S = 900.0
 DEFAULT_POLL_S = 2.0
@@ -497,6 +498,9 @@ class PlannerTurn:
     e2e_reconcile_owed: int = 0
     max_parallel: int = DEFAULT_MAX_PARALLEL_TASKS
     free_gpus: int | None = None
+    worker_slots: int | None = None
+    planner_reserved: int = 1
+    executor_reserved: int = 0
 
     @property
     def event_texts(self) -> list[str]:
@@ -701,6 +705,9 @@ class PerfGraphOrchestrator:
         heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
         on_lease_tick: Callable[[], Mapping[str, Any] | None] | None = None,
         lease_tick_interval_s: float = DEFAULT_LEASE_TICK_INTERVAL_S,
+        on_executor_incident: Callable[[Sequence[Mapping[str, Any]]], Any] | None = None,
+        executor_cooldown_s: float = DEFAULT_EXECUTOR_COOLDOWN_S,
+        reserve_executor_slot: bool | None = None,
         starvation_wake_s: float = DEFAULT_STARVATION_WAKE_S,
         starvation_cooldown_s: float = DEFAULT_STARVATION_COOLDOWN_S,
     ) -> None:
@@ -734,6 +741,17 @@ class PerfGraphOrchestrator:
         self._on_lease_tick = on_lease_tick
         self.lease_tick_interval_s = max(0.0, float(lease_tick_interval_s))
         self._last_lease_tick_at: float | None = None
+        self._on_executor_incident = on_executor_incident
+        self.executor_cooldown_s = max(0.0, float(executor_cooldown_s))
+        self.reserve_executor_slot: bool = (
+            bool(on_executor_incident is not None)
+            if reserve_executor_slot is None
+            else bool(reserve_executor_slot)
+        )
+        self._executor_lock = threading.RLock()
+        self._pending_executor_incidents: list[dict[str, Any]] = []
+        self._executor_future: Future[Any] | None = None
+        self._last_executor_finished_at: float | None = None
         self.starvation_wake_s = float(starvation_wake_s)
         self.starvation_cooldown_s = max(0.0, float(starvation_cooldown_s))
         self._starvation_since: float | None = None
@@ -864,6 +882,115 @@ class PerfGraphOrchestrator:
                     covered.add(dep.strip())
         with self._graph_lock:
             self._downstream_verify_ids = frozenset(covered)
+
+    @property
+    def planner_reserved(self) -> int:
+        """Number of concurrency slots reserved exclusively for the Planner."""
+        return 1
+
+    @property
+    def executor_reserved(self) -> int:
+        """Number of concurrency slots reserved exclusively for the event-driven Executor."""
+        return 1 if self.reserve_executor_slot else 0
+
+    @property
+    def reserved_slots(self) -> int:
+        """Total reserved control/ops slots (1 Planner + optional 1 Executor)."""
+        return self.planner_reserved + self.executor_reserved
+
+    @property
+    def worker_slots(self) -> int:
+        """Concurrent worker slots available after Planner and optional Executor reservations."""
+        return max(1, self.max_parallel - self.reserved_slots)
+
+    def slot_budget(self) -> dict[str, int]:
+        """Return the active concurrency slot partition for telemetry and diagnostics."""
+        return {
+            "max_parallel": self.max_parallel,
+            "worker_slots": self.worker_slots,
+            "planner_reserved": self.planner_reserved,
+            "executor_reserved": self.executor_reserved,
+        }
+
+    def queue_executor_incident(self, incident: Mapping[str, Any]) -> bool:
+        """Thread-safely enqueue a structured infrastructure incident for the Executor slot.
+
+        Returns ``True`` when accepted for async dispatch, or ``False`` when no
+        ``on_executor_incident`` handler is configured or the payload is invalid.
+        """
+        if self._on_executor_incident is None or not isinstance(incident, Mapping):
+            return False
+        record = copy.deepcopy(dict(incident))
+        if not record:
+            return False
+        record.setdefault("queued_at", utc_now())
+        with self._executor_lock:
+            self._pending_executor_incidents.append(record)
+        return True
+
+    def _has_pending_executor_incidents(self) -> bool:
+        with self._executor_lock:
+            return bool(self._pending_executor_incidents)
+
+    def _executor_cooldown_remaining_s(self, now_mono: float | None = None) -> float:
+        if self._last_executor_finished_at is None or self.executor_cooldown_s <= 0.0:
+            return 0.0
+        now = time.monotonic() if now_mono is None else now_mono
+        return max(0.0, self._last_executor_finished_at + self.executor_cooldown_s - now)
+
+    def _run_executor_thread(self, batch: tuple[dict[str, Any], ...]) -> Any:
+        if self._stop_event.is_set() or self._on_executor_incident is None:
+            return None
+        return self._on_executor_incident(batch)
+
+    def _maybe_dispatch_executor(self, executor_pool: ThreadPoolExecutor | None) -> bool:
+        """Dispatch queued infra incidents in the reserved Executor slot when idle and cooled."""
+        if (
+            executor_pool is None
+            or self._on_executor_incident is None
+            or self._executor_future is not None
+        ):
+            return False
+        if self._executor_cooldown_remaining_s() > 0.0:
+            return False
+        with self._executor_lock:
+            if not self._pending_executor_incidents:
+                return False
+            batch = tuple(self._pending_executor_incidents)
+            self._pending_executor_incidents.clear()
+        self._log(
+            f"[executor] dispatching reserved ops slot for {len(batch)} infrastructure incident(s)"
+        )
+        self._executor_future = executor_pool.submit(self._run_executor_thread, batch)
+        return True
+
+    def _executor_returned(self) -> None:
+        if self._executor_future is None:
+            return
+        future, self._executor_future = self._executor_future, None
+        self._last_executor_finished_at = time.monotonic()
+        try:
+            result = future.result()
+        except Exception as exc:
+            self._log(f"[executor] incident handler raised (ignored): {exc}")
+            return
+        if isinstance(result, Mapping):
+            decision = str(result.get("decision") or "").strip().upper()
+            summary = str(result.get("summary") or "").strip()
+            if decision == "INFRA_ESCALATE":
+                blocker = str(result.get("blocker") or summary or "unrecoverable infra fault")
+                self._note(
+                    f"executor INFRA_ESCALATE: {blocker}",
+                    urgent=True,
+                    kind="infra_escalate",
+                    report=True,
+                    payload=dict(result),
+                )
+                self._save_events()
+            elif decision:
+                self._log(
+                    f"[executor] completed with {decision}" + (f": {summary}" if summary else "")
+                )
 
     @property
     def is_force_stopped(self) -> bool:
@@ -1708,15 +1835,21 @@ class PerfGraphOrchestrator:
         self._turn_events = len(self.events)
         self._urgent = False
         self._first_event_at = None
+        resources = self._resource_snapshot()
+        for key, val in self.slot_budget().items():
+            resources.setdefault(key, val)
         turn = PlannerTurn(
             events=list(self.events),
             graph=copy.deepcopy(self.graph),
             frontier=self.blackboard.load_frontier(),
             refusals=list(refusals),
-            resources=self._resource_snapshot(),
+            resources=resources,
             e2e_reconcile_owed=self.blackboard.provisional_owed_count(),
             max_parallel=self.max_parallel,
             free_gpus=self._last_free_gpus,
+            worker_slots=self.worker_slots,
+            planner_reserved=self.planner_reserved,
+            executor_reserved=self.executor_reserved,
         )
         self._planner = pool.submit(self.s.plan, turn)
 
@@ -1856,7 +1989,7 @@ class PerfGraphOrchestrator:
         waiting_job_count = sum(1 for t in self.graph.tasks if t.status == "waiting_job")
         active_count = running_count + waiting_job_count
 
-        if ready_count > 0 or active_count >= self.max_parallel or pending_count < 2:
+        if ready_count > 0 or active_count >= self.worker_slots or pending_count < 2:
             self._starvation_since = None
             return
 
@@ -1892,12 +2025,15 @@ class PerfGraphOrchestrator:
         )
         self._log(
             f"[starvation] waking planner: active={active_count}/{self.max_parallel}, "
-            f"ready=0, pending={pending_count}, top_blockers={blockers_str}"
+            f"ready=0, pending={pending_count}, top_blockers={blockers_str} "
+            f"(worker_slots={self.worker_slots}, planner_reserved={self.planner_reserved}, "
+            f"executor_reserved={self.executor_reserved})"
         )
         self._note(
             f"concurrency starvation sustained for {starved_for_s:.1f}s: "
-            f"active={active_count}/{self.max_parallel}, ready=0, pending={pending_count}, "
-            f"top_blockers={blockers_str}. "
+            f"active={active_count}/{self.max_parallel} (worker_slots={self.worker_slots}, "
+            f"planner_reserved={self.planner_reserved}, executor_reserved={self.executor_reserved}), "
+            f"ready=0, pending={pending_count}, top_blockers={blockers_str}. "
             "Review pending tasks for unnecessary hard depends_on edges or expand parallel "
             "branches.",
             urgent=True,
@@ -1906,6 +2042,9 @@ class PerfGraphOrchestrator:
             payload={
                 "active_count": active_count,
                 "max_parallel": self.max_parallel,
+                "worker_slots": self.worker_slots,
+                "planner_reserved": self.planner_reserved,
+                "executor_reserved": self.executor_reserved,
                 "pending_count": pending_count,
                 "top_blockers": top_blockers,
             },
@@ -1918,6 +2057,8 @@ class PerfGraphOrchestrator:
         futures: list[Future[Any]] = list(self._running.values())
         if self._planner is not None:
             futures.append(self._planner)
+        if self._executor_future is not None:
+            futures.append(self._executor_future)
         return futures
 
     def _wait_timeout(self) -> float:
@@ -1947,6 +2088,13 @@ class PerfGraphOrchestrator:
                     )
                 left = wake_at - time.monotonic()
                 timeout = min(timeout, max(left, 0.0))
+            if (
+                self._on_executor_incident is not None
+                and self._executor_future is None
+                and self._has_pending_executor_incidents()
+            ):
+                cd_left = self._executor_cooldown_remaining_s()
+                timeout = min(timeout, max(cd_left, 0.0))
         if self.max_wall_hours is not None:
             wall_left_s = (self.max_wall_hours - self.current_wall_hours()) * 3600.0
             timeout = min(timeout, max(wall_left_s, 0.0))
@@ -2001,9 +2149,14 @@ class PerfGraphOrchestrator:
             max_workers=max(1, self.max_parallel), thread_name_prefix="perfv2-task"
         )
         planner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="perfv2-planner")
+        executor_pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="perfv2-executor")
+            if self._on_executor_incident is not None
+            else None
+        )
         crashed = False
         try:
-            verdict = self._drive(task_pool, planner_pool)
+            verdict = self._drive(task_pool, planner_pool, executor_pool=executor_pool)
             self._maybe_heartbeat()
             return verdict
         except (Exception, KeyboardInterrupt):
@@ -2015,15 +2168,27 @@ class PerfGraphOrchestrator:
             cancel_now = crashed or self._force_stopped
             if cancel_now:
                 self._stop_event.set()
+                if executor_pool is not None:
+                    executor_pool.shutdown(wait=False, cancel_futures=True)
                 planner_pool.shutdown(wait=False, cancel_futures=True)
                 task_pool.shutdown(wait=False, cancel_futures=True)
             else:
+                if executor_pool is not None:
+                    executor_pool.shutdown(wait=True, cancel_futures=False)
                 planner_pool.shutdown(wait=True, cancel_futures=False)
                 task_pool.shutdown(wait=True, cancel_futures=False)
 
-    def _drive(self, task_pool: ThreadPoolExecutor, planner_pool: ThreadPoolExecutor) -> str:
+    def _drive(
+        self,
+        task_pool: ThreadPoolExecutor,
+        planner_pool: ThreadPoolExecutor,
+        *,
+        executor_pool: ThreadPoolExecutor | None = None,
+    ) -> str:
         self._running = {}
         self._task_started_at = {}
+        self._executor_future = None
+        self._last_executor_finished_at = None
         self._loop_started_mono = time.monotonic()
         self._wall_base_hours = self.wall_hours_used
         self._paused_state = None
@@ -2104,7 +2269,9 @@ class PerfGraphOrchestrator:
                         reason="approval_resolved",
                     )
 
-            # 3. Reap planner turn if finished.
+            # 3. Reap planner and executor turns if finished.
+            if self._executor_future is not None and self._executor_future.done():
+                self._executor_returned()
             if self._planner is not None and self._planner.done():
                 verdict = self._planner_returned(planner_pool)
                 if verdict is not None:
@@ -2124,7 +2291,9 @@ class PerfGraphOrchestrator:
                         f"[control] stop requested ({mode_lbl}): "
                         f"{stop_reason or 'operator requested stop'}"
                     )
-                if stop_force or (not self._running and self._planner is None):
+                if stop_force or (
+                    not self._running and self._planner is None and self._executor_future is None
+                ):
                     if stop_force:
                         self._force_stopped = True
                         self._stop_event.set()
@@ -2132,6 +2301,8 @@ class PerfGraphOrchestrator:
                             future.cancel()
                         if self._planner is not None:
                             self._planner.cancel()
+                        if self._executor_future is not None:
+                            self._executor_future.cancel()
                         by_id_stop = self.graph.by_id()
                         for running_tid in list(self._running):
                             running_task = by_id_stop.get(running_tid)
@@ -2158,7 +2329,7 @@ class PerfGraphOrchestrator:
                     self._log(
                         f"[budget] {budget_reason}; stopping new dispatches and draining active work"
                     )
-                if not self._running and self._planner is None:
+                if not self._running and self._planner is None and self._executor_future is None:
                     self.wall_hours_used = self.current_wall_hours()
                     self._save_events()
                     self._save_graph()
@@ -2193,7 +2364,7 @@ class PerfGraphOrchestrator:
                     reason="manual_resume",
                 )
 
-            # 4. Schedule ready tasks (leaving 1 reserved slot for planner when max_parallel > 1).
+            # 4. Schedule ready tasks (reserving 1 Planner slot + optional 1 Executor slot).
             by_id = self.graph.by_id()
             reported_free_gpus = max(0, int(self.s.free_gpus()))
             allocated_gpus = sum(
@@ -2201,7 +2372,7 @@ class PerfGraphOrchestrator:
             )
             free_gpus = max(0, reported_free_gpus - allocated_gpus)
 
-            worker_cap = max(1, self.max_parallel - 1) if self.max_parallel > 1 else 1
+            worker_cap = self.worker_slots
             active_agent_workers = sum(
                 1
                 for tid in self._running
@@ -2246,9 +2417,26 @@ class PerfGraphOrchestrator:
                 self._refresh_downstream_verify_snapshot()
                 self._save_graph()
 
-            # 5. Evaluate completion / natural approval PAUSED / DONE veto / planner wakeup.
+            # 5a. Periodic background lease supervision & event-driven reserved Executor slot.
             waiting_jobs = self._has_waiting_jobs()
-            spent = not self._running and not waiting_jobs and self._planner is None
+            idle_closing = (
+                not self._running
+                and not waiting_jobs
+                and self._planner is None
+                and self._executor_future is None
+                and self._done_said
+            )
+            if not idle_closing:
+                self._maybe_lease_tick()
+                self._maybe_dispatch_executor(executor_pool)
+
+            # 5. Evaluate completion / natural approval PAUSED / DONE veto / planner wakeup.
+            spent = (
+                not self._running
+                and not waiting_jobs
+                and self._planner is None
+                and self._executor_future is None
+            )
             approval_blocked, waiting_approval_ids = self._all_unfinished_blocked_by_approval()
             has_actionable_wake = self._operator_waiting() or any(
                 ev.urgent and ev.kind == "task_failed" for ev in self.events
@@ -2281,10 +2469,6 @@ class PerfGraphOrchestrator:
                         "RESUMED",
                         reason="approval_resolved",
                     )
-
-            # 5a. Periodic background lease supervision (skipped when paused-idle or closing).
-            if not (spent and self._done_said):
-                self._maybe_lease_tick()
 
             # 5b. Concurrency starvation check (lightweight scan with cooldown).
             self._check_concurrency_starvation()
@@ -2344,6 +2528,7 @@ __all__ = [
     "CallbackPerfServices",
     "DEFAULT_ENVIRONMENT_RETRIES",
     "DEFAULT_EVENT_WINDOW_S",
+    "DEFAULT_EXECUTOR_COOLDOWN_S",
     "DEFAULT_HEARTBEAT_INTERVAL_S",
     "DEFAULT_INFRA_RETRIES",
     "DEFAULT_LEASE_TICK_INTERVAL_S",

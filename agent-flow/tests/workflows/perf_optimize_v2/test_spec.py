@@ -1356,3 +1356,125 @@ def test_site_lease_idle_release_validation_and_defaults(tmp_path: Path) -> None
         for bad_val in (-1, -0.5, "300s", True):
             with pytest.raises(SiteSchemaError, match=key):
                 SiteLeaseSpec.from_dict({"provider": "native_slurm", key: bad_val})
+
+
+def test_site_schema_executor_role_and_cli_ten_slot_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """validate_agents_block accepts agents.roles.executor and CLI defaults to 10 slots."""
+    from agent_flow.workflows.perf_optimize_v2.cli import DEFAULT_MAX_PARALLEL_TASKS, build_parser
+    from agent_flow.workflows.perf_optimize_v2.run.workflow import PerfOptimizeV2Workflow
+    from agent_flow.workflows.perf_optimize_v2.spec.site_schema import validate_agents_block
+
+    # 1. validate_agents_block default known_roles includes "executor".
+    errors: list[str] = []
+    agents_block = {
+        "defaults": {"backend": "devin", "model": "gemini-4-neon-xhigh"},
+        "roles": {
+            "executor": {
+                "backend": "codex",
+                "model": "gpt-5.4",
+                "reasoning_effort": "medium",
+            }
+        },
+    }
+    validated = validate_agents_block(agents_block, errors)
+    assert errors == []
+    assert validated["roles"]["executor"]["backend"] == "codex"
+
+    # Full site.yaml and task.yaml validation passes with agents.roles.executor.
+    site_raw = _site_dict()
+    site_raw["agents"] = agents_block
+    site_file = tmp_path / "site_exec.yaml"
+    site_file.write_text(yaml.safe_dump(site_raw), encoding="utf-8")
+    loaded_site = load_and_validate_site_yaml(site_file)
+    assert loaded_site.agents["roles"]["executor"]["model"] == "gpt-5.4"
+
+    task_raw = _base_task_dict()
+    task_file = tmp_path / "task_exec.yaml"
+    task_file.write_text(yaml.safe_dump(task_raw), encoding="utf-8")
+    loaded_task = load_and_validate_task_yaml(task_file, site_path=site_file)
+    resolved = resolve_role_agents(loaded_task.raw)
+    assert resolved["executor"].backend == "codex"
+    assert resolved["executor"].model == "gpt-5.4"
+
+    # 2. CLI defaults: DEFAULT_MAX_PARALLEL_TASKS == 10 and --no-executor / --no-worktree-gc flags.
+    assert DEFAULT_MAX_PARALLEL_TASKS == 10
+    parser = build_parser()
+    parsed_default = parser.parse_args(["--task", str(task_file)])
+    assert parsed_default.max_parallel_tasks == 10
+    assert parsed_default.no_executor is False
+    assert parsed_default.no_worktree_gc is False
+
+    parsed_disabled = parser.parse_args(
+        ["--task", str(task_file), "--no-executor", "--no-worktree-gc"]
+    )
+    assert parsed_disabled.no_executor is True
+    assert parsed_disabled.no_worktree_gc is True
+
+    # 3. CLI dry-run resolves executor role by default and omits it under --no-executor.
+    ws_dry = tmp_path / "ws_dry_exec"
+    rc = run_cli(
+        [
+            "--task",
+            str(task_file),
+            "--site",
+            str(site_file),
+            "--workspace",
+            str(ws_dry),
+            "--dry-run",
+            "--skip-commit-check",
+        ]
+    )
+    assert rc == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert "executor" in preview["roles"]
+    assert preview["roles"]["executor"]["backend"] == "codex"
+
+    # 4. Live CLI wires enable_executor=False and enable_worktree_gc=False when flags set.
+    captured: list[dict[str, object]] = []
+
+    def _capture_run(self: PerfOptimizeV2Workflow) -> object:
+        captured.append(
+            {
+                "max_parallel": self.max_parallel,
+                "enable_executor": self.enable_executor,
+                "enable_worktree_gc": self.enable_worktree_gc,
+                "roles": sorted(self.role_agents),
+            }
+        )
+        return type(
+            "_Res",
+            (),
+            {
+                "verdict": "done",
+                "frontier_version": 0,
+                "e2e_reconcile_owed": 0,
+                "report_path": ws_dry / "optimization_report.md",
+            },
+        )()
+
+    monkeypatch.setattr(PerfOptimizeV2Workflow, "run", _capture_run)
+    rc2 = run_cli(
+        [
+            "--task",
+            str(task_file),
+            "--site",
+            str(site_file),
+            "--workspace",
+            str(tmp_path / "ws_flags"),
+            "--skip-commit-check",
+            "--skip-access-check",
+            "--no-auto-lease",
+            "--no-executor",
+            "--no-worktree-gc",
+        ]
+    )
+    assert rc2 == 0
+    assert len(captured) == 1
+    assert captured[0]["max_parallel"] == 10
+    assert captured[0]["enable_executor"] is False
+    assert captured[0]["enable_worktree_gc"] is False
+    assert "executor" not in captured[0]["roles"]  # type: ignore[operator]

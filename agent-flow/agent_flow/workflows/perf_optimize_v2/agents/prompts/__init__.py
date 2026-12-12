@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Sequence
 
+from ...execution.ops_memory import OPS_MEMORY_DIRNAME
 from ...run.graph import MAX_ATTEMPTS, MAX_GOAL_CHARS, NOTIFY_MODES, OPTIMIZER_TAGS, TASK_KINDS
 from ...spec.task_schema import TaskSpec
 from ..roles import ROLES
@@ -18,6 +19,7 @@ from .context_bundle import (
     build_analyst_context_bundle,
     build_analyst_prompt,
     build_challenger_prompt,
+    build_executor_prompt,
     build_optimizer_prompt,
     build_planner_prompt,
     format_falsified_blacklist,
@@ -110,6 +112,8 @@ def render_role_system_prompt(
         common_ctx["max_test_per_op"] = task_spec.gates.hygiene.max_test_per_op
     elif role == "challenger":
         common_ctx["max_test_per_op"] = task_spec.gates.hygiene.max_test_per_op
+    elif role == "executor":
+        common_ctx["ops_memory_dir"] = str((ws / OPS_MEMORY_DIRNAME).resolve())
 
     return render_template(f"{role}.md.j2", **common_ctx)
 
@@ -121,7 +125,7 @@ def build_system_prompts(
     host_facts_path: str | Path | None = None,
     max_attempts: int = MAX_ATTEMPTS,
 ) -> dict[str, str]:
-    """Render system prompts for all four ``perf_optimize_v2`` roles."""
+    """Render system prompts for all ``perf_optimize_v2`` roles."""
     return {
         role: render_role_system_prompt(
             role,
@@ -140,6 +144,7 @@ __all__ = [
     "build_analyst_context_bundle",
     "build_analyst_prompt",
     "build_challenger_prompt",
+    "build_executor_prompt",
     "build_optimizer_prompt",
     "build_planner_prompt",
     "build_system_prompts",

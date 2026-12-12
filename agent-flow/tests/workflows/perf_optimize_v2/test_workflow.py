@@ -12,7 +12,7 @@ import subprocess
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, Mapping
 
 import pytest
 import yaml
@@ -283,6 +283,8 @@ class FakeDevinBackend(DevinBackend):
                 if "You are an **Analyst**" in system_prompt
                 else "challenger"
                 if "You are the **Challenger**" in system_prompt
+                else "executor"
+                if "You are the **Executor**" in system_prompt
                 else "unknown"
             ),
         }
@@ -5500,3 +5502,514 @@ def test_milestone_reconcile_env_failure_blocks_without_bisect_and_forwards_head
     assert bisect_file.is_file()
     bisect_data = json.loads(bisect_file.read_text(encoding="utf-8"))
     assert landed_sha in bisect_data["suspect_commits"]
+
+
+def test_workflow_infra_fault_triggers_executor_ops_memory_and_preserves_attempts(
+    tmp_path: Path,
+) -> None:
+    """TCB INFRA_FAULT dispatches Executor without burning attempts and persists ops_memory."""
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_exec_infra"
+    spool = tmp_path / "spool_exec"
+    (spool / "done").mkdir(parents=True)
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    ctrl_logits_path = tmp_path / "ctrl_logits_exec.json"
+    cand_logits_path = tmp_path / "cand_logits_exec.json"
+    logits_sample = LogitsSample(
+        prompt_id="p0", tokens=("a",), top_logprobs=({"a": -0.1, "b": -2.5},)
+    )
+    save_logits_samples(ctrl_logits_path, [logits_sample])
+    save_logits_samples(cand_logits_path, [logits_sample])
+
+    seen: dict[str, Any] = {
+        "planner_turns": 0,
+        "optimizer_turns": 0,
+        "executor_prompts": [],
+        "bench_calls": 0,
+    }
+
+    class _FlakyInfraAsyncSpool:
+        def __init__(self) -> None:
+            self._counter = 0
+
+        def free_gpus(self) -> int:
+            return 8
+
+        def poll_job(self, _task: PerfTask, job_id: str, _spool: str) -> JobPollResult:
+            rc = 124 if job_id.endswith("-1") else 0
+            return JobPollResult(done=True, rc=rc, detail=f"job {job_id} rc={rc}")
+
+        def submit_bench_candidate(
+            self,
+            *,
+            task: PerfTask,
+            out_dir: Path,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            self._counter += 1
+            return {
+                "job_id": f"bench-{task.id}-{self._counter}",
+                "spool": str(spool),
+                "site_id": "site-alpha",
+                "out_dir": str(out_dir),
+            }
+
+        def collect_bench_candidate(
+            self,
+            meta: Mapping[str, Any],
+            *,
+            rc: int | None = None,
+        ) -> dict[str, Any]:
+            seen["bench_calls"] += 1
+            if rc != 0:
+                return {
+                    "ok": False,
+                    "rc": rc,
+                    "site_id": "site-alpha",
+                    "job_id": meta["job_id"],
+                    "stage_reached": "bench",
+                    "stderr_tail": "NCCL timeout and Errno 521 on node-bad-01",
+                    "detail": "remote node hardware failure",
+                }
+            out_dir = Path(str(meta["out_dir"]))
+            out_dir.mkdir(parents=True, exist_ok=True)
+            res_json = _write_agentx_json(
+                out_dir / "bench.json",
+                x_value=150.0,
+                y_value=120000.0,
+                num_gpus=8,
+            )
+            return {
+                "ok": True,
+                "rc": 0,
+                "site_id": "site-alpha",
+                "harness_output_path": str(res_json),
+                "logits_control_path": str(ctrl_logits_path),
+                "logits_candidate_path": str(cand_logits_path),
+                "cached_baseline": {
+                    "point_id": "p0",
+                    "regime": "max_tput",
+                    "x_value": 120.0,
+                    "y_value": 100000.0,
+                },
+                "point_id": "p0",
+                "regime": "max_tput",
+                "gpus": 8,
+                "provenance_ok": True,
+                "gpu_used": True,
+            }
+
+        def run_milestone_reconcile(self, task: PerfTask) -> dict[str, Any]:
+            return {
+                "milestone_id": task.id,
+                "bench_passed": True,
+                "accuracy_passed": True,
+                "provenance_ok": True,
+                "accuracy_scores": {"gsm8k": 94.5},
+            }
+
+    def _handler(meta: dict[str, Any], prompt: str) -> str:
+        role = meta["role"]
+        dec_path = _extract_decision_path(prompt)
+        if role == "planner":
+            seen["planner_turns"] += 1
+            if seen["planner_turns"] == 1:
+                gp = _extract_proposed_graph_path(prompt)
+                gp.write_text(
+                    yaml.safe_dump(
+                        {
+                            "tasks": [
+                                {
+                                    "id": "opt-infra",
+                                    "kind": "optimize",
+                                    "goal": "SECRET_PLANNER_FREE_TEXT_DO_NOT_LEAK_TO_EXECUTOR",
+                                    "notify_planner": "silent",
+                                },
+                                {
+                                    "id": "ms-infra",
+                                    "kind": "milestone_reconcile",
+                                    "goal": "Reconcile landed opt-infra at L2",
+                                    "depends_on": ["opt-infra"],
+                                    "notify_planner": "on_done",
+                                },
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "GRAPH_UPDATED",
+                            "summary": "launch opt-infra",
+                            "graph_path": str(gp),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "planned"
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "DONE", "summary": "opt-infra landed after ops fix"}),
+                encoding="utf-8",
+            )
+            return "done"
+
+        if role == "optimizer":
+            seen["optimizer_turns"] += 1
+            worktree = Path(meta["cwd"])
+            if seen["optimizer_turns"] == 1:
+                (worktree / "models" / "fast_op.py").write_text(
+                    "def run_op(x):\n    return x * 2 + 1\n",
+                    encoding="utf-8",
+                )
+                (worktree / "tests").mkdir(exist_ok=True)
+                (worktree / "tests" / "test_fast_op.py").write_text(
+                    "from models.fast_op import run_op\n\ndef test_run_op():\n    assert run_op(3) == 7\n",
+                    encoding="utf-8",
+                )
+                (worktree / "candidate_overlay.yaml").write_text(
+                    yaml.safe_dump({"env": {"TRTLLM_OPT_INFRA": "1"}}),
+                    encoding="utf-8",
+                )
+                _git(worktree, "add", "-A")
+                _git(worktree, "commit", "-s", "-m", "optimize run_op")
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "CANDIDATE_READY",
+                        "summary": "candidate ready",
+                        "overlay_path": "candidate_overlay.yaml",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "candidate ready"
+
+        if role == "executor":
+            seen["executor_prompts"].append(prompt)
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "OPS_ACTION_APPLIED",
+                        "summary": "Quarantined bad GPU node and recorded NCCL quirk",
+                        "bad_nodes": [
+                            {
+                                "site_id": "site-alpha",
+                                "node_name": "node-bad-01",
+                                "reason": "NCCL timeout + Errno 521",
+                                "ttl_s": 7200,
+                            }
+                        ],
+                        "env_quirks": [
+                            {
+                                "site_id": "site-alpha",
+                                "key": "nccl_ib_retry",
+                                "symptom": "Errno 521 / NCCL timeout",
+                                "mitigation": "Quarantine faulty node and set retry count",
+                                "env_patch": {"NCCL_IB_RETRY_CNT": "10"},
+                            }
+                        ],
+                        "recipe_overrides": {
+                            "site_alpha_tuned": {
+                                "mode": "single_node_spool",
+                                "description": "Tuned idle timeout for site-alpha",
+                                "parameters": {
+                                    "idle_release_s": 420,
+                                    "serving_config": {"must_be_stripped": True},
+                                },
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "ops applied"
+
+        if role == "challenger":
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "OK", "summary": "challenger approved"}),
+                encoding="utf-8",
+            )
+            return "ok"
+
+        raise AssertionError(f"unexpected role {role}")
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_handler),
+        spool_executor=_FlakyInfraAsyncSpool(),
+        poll_s=0.01,
+        event_window_s=0.0,
+        planner_retry_s=0.01,
+        executor_cooldown_s=0.0,
+        enable_executor=True,
+    )
+    # 4 built-in distilled Python recipes are auto-persisted on init.
+    assert wf.ops_memory.recipes_path.is_file()
+    assert len(wf.ops_memory.list_recipes(include_builtin=True)) == 4
+
+    res = wf.run()
+    assert res.verdict == "done"
+    assert seen["bench_calls"] == 2
+    assert len(seen["executor_prompts"]) >= 1
+
+    # TCB boundary: Executor prompt carries infra telemetry + ops_memory, never Planner free-text goal.
+    exec_prompt = seen["executor_prompts"][0]
+    assert "INFRA_FAULT" in exec_prompt
+    assert "Persistent Operations Memory" in exec_prompt
+    assert "SECRET_PLANNER_FREE_TEXT_DO_NOT_LEAK_TO_EXECUTOR" not in exec_prompt
+
+    # OPS_ACTION_APPLIED persisted bad_nodes.yaml, env_quirks.yaml, recipes.yaml, cluster_health.yaml.
+    assert wf.ops_memory.bad_nodes_path.is_file()
+    assert wf.ops_memory.active_excluded_nodes("site-alpha") == ["node-bad-01"]
+    assert wf.ops_memory.env_quirks_path.is_file()
+    quirks = wf.ops_memory.quirks_for_site("site-alpha")
+    assert len(quirks) == 1
+    assert quirks[0]["key"] == "nccl_ib_retry"
+    assert quirks[0]["env_patch"]["NCCL_IB_RETRY_CNT"] == "10"
+
+    custom_recipe = wf.ops_memory.get_recipe("site_alpha_tuned")
+    assert custom_recipe is not None
+    assert custom_recipe.parameters.get("idle_release_s") == 420
+    assert "serving_config" not in custom_recipe.parameters
+
+    # Optimizer attempt budget was NOT deducted by the INFRA_FAULT auto-requeue!
+    from agent_flow.workflows.perf_optimize_v2.run.graph import PerfGraph
+
+    final_graph = PerfGraph.load(ws / "graph.yaml")
+    opt_task = final_graph.by_id()["opt-infra"]
+    assert opt_task.status == "done"
+    assert opt_task.attempts == 1
+
+    # Also verify on_lease_tick MAINTENANCE_BLOCKED updates cluster_health.yaml.
+    wf._observe_lease_tick_result(
+        {
+            "action": "MAINTENANCE_BLOCKED",
+            "site_id": "site-beta",
+            "reason": "Reserved for maintenance window",
+        }
+    )
+    beta_health = wf.ops_memory.get_site_health("site-beta")
+    assert beta_health is not None
+    assert beta_health["status"] == "maintenance_blocked"
+
+
+def test_workflow_terminal_worktree_auto_gc_archives_and_cleans(tmp_path: Path) -> None:
+    """Terminal tasks (landed done and failed) auto-GC worktrees while keeping archive refs & patches."""
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_auto_gc"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool_gc")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    ctrl_logits_path = tmp_path / "ctrl_logits_gc.json"
+    cand_logits_path = tmp_path / "cand_logits_gc.json"
+    logits_sample = LogitsSample(
+        prompt_id="p0", tokens=("a",), top_logprobs=({"a": -0.1, "b": -2.5},)
+    )
+    save_logits_samples(ctrl_logits_path, [logits_sample])
+    save_logits_samples(cand_logits_path, [logits_sample])
+
+    seen_turns = {"planner": 0}
+
+    class _GcSpoolExecutor:
+        def free_gpus(self) -> int:
+            return 8
+
+        def run_bench_candidate(self, *, out_dir: Path, **_kw: Any) -> dict[str, Any]:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            p = _write_agentx_json(
+                out_dir / "bench.json",
+                x_value=160.0,
+                y_value=125000.0,
+                num_gpus=8,
+            )
+            return {
+                "harness_output_path": str(p),
+                "logits_control_path": str(ctrl_logits_path),
+                "logits_candidate_path": str(cand_logits_path),
+                "cached_baseline": {
+                    "point_id": "p0",
+                    "regime": "max_tput",
+                    "x_value": 120.0,
+                    "y_value": 100000.0,
+                },
+                "point_id": "p0",
+                "regime": "max_tput",
+                "gpus": 8,
+                "provenance_ok": True,
+                "gpu_used": True,
+            }
+
+        def run_milestone_reconcile(self, task: PerfTask) -> dict[str, Any]:
+            return {
+                "milestone_id": task.id,
+                "bench_passed": True,
+                "accuracy_passed": True,
+                "provenance_ok": True,
+                "accuracy_scores": {"gsm8k": 94.5},
+            }
+
+    def _handler(meta: dict[str, Any], prompt: str) -> str:
+        role = meta["role"]
+        dec_path = _extract_decision_path(prompt)
+        if role == "planner":
+            seen_turns["planner"] += 1
+            if seen_turns["planner"] == 1:
+                gp = _extract_proposed_graph_path(prompt)
+                gp.write_text(
+                    yaml.safe_dump(
+                        {
+                            "tasks": [
+                                {
+                                    "id": "opt-land",
+                                    "kind": "optimize",
+                                    "goal": "land clean optimization",
+                                    "notify_planner": "silent",
+                                },
+                                {
+                                    "id": "ms-land",
+                                    "kind": "milestone_reconcile",
+                                    "goal": "reconcile opt-land at L2",
+                                    "depends_on": ["opt-land"],
+                                    "notify_planner": "on_done",
+                                },
+                                {
+                                    "id": "opt-fail",
+                                    "kind": "optimize",
+                                    "goal": "falsified optimization",
+                                    "notify_planner": "auto",
+                                },
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "GRAPH_UPDATED",
+                            "summary": "run opt-land and opt-fail",
+                            "graph_path": str(gp),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "planned"
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "DONE", "summary": "campaign complete"}),
+                encoding="utf-8",
+            )
+            return "done"
+
+        if role == "optimizer":
+            worktree = Path(meta["cwd"])
+            if worktree.name == "opt-land":
+                (worktree / "models" / "fast_op.py").write_text(
+                    "def run_op(x):\n    return x * 3\n",
+                    encoding="utf-8",
+                )
+                (worktree / "tests").mkdir(exist_ok=True)
+                (worktree / "tests" / "test_fast_op.py").write_text(
+                    "from models.fast_op import run_op\n\ndef test_run_op():\n    assert run_op(4) == 12\n",
+                    encoding="utf-8",
+                )
+                (worktree / "candidate_overlay.yaml").write_text(
+                    yaml.safe_dump({"env": {"TRTLLM_GC_LAND": "1"}}),
+                    encoding="utf-8",
+                )
+                _git(worktree, "add", "-A")
+                _git(worktree, "commit", "-s", "-m", "clean opt-land commit")
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "CANDIDATE_READY",
+                            "summary": "opt-land ready",
+                            "overlay_path": "candidate_overlay.yaml",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "landed"
+
+            # opt-fail commits a draft then falsifies the hypothesis -> enters failed terminal state.
+            (worktree / "models" / "fast_op.py").write_text(
+                "def run_op(x):\n    return x - 1\n",
+                encoding="utf-8",
+            )
+            _git(worktree, "add", "-A")
+            _git(worktree, "commit", "-s", "-m", "falsified draft commit")
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "HYPOTHESIS_FALSIFIED",
+                        "summary": "hypothesis disproved in microbench",
+                        "hypothesis_id": "hyp-gc-fail",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "falsified"
+
+        if role == "challenger":
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "OK", "summary": "challenger approved"}),
+                encoding="utf-8",
+            )
+            return "ok"
+
+        raise AssertionError(f"unexpected role {role}")
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_handler),
+        spool_executor=_GcSpoolExecutor(),
+        poll_s=0.01,
+        event_window_s=0.0,
+        planner_retry_s=0.01,
+        enable_worktree_gc=True,
+    )
+    res = wf.run()
+    assert res.verdict == "done"
+
+    # Both terminal worktrees were automatically removed by gc_terminal_worktrees!
+    assert not (ws / "worktrees" / "opt-land").exists()
+    assert not (ws / "worktrees" / "opt-fail").exists()
+
+    # Archive git refs and patch files were preserved before removal!
+    refs_out = _git(repo, "for-each-ref", "--format=%(refname)", "refs/perf-opt-archive")
+    assert "opt-land-done" in refs_out
+    assert "opt-fail-failed" in refs_out
+
+    patches_dir = ws / "archive" / "patches"
+    assert patches_dir.is_dir()
+    assert (patches_dir / "opt-land.patch").is_file()
+    assert (patches_dir / "opt-fail.patch").is_file()
+    assert "return x * 3" in (patches_dir / "opt-land.patch").read_text(encoding="utf-8")
+    assert "return x - 1" in (patches_dir / "opt-fail.patch").read_text(encoding="utf-8")
+
+    # Confirm opt-land was genuinely merged into main repo HEAD as well!
+    assert "return x * 3" in (repo / "models" / "fast_op.py").read_text(encoding="utf-8")
+
+    # Confirm enable_worktree_gc=False preserves terminal worktrees untouched.
+    ws_no_gc = tmp_path / "ws_no_gc"
+    wf_no_gc = PerfOptimizeV2Workflow(
+        spec,
+        ws_no_gc,
+        backend=FakeDevinBackend(_handler),
+        enable_worktree_gc=False,
+    )
+    wf_no_gc.preflight()
+    assert wf_no_gc.integrator is not None
+    kept_wt = wf_no_gc.integrator.open("opt-keep")
+    assert kept_wt.is_dir()
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import WorkerOutcome
+
+    wf_no_gc._maybe_gc_terminal_worktree(
+        PerfTask(id="opt-keep", kind="optimize", goal="keep", status="failed"),
+        WorkerOutcome("HYPOTHESIS_FALSIFIED", summary="failed"),
+    )
+    assert kept_wt.is_dir()

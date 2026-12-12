@@ -5889,3 +5889,151 @@ def test_exact_size_multinode_gang_provisioning_reclaim_and_hol_budget(tmp_path:
     d_part = sup_6.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=8, now=t0)
     assert d_part.action == "NOOP"
     assert sub_6 == []
+
+
+def test_exclude_nodes_sbatch_broker_and_ops_memory_dynamic_wiring(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """exclude_nodes renders #SBATCH --exclude, omits illegal broker flag, and reads ops_memory."""
+    from agent_flow.workflows.perf_optimize_v2.execution.multi_site import (
+        AdaptiveSiteRouter,
+        MultiSiteSpoolExecutor,
+        SiteEndpoint,
+    )
+    from agent_flow.workflows.perf_optimize_v2.execution.ops_memory import OpsMemoryStore
+
+    # 1. LeaseSpec normalizes list/tuple/comma-separated string & bracketed Slurm nodelists.
+    spec_csv = LeaseSpec(
+        spool="/shared/spool",
+        exclude_nodes="node-bad-01, node-bad-02, node-bad-01",  # type: ignore[arg-type]
+    )
+    assert spec_csv.exclude_nodes == ("node-bad-01", "node-bad-02")
+    spec_bracket = LeaseSpec.from_dict(
+        {"spool": "/shared/spool", "exclude_nodes": "gpu[01,03], node-bad-09"}
+    )
+    assert spec_bracket.exclude_nodes == ("gpu[01,03]", "node-bad-09")
+
+    # 2. Native Slurm render_slurm_lease_sbatch & render_multistep_sbatch emit #SBATCH --exclude.
+    sbatch_text = render_slurm_lease_sbatch(spec_csv, "/shared/spool/session_entry.sh")
+    assert "#SBATCH --exclude=node-bad-01,node-bad-02" in sbatch_text
+
+    multistep_text = render_multistep_sbatch(
+        spec_csv,
+        [
+            BrokerStepSpec(
+                command=("echo", "svc"),
+                image="/images/trtllm.sqsh",
+                container_name="svc",
+                nodes=1,
+            ),
+            BrokerStepSpec(
+                command=("echo", "main"),
+                image="/images/trtllm.sqsh",
+                container_name="main",
+                nodes=1,
+            ),
+        ],
+    )
+    assert "#SBATCH --exclude=node-bad-01,node-bad-02" in multistep_text
+
+    # 3. BrokerLeaseBackend does NOT pass illegal --exclude flag and logs a warning instead.
+    broker_spec = LeaseSpec(
+        cluster="slurm_broker",
+        spool="/shared/spool",
+        container_image="/images/trtllm.sqsh",
+        exclude_nodes=("node-bad-01", "node-bad-02"),
+        helper_extra_args=("--cluster", "demo-cluster"),
+    )
+    broker = BrokerLeaseBackend(spec=broker_spec, broker_cli=["slurm-broker"])
+    with caplog.at_level("WARNING"):
+        submit_argv = broker.build_submit_argv(
+            broker_spec,
+            "/shared/spool/session_entry.sh",
+            job_name="lease-test",
+            container_name="lease-ctr",
+        )
+        steps_argv = broker.build_submit_steps_argv(
+            broker_spec,
+            "/shared/spool/steps.json",
+            job_name="steps-test",
+        )
+    assert not any(tok.startswith("--exclude") for tok in submit_argv)
+    assert not any(tok.startswith("--exclude") for tok in steps_argv)
+    assert any("does not support --exclude" in rec.message for rec in caplog.records)
+
+    # 4. Dynamic exclude_nodes_fn bound to OpsMemoryStore.active_excluded_nodes injects live
+    #    unexpired bad nodes into native Slurm sbatch submissions (and skips expired ones).
+    ops_store = OpsMemoryStore(tmp_path / "ops_memory")
+    ops_store.quarantine_node("site-alpha", "node-bad-01", reason="Xid 79", ttl_s=3600.0)
+    ops_store.quarantine_node("site-alpha", "node-bad-02", reason="NCCL err", ttl_s=3600.0)
+    ops_store.quarantine_node("site-alpha", "node-expired", reason="old", ttl_s=1.0, now=1.0)
+
+    spool = tmp_path / "spool_alpha"
+    (spool / "pending").mkdir(parents=True)
+    (spool / "watchers").mkdir(parents=True)
+    (spool / "pending" / "job-1.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=4 wall=1800\necho run\n",
+        encoding="utf-8",
+    )
+
+    submitted_scripts: list[str] = []
+
+    def _slurm_runner(argv: Sequence[str]) -> CommandOutput:
+        cmd_str = " ".join(str(a) for a in argv)
+        if "squeue" in cmd_str:
+            return CommandOutput(returncode=0, stdout="", stderr="")
+        if "sbatch" in cmd_str:
+            for p in sorted((spool / "lease-scripts").glob("*.sbatch")):
+                submitted_scripts.append(p.read_text(encoding="utf-8"))
+            return CommandOutput(returncode=0, stdout="778899\n", stderr="")
+        return CommandOutput(returncode=0, stdout="", stderr="")
+
+    base_spec = LeaseSpec(
+        cluster="site-alpha",
+        spool=str(spool),
+        nodes=1,
+        gpus_per_node=4,
+        partition="gpu-part",
+        wall_time="02:00:00",
+    )
+    sup = LeaseSupervisor(
+        base_spec,
+        str(spool / "session_entry.sh"),
+        local_spool=spool,
+        runner=_slurm_runner,
+        exclude_nodes_fn=ops_store.active_excluded_nodes,
+        site_id="site-alpha",
+    )
+    dec = sup.ensure_capacity_for_pending(max_wall_s=14400, max_nodes=4)
+    assert dec.action == "PROVISIONED"
+    assert len(submitted_scripts) == 1
+    assert "#SBATCH --exclude=node-bad-01,node-bad-02" in submitted_scripts[0]
+    assert "node-expired" not in submitted_scripts[0]
+
+    # 5. MultiSiteSpoolExecutor forwards exclude_nodes_fn to per-site provisioning.
+    seen_specs: list[LeaseSpec] = []
+
+    def _capture_ensure(spec: LeaseSpec, _local_spool: Path, **_kw: Any) -> dict[str, Any]:
+        seen_specs.append(spec)
+        return {"action": "NOOP", "reason": "captured"}
+
+    class _DummyExec:
+        default_spool_dir = str(spool)
+
+    multi = MultiSiteSpoolExecutor(
+        AdaptiveSiteRouter(
+            [
+                SiteEndpoint(
+                    site_id="site-alpha",
+                    spool_executor=_DummyExec(),
+                    lease_spec=base_spec,
+                )
+            ]
+        ),
+        lease_ensure_fn=_capture_ensure,
+        exclude_nodes_fn=ops_store.active_excluded_nodes,
+    )
+    multi.ensure_capacity_for_pending()
+    assert len(seen_specs) == 1
+    assert seen_specs[0].exclude_nodes == ("node-bad-01", "node-bad-02")
