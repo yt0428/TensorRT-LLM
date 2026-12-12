@@ -841,7 +841,7 @@ private:
     static constexpr size_t kRemoteColdChunkBytes = 32u << 20u;
     static constexpr size_t kRemoteDiskStagingBytes = 512u << 20u;
     static constexpr size_t kRemoteDiskChunkBytes = 32u << 20u;
-    static constexpr size_t kMaxHostToRemoteReserveBytes = size_t{2} << 30u;
+    static constexpr size_t kMaxHostToRemoteReserveBytes = size_t{8} << 30u;
     static constexpr double kHostToRemoteLowRatio = 0.5;
     static constexpr double kHostToRemoteHighRatio = 0.9;
     static constexpr size_t kPageStagingDepth = 3;

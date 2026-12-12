@@ -37,6 +37,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -724,7 +725,16 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     {
         DiskIoEngine::Options options;
         options.numThreads = diskConfig->numIoThreads > 0 ? diskConfig->numIoThreads : 8;
-        options.numWritePreferringThreads = options.numThreads > 1 ? 1 : 0;
+        int writePref = options.numThreads > 1 ? std::min(options.numThreads - 1, std::max(2, options.numThreads / 4)) : 0;
+        if (char const* env = std::getenv("TRTLLM_DISK_WRITE_PREF_THREADS"); env != nullptr && *env != '\0')
+        {
+            int const parsed = std::atoi(env);
+            if (parsed >= 0 && parsed < options.numThreads)
+            {
+                writePref = parsed;
+            }
+        }
+        options.numWritePreferringThreads = writePref;
         mDiskIo = std::make_unique<DiskIoChannel>(options);
         mHostReserveFraction = diskConfig->hostReserveFraction;
         mMaxPendingWriteBytes = diskConfig->maxPendingWriteBytes;
