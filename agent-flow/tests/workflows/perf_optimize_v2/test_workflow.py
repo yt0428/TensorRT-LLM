@@ -6125,3 +6125,28 @@ def test_executor_timeout_adopts_written_job_handle_or_fails_gracefully(tmp_path
     assert res is None
     assert seen_timeouts[-1][1] == 234.0
     assert any("incident ops turn" in msg and "timed out" in msg for msg in logs)
+
+    # 5. Stale executor_job.json from an earlier attempt is unlinked before dispatch AND
+    #    _try_recover_executor_job_handle rejects older mtime / mismatched 8-hex suffix / old watch_path.
+    req_retry = _make_sample_run_request(
+        ws / "run_retry", "sweep-demo-b8c948d1", "scout-demo", repo
+    )
+    stale_watch = ws / "run_retry" / "sweep-demo-6a3087ae.rc"
+    stale_watch.write_text("143\n", encoding="utf-8")
+    stale_ej = Path(req_retry.executor_job_path)
+    stale_ej.write_text(
+        json.dumps({"job_id": "sweep-demo-6a3087ae", "watch_path": str(stale_watch)}),
+        encoding="utf-8",
+    )
+    old_ts = stale_ej.stat().st_mtime - 3600.0
+    os.utime(stale_ej, (old_ts, old_ts))
+    os.utime(stale_watch, (old_ts, old_ts))
+    assert wf._try_recover_executor_job_handle(req_retry, min_mtime=old_ts + 100.0) is None
+    # Even if freshly touched with mismatched 8-hex suffix for the same task prefix, still rejected!
+    os.utime(stale_ej, None)
+    assert wf._try_recover_executor_job_handle(req_retry, min_mtime=old_ts + 100.0) is None
+    # And _dispatch_run_request_via_executor unlinks stale_ej before invoking turn_executor.run.
+    wf.turn_executor.run = _timeout_no_file  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="executor dispatch timed out"):
+        wf._dispatch_run_request_via_executor(req_retry)
+    assert not stale_ej.exists()
