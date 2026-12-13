@@ -1058,6 +1058,8 @@ def _host_tier_numa_node(quota: int, mapping: Mapping) -> int:
 
     from cuda.bindings import driver as cuda
 
+    if mapping.world_size > 1:
+        Distributed.get(mapping).allgather(0)
     attribute = cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID
     result, node = cuda.cuDeviceGetAttribute(attribute, torch.cuda.current_device())
     problem = None
@@ -3415,12 +3417,13 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
         host_tier_numa_node = None
         self._host_cache_quota = int(host_quota) if host_quota > 0 else 0
+        sparse_hist = int(getattr(self, "_host_history_budget", 0) or 0)
+        if kv_cache_config.host_cache_bind_to_gpu_numa_node and (host_quota > 0 or sparse_hist > 0):
+            host_tier_numa_node = _host_tier_numa_node(max(0, int(host_quota)) + sparse_hist, mapping)
         if host_quota > 0:
             logger.info(
                 f"KV cache manager v2 host cache quota set to {host_quota / (1 << 30):.2f}GiB"
             )
-            if kv_cache_config.host_cache_bind_to_gpu_numa_node:
-                host_tier_numa_node = _host_tier_numa_node(int(host_quota), mapping)
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
         if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
             try:
