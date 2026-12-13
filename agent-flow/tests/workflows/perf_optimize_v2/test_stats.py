@@ -322,3 +322,39 @@ def test_single_arm_pareto_2d_accepts_clear_x_interactivity_win_without_y_regres
     cand_x_loss = BenchSample("tp4_c4", "default", x_value=150.0, y_value=6050.0)
     v_loss = judge_single_arm_vs_cache(cand_x_loss, base, policy=pol, pareto_2d=True)
     assert v_loss.verdict == "LOSS_FAST"
+
+
+def test_paired_ab_pareto_2d_accepts_x_interactivity_win_and_handles_tradeoff_or_loss() -> None:
+    """Paired A/B in full_pareto mode evaluates both interactivity (x) and throughput (y)."""
+    pol = NoisePolicy(min_rel_pct=1.0, gray_zone_pct=2.5, se_multiplier=3.0)
+    ctrl = [BenchSample("tp8_c4", "ull_low_conc", x_value=425.0, y_value=4500.0)]
+    cand_x_win = [BenchSample("tp8_c4", "ull_low_conc", x_value=435.37, y_value=4491.0)]
+
+    # 1D y-only sees -0.20% y -> NEUTRAL; 2D Pareto sees +2.44% x with -0.20% y -> WIN!
+    assert judge_paired_ab_3se(ctrl, cand_x_win, policy=pol, pareto_2d=False).verdict == "NEUTRAL"
+    v_win = judge_paired_ab_3se(ctrl, cand_x_win, policy=pol, pareto_2d=True)
+    assert v_win.verdict == "WIN"
+    assert v_win.rel_delta_pct == pytest.approx(2.44, abs=0.05)
+
+    # Tradeoff (+2.44% x, -1.8% y regression) -> conservative NEUTRAL (not a clean single-point win).
+    cand_tradeoff = [BenchSample("tp8_c4", "ull_low_conc", x_value=435.37, y_value=4419.0)]
+    assert judge_paired_ab_3se(ctrl, cand_tradeoff, policy=pol, pareto_2d=True).verdict == "NEUTRAL"
+
+    # Pure x regression (-2.5% x, flat y) -> LOSS.
+    cand_x_loss = [BenchSample("tp8_c4", "ull_low_conc", x_value=414.375, y_value=4505.0)]
+    v_loss = judge_paired_ab_3se(ctrl, cand_x_loss, policy=pol, pareto_2d=True)
+    assert v_loss.verdict == "LOSS"
+    assert v_loss.rel_delta_pct == pytest.approx(-2.5, abs=0.05)
+
+    # Noisy multi-round x (+2.4% mean drowned by 3-SE noise) -> NEUTRAL.
+    noisy_ctrl = [
+        BenchSample("tp8_c4", "ull_low_conc", x_value=v, y_value=4500.0)
+        for v in (400.0, 450.0, 405.0, 445.0)
+    ]
+    noisy_cand = [
+        BenchSample("tp8_c4", "ull_low_conc", x_value=v, y_value=4500.0)
+        for v in (410.0, 460.0, 415.0, 455.0)
+    ]
+    assert (
+        judge_paired_ab_3se(noisy_ctrl, noisy_cand, policy=pol, pareto_2d=True).verdict == "NEUTRAL"
+    )

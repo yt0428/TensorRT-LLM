@@ -41,6 +41,8 @@ ENV_MOUNT_MAP = "PERFOPT_MOUNT_MAP"
 RUN_REQUEST_FILENAME = "run_request.json"
 EXECUTOR_JOB_FILENAME = "executor_job.json"
 CANONICAL_CONFIG_FILENAME = "canonical_serving_config.yaml"
+BASELINE_CONFIG_FILENAME = "baseline_serving_config.yaml"
+CONTROL_PROVENANCE_FILENAME = "control_provenance.json"
 DISAGG_SPEC_FILENAME = "disagg_spec.yaml"
 DEFAULT_WATCH_POLL_INTERVAL_S: float = 15.0
 DEFAULT_EXEC_RECIPE_ID = "agent_executor_dispatch"
@@ -49,6 +51,7 @@ VALID_RUN_PHASES: tuple[str, ...] = ("bench", "sweep", "profile", "milestone", "
 _NON_BENCH_SUMMARY_JSON_NAMES: frozenset[str] = frozenset(
     {
         "bench_meta.json",
+        "control_provenance.json",
         "done.json",
         "executor_job.json",
         "l1_logits_check.json",
@@ -261,6 +264,10 @@ class RunRequest:
     reference_recipes_dir: str = ""
     executor_job_path: str = ""
     created_at: str = ""
+    baseline_commit_sha: str = ""
+    baseline_repo_path: str = ""
+    baseline_serving_config_path: str = ""
+    paired_ab_rounds: int = 0
 
     def __post_init__(self) -> None:
         req_id, tid = str(self.request_id).strip(), str(self.task_id).strip()
@@ -276,6 +283,14 @@ class RunRequest:
             )
         if isinstance(self.gpus, bool) or not isinstance(self.gpus, int) or self.gpus < 0:
             raise ValueError(f"RunRequest.gpus must be a non-negative integer; got {self.gpus!r}")
+        if (
+            isinstance(self.paired_ab_rounds, bool)
+            or not isinstance(self.paired_ab_rounds, int)
+            or self.paired_ab_rounds < 0
+        ):
+            raise ValueError(
+                f"RunRequest.paired_ab_rounds must be a non-negative integer; got {self.paired_ab_rounds!r}"
+            )
         if self.concurrency is not None and (
             isinstance(self.concurrency, bool)
             or not isinstance(self.concurrency, int)
@@ -320,6 +335,9 @@ class RunRequest:
             "regime",
             "runner_dir",
             "reference_recipes_dir",
+            "baseline_commit_sha",
+            "baseline_repo_path",
+            "baseline_serving_config_path",
         ):
             updates[key] = str(getattr(self, key)).strip()
         for key, val in updates.items():
@@ -342,6 +360,7 @@ class RunRequest:
         raw_spec = data.get("run_spec")
         spec = raw_spec if isinstance(raw_spec, RunSpec) else RunSpec.from_dict(raw_spec)  # type: ignore[arg-type]
         raw_conc = data.get("concurrency")
+        raw_ab_rounds = data.get("paired_ab_rounds", 0)
         return cls(
             request_id=str(data["request_id"]),
             task_id=str(data["task_id"]),
@@ -366,6 +385,10 @@ class RunRequest:
             reference_recipes_dir=str(data.get("reference_recipes_dir", "")),
             executor_job_path=str(data.get("executor_job_path", "")),
             created_at=str(data.get("created_at", "")),
+            baseline_commit_sha=str(data.get("baseline_commit_sha", "")),
+            baseline_repo_path=str(data.get("baseline_repo_path", "")),
+            baseline_serving_config_path=str(data.get("baseline_serving_config_path", "")),
+            paired_ab_rounds=0 if raw_ab_rounds is None else int(raw_ab_rounds),
         )
 
     def write_json(self, path: str | Path | None = None) -> Path:
@@ -634,11 +657,37 @@ def _read_sibling_compute_env(
     return None
 
 
+def _classify_ab_arm(rel_path: str) -> str:
+    """Classify a relative artifact path as paired-A/B ``control`` or ``candidate`` (or ``""``)."""
+    dir_parts = [p.lower() for p in Path(rel_path).parts[:-1]]
+    for part in dir_parts:
+        if part in ("control", "baseline", "arm_a") or part.startswith(
+            ("control_", "control-", "baseline_", "baseline-", "arm_a_", "arm_a-")
+        ):
+            return "control"
+        if part in ("candidate", "treatment", "arm_b") or part.startswith(
+            ("candidate_", "candidate-", "treatment_", "treatment-", "arm_b_", "arm_b-")
+        ):
+            return "candidate"
+    return ""
+
+
+def _sha_prefix_match(expected: str, observed: str) -> bool:
+    exp = str(expected or "").strip().lower()
+    obs = str(observed or "").strip().lower()
+    if not exp:
+        return True
+    if not obs:
+        return False
+    return obs.startswith(exp) or exp.startswith(obs)
+
+
 def inspect_collected_outputs(
     out_dir: str | Path,
     *,
     run_spec: RunSpec | None = None,
     baseline_recipe_sha1: str = "",
+    expected_baseline_commit_sha: str = "",
     exclude_paths: Sequence[str | Path] = (),
     watch_path: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -646,10 +695,13 @@ def inspect_collected_outputs(
     root = Path(out_dir)
     excluded = {Path(p).resolve() for p in exclude_paths if p is not None and str(p).strip()}
     artifacts: dict[str, str] = {}
-    prioritized: list[tuple[int, str]] = []
+    control_prioritized: list[tuple[int, str]] = []
+    candidate_prioritized: list[tuple[int, str]] = []
+    untagged_prioritized: list[tuple[int, str]] = []
     logits_path: str | None = None
     l2_path: str | None = None
     prov_paths: list[Path] = []
+    control_prov_paths: list[Path] = []
 
     if root.is_dir():
         for path in sorted(root.rglob("*")):
@@ -662,27 +714,62 @@ def inspect_collected_outputs(
             if path.resolve() in excluded:
                 continue
             name_l = path.name.lower()
-            if name_l == "provenance.json":
-                prov_paths.append(path)
+            arm = _classify_ab_arm(rel)
+            if name_l == CONTROL_PROVENANCE_FILENAME:
+                control_prov_paths.append(path)
+            elif name_l == "provenance.json":
+                if arm == "control":
+                    control_prov_paths.append(path)
+                else:
+                    prov_paths.append(path)
             elif name_l in ("l1_logits_check.json", "logits_result.json"):
                 if logits_path is None or name_l == "l1_logits_check.json":
                     logits_path = str(path)
             elif _is_l2_accuracy_path(path):
                 if l2_path is None or name_l == "l2_accuracy_results.json":
                     l2_path = str(path)
-                prioritized.append((4, str(path)))
+                untagged_prioritized.append((4, str(path)))
             elif _is_valid_bench_summary_json(path) and not path.with_suffix(".rc").is_file():
-                prioritized.append((_summary_priority(path), str(path)))
+                entry = (_summary_priority(path), str(path))
+                if arm == "control":
+                    control_prioritized.append(entry)
+                elif arm == "candidate":
+                    candidate_prioritized.append(entry)
+                else:
+                    untagged_prioritized.append(entry)
             elif name_l.endswith((".nsys-rep", ".sqlite", ".ncu-rep")):
-                prioritized.append((5, str(path)))
+                untagged_prioritized.append((5, str(path)))
 
-    prioritized.sort(key=lambda item: (item[0], item[1]))
+    control_prioritized.sort(key=lambda item: (item[0], item[1]))
+    candidate_prioritized.sort(key=lambda item: (item[0], item[1]))
+    untagged_prioritized.sort(key=lambda item: (item[0], item[1]))
+
+    control_output_paths = [p for _, p in control_prioritized]
+    if control_output_paths:
+        cand_items = candidate_prioritized if candidate_prioritized else untagged_prioritized
+        candidate_output_paths = [p for _, p in cand_items]
+        raw_result_paths = list(candidate_output_paths)
+    else:
+        candidate_output_paths = [p for _, p in candidate_prioritized]
+        combined = sorted(
+            [*candidate_prioritized, *untagged_prioritized], key=lambda item: (item[0], item[1])
+        )
+        raw_result_paths = [p for _, p in combined]
+
     prov_file = (
         (root / "provenance.json")
         if (root / "provenance.json").is_file()
         else (prov_paths[0] if prov_paths else None)
     )
     prov_data = _read_json_safe(prov_file) if prov_file is not None else None
+    control_prov_file = (
+        (root / CONTROL_PROVENANCE_FILENAME)
+        if (root / CONTROL_PROVENANCE_FILENAME).is_file()
+        else (control_prov_paths[0] if control_prov_paths else None)
+    )
+    control_prov_data = (
+        _read_json_safe(control_prov_file) if control_prov_file is not None else None
+    )
 
     if run_spec is not None:
         if prov_data is None:
@@ -732,6 +819,34 @@ def inspect_collected_outputs(
                     provenance_ok=False,
                     recommended_action="reject_provenance_violation",
                 )
+        extra_ctrl_violations: list[str] = []
+        exp_base_sha = str(expected_baseline_commit_sha or "").strip()
+        if control_output_paths and exp_base_sha:
+            if control_prov_data is None:
+                extra_ctrl_violations.append(
+                    "missing or unreadable control_provenance.json for paired A/B control arm"
+                )
+            else:
+                if control_prov_data.get("ok") is False:
+                    extra_ctrl_violations.append("control_provenance.json reported ok=False")
+                obs_ctrl_sha = str(
+                    control_prov_data.get("commit_sha")
+                    or control_prov_data.get("staged_commit_sha")
+                    or ""
+                ).strip()
+                if not _sha_prefix_match(exp_base_sha, obs_ctrl_sha):
+                    extra_ctrl_violations.append(
+                        f"control_provenance commit mismatch: expected {exp_base_sha[:12]!r}, "
+                        f"got {obs_ctrl_sha[:12]!r}"
+                    )
+        if extra_ctrl_violations:
+            tcb_res = TcbVerificationResult(
+                ok=False,
+                violations=(*tcb_res.violations, *extra_ctrl_violations),
+                recipe_drifted=tcb_res.recipe_drifted,
+                provenance_ok=False,
+                recommended_action="reject_provenance_violation",
+            )
         tcb_dict = tcb_res.to_dict()
     else:
         ok_flag = bool(prov_data is not None and prov_data.get("ok", False))
@@ -749,11 +864,14 @@ def inspect_collected_outputs(
         "tcb_ok": bool(tcb_dict["ok"]),
         "tcb_verification": tcb_dict,
         "violations": list(tcb_dict["violations"]),
-        "raw_result_paths": [p for _, p in prioritized],
+        "raw_result_paths": raw_result_paths,
+        "control_output_paths": control_output_paths,
+        "candidate_output_paths": candidate_output_paths,
         "logits_result_path": logits_path,
         "l2_accuracy_path": l2_path,
         "artifacts": artifacts,
         "provenance": prov_data or {},
+        "control_provenance": control_prov_data or {},
     }
 
 
@@ -1006,6 +1124,9 @@ class AgentDrivenExecutor:
         sweep_points: Sequence[Mapping[str, Any]] = (),
         extra_env: Mapping[str, str] | None = None,
         unset_forced_al: bool = False,
+        baseline_commit_sha: str = "",
+        baseline_repo_path: Path | str | None = None,
+        paired_ab_rounds: int | None = None,
     ) -> dict[str, Any]:
         task_id = str(_field(task, "id") or phase)
         out_path = Path(out_dir).resolve()
@@ -1050,15 +1171,49 @@ class AgentDrivenExecutor:
         )
         scenario = _field(self.task_spec, "scenario")
         invariants = _field(scenario, "invariants")
+        locked_inv = invariants if isinstance(invariants, Mapping) else {}
         merged_cfg, overlay_env, _ = merge_serving_config_and_overlay(
             base_input,
             ov_input,
-            locked_invariants=invariants if isinstance(invariants, Mapping) else {},
+            locked_invariants=locked_inv,
         )
         canonical_cfg_path = _write_text_atomic(
             out_path / CANONICAL_CONFIG_FILENAME,
             yaml.safe_dump(merged_cfg, sort_keys=True, allow_unicode=True),
         )
+        baseline_cfg_path_str = ""
+        eff_baseline_sha = ""
+        eff_baseline_repo = ""
+        eff_ab_rounds = 0
+        if phase == "ab_sanity":
+            baseline_cfg, _, _ = merge_serving_config_and_overlay(
+                base_input,
+                None,
+                locked_invariants=locked_inv,
+            )
+            baseline_cfg_path_str = str(
+                _write_text_atomic(
+                    out_path / BASELINE_CONFIG_FILENAME,
+                    yaml.safe_dump(baseline_cfg, sort_keys=True, allow_unicode=True),
+                )
+            )
+            eff_baseline_sha = str(baseline_commit_sha or "").strip()
+            eff_baseline_repo = (
+                str(baseline_repo_path or "").strip()
+                or str(
+                    _field(_field(self.task_spec, "identity"), "trtllm_repo_path", "") or ""
+                ).strip()
+            )
+            explicit_rounds = _positive_int(paired_ab_rounds)
+            if explicit_rounds is not None:
+                eff_ab_rounds = explicit_rounds
+            else:
+                dur_raw = _field(scenario, "duration_s")
+                try:
+                    dur_s = float(dur_raw) if dur_raw is not None else 0.0
+                except (TypeError, ValueError):
+                    dur_s = 0.0
+                eff_ab_rounds = 1 if dur_s >= 1800.0 else 2
         disagg_path_str = ""
         if isinstance(disagg_spec, Mapping) and disagg_spec:
             disagg_path_str = str(
@@ -1138,6 +1293,10 @@ class AgentDrivenExecutor:
             site_config_paths=self.site_config_paths,
             reference_recipes_dir=self.reference_recipes_dir,
             executor_job_path=str(exec_job_path),
+            baseline_commit_sha=eff_baseline_sha,
+            baseline_repo_path=eff_baseline_repo or eff_repo if phase == "ab_sanity" else "",
+            baseline_serving_config_path=baseline_cfg_path_str,
+            paired_ab_rounds=eff_ab_rounds,
         )
         exec_job_path.unlink(missing_ok=True)
         request_path = request.write_json(out_path / RUN_REQUEST_FILENAME)
@@ -1187,6 +1346,10 @@ class AgentDrivenExecutor:
             "token": handle.token,
             "run_spec": eff_run_spec.to_dict(),
         }
+        if request.baseline_commit_sha:
+            meta["baseline_commit_sha"] = request.baseline_commit_sha
+        if request.paired_ab_rounds > 0:
+            meta["paired_ab_rounds"] = request.paired_ab_rounds
         if request.concurrency is not None:
             meta["concurrency"] = request.concurrency
         for k in ("point_id", "topology", "regime"):
@@ -1216,6 +1379,9 @@ class AgentDrivenExecutor:
         disagg_spec: Mapping[str, Any] | None = None,
         gpus: int | None = None,
         paired_ab: bool = False,
+        baseline_commit_sha: str = "",
+        baseline_repo_path: Path | str | None = None,
+        paired_ab_rounds: int | None = None,
         extra_env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Freeze a candidate benchmark ``RunRequest`` and dispatch it via ``Executor``."""
@@ -1237,6 +1403,9 @@ class AgentDrivenExecutor:
             deployment=deployment,
             disagg_spec=disagg_spec,
             gpus=gpus,
+            baseline_commit_sha=baseline_commit_sha,
+            baseline_repo_path=baseline_repo_path,
+            paired_ab_rounds=paired_ab_rounds,
             extra_env=extra_env,
         )
 
@@ -1481,15 +1650,17 @@ class AgentDrivenExecutor:
             if isinstance(raw_spec, RunSpec)
             else (RunSpec.from_dict(raw_spec) if isinstance(raw_spec, Mapping) else None)
         )
-        if run_spec is None:
-            req_p = Path(
-                str(meta.get("request_path") or "").strip() or (local_out / RUN_REQUEST_FILENAME)
-            )
-            if req_p.is_file():
-                try:
-                    run_spec = RunRequest.read_json(req_p).run_spec
-                except (OSError, ValueError, KeyError):
-                    run_spec = None
+        loaded_request: RunRequest | None = None
+        req_p = Path(
+            str(meta.get("request_path") or "").strip() or (local_out / RUN_REQUEST_FILENAME)
+        )
+        if req_p.is_file():
+            try:
+                loaded_request = RunRequest.read_json(req_p)
+            except (OSError, ValueError, KeyError):
+                loaded_request = None
+        if run_spec is None and loaded_request is not None:
+            run_spec = loaded_request.run_spec
 
         recipe_id_for_baseline = (
             run_spec.exec_recipe_id
@@ -1504,10 +1675,16 @@ class AgentDrivenExecutor:
             or per_recipe_baseline
             or ""
         )
+        expected_baseline_sha = str(
+            meta.get("baseline_commit_sha")
+            or (loaded_request.baseline_commit_sha if loaded_request is not None else "")
+            or ""
+        ).strip()
         inspected = inspect_collected_outputs(
             local_out,
             run_spec=run_spec,
             baseline_recipe_sha1=eff_baseline_recipe_sha1,
+            expected_baseline_commit_sha=expected_baseline_sha,
             exclude_paths=[local_watch, local_watch.with_suffix(".json")] if watch_raw else (),
             watch_path=local_watch if watch_raw else None,
         )
@@ -1557,6 +1734,10 @@ class AgentDrivenExecutor:
             "detail": detail,
             "job_id": job_id,
         }
+        if inspected["control_output_paths"]:
+            result["control_output_paths"] = inspected["control_output_paths"]
+        if inspected["candidate_output_paths"]:
+            result["candidate_output_paths"] = inspected["candidate_output_paths"]
         if stderr_tail:
             result["stderr_tail"] = stderr_tail
         if "log_path" in artifacts:
@@ -1609,7 +1790,9 @@ class AgentDrivenExecutor:
 
 
 __all__ = [
+    "BASELINE_CONFIG_FILENAME",
     "CANONICAL_CONFIG_FILENAME",
+    "CONTROL_PROVENANCE_FILENAME",
     "DEFAULT_EXEC_RECIPE_ID",
     "DEFAULT_WATCH_POLL_INTERVAL_S",
     "DISAGG_SPEC_FILENAME",
