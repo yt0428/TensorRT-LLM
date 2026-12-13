@@ -4,7 +4,7 @@
 
 1. :class:`SymmPairExchangeKernel`: 1-CTA 3-slot MNNVL multicast pair-exchange + exact
    ``torch.argmax`` reduction using ``ld.relaxed.sys.global.v4.u32`` spin-polling with a single
-   post-poll ``fence.acquire.sys``, overlapped ``st.relaxed.gpu.global.v4.b32`` clear of
+   post-poll ``fence.acquire.sys``, overlapped ``st.relaxed.sys.global.v4.b32`` clear of
    ``clear_slot = (cur_slot + 2) % 3`` during the NVLink flight, and optional direct store of
    int32 token ids into ``tokens[:, tok_col]``.
 2. :class:`FusedSymmExchangeMarkovGateKernel`: 64-CTA fused kernel combining optional
@@ -72,27 +72,6 @@ def _st_relaxed_sys_v4_u32(addr, w0, w1, w2, w3, *, loc=None, ip=None):
             cutlass.Uint32(w3).ir_value(loc=loc, ip=ip),
         ],
         "st.relaxed.sys.global.v4.b32 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _st_relaxed_gpu_v4_u32(addr, w0, w1, w2, w3, *, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [
-            cutlass.Int64(addr).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(w0).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(w1).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(w2).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(w3).ir_value(loc=loc, ip=ip),
-        ],
-        "st.relaxed.gpu.global.v4.b32 [$0], {$1, $2, $3, $4};",
         "l,r,r,r,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -449,7 +428,7 @@ class SymmPairExchangeKernel:
         ) * cutlass.Int64(16)
         cidx = tid
         while cidx < total_clear:
-            _st_relaxed_gpu_v4_u32(
+            _st_relaxed_sys_v4_u32(
                 clear_base + cutlass.Int64(cidx) * cutlass.Int64(16),
                 sentinel,
                 sentinel,
@@ -674,7 +653,7 @@ class FusedSymmExchangeMarkovGateKernel:
                 ) * cutlass.Int64(16)
                 cidx = tid
                 while cidx < total_clear:
-                    _st_relaxed_gpu_v4_u32(
+                    _st_relaxed_sys_v4_u32(
                         clear_base + cutlass.Int64(cidx) * cutlass.Int64(16),
                         sentinel,
                         sentinel,

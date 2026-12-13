@@ -55,6 +55,10 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark.ctx_ops im
 )
 from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
+    KV_BALANCE_WINDOW,
+    plan_kv_balanced_admission,
+)
 from tensorrt_llm._torch.utils import get_global_attrs, get_model_extra_attrs
 from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
@@ -99,6 +103,7 @@ __all__ = [
     "MistralLarge4SteadyDSABackend",
     "MistralLarge4SteadyDSAMetadata",
     "Ml4ExecutorEvents",
+    "Ml4HbmAwareAdmissionPlanner",
     "build_dep_runtime_hooks",
     "build_tep_runtime_hooks",
     "build_tp_runtime_hooks",
@@ -730,6 +735,53 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
         self._kv_offset_ints: List[int] = self.kv_offset.tolist()
         self._uncached_block_offset_gen: int = 0
         self._block_offset_patcher = _IncrementalBlockOffsetPatcher()
+        self._registered_hbm_planners: tuple[Ml4HbmAwareAdmissionPlanner, ...] = ()
+        self._maybe_register_hbm_admission_capacity()
+
+    def _resolve_primary_max_num_blocks(self) -> int:
+        block_counts = getattr(type(self), "get_primary_block_counts", None)
+        if callable(block_counts):
+            try:
+                _, total = block_counts(self)
+                if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+                    return total
+            except Exception:  # noqa: BLE001 -- partial test stubs may omit storage impl
+                pass
+        for attr in ("max_num_blocks", "blocks_in_primary_pool", "num_blocks"):
+            try:
+                val = getattr(self, attr, 0)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+        return 0
+
+    def _maybe_register_hbm_admission_capacity(self) -> None:
+        if getattr(self, "is_estimating_kv_cache", False) or getattr(
+            self, "enable_block_reuse", True
+        ):
+            return
+        max_num_blocks = self._resolve_primary_max_num_blocks()
+        tokens_per_block = int(getattr(self, "tokens_per_block", 0) or 0)
+        rank_hbm_tokens = max_num_blocks * tokens_per_block
+        if rank_hbm_tokens <= 0:
+            return
+        max_util = float(
+            getattr(
+                self,
+                "_max_util_for_resume",
+                Ml4HbmAwareAdmissionPlanner.DEFAULT_MAX_UTIL_FOR_RESUME,
+            )
+        )
+        self._registered_hbm_planners = _register_dep_hbm_capacity(rank_hbm_tokens, max_util)
+        if self._registered_hbm_planners:
+            cap = self._registered_hbm_planners[0].rank_plan_cap
+            logger.info(
+                f"{_LOG}: registered pooled HBM admission capacity "
+                f"rank_hbm_tokens={rank_hbm_tokens} "
+                f"(blocks={max_num_blocks}, tokens_per_block={tokens_per_block}), "
+                f"max_util_for_resume={max_util:.4f}, rank_plan_cap={cap}"
+            )
 
     def copy_batch_block_offsets(
         self,
@@ -801,6 +853,9 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
         )
 
     def shutdown(self) -> None:
+        for planner in getattr(self, "_registered_hbm_planners", ()):
+            planner.reset_rank_capacity()
+        self._registered_hbm_planners = ()
         self._block_offset_patcher.clear()
         super().shutdown()
 
@@ -1157,19 +1212,220 @@ class MistralLarge4SteadyDSABackend(DSATrtllmAttention):
     Metadata = MistralLarge4SteadyDSAMetadata
 
 
+class Ml4HbmAwareAdmissionPlanner:
+    """Deterministic pooled HBM-aware attention-DP admission planner for disagg GEN.
+
+    Admits waiting generation-only requests only onto ranks whose projected
+    effective token load (``loads[r] + counts[r] * osl_headroom_per_request``)
+    stays within ``rank_plan_cap`` (derived from ``rank_hbm_tokens`` and
+    ``max_util_for_resume``) while keeping post-admission per-rank request
+    counts balanced within ``count_slack``. Unfitted requests stay in the shared
+    global waiting queue until any rank has headroom. Forced candidates
+    (``skipped_rounds >= 64``) reserve the least-loaded open rank to prevent
+    starvation of long prompts, and prompts larger than ``rank_plan_cap`` admit
+    onto any empty rank (``loads[r] == 0``) to prevent deadlock. Falls back to
+    ``plan_kv_balanced_admission`` when ``rank_hbm_tokens`` is unset or
+    non-positive.
+    """
+
+    DEFAULT_WINDOW = KV_BALANCE_WINDOW
+    DEFAULT_COUNT_SLACK = 1
+    DEFAULT_MAX_UTIL_FOR_RESUME = 0.985
+    DEFAULT_OSL_HEADROOM_PER_REQUEST = 1536
+    MAX_PLAN_CAP_UTIL = 0.990
+    MAX_RESERVED_RANKS = 1
+
+    def __init__(
+        self,
+        *,
+        rank_hbm_tokens: Optional[int] = None,
+        max_util_for_resume: float = DEFAULT_MAX_UTIL_FOR_RESUME,
+        count_slack: int = DEFAULT_COUNT_SLACK,
+        window_size: int = DEFAULT_WINDOW,
+        max_reserved_ranks: int = MAX_RESERVED_RANKS,
+        osl_headroom_per_request: int = DEFAULT_OSL_HEADROOM_PER_REQUEST,
+    ) -> None:
+        self.rank_hbm_tokens: Optional[int] = (
+            int(rank_hbm_tokens) if rank_hbm_tokens is not None else None
+        )
+        self.max_util_for_resume: float = float(max_util_for_resume)
+        self.count_slack: int = max(0, int(count_slack))
+        self.window_size: int = max(1, int(window_size))
+        self.max_reserved_ranks: int = max(1, int(max_reserved_ranks))
+        self.osl_headroom_per_request: int = max(0, int(osl_headroom_per_request))
+
+    def configure_rank_capacity(
+        self,
+        rank_hbm_tokens: Optional[int],
+        max_util_for_resume: Optional[float] = None,
+    ) -> None:
+        self.rank_hbm_tokens = int(rank_hbm_tokens) if rank_hbm_tokens is not None else None
+        if max_util_for_resume is not None:
+            self.max_util_for_resume = float(max_util_for_resume)
+
+    def reset_rank_capacity(self) -> None:
+        self.rank_hbm_tokens = None
+
+    @property
+    def rank_plan_cap(self) -> Optional[int]:
+        if self.rank_hbm_tokens is None or self.rank_hbm_tokens <= 0:
+            return None
+        util = min(float(self.max_util_for_resume), self.MAX_PLAN_CAP_UTIL)
+        if util <= 0.0:
+            return None
+        return max(1, int(self.rank_hbm_tokens * util))
+
+    def window(self, max_new_requests: int, free_slots: int) -> int:
+        return max(self.window_size, min(max_new_requests, free_slots))
+
+    def plan(
+        self,
+        *,
+        candidate_tokens: List[int],
+        candidate_forced: List[bool],
+        rank_tokens: List[int],
+        rank_num_requests: List[int],
+        max_requests_per_rank: int,
+        max_new_requests: int,
+        candidate_groups: Optional[List[int]] = None,
+    ) -> List[tuple[int, int]]:
+        cap = self.rank_plan_cap
+        if cap is None:
+            return plan_kv_balanced_admission(
+                candidate_tokens=candidate_tokens,
+                candidate_forced=candidate_forced,
+                rank_tokens=rank_tokens,
+                rank_num_requests=rank_num_requests,
+                max_requests_per_rank=max_requests_per_rank,
+                max_new_requests=max_new_requests,
+                candidate_groups=candidate_groups,
+            )
+
+        loads = list(rank_tokens)
+        counts = list(rank_num_requests)
+        num_ranks = len(counts)
+        if num_ranks == 0 or max_requests_per_rank <= 0 or not candidate_tokens:
+            return []
+        free_slots = sum(max(0, max_requests_per_rank - count) for count in counts)
+        budget = min(max_new_requests, free_slots, len(candidate_tokens))
+        if budget <= 0:
+            return []
+
+        groups = [0] * len(candidate_tokens) if candidate_groups is None else list(candidate_groups)
+        slack = self.count_slack
+        osl_headroom = self.osl_headroom_per_request
+        effective_loads = [loads[r] + counts[r] * osl_headroom for r in range(num_ranks)]
+        max_reserved = min(self.max_reserved_ranks, num_ranks)
+        plan: List[tuple[int, int]] = []
+        reserved_ranks: set[int] = set()
+
+        def choose_rank(tokens: int) -> Optional[int]:
+            open_unreserved = [
+                r
+                for r in range(num_ranks)
+                if counts[r] < max_requests_per_rank and r not in reserved_ranks
+            ]
+            if not open_unreserved:
+                return None
+            if tokens > cap:
+                fitting = [r for r in open_unreserved if loads[r] == 0]
+            else:
+                fitting = [r for r in open_unreserved if effective_loads[r] + tokens <= cap]
+            if not fitting:
+                return None
+            min_count = min(counts[r] for r in open_unreserved)
+            count_limit = min_count + slack
+            return min(
+                fitting,
+                key=lambda r: (
+                    max(0, (counts[r] + 1) - count_limit),
+                    effective_loads[r],
+                    counts[r],
+                    r,
+                ),
+            )
+
+        def admit(idx: int, rank: int) -> None:
+            plan.append((idx, rank))
+            loads[rank] += candidate_tokens[idx]
+            counts[rank] += 1
+            effective_loads[rank] += candidate_tokens[idx] + osl_headroom
+
+        for group in dict.fromkeys(groups):
+            if len(plan) >= budget:
+                break
+            members = [i for i, g in enumerate(groups) if g == group]
+            admitted_in_group: set[int] = set()
+
+            for idx in members:
+                if len(plan) >= budget:
+                    break
+                if not candidate_forced[idx]:
+                    continue
+                rank = choose_rank(candidate_tokens[idx])
+                if rank is not None:
+                    admit(idx, rank)
+                    admitted_in_group.add(idx)
+                elif len(reserved_ranks) < max_reserved:
+                    open_unreserved = [
+                        r
+                        for r in range(num_ranks)
+                        if counts[r] < max_requests_per_rank and r not in reserved_ranks
+                    ]
+                    if open_unreserved:
+                        res_rank = min(
+                            open_unreserved,
+                            key=lambda r: (effective_loads[r], counts[r], r),
+                        )
+                        reserved_ranks.add(res_rank)
+
+            remaining = [
+                idx for idx in members if idx not in admitted_in_group and not candidate_forced[idx]
+            ]
+            remaining.sort(key=lambda i: (-candidate_tokens[i], i))
+            for idx in remaining:
+                if len(plan) >= budget:
+                    break
+                rank = choose_rank(candidate_tokens[idx])
+                if rank is not None:
+                    admit(idx, rank)
+                    admitted_in_group.add(idx)
+
+            if len(admitted_in_group) < len(members):
+                break
+
+        return plan
+
+
+_DEP_HBM_PLANNERS: weakref.WeakSet[Ml4HbmAwareAdmissionPlanner] = weakref.WeakSet()
+
+
+def _register_dep_hbm_capacity(
+    rank_hbm_tokens: int,
+    max_util_for_resume: float,
+) -> tuple[Ml4HbmAwareAdmissionPlanner, ...]:
+    planners = tuple(_DEP_HBM_PLANNERS)
+    for planner in planners:
+        planner.configure_rank_capacity(rank_hbm_tokens, max_util_for_resume)
+    return planners
+
+
 def _build_runtime_hooks(
     mapping: object,
     *,
     use_cuda_graph: bool,
     enable_attention_dp: bool,
 ) -> RuntimeHooks:
-    del enable_attention_dp
     local_rank = getattr(mapping, "local_rank", None)
     graph_worker = bool(use_cuda_graph)
     steady_decode = graph_worker
     events = Ml4ExecutorEvents(
         local_rank=local_rank if isinstance(local_rank, int) else None,
     )
+    admission_planner: Optional[Ml4HbmAwareAdmissionPlanner] = None
+    if enable_attention_dp and graph_worker:
+        admission_planner = Ml4HbmAwareAdmissionPlanner()
+        _DEP_HBM_PLANNERS.add(admission_planner)
     return RuntimeHooks(
         kv_cache_manager_cls=(
             MistralLarge4PerfCacheManager if graph_worker else MistralLarge4CacheManager
@@ -1189,6 +1445,7 @@ def _build_runtime_hooks(
         pack_spec_rng_uploads=steady_decode,
         iteration_timing_one_event=True,
         perf_metrics_timing_side_stream=True,
+        kv_balanced_admission_planner=admission_planner,
     )
 
 
