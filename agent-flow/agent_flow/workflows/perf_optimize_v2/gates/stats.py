@@ -380,6 +380,8 @@ def judge_paired_ab_3se(
     control_samples: Sequence[BenchSample],
     candidate_samples: Sequence[BenchSample],
     policy: NoisePolicy | None = None,
+    *,
+    pareto_2d: bool = False,
 ) -> ComparisonVerdict:
     """Compare same-host control vs candidate sample sets with a 3-SE noise gate."""
     if not control_samples or not candidate_samples:
@@ -394,6 +396,8 @@ def judge_paired_ab_3se(
     t_vals = [s.metric_value(pol.metric_field) for s in candidate_samples]
     mean_c = sum(c_vals) / n_c
     mean_t = sum(t_vals) / n_t
+    mean_cx = sum(s.x_value for s in control_samples) / n_c
+    mean_cy = sum(s.y_value for s in control_samples) / n_c
     mean_x = sum(s.x_value for s in candidate_samples) / n_t
     mean_y = sum(s.y_value for s in candidate_samples) / n_t
     merged_extra = _mean_extra_metrics(candidate_samples)
@@ -429,39 +433,95 @@ def judge_paired_ab_3se(
     if mean_c == 0:
         raise ValueError("control mean cannot be zero in paired A/B comparison")
 
-    var_c = _sample_variance(c_vals, mean_c)
-    var_t = _sample_variance(t_vals, mean_t)
-    combined_se = math.sqrt(var_c / n_c + var_t / n_t)
-    rel_se_pct = (combined_se / abs(mean_c)) * 100.0
-    rel_delta = _signed_rel_delta_pct(mean_c, mean_t, higher_is_better=pol.higher_is_better)
-    threshold_pct = max(pol.se_multiplier * rel_se_pct, pol.min_rel_pct)
-
-    loss_threshold = threshold_pct
-    if pol.max_regression_pct is not None:
-        loss_threshold = min(
-            threshold_pct,
-            max(pol.se_multiplier * rel_se_pct, pol.max_regression_pct),
-        )
+    def _axis_stats(
+        ctrl_axis: Sequence[float],
+        cand_axis: Sequence[float],
+        mc: float,
+        mt: float,
+        *,
+        higher_is_better: bool,
+    ) -> tuple[float, float, float, float, float]:
+        vc = _sample_variance(ctrl_axis, mc)
+        vt = _sample_variance(cand_axis, mt)
+        se = math.sqrt(vc / len(ctrl_axis) + vt / len(cand_axis))
+        rse = (se / abs(mc)) * 100.0
+        delta = _signed_rel_delta_pct(mc, mt, higher_is_better=higher_is_better)
+        thr = max(pol.se_multiplier * rse, pol.min_rel_pct)
+        loss_thr = thr
+        if pol.max_regression_pct is not None:
+            loss_thr = min(thr, max(pol.se_multiplier * rse, pol.max_regression_pct))
+        return se, rse, delta, thr, loss_thr
 
     verdict: PairedVerdictKind
-    if rel_delta >= threshold_pct:
-        verdict = "WIN"
-        reason = (
-            f"Paired A/B gain {rel_delta:+.2f}% >= {pol.se_multiplier:.1f}-SE threshold "
-            f"+{threshold_pct:.2f}% (rel_se={rel_se_pct:.2f}%)."
+    if pareto_2d and mean_cx > 0 and mean_cy > 0:
+        cx_vals = [s.x_value for s in control_samples]
+        tx_vals = [s.x_value for s in candidate_samples]
+        cy_vals = [s.y_value for s in control_samples]
+        ty_vals = [s.y_value for s in candidate_samples]
+        se_x, rse_x, x_delta, thr_x, loss_thr_x = _axis_stats(
+            cx_vals, tx_vals, mean_cx, mean_x, higher_is_better=True
         )
-    elif rel_delta <= -loss_threshold:
-        verdict = "LOSS"
-        reason = (
-            f"Paired A/B regression {rel_delta:+.2f}% <= -{loss_threshold:.2f}% "
-            f"(rel_se={rel_se_pct:.2f}%)."
+        se_y, rse_y, y_delta, thr_y, loss_thr_y = _axis_stats(
+            cy_vals, ty_vals, mean_cy, mean_y, higher_is_better=True
         )
+        y_wins = y_delta >= thr_y and x_delta >= -loss_thr_x
+        x_wins = x_delta >= thr_x and y_delta >= -loss_thr_y
+        y_loses = y_delta <= -loss_thr_y and x_delta < thr_x
+        x_loses = x_delta <= -loss_thr_x and y_delta < thr_y
+
+        use_x_primary = False
+        if y_wins or x_wins:
+            verdict = "WIN"
+            use_x_primary = x_wins and (not y_wins or (x_delta / thr_x) > (y_delta / thr_y))
+            reason = (
+                f"Paired A/B 2D Pareto gain (x={x_delta:+.2f}% [thr=+/-{thr_x:.2f}%, se={rse_x:.2f}%], "
+                f"y={y_delta:+.2f}% [thr=+/-{thr_y:.2f}%, se={rse_y:.2f}%])."
+            )
+        elif y_loses or x_loses:
+            verdict = "LOSS"
+            use_x_primary = x_loses and (
+                not y_loses or (abs(x_delta) / loss_thr_x) > (abs(y_delta) / loss_thr_y)
+            )
+            reason = (
+                f"Paired A/B 2D Pareto regression (x={x_delta:+.2f}% [thr=+/-{loss_thr_x:.2f}%, se={rse_x:.2f}%], "
+                f"y={y_delta:+.2f}% [thr=+/-{loss_thr_y:.2f}%, se={rse_y:.2f}%])."
+            )
+        else:
+            verdict = "NEUTRAL"
+            use_x_primary = (abs(x_delta) / thr_x) > (abs(y_delta) / thr_y)
+            reason = (
+                f"Paired A/B 2D Pareto neutral/tradeoff (x={x_delta:+.2f}% [thr=+/-{thr_x:.2f}%, se={rse_x:.2f}%], "
+                f"y={y_delta:+.2f}% [thr=+/-{thr_y:.2f}%, se={rse_y:.2f}%])."
+            )
+
+        if use_x_primary:
+            mean_c, mean_t = mean_cx, mean_x
+            combined_se, rel_se_pct, rel_delta, threshold_pct = se_x, rse_x, x_delta, thr_x
+        else:
+            mean_c, mean_t = mean_cy, mean_y
+            combined_se, rel_se_pct, rel_delta, threshold_pct = se_y, rse_y, y_delta, thr_y
     else:
-        verdict = "NEUTRAL"
-        reason = (
-            f"Paired A/B delta {rel_delta:+.2f}% is within noise band "
-            f"(+/-{threshold_pct:.2f}%, rel_se={rel_se_pct:.2f}%)."
+        combined_se, rel_se_pct, rel_delta, threshold_pct, loss_threshold = _axis_stats(
+            c_vals, t_vals, mean_c, mean_t, higher_is_better=pol.higher_is_better
         )
+        if rel_delta >= threshold_pct:
+            verdict = "WIN"
+            reason = (
+                f"Paired A/B gain {rel_delta:+.2f}% >= {pol.se_multiplier:.1f}-SE threshold "
+                f"+{threshold_pct:.2f}% (rel_se={rel_se_pct:.2f}%)."
+            )
+        elif rel_delta <= -loss_threshold:
+            verdict = "LOSS"
+            reason = (
+                f"Paired A/B regression {rel_delta:+.2f}% <= -{loss_threshold:.2f}% "
+                f"(rel_se={rel_se_pct:.2f}%)."
+            )
+        else:
+            verdict = "NEUTRAL"
+            reason = (
+                f"Paired A/B delta {rel_delta:+.2f}% is within noise band "
+                f"(+/-{threshold_pct:.2f}%, rel_se={rel_se_pct:.2f}%)."
+            )
 
     return ComparisonVerdict(
         verdict=verdict,

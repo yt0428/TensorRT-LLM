@@ -14,7 +14,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, Mapping
 
 import pytest
 import yaml
@@ -55,6 +55,7 @@ from agent_flow.workflows.perf_optimize_v2.run.workflow import PerfOptimizeV2Wor
 from agent_flow.workflows.perf_optimize_v2.spec.task_schema import load_and_validate_task_yaml
 
 COMMIT_A = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+COMMIT_B = "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3"
 SCENARIO_SHA1 = "0123456789abcdef0123456789abcdef01234567"
 
 
@@ -1284,3 +1285,333 @@ def test_per_recipe_id_baseline_no_cross_deployment_drift_and_done_sh_env_fallba
     assert collected["tcb_verification"]["ok"] is True
     assert collected["recipe_drifted"] is False
     assert collected["tcb_verification"]["violations"] == []
+
+
+def test_paired_ab_run_request_arm_partitioning_and_control_provenance_tcb(
+    tmp_path: Path,
+) -> None:
+    """paired_ab freezes baseline+candidate configs, partitions arm outputs, and enforces control provenance."""
+    ws = tmp_path / "ws_ab"
+    ops = OpsMemoryStore(ws / "ops_memory")
+    spool = tmp_path / "spool"
+    (spool / "done").mkdir(parents=True)
+
+    dispatched: list[RunRequest] = []
+
+    def _dispatch(req: RunRequest) -> ExecutorJobHandle:
+        dispatched.append(req)
+        jid = req.request_id
+        return ExecutorJobHandle(
+            job_id=jid,
+            watch_path=str(spool / "done" / f"{jid}.rc"),
+            out_dir=req.out_dir,
+            site_id="site_a",
+            exec_recipe_id=req.run_spec.exec_recipe_id if req.run_spec else "",
+            exec_recipe_sha1=req.run_spec.exec_recipe_sha1 if req.run_spec else "",
+        )
+
+    exec_bridge = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=_dispatch,
+        site_specs={"site_a": {"gpus_per_node": 4, "max_nodes": 8, "spool_dir": str(spool)}},
+    )
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    base_cfg = tmp_path / "base.yaml"
+    base_cfg.write_text("tensor_parallel_size: 8\nmax_batch_size: 8\n", encoding="utf-8")
+    overlay_cfg = tmp_path / "candidate_overlay.yaml"
+    overlay_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "serving_config_patch": {"max_batch_size": 16},
+                "env": {"TRTLLM_TEST_CAND": "1"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ab_out = ws / "ab_out"
+    meta = exec_bridge.submit_bench_candidate(
+        PerfTask(id="opt-ab", kind="verify_and_land", goal="paired ab"),
+        commit_sha=COMMIT_A,
+        runner_dir=runner_dir,
+        out_dir=ab_out,
+        overlay_path=overlay_cfg,
+        base_config_path=base_cfg,
+        repo_path=tmp_path / "cand_wt",
+        baseline_commit_sha=COMMIT_B,
+        baseline_repo_path=tmp_path / "main_repo",
+        paired_ab=True,
+        paired_ab_rounds=1,
+        gpus=8,
+        concurrency=4,
+        point_id="agg_tp8_c4",
+        regime="ull_low_conc",
+    )
+    assert len(dispatched) == 1
+    req = dispatched[0]
+    assert req.phase == "ab_sanity"
+    assert req.baseline_commit_sha == COMMIT_B
+    assert req.baseline_repo_path == str(tmp_path / "main_repo")
+    assert req.paired_ab_rounds == 1
+    assert req.baseline_serving_config_path
+    assert Path(req.baseline_serving_config_path).is_file()
+    assert RunRequest.read_json(ab_out / RUN_REQUEST_FILENAME) == req
+
+    # Baseline config MUST NOT contain candidate's overlay patch; canonical config MUST!
+    base_written = yaml.safe_load(
+        Path(req.baseline_serving_config_path).read_text(encoding="utf-8")
+    )
+    cand_written = yaml.safe_load(
+        Path(req.canonical_serving_config_path).read_text(encoding="utf-8")
+    )
+    assert base_written["max_batch_size"] == 8
+    assert cand_written["max_batch_size"] == 16
+
+    # Populate paired A/B arm outputs + valid candidate & control provenance.
+    ctrl_json = _write_aiperf_summary(
+        ab_out / "control" / "round_0" / "bench" / "profile_export_aiperf.json",
+        x_value=425.0,
+        y_value=4500.0,
+    )
+    cand_json = _write_aiperf_summary(
+        ab_out / "candidate" / "round_0" / "bench" / "profile_export_aiperf.json",
+        x_value=436.0,
+        y_value=4495.0,
+    )
+    assert req.run_spec is not None
+    (ab_out / "provenance.json").write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "commit_sha": COMMIT_A,
+                "config_sha256": req.run_spec.expected_config_sha256,
+                "nonce": req.run_spec.nonce,
+                "exec_recipe_sha1": req.run_spec.exec_recipe_sha1,
+                "actual_gpus": 8,
+                "env": {"TRTLLM_TEST_CAND": "1"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ab_out / "control_provenance.json").write_text(
+        json.dumps({"ok": True, "commit_sha": COMMIT_B}),
+        encoding="utf-8",
+    )
+    (spool / "done" / f"{meta['job_id']}.rc").write_text("0\n", encoding="utf-8")
+
+    collected = exec_bridge.collect_bench_candidate(meta, rc=0)
+    assert collected["ok"] is True
+    assert collected["provenance_ok"] is True
+    assert collected["control_output_paths"] == [str(ctrl_json)]
+    assert collected["candidate_output_paths"] == [str(cand_json)]
+    # raw_result_paths must contain ONLY candidate outputs (never control)!
+    assert collected["raw_result_paths"] == [str(cand_json)]
+
+    # Tampered control provenance (e.g. running candidate commit as control!) MUST be rejected!
+    (ab_out / "control_provenance.json").write_text(
+        json.dumps({"ok": True, "commit_sha": COMMIT_A}),
+        encoding="utf-8",
+    )
+    bad_ctrl = inspect_collected_outputs(
+        ab_out, run_spec=req.run_spec, expected_baseline_commit_sha=COMMIT_B
+    )
+    assert bad_ctrl["tcb_ok"] is False
+    assert bad_ctrl["provenance_ok"] is False
+    assert any("control_provenance commit mismatch" in v for v in bad_ctrl["violations"])
+
+    # Missing control_provenance.json when control outputs exist MUST also be rejected!
+    (ab_out / "control_provenance.json").unlink()
+    missing_ctrl = inspect_collected_outputs(
+        ab_out, run_spec=req.run_spec, expected_baseline_commit_sha=COMMIT_B
+    )
+    assert missing_ctrl["tcb_ok"] is False
+    assert any("control_provenance.json" in v for v in missing_ctrl["violations"])
+
+
+def test_workflow_async_paired_ab_passes_baseline_sha_and_upgrades_legacy_single_arm(
+    tmp_path: Path,
+) -> None:
+    """Async gray-zone escalates with baseline_commit_sha and upgrades legacy single-arm ab_sanity once."""
+    from agent_flow.workflows.perf_optimize_v2.run.workflow import PerfOptimizeV2Workflow
+
+    repo = _make_signed_repo(tmp_path)
+    base_head = _git(repo, "rev-parse", "HEAD")
+    spool = tmp_path / "spool_ab_wf"
+    (spool / "done").mkdir(parents=True)
+    ws = tmp_path / "ws_ab_wf"
+    site_yaml, _, task_yaml = _write_site_and_task(tmp_path, repo, spool_a=spool)
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    submitted: list[dict[str, Any]] = []
+
+    def _submit_bench(**kwargs: Any) -> dict[str, Any]:
+        idx = len(submitted) + 1
+        jid = f"ab-job-{idx}"
+        rec = {
+            "job_id": jid,
+            "spool": str(spool),
+            "paired_ab": bool(kwargs.get("paired_ab")),
+            "baseline_commit_sha": str(kwargs.get("baseline_commit_sha") or ""),
+            "baseline_repo_path": str(kwargs.get("baseline_repo_path") or ""),
+        }
+        submitted.append(rec)
+        (spool / "done" / f"{jid}.rc").write_text("0\n", encoding="utf-8")
+        return {"job_id": jid, "spool": str(spool)}
+
+    single_json = _write_aiperf_summary(tmp_path / "single.json", x_value=433.5, y_value=4495.0)
+    ctrl_json = _write_aiperf_summary(tmp_path / "ctrl.json", x_value=425.0, y_value=4500.0)
+    cand_json = _write_aiperf_summary(tmp_path / "cand.json", x_value=435.5, y_value=4498.0)
+
+    def _collect_bench(meta: Mapping[str, Any], *, rc: int | None = None) -> dict[str, Any]:
+        jid = str(meta.get("job_id") or "")
+        if jid in ("ab-job-1", "legacy-ab-0"):
+            return {
+                "ok": True,
+                "rc": 0,
+                "provenance_ok": True,
+                "raw_result_paths": [str(single_json)],
+                "point_id": "agg_tp8_c4",
+                "regime": "ull_low_conc",
+                "gpus": 8,
+                "concurrency": 4,
+                "logits_check_ok": True,
+            }
+        return {
+            "ok": True,
+            "rc": 0,
+            "provenance_ok": True,
+            "control_output_paths": [str(ctrl_json)],
+            "candidate_output_paths": [str(cand_json)],
+            "raw_result_paths": [str(cand_json)],
+            "point_id": "agg_tp8_c4",
+            "regime": "ull_low_conc",
+            "gpus": 8,
+            "concurrency": 4,
+            "logits_check_ok": True,
+        }
+
+    from types import SimpleNamespace
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=_FakeDevinBackend(lambda _m, _p: "ok"),
+        spool_executor=SimpleNamespace(
+            submit_bench_candidate=_submit_bench,
+            collect_bench_candidate=_collect_bench,
+        ),
+        enable_challenger=False,
+    )
+    wf.preflight()
+    wf.blackboard.save_frontier(
+        FrontierState(
+            version=1,
+            commit_sha=base_head,
+            points=[
+                OperatingPoint(
+                    id="agg_tp8_c4",
+                    regime="ull_low_conc",
+                    deployment="agg",
+                    topology="agg_tp8",
+                    gpus=8,
+                    concurrency=4,
+                    config_hash="base01",
+                    x_value=425.0,
+                    y_value=4500.0,
+                    status="verified",
+                )
+            ],
+            pareto_front_ids=["agg_tp8_c4"],
+        )
+    )
+    assert wf.integrator is not None
+    wt = wf.integrator.open("opt-x-win")
+    (wt / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 5\n", encoding="utf-8"
+    )
+    _git(wt, "add", "models/fast_op.py")
+    _git(wt, "commit", "-s", "-m", "x interactivity win")
+    tip_sha = _git(wt, "rev-parse", "HEAD")
+
+    # Simulate legacy in-flight single-arm paired_ab job finishing in gray zone -> upgrades ONCE!
+    legacy_task = PerfTask(
+        id="land-x-win", kind="verify_and_land", goal="land", ref="opt-x-win", gpus=8
+    )
+    (spool / "done" / "legacy-ab-0.rc").write_text("0\n", encoding="utf-8")
+    wf._suspend_async_job(
+        legacy_task,
+        phase="verify_and_land",
+        meta={"job_id": "legacy-ab-0", "spool": str(spool)},
+        raw_submit={"job_id": "legacy-ab-0", "spool": str(spool)},
+        context={
+            "target_task_id": "opt-x-win",
+            "branch": wf.integrator.branch("opt-x-win"),
+            "commit_sha": tip_sha,
+            "stage": "paired_ab",
+        },
+        summary_prefix="legacy single-arm ab_sanity",
+    )
+    saved_legacy = wf._read_async_job(legacy_task.id)
+    assert saved_legacy is not None
+    waiting, receipt1, _ = wf._collect_async_bench_candidate(
+        legacy_task, saved_legacy, job_rc=0, poll_verified=True
+    )
+    assert waiting is not None and waiting.decision == "WAITING_JOB"
+    assert receipt1 is None
+    assert len(submitted) == 1
+    assert submitted[0]["paired_ab"] is True
+    assert submitted[0]["baseline_commit_sha"] == base_head
+    assert submitted[0]["baseline_repo_path"] == str(repo)
+
+    # Now collect the real paired A/B job -> 2D Pareto WIN on +2.47% x / -0.04% y!
+    wf._suspend_async_job(
+        legacy_task,
+        phase="verify_and_land",
+        meta={"job_id": "real-ab-2", "spool": str(spool)},
+        raw_submit={"job_id": "real-ab-2", "spool": str(spool)},
+        context={
+            "target_task_id": "opt-x-win",
+            "branch": wf.integrator.branch("opt-x-win"),
+            "commit_sha": tip_sha,
+            "stage": "paired_ab",
+            "paired_ab_with_control": True,
+        },
+        summary_prefix="real paired-ab",
+    )
+    (spool / "done" / "real-ab-2.rc").write_text("0\n", encoding="utf-8")
+    saved_real = wf._read_async_job(legacy_task.id)
+    assert saved_real is not None
+    waiting2, receipt2, _ = wf._collect_async_bench_candidate(
+        legacy_task, saved_real, job_rc=0, poll_verified=True
+    )
+    assert waiting2 is None
+    assert receipt2 is not None
+    assert receipt2.evidence_kind == "paired_ab"
+    assert receipt2.verdict == "WIN"
+    assert receipt2.provenance_ok is True
+
+    # Guard against infinite re-dispatch: once paired_ab_with_control=True, empty control does NOT loop!
+    wf._suspend_async_job(
+        legacy_task,
+        phase="verify_and_land",
+        meta={"job_id": "legacy-ab-0", "spool": str(spool)},
+        raw_submit={"job_id": "legacy-ab-0", "spool": str(spool)},
+        context={
+            "target_task_id": "opt-x-win",
+            "branch": wf.integrator.branch("opt-x-win"),
+            "commit_sha": tip_sha,
+            "stage": "paired_ab",
+            "paired_ab_with_control": True,
+        },
+        summary_prefix="paired-ab guard check",
+    )
+    saved_guard = wf._read_async_job(legacy_task.id)
+    assert saved_guard is not None
+    waiting3, receipt3, _ = wf._collect_async_bench_candidate(
+        legacy_task, saved_guard, job_rc=0, poll_verified=True
+    )
+    assert waiting3 is None
+    assert len(submitted) == 1
+    assert receipt3 is not None and receipt3.verdict == "NEED_PAIRED_AB"

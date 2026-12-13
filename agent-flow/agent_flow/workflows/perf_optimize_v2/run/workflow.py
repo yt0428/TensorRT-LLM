@@ -4660,6 +4660,20 @@ class PerfOptimizeV2Workflow:
             ctx["deployment"] = "disagg"
         if resolved_disagg_spec is not None:
             ctx["disagg_spec"] = copy.deepcopy(dict(resolved_disagg_spec))
+        if paired_ab:
+            base_repo = (
+                self.integrator.repo
+                if self.integrator is not None
+                else Path(self.task_spec.identity.trtllm_repo_path)
+            )
+            base_sha = (
+                _git_stdout(base_repo, "merge-base", "HEAD", tip_sha)
+                or _git_stdout(base_repo, "rev-parse", "HEAD")
+                or ""
+            )
+            ctx["baseline_repo_path"] = base_repo
+            if base_sha:
+                ctx["baseline_commit_sha"] = base_sha
         return ctx
 
     def _build_and_sign_bench_receipt(
@@ -4853,16 +4867,19 @@ class PerfOptimizeV2Workflow:
             gray_zone_pct=noise_cfg.gray_zone_pct,
         )
         used_paired_ab = False
+        is_full_pareto = self.task_spec.objective.mode == "full_pareto"
         if ctrl_samples:
             used_paired_ab = True
-            stat_verdict = judge_paired_ab_3se(ctrl_samples, cand_samples, policy=noise_policy)
+            stat_verdict = judge_paired_ab_3se(
+                ctrl_samples, cand_samples, policy=noise_policy, pareto_2d=is_full_pareto
+            )
         else:
             cached_base = self._cached_baseline_sample(point_id, regime, raw_res, num_gpus=num_gpus)
             stat_verdict = judge_single_arm_vs_cache(
                 cand_samples[0],
                 cached_base,
                 policy=noise_policy,
-                pareto_2d=(self.task_spec.objective.mode == "full_pareto"),
+                pareto_2d=is_full_pareto,
             )
             if (
                 not submission_invalid_reasons
@@ -4928,7 +4945,10 @@ class PerfOptimizeV2Workflow:
                                         )
                                     )
                             stat_verdict = judge_paired_ab_3se(
-                                ctrl_samples, cand_samples, policy=noise_policy
+                                ctrl_samples,
+                                cand_samples,
+                                policy=noise_policy,
+                                pareto_2d=is_full_pareto,
                             )
                         if _is_submission_invalid(ab_res):
                             submission_invalid_reasons.append(
@@ -5313,8 +5333,18 @@ class PerfOptimizeV2Workflow:
         bench_commit_sha = str(ctx.get("commit_sha") or _git_stdout(tree, "rev-parse", branch))
         stage = str(ctx.get("stage") or "single_arm")
         submit_fn = pair[0] if pair is not None else None
+        has_control_outputs = bool(
+            raw_res.get("control_output_paths")
+            or raw_res.get("control_output_path")
+            or raw_res.get("baseline_output_path")
+        )
+        legacy_single_arm_ab = (
+            stage == "paired_ab"
+            and not bool(ctx.get("paired_ab_with_control"))
+            and not has_control_outputs
+        )
         can_async_ab = (
-            stage == "single_arm"
+            (stage == "single_arm" or legacy_single_arm_ab)
             and callable(submit_fn)
             and _fn_accepts_param(submit_fn, "paired_ab")
         )
@@ -5347,7 +5377,7 @@ class PerfOptimizeV2Workflow:
                 phase="verify_and_land",
                 meta=ab_meta,
                 raw_submit=ab_meta_raw,
-                context={**ctx, "stage": "paired_ab"},
+                context={**ctx, "stage": "paired_ab", "paired_ab_with_control": True},
                 summary_prefix=f"submitted async paired-AB bench job for {target_id}",
             )
             return waiting, None, ctx
