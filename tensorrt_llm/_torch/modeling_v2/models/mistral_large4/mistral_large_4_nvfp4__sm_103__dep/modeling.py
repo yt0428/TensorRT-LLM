@@ -457,6 +457,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
         self.expert_call_tokens = 0
         self.expert_tune_tokens = 0
         self._ix_topk_selector = None
+        self._gvr_ws: torch.Tensor | None = None
         self._side_stream: torch.cuda.Stream | None = None
         self.dp_pg = None
         self.moe_comm = None
@@ -477,13 +478,17 @@ class MistralLarge4DepModelingV2(DecoderModel):
         if self.moe_comm is None:
             mapping = self.model_config.mapping
             self.dp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
+            one_shot_rows = _ONE_SHOT_ROWS.get(len(mapping.tp_group), 1024)
+            max_num_tokens = int(self.model_config.max_num_tokens or 0)
+            if max_num_tokens > 0:
+                one_shot_rows = min(one_shot_rows, max_num_tokens)
             self.moe_comm = build_moe_comm_handle(
                 mapping,
                 self.hidden,
                 self.num_experts,
                 self.topk,
                 self.model_config.max_num_tokens,
-                _ONE_SHOT_ROWS.get(len(mapping.tp_group), 1024),
+                one_shot_rows,
                 _A2A_WORLDS,
                 self.dp_pg,
             )
@@ -498,6 +503,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
             self.rope_rows,
             self.w["final_norm"].dtype,
             self.w["final_norm"].device,
+            identity_rows=1,
         )
         if self._ix_k is None:
             self._ix_k = {
@@ -532,6 +538,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
                 self.rope_rows,
                 self.w["final_norm"].dtype,
                 self.w["final_norm"].device,
+                identity_rows=1,
             )
         self._pool_row = [mgr.latent_pool_row(i) for i in range(self.num_layers)]
         self._stride_factor = len(mgr.kv_owner_layers) * md.tokens_per_block
@@ -553,6 +560,8 @@ class MistralLarge4DepModelingV2(DecoderModel):
             f"{self.prefill_logits_budget}, context workspace {self.ctx_workspace_rows} rows, "
             f"expert calls of {self.expert_call_tokens} rows"
         )
+        if self._gvr_ws is None:
+            self._gvr_ws = gvr_workspace(torch.device("cuda", dev))
         self._ix_topk_selector = build_decode_topk_selector(
             dev,
             self._max_ctx_len,
@@ -561,6 +570,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
             use_pdl=self._use_pdl,
             verify_columns=_TOPK_VERIFY_COLUMNS,
             verify_rows=_TOPK_VERIFY_ROWS,
+            gvr_workspace=self._gvr_ws,
         )
         if self._ix_k is None:
             self._ix_k = {
@@ -743,8 +753,6 @@ def _dspark_block(
 class PrefillTarget:
     """Context-bearing steps (and mixed steps with generation rows behind context rows)."""
 
-    _gvr_ws: torch.Tensor | None = None
-
     def __init__(self, core: MistralLarge4DepModelingV2) -> None:
         self.core = core
         self._contract_pending = step_contract_enabled()
@@ -752,6 +760,7 @@ class PrefillTarget:
         self._embed = core.w["embed"]
         self._norm0 = core.w["l0_attn_norm"]
         self._ws_profiled = False
+        self._gvr_prefill_warmed = False
         self._moe_fork = torch.cuda.Event()
         self._moe_join = torch.cuda.Event()
         self._moe_done = torch.cuda.Event()
@@ -913,15 +922,17 @@ class PrefillTarget:
         plan = step.get("ix_plan")
         if plan is None:
             plan = step["ix_plan"] = self._ix_plan(step, tc, q_fp8.shape[1])
-        if self._gvr_ws is None:
+        if core._gvr_ws is None:
+            core._gvr_ws = gvr_workspace(q_fp8.device)
+        if not self._gvr_prefill_warmed:
             # MV2-EXCEPTION(modelcore): GVR prefill workspace and tile launchers depend on
             # max_seq_len and prefill_logits_budget derived on the first context step; warmed once.
-            self._gvr_ws = gvr_workspace(q_fp8.device)
             t0 = time.monotonic()
             calls = gvr_warmup(
                 core.idx_topk, core._max_ctx_len, core.prefill_logits_budget, q_fp8.device,
-                self._gvr_ws,
+                core._gvr_ws,
             )  # fmt: skip
+            self._gvr_prefill_warmed = True
             logger.info(
                 f"modeling_v2 Mistral Large 4 NVFP4: indexer prefill top-k compiled for this "
                 f"engine's tiles ({calls} warm calls, {time.monotonic() - t0:.1f} s)"
@@ -946,7 +957,7 @@ class PrefillTarget:
                     schedule_meta=schedule,
                 )
                 cute_dsl_gvr_topk_prefill(
-                    logits, ks, ke, topk_buf[lo:hi], core.idx_topk, self._gvr_ws
+                    logits, ks, ke, topk_buf[lo:hi], core.idx_topk, core._gvr_ws
                 )
                 del logits
 

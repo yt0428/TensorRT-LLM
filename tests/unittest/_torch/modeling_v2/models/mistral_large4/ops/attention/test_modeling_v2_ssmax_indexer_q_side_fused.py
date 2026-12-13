@@ -237,3 +237,14 @@ def test_out_of_range_positions_clamped() -> None:
     clamped = list(args)
     clamped[1] = args[1].clamp(0, max_pos)
     _compare(out, op.reference(*clamped), "clamped out-of-range positions")
+
+
+def test_single_row_identity_table_broadcasts_across_positions() -> None:
+    spec = dict(op.CELLS[0].spec, tokens=32, graph=False, table="identity")
+    args = _build(spec, 101)
+    full_ref = op.reference(*args)
+    broadcast_args = list(args)
+    broadcast_args[4] = args[4][:1].contiguous()
+    with validating(op):
+        out = op(*broadcast_args)
+    _compare(out, full_ref, "1-row broadcast identity table")

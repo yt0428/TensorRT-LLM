@@ -947,3 +947,24 @@ def test_row_stride_and_column_stride_guard() -> None:
         op(*bad_args, is_neox=False, compiled=compiled, validate=True)
     torch.cuda.synchronize()
     assert torch.equal(bad_pool, before), "a refused call wrote the pool"
+
+
+def test_single_row_identity_table_broadcasts_across_positions() -> None:
+    """A 1-row identity rope table broadcasts across arbitrary non-negative positions."""
+    args, pool, _ = _small()
+    ref_args, ref_pool, _ = _small()
+    id_row = torch.stack(
+        [
+            torch.ones((1, 32), dtype=torch.float32, device="cuda"),
+            torch.zeros((1, 32), dtype=torch.float32, device="cuda"),
+        ],
+        dim=1,
+    ).contiguous()
+    full_id = id_row.expand(int(args[4].shape[0]), -1, -1).contiguous()
+    args[4] = id_row
+    ref_args[4] = full_id
+    compiled = _compiled(False, False)
+    with validating(op):
+        op(*args, is_neox=False, compiled=compiled, validate=True)
+    op(*ref_args, is_neox=False, compiled=compiled, validate=True)
+    assert torch.equal(pool, ref_pool)

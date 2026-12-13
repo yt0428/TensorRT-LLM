@@ -852,10 +852,10 @@ def _require_indexer_k_cache_update_ranges(
     num_tokens: int,
 ) -> None:
     active_positions = position_ids[:num_tokens]
-    if _has_any(
-        torch,
-        (active_positions < 0) | (active_positions >= rotary_cos_sin.shape[0]),
-    ):
+    out_of_range = active_positions < 0
+    if rotary_cos_sin.shape[0] > 1:
+        out_of_range = out_of_range | (active_positions >= rotary_cos_sin.shape[0])
+    if _has_any(torch, out_of_range):
         raise ValueError("position_ids must be in [0, rotary_cos_sin.shape[0])")
 
     active_fp8 = slot_mapping_fp8[:num_tokens]
