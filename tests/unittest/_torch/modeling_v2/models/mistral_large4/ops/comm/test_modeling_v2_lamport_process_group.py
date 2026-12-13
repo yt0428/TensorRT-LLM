@@ -194,6 +194,8 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
                 key = f"{name}_skip_publish"
             else:
                 key = name
+            if kw.get("ctas_per_row") == _lamport._MID_CTAS_PER_ROW:
+                key = f"{key}_mid"
             recorded[key] = dict(kw)
             return key
 
@@ -269,6 +271,35 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert ws_mc.fused_twoshot_quant == "twoshot_quant"
     assert recorded["twoshot_quant"]["pdl_release_policy"] == "output_safe"
     assert ws.fused_twoshot_quant is None
+    assert ws_mc.fused_mid is None
+
+    # SM103 world=8 and world=16 with hidden=6144 compile dual-geometry mid-M kernels (c4_t256)
+    # and elide_self_rank=True on skip_publish; world=16 low-M uses c8_t96.
+    for world_sz, expect_low_tpb in ((8, None), (16, 96)):
+        recorded.clear()
+        ws_w = _lamport.build_workspace(
+            hidden=6144,
+            eps=1e-5,
+            max_rows=64,
+            rank=0,
+            world=world_sz,
+            add_second_input=True,
+            skip_publish=True,
+        )
+        assert ws_w.fused_mid == "fused_mid"
+        assert ws_w.fused_quant_mid == "quant_mid"
+        assert ws_w.fused_add2_mid == "fused_add2_mid"
+        assert ws_w.fused_skip_publish_mid == "fused_skip_publish_mid"
+        assert ws_w.fused_quant_skip_publish_mid == "quant_skip_publish_mid"
+        assert recorded["fused"].get("fused_threads_per_block") == expect_low_tpb
+        assert recorded["quant"].get("threads_per_block") == expect_low_tpb
+        assert recorded["fused_mid"]["ctas_per_row"] == 4
+        assert recorded["fused_mid"]["fused_threads_per_block"] == 256
+        assert recorded["quant_mid"]["ctas_per_row"] == 4
+        assert recorded["quant_mid"]["threads_per_block"] == 256
+        assert recorded["fused_skip_publish"]["elide_self_rank"] is True
+        assert recorded["fused_skip_publish_mid"]["elide_self_rank"] is True
+        assert recorded["quant_skip_publish_mid"]["elide_self_rank"] is True
 
     # Other capabilities explicitly disable parallel_poll_peers on fused compiles.
     cap[0] = (10, 0)

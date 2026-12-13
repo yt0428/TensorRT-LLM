@@ -18,12 +18,13 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_
     fp8_quantize_1x128_packed_ue8m0,
 )
 
-#: Per-rank SwiGLU output widths (`N = gate_up.shape[1] // 2`) for Mistral Large 4 TP4/TP8.
+#: Per-rank SwiGLU output widths (`N = gate_up.shape[1] // 2`) for Mistral Large 4 TP4/TP8/TP16.
 _SITES = {
     6144: "dense layer-0 down at tp4 (24576 / 4)",
     3072: "dense layer-0 down at tp8 (24576 / 8)",
     1536: "shared-expert down at tp4 (6144 / 4)",
     768: "shared-expert down at tp8 (6144 / 8, partial last scale word)",
+    384: "shared-expert down at tp16 (6144 / 16, partial scale word)",
 }
 
 

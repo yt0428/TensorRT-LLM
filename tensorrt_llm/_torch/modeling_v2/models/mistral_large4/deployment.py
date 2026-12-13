@@ -46,7 +46,7 @@ class CoreChecks:
 CORE_CHECKS: dict[str, CoreChecks] = {
     "mistral_large_4_nvfp4__sm_103__tep": CoreChecks(_SM103, "tep", (4, 8)),
     "mistral_large_4_nvfp4__sm_103__dep": CoreChecks(_SM103, "dep", (4, 8, 16)),
-    "mistral_large_4_nvfp4__sm_103__tp": CoreChecks(_SM103, "tp", (4, 8)),
+    "mistral_large_4_nvfp4__sm_103__tp": CoreChecks(_SM103, "tp", (4, 8, 16)),
     "mistral_large_4_nvfp4__sm_107__tep": CoreChecks(_SM107, "tep", (4, 8)),
     "mistral_large_4_nvfp4__sm_107__dep": CoreChecks(_SM107, "dep", (4, 8)),
     "mistral_large_4_nvfp4__sm_107__tp": CoreChecks(_SM107, "tp", (4, 8, 16)),

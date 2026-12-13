@@ -69,8 +69,8 @@ _WARPS_PER_BLOCK = _THREADS_PER_BLOCK // 32
 _FUSED_CTAS_PER_ROW = 4
 _SPLIT_ROW_THREADS_PER_BLOCK = 192
 _PURE_THREADS_PER_BLOCK_CHOICES = (128, 192)
-_FUSED_THREADS_PER_BLOCK_CHOICES = (128, 192, 256, 384)
-_OUT_QUANT_THREADS_PER_BLOCK_CHOICES = (128, 192, 256, 384)
+_FUSED_THREADS_PER_BLOCK_CHOICES = (96, 128, 192, 256, 384)
+_OUT_QUANT_THREADS_PER_BLOCK_CHOICES = (96, 128, 192, 256, 384)
 _PING_PONG_SIZE = 3
 _BF16_VEC_SIZE = 8
 _SCALE_BLOCK = 16
@@ -162,8 +162,8 @@ def _resolve_parallel_poll_config(
     n: int,
     split_rows: bool,
     use_ready_flags: bool,
-    ctas_per_row: int,
-    threads_per_block: int,
+    ctas_per_row: int | None,
+    threads_per_block: int | None,
     row_elem_unit: int,
     parallel_poll_peers: bool | None = None,
     parallel_poll_wave_size: int | None = None,
@@ -175,9 +175,14 @@ def _resolve_parallel_poll_config(
 
     For ``world_size >= 8`` on the split-row sentinel path (when batch/ready-mask polling is
     not explicitly requested), enables batched parallel peer polling in waves up to 16,
-    ``L2::evict_first`` sentinel clearing, and 8 CTAs/row x 128 threads/CTA when default
-    geometry is used and ``n`` satisfies the 8-CTA alignment requirement.
+    ``L2::evict_first`` sentinel clearing, and default CTA geometry when ``ctas_per_row``
+    and ``threads_per_block`` are left unspecified.
     """
+    use_default_geom = ctas_per_row is None and threads_per_block is None
+    ctas_resolved = _FUSED_CTAS_PER_ROW if ctas_per_row is None else ctas_per_row
+    threads_resolved = (
+        _SPLIT_ROW_THREADS_PER_BLOCK if threads_per_block is None else threads_per_block
+    )
     if parallel_poll_peers is None:
         parallel_poll_peers = bool(
             split_rows
@@ -193,14 +198,13 @@ def _resolve_parallel_poll_config(
     if parallel_poll_wave_size < 1:
         raise ValueError(f"parallel_poll_wave_size must be >= 1, got {parallel_poll_wave_size}")
     if (
-        parallel_poll_peers
+        use_default_geom
+        and parallel_poll_peers
         and world_size >= 8
-        and ctas_per_row == _FUSED_CTAS_PER_ROW
-        and threads_per_block == _SPLIT_ROW_THREADS_PER_BLOCK
         and n % (_PARALLEL_POLL_CTAS_PER_ROW * row_elem_unit) == 0
     ):
-        ctas_per_row = _PARALLEL_POLL_CTAS_PER_ROW
-        threads_per_block = _PARALLEL_POLL_THREADS_PER_BLOCK
+        ctas_resolved = _PARALLEL_POLL_CTAS_PER_ROW
+        threads_resolved = _PARALLEL_POLL_THREADS_PER_BLOCK
     if fast_clear is None:
         fast_clear = bool(parallel_poll_peers and (not use_ready_flags))
     if fast_clear and (not split_rows or use_ready_flags):
@@ -209,8 +213,8 @@ def _resolve_parallel_poll_config(
         parallel_poll_peers,
         parallel_poll_wave_size,
         fast_clear,
-        ctas_per_row,
-        threads_per_block,
+        ctas_resolved,
+        threads_resolved,
     )
 
 
@@ -1791,14 +1795,15 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
     if cutlass.const_expr(PARALLEL_POLL_PEERS and (not USE_READY_FLAGS)):
         if early_in_bounds:
             early_col_abs = cta_col_base + early_col_in_cta
-            early_byte_off = cutlass.Int64(row_base + early_col_abs) * cutlass.Int64(2)
-            early_in_w0, early_in_w1, early_in_w2, early_in_w3 = _ld_global_v4_u32(
-                input_tensor.iterator.toint() + early_byte_off
-            )
-            if cutlass.const_expr(ADD_SECOND_INPUT):
-                early_in2_w0, early_in2_w1, early_in2_w2, early_in2_w3 = _ld_global_v4_u32(
-                    input2_tensor.iterator.toint() + early_byte_off
+            if cutlass.const_expr((not SKIP_PUBLISH) or ELIDE_SELF_RANK):
+                early_byte_off = cutlass.Int64(row_base + early_col_abs) * cutlass.Int64(2)
+                early_in_w0, early_in_w1, early_in_w2, early_in_w3 = _ld_global_v4_u32(
+                    input_tensor.iterator.toint() + early_byte_off
                 )
+                if cutlass.const_expr(ADD_SECOND_INPUT):
+                    early_in2_w0, early_in2_w1, early_in2_w2, early_in2_w3 = _ld_global_v4_u32(
+                        input2_tensor.iterator.toint() + early_byte_off
+                    )
             early_residual_vec = residual_array[row, :].load(
                 early_col_abs,
                 _BF16_VEC_SIZE,
@@ -2027,7 +2032,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                         in_w1 = _add_bf16x2_word_to_u32(in_w1, early_in2_w1)
                         in_w2 = _add_bf16x2_word_to_u32(in_w2, early_in2_w2)
                         in_w3 = _add_bf16x2_word_to_u32(in_w3, early_in2_w3)
-                else:
+                elif cutlass.const_expr((not SKIP_PUBLISH) or ELIDE_SELF_RANK):
                     in_byte_off = base_idx_i64 * cutlass.Int64(2)
                     in_w0, in_w1, in_w2, in_w3 = _ld_global_v4_u32(
                         input_tensor.iterator.toint() + in_byte_off
@@ -2897,10 +2902,11 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
     if cutlass.const_expr(PARALLEL_POLL_PEERS and (not USE_READY_FLAGS)):
         if early_in_bounds:
             early_col_abs = cta_col_base + early_col_in_cta
-            early_byte_off = cutlass.Int64(row_base + early_col_abs) * cutlass.Int64(2)
-            early_in_w0, early_in_w1, early_in_w2, early_in_w3 = _ld_global_v4_u32(
-                input_tensor.iterator.toint() + early_byte_off
-            )
+            if cutlass.const_expr((not SKIP_PUBLISH) or ELIDE_SELF_RANK):
+                early_byte_off = cutlass.Int64(row_base + early_col_abs) * cutlass.Int64(2)
+                early_in_w0, early_in_w1, early_in_w2, early_in_w3 = _ld_global_v4_u32(
+                    input_tensor.iterator.toint() + early_byte_off
+                )
             early_residual_vec = residual_array[row, :].load(
                 early_col_abs,
                 _BF16_VEC_SIZE,
@@ -3121,7 +3127,7 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                         early_in_w2,
                         early_in_w3,
                     )
-                else:
+                elif cutlass.const_expr((not SKIP_PUBLISH) or ELIDE_SELF_RANK):
                     in_w0, in_w1, in_w2, in_w3 = _ld_global_v4_u32(
                         input_tensor.iterator.toint() + base_idx_i64 * cutlass.Int64(2)
                     )
@@ -5431,8 +5437,8 @@ def compile_fused_for_rank(
     elide_self_rank: bool = False,
     rotate_peer_order: bool = False,
     aggregate_signal_at_cluster_root: bool = False,
-    ctas_per_row: int = _FUSED_CTAS_PER_ROW,
-    fused_threads_per_block: int = _SPLIT_ROW_THREADS_PER_BLOCK,
+    ctas_per_row: int | None = None,
+    fused_threads_per_block: int | None = None,
     prefetch_fused_inputs: bool = False,
     fused_direct_cluster_reduction: bool = False,
     fused_post_norm_cluster_barrier: bool = True,
@@ -5458,7 +5464,8 @@ def compile_fused_for_rank(
     operand after the first and all-reduces their sum, `torch.add`'s bits, as this rank's
     partial."""
     cutlass.cuda.initialize_cuda_context(device_id)
-    _validate_ctas_per_row(ctas_per_row)
+    if ctas_per_row is not None:
+        _validate_ctas_per_row(ctas_per_row)
     _validate_signal_advance_flags(
         last_cta_signal_advance,
         aggregate_signal_at_cluster_root,
@@ -5466,7 +5473,10 @@ def compile_fused_for_rank(
         use_pdl,
         pdl_release_policy,
     )
-    if fused_threads_per_block not in _FUSED_THREADS_PER_BLOCK_CHOICES:
+    if (
+        fused_threads_per_block is not None
+        and fused_threads_per_block not in _FUSED_THREADS_PER_BLOCK_CHOICES
+    ):
         raise ValueError(
             "fused_threads_per_block must be one of "
             f"{_FUSED_THREADS_PER_BLOCK_CHOICES}, got {fused_threads_per_block}"
@@ -5675,12 +5685,12 @@ def compile_fused_out_quant_for_rank(
     rotate_peer_order: bool = False,
     elide_self_rank: bool = False,
     aggregate_signal_at_cluster_root: bool = False,
-    ctas_per_row: int = _FUSED_CTAS_PER_ROW,
+    ctas_per_row: int | None = None,
     use_pdl: bool | None = None,
     pdl_release_policy: str = "strict",
     last_cta_signal_advance: bool = False,
     all_to_all_cluster_reduction: bool = False,
-    threads_per_block: int = _SPLIT_ROW_THREADS_PER_BLOCK,
+    threads_per_block: int | None = None,
     early_input_load: bool = False,
     multicast_publish: bool = False,
     iket_phases: bool = False,
@@ -5697,8 +5707,12 @@ def compile_fused_out_quant_for_rank(
         raise ValueError(f"n must be divisible by {_SCALE_BLOCK}, got {n}")
     if skip_publish and (not split_rows or use_ready_flags):
         raise ValueError("skip_publish requires split-row out-quant launch with sentinel readiness")
-    _validate_ctas_per_row(ctas_per_row)
-    if threads_per_block not in _OUT_QUANT_THREADS_PER_BLOCK_CHOICES:
+    if ctas_per_row is not None:
+        _validate_ctas_per_row(ctas_per_row)
+    if (
+        threads_per_block is not None
+        and threads_per_block not in _OUT_QUANT_THREADS_PER_BLOCK_CHOICES
+    ):
         raise ValueError(
             "threads_per_block must be one of "
             f"{_OUT_QUANT_THREADS_PER_BLOCK_CHOICES}, got {threads_per_block}"
@@ -5714,15 +5728,9 @@ def compile_fused_out_quant_for_rank(
         use_pdl,
         pdl_release_policy,
     )
-    split_row_alignment = ctas_per_row * _SCALE_BLOCK
     if not split_rows:
         raise ValueError(
             "NVFP4 out-quant fused allreduce is implemented only for the split-row serving launch."
-        )
-    if n % split_row_alignment != 0:
-        raise ValueError(
-            f"n must be divisible by {split_row_alignment} for split-row "
-            f"NVFP4 out-quant launch, got {n}"
         )
     (
         parallel_poll_peers,
@@ -5742,6 +5750,12 @@ def compile_fused_out_quant_for_rank(
         parallel_poll_wave_size=parallel_poll_wave_size,
         fast_clear=fast_clear,
     )
+    split_row_alignment = ctas_per_row * _SCALE_BLOCK
+    if n % split_row_alignment != 0:
+        raise ValueError(
+            f"n must be divisible by {split_row_alignment} for split-row "
+            f"NVFP4 out-quant launch, got {n}"
+        )
 
     sym_m = cute.sym_int32()
     input_tensor = make_fake_compact_tensor(

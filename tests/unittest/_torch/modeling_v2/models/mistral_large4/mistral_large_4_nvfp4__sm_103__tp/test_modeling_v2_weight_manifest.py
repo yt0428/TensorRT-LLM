@@ -46,8 +46,8 @@ from tensorrt_llm.quantization.utils.fp8_utils import (
 
 pytestmark = pytest.mark.cpu_only
 
-#: The world sizes: tp4, four ranks on one node, and tp8, eight ranks over two.
-WORLDS = (4, 8)
+#: The world sizes: tp4 (1 node), tp8 (2 nodes), and tp16 (4 nodes).
+WORLDS = (4, 8, 16)
 #: GB300 nodes carry four devices.
 GPUS_PER_NODE = 4
 
@@ -101,6 +101,7 @@ _EXPERT_SUFFIXES = {
 _GEOMETRY = {
     4: SimpleNamespace(heads=16, dense=6144, shared=1536, inter=1536, vocab=51200),
     8: SimpleNamespace(heads=8, dense=3072, shared=768, inter=768, vocab=25600),
+    16: SimpleNamespace(heads=4, dense=1536, shared=384, inter=384, vocab=12800),
 }
 
 #: Each sliced expert parameter's source as stored (`[out, in/2]` codes, `[out, in/16]` block
@@ -119,6 +120,12 @@ _SLICED = {
         "fc1_s": ((6144, 384), 0, 768),
         "fc2_w": ((6144, 3072), 1, 384),
         "fc2_s": ((6144, 384), 1, 48),
+    },
+    16: {
+        "fc1_w": ((6144, 3072), 0, 384),
+        "fc1_s": ((6144, 384), 0, 384),
+        "fc2_w": ((6144, 3072), 1, 192),
+        "fc2_s": ((6144, 384), 1, 24),
     },
 }
 
@@ -217,6 +224,35 @@ _PER_RANK_SHARDED = {
         ("layers.N.shared_experts.w3.weight_scale", "F32", (48, 1, 48, 1), (6, 1, 48, 1)): 71,
         ("output.weight", "BF16", (204800, 6144), (25600, 6144)): 1,
     },
+    16: {
+        ("layers.N.attention.ssmax_scaling.b", "BF16", (64,), (4,)): 72,
+        ("layers.N.attention.ssmax_scaling.s", "BF16", (64,), (4,)): 72,
+        ("layers.N.attention.wkv_b.weight", "BF16", (12288, 512), (768, 512)): 54,
+        ("layers.N.attention.wkv_b.weight", "BF16", (16384, 512), (1024, 512)): 18,
+        ("layers.N.attention.wo.weight", "F8_E4M3", (6144, 8192), (6144, 512)): 72,
+        ("layers.N.attention.wo.weight_scale", "F32", (48, 1, 64, 1), (48, 1, 4, 1)): 72,
+        ("layers.N.attention.wq.weight", "F8_E4M3", (8192, 6144), (512, 6144)): 72,
+        ("layers.N.attention.wq.weight_scale", "F32", (64, 1, 48, 1), (4, 1, 48, 1)): 72,
+        ("layers.N.experts.E.w1.weight", "U8", (6144, 3072), (384, 3072)): 9088,
+        ("layers.N.experts.E.w1.weight_scale", "F8_E4M3", (6144, 384), (384, 384)): 9088,
+        ("layers.N.experts.E.w2.weight", "U8", (6144, 3072), (6144, 192)): 9088,
+        ("layers.N.experts.E.w2.weight_scale", "F8_E4M3", (6144, 384), (6144, 24)): 9088,
+        ("layers.N.experts.E.w3.weight", "U8", (6144, 3072), (384, 3072)): 9088,
+        ("layers.N.experts.E.w3.weight_scale", "F8_E4M3", (6144, 384), (384, 384)): 9088,
+        ("layers.N.feed_forward.w1.weight", "F8_E4M3", (24576, 6144), (1536, 6144)): 1,
+        ("layers.N.feed_forward.w1.weight_scale", "F32", (192, 1, 48, 1), (12, 1, 48, 1)): 1,
+        ("layers.N.feed_forward.w2.weight", "F8_E4M3", (6144, 24576), (6144, 1536)): 1,
+        ("layers.N.feed_forward.w2.weight_scale", "F32", (48, 1, 192, 1), (48, 1, 12, 1)): 1,
+        ("layers.N.feed_forward.w3.weight", "F8_E4M3", (24576, 6144), (1536, 6144)): 1,
+        ("layers.N.feed_forward.w3.weight_scale", "F32", (192, 1, 48, 1), (12, 1, 48, 1)): 1,
+        ("layers.N.shared_experts.w1.weight", "F8_E4M3", (6144, 6144), (384, 6144)): 71,
+        ("layers.N.shared_experts.w1.weight_scale", "F32", (48, 1, 48, 1), (3, 1, 48, 1)): 71,
+        ("layers.N.shared_experts.w2.weight", "F8_E4M3", (6144, 6144), (6144, 384)): 71,
+        ("layers.N.shared_experts.w2.weight_scale", "F32", (48, 1, 48, 1), (48, 1, 3, 1)): 71,
+        ("layers.N.shared_experts.w3.weight", "F8_E4M3", (6144, 6144), (384, 6144)): 71,
+        ("layers.N.shared_experts.w3.weight_scale", "F32", (48, 1, 48, 1), (3, 1, 48, 1)): 71,
+        ("output.weight", "BF16", (204800, 6144), (12800, 6144)): 1,
+    },
 }
 #: Besides, every rank reads the BF16 vision tower whole -- encoder, pre-projector norm, patch
 #: merger and language adapter -- at either size: 276 keys, the transformer's 9 on each of its 30
@@ -248,7 +284,7 @@ _PER_RANK = {
 }
 
 #: The language model and routed experts in GiB, to the second decimal: (rank, routed experts).
-_RANK_GIB = {4: (143.24, 134.79), 8: (73.61, 67.39)}
+_RANK_GIB = {4: (143.24, 134.79), 8: (73.61, 67.39), 16: (38.80, 33.70)}
 
 
 @pytest.fixture(autouse=True)
@@ -509,6 +545,7 @@ def test_layer_sets_and_per_rank_shapes(world, rank):
     per_expert, expert_bytes, low, high = {
         4: (15925248, 144_728_727_096, 143.24, 143.30),
         8: (7962624, 72_364_400_184, 73.61, 73.66),
+        16: (3981312, 36_182_236_728, 38.79, 38.85),
     }[world]
     nbytes = {k: p.numel() * p.element_size() for k, p in declared.items()}
     experts = sum(n for k, n in nbytes.items() if _role(k) in _EXPERT_PARAMS)
@@ -597,6 +634,12 @@ def test_the_per_rank_slices_are_laid_out_unpadded(world):
             "fc2_w": (6144, 384),
             "fc2_s": (6144, 48),
         },
+        16: {
+            "fc1_w": (768, 3072),
+            "fc1_s": (768, 384),
+            "fc2_w": (6144, 192),
+            "fc2_s": (6144, 24),
+        },
     }[world]
     laid_out = {}
     for entry in W.MODEL_WEIGHTS.WEIGHTS:
@@ -658,6 +701,13 @@ _TINY = {
         num_attention_heads=16,
         n_routed_experts=16,
         moe_intermediate_size=1024,
+        intermediate_size=6144,
+    ),
+    16: dict(
+        _TINY_COMMON,
+        num_attention_heads=32,
+        n_routed_experts=32,
+        moe_intermediate_size=2048,
         intermediate_size=6144,
     ),
 }
@@ -887,7 +937,7 @@ def test_tiny_scale_operands_cover_whole_and_partial_words(world):
     last word, which the values test below compares whole. Every rank holds all 8 (tp4) or 16
     (tp8) experts, each at its 128-wide slice."""
     d = W.MODEL_WEIGHTS.dims(_core(_TINY[world], world, 0))
-    experts, dense, dense_words = {4: (8, 256, 1), 8: (16, 768, 2)}[world]
+    experts, dense, dense_words = {4: (8, 256, 1), 8: (16, 768, 2), 16: (32, 384, 1)}[world]
     assert (d.heads, d.dense_inter, d.shared_inter) == (2, dense, 128)
     assert (d.local_experts, d.expert_offset, d.moe_inter) == (experts, 0, _TINY_INTER)
     with torch.device("meta"):
@@ -1176,7 +1226,9 @@ def test_tiny_load_refuses_a_two_dimensional_fp8_scale(world):
 
 
 @pytest.mark.parametrize(
-    "world, expert", [(4, 0), (4, 6), (8, 0), (8, 13)], ids=["tp4-0", "tp4-6", "tp8-0", "tp8-13"]
+    "world, expert",
+    [(4, 0), (4, 6), (8, 0), (8, 13), (16, 0), (16, 29)],
+    ids=["tp4-0", "tp4-6", "tp8-0", "tp8-13", "tp16-0", "tp16-29"],
 )
 @pytest.mark.parametrize("scalar", ["weight_scale_2", "input_scale"])
 def test_tiny_load_refuses_w1_and_w3_scalars_that_differ(world, expert, scalar):
@@ -1244,7 +1296,7 @@ def test_ue8m0_assert(value, exact):
             WT._assert_ue8m0(s)
 
 
-@pytest.mark.parametrize("world", [4, 8])
+@pytest.mark.parametrize("world", [4, 8, 16])
 def test_native_dspark_manifest_shards_and_off_coverage(world):
     native = {
         "n_layers": 3,

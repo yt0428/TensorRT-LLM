@@ -65,6 +65,13 @@ _FUSED_OPTIONS = dict(
 #: function of the row count alone, and every rank derives the row count from the same
 #: batch, so all ranks take the same side.
 TWOSHOT_ABOVE = 3072
+#: On SM103 at world >= 8, one-shot fused collectives switch from 8 CTAs/row to 4 CTAs/row
+#: x 256 threads/CTA at and above this row count to cut cluster-reduction overhead.
+MID_ROWS_MIN = 12
+_MID_CTAS_PER_ROW = 4
+_MID_THREADS_PER_BLOCK = 256
+_TP16_LOW_CTAS_PER_ROW = 8
+_TP16_LOW_THREADS_PER_BLOCK = 96
 
 
 def _rendezvous_env_describes(rank: int, world: int) -> bool:
@@ -178,6 +185,12 @@ class LamportWorkspace:
     fused_quant_skip_publish: object = None
     #: The two-shot fused+NVFP4-quant kernel, or None when not built.
     fused_twoshot_quant: object = None
+    #: Mid-row (`MID_ROWS_MIN <= rows <= TWOSHOT_ABOVE`) 4-CTA/row one-shot kernels on SM103 world>=8.
+    fused_mid: object = None
+    fused_quant_mid: object = None
+    fused_add2_mid: object = None
+    fused_skip_publish_mid: object = None
+    fused_quant_skip_publish_mid: object = None
 
 
 def build_workspace(
@@ -247,6 +260,31 @@ def build_workspace(
         parallel_poll_kw = {}
     else:
         parallel_poll_kw = {"parallel_poll_peers": False}
+    sm103_parallel = cap == (10, 3) and parallel_poll_kw.get("parallel_poll_peers", False)
+    low_fused_geom: dict[str, int] = {}
+    low_quant_geom: dict[str, int] = {}
+    if sm103_parallel and world == 16 and hidden % (_TP16_LOW_CTAS_PER_ROW * 16) == 0:
+        low_fused_geom = {
+            "ctas_per_row": _TP16_LOW_CTAS_PER_ROW,
+            "fused_threads_per_block": _TP16_LOW_THREADS_PER_BLOCK,
+        }
+        low_quant_geom = {
+            "ctas_per_row": _TP16_LOW_CTAS_PER_ROW,
+            "threads_per_block": _TP16_LOW_THREADS_PER_BLOCK,
+        }
+    build_mid = sm103_parallel and world >= 8 and hidden % (_MID_CTAS_PER_ROW * 16) == 0
+    mid_fused_geom = {
+        "ctas_per_row": _MID_CTAS_PER_ROW,
+        "fused_threads_per_block": _MID_THREADS_PER_BLOCK,
+    }
+    mid_quant_geom = {
+        "ctas_per_row": _MID_CTAS_PER_ROW,
+        "threads_per_block": _MID_THREADS_PER_BLOCK,
+    }
+    skip_publish_opts = {
+        **_FUSED_OPTIONS,
+        "elide_self_rank": bool(sm103_parallel and world >= 8),
+    }
     pure = _ar.compile_pure_for_rank(
         rank,
         world,
@@ -265,6 +303,7 @@ def build_workspace(
         pdl_release_policy=_FUSED_PDL_POLICY,
         prefetch_fused_inputs=True,
         multicast_publish=use_mc,
+        **low_fused_geom,
         **parallel_poll_kw,
         **_FUSED_OPTIONS,
         **common,
@@ -280,6 +319,7 @@ def build_workspace(
         pdl_release_policy=_FUSED_QUANT_PDL_POLICY,
         prefetch_fused_inputs=True,
         multicast_publish=use_mc,
+        **low_quant_geom,
         **parallel_poll_kw,
         **_FUSED_OPTIONS,
         **common,
@@ -298,6 +338,7 @@ def build_workspace(
             prefetch_fused_inputs=True,
             multicast_publish=use_mc,
             add_second_input=True,
+            **low_fused_geom,
             **parallel_poll_kw,
             **_FUSED_OPTIONS,
             **common,
@@ -315,8 +356,9 @@ def build_workspace(
             prefetch_fused_inputs=True,
             multicast_publish=True,
             skip_publish=True,
+            **low_fused_geom,
             **parallel_poll_kw,
-            **{**_FUSED_OPTIONS, "elide_self_rank": False},
+            **skip_publish_opts,
             **common,
         )
         fused_quant_skip_publish = _ar.compile_fused_out_quant_for_rank(
@@ -329,10 +371,92 @@ def build_workspace(
             prefetch_fused_inputs=True,
             multicast_publish=True,
             skip_publish=True,
+            **low_quant_geom,
             **parallel_poll_kw,
-            **{**_FUSED_OPTIONS, "elide_self_rank": False},
+            **skip_publish_opts,
             **common,
         )
+    fused_mid = None
+    fused_quant_mid = None
+    fused_add2_mid = None
+    fused_skip_publish_mid = None
+    fused_quant_skip_publish_mid = None
+    if build_mid:
+        fused_mid = _ar.compile_fused_for_rank(
+            rank,
+            world,
+            dev.index,
+            hidden,
+            eps=eps,
+            pdl_release_policy=_FUSED_PDL_POLICY,
+            prefetch_fused_inputs=True,
+            multicast_publish=use_mc,
+            **mid_fused_geom,
+            **parallel_poll_kw,
+            **_FUSED_OPTIONS,
+            **common,
+        )
+        fused_quant_mid = _ar.compile_fused_out_quant_for_rank(
+            rank,
+            world,
+            dev.index,
+            hidden,
+            eps=eps,
+            pdl_release_policy=_FUSED_QUANT_PDL_POLICY,
+            prefetch_fused_inputs=True,
+            multicast_publish=use_mc,
+            **mid_quant_geom,
+            **parallel_poll_kw,
+            **_FUSED_OPTIONS,
+            **common,
+        )
+        if add_second_input:
+            fused_add2_mid = _ar.compile_fused_for_rank(
+                rank,
+                world,
+                dev.index,
+                hidden,
+                eps=eps,
+                pdl_release_policy=_FUSED_PDL_POLICY,
+                prefetch_fused_inputs=True,
+                multicast_publish=use_mc,
+                add_second_input=True,
+                **mid_fused_geom,
+                **parallel_poll_kw,
+                **_FUSED_OPTIONS,
+                **common,
+            )
+        if skip_publish and use_mc:
+            fused_skip_publish_mid = _ar.compile_fused_for_rank(
+                rank,
+                world,
+                dev.index,
+                hidden,
+                eps=eps,
+                pdl_release_policy=_FUSED_PDL_POLICY,
+                prefetch_fused_inputs=True,
+                multicast_publish=True,
+                skip_publish=True,
+                **mid_fused_geom,
+                **parallel_poll_kw,
+                **skip_publish_opts,
+                **common,
+            )
+            fused_quant_skip_publish_mid = _ar.compile_fused_out_quant_for_rank(
+                rank,
+                world,
+                dev.index,
+                hidden,
+                eps=eps,
+                pdl_release_policy=_FUSED_QUANT_PDL_POLICY,
+                prefetch_fused_inputs=True,
+                multicast_publish=True,
+                skip_publish=True,
+                **mid_quant_geom,
+                **parallel_poll_kw,
+                **skip_publish_opts,
+                **common,
+            )
     fused_twoshot = _ar.compile_fused_twoshot_for_rank(
         rank,
         world,
@@ -373,6 +497,11 @@ def build_workspace(
         fused_skip_publish=fused_skip_publish,
         fused_quant_skip_publish=fused_quant_skip_publish,
         fused_twoshot_quant=fused_twoshot_quant,
+        fused_mid=fused_mid,
+        fused_quant_mid=fused_quant_mid,
+        fused_add2_mid=fused_add2_mid,
+        fused_skip_publish_mid=fused_skip_publish_mid,
+        fused_quant_skip_publish_mid=fused_quant_skip_publish_mid,
     )
 
 

@@ -98,7 +98,7 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
 @pytest.mark.parametrize(
     "core_key, sm, mapping_spec, llm_kw, spec_cfg, match",
     [
-        # Accepted deployments across all 6 ModelCores (including SM107 TP16).
+        # Accepted deployments across all 6 ModelCores (including SM103 DEP16 and SM103/SM107 TP16).
         ("sm103_tep", (10, 3), ("tep", 4, {}), {}, None, None),
         ("sm103_tep", (10, 3), ("tep", 8, {}), {}, None, None),
         ("sm103_dep", (10, 3), ("dep", 4, {}), {}, None, None),
@@ -106,6 +106,7 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
         ("sm103_dep", (10, 3), ("dep", 16, {}), {}, None, None),
         ("sm103_tp", (10, 3), ("tp", 4, {}), {}, None, None),
         ("sm103_tp", (10, 3), ("tp", 8, {}), {}, None, None),
+        ("sm103_tp", (10, 3), ("tp", 16, {}), {}, None, None),
         ("sm107_tep", (10, 7), ("tep", 4, {}), {}, None, None),
         ("sm107_tep", (10, 7), ("tep", 8, {}), {}, None, None),
         ("sm107_dep", (10, 7), ("dep", 4, {}), {}, None, None),
@@ -115,7 +116,7 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
         ("sm107_tp", (10, 7), ("tp", 16, {}), {}, None, None),
         # Rejected deployments: SM mismatch, unsupported world/layout, KV cache, spec.
         ("sm107_tp", (10, 3), ("tp", 4, {}), {}, None, "sm_107"),
-        ("sm103_tp", (10, 3), ("tp", 16, {}), {}, None, r"world_size=16"),
+        ("sm103_tep", (10, 3), ("tep", 16, {}), {}, None, r"world_size=16"),
         ("sm107_dep", (10, 7), ("dep", 16, {}), {}, None, r"world_size=16"),
         ("sm107_tep", (10, 7), ("tep", 16, {}), {}, None, r"world_size=16"),
         (

@@ -13,6 +13,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport import (
+    MID_ROWS_MIN,
     TWOSHOT_ABOVE,
     LamportWorkspace,
     check_rows,
@@ -379,9 +380,15 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
                 raise ValueError(f"skip_publish is one-shot only ({rows} rows > {TWOSHOT_ABOVE})")
             if workspace.fused_skip_publish is None:
                 raise ValueError("the workspace was built without skip_publish support")
-            compiled = workspace.fused_skip_publish
+            compiled = (
+                workspace.fused_skip_publish_mid
+                if rows >= MID_ROWS_MIN and workspace.fused_skip_publish_mid is not None
+                else workspace.fused_skip_publish
+            )
         elif rows > TWOSHOT_ABOVE:
             compiled = workspace.fused_twoshot
+        elif rows >= MID_ROWS_MIN and workspace.fused_mid is not None:
+            compiled = workspace.fused_mid
         else:
             compiled = workspace.fused
         res_out = residual if residual_out is None else residual_out
@@ -491,9 +498,17 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
                 raise ValueError(f"skip_publish is one-shot only ({rows} rows > {ONE_SHOT_ROWS})")
             if workspace.fused_quant_skip_publish is None:
                 raise ValueError("the workspace was built without skip_publish support")
-            compiled = workspace.fused_quant_skip_publish
+            compiled = (
+                workspace.fused_quant_skip_publish_mid
+                if rows >= MID_ROWS_MIN and workspace.fused_quant_skip_publish_mid is not None
+                else workspace.fused_quant_skip_publish
+            )
         elif rows <= ONE_SHOT_ROWS:
-            compiled = workspace.fused_quant
+            compiled = (
+                workspace.fused_quant_mid
+                if rows >= MID_ROWS_MIN and workspace.fused_quant_mid is not None
+                else workspace.fused_quant
+            )
         else:
             compiled = workspace.fused_twoshot_quant
         if compiled is not None:
@@ -614,7 +629,12 @@ class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
             assert workspace.fused_add2 is not None, (
                 "the workspace was built without add_second_input"
             )
-            workspace.fused_add2(
+            compiled = (
+                workspace.fused_add2_mid
+                if rows >= MID_ROWS_MIN and workspace.fused_add2_mid is not None
+                else workspace.fused_add2
+            )
+            compiled(
                 partial, partial2, residual, weight, out, residual, *tail(workspace, fused=True)
             )
             return out

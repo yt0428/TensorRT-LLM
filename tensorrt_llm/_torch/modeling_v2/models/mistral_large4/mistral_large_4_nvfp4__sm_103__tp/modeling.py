@@ -294,9 +294,11 @@ _ML4_MOE_ENGINE_MAX_TOKENS = 8
 _ML4_MOE_ENGINE_MAX_TOKENS_TP4 = 4
 _ML4_MOE_TP4_INTER = 1536
 _ML4_MOE_TP16_INTER = 384
-_ML4_MOE_AR_PUSH_MAX_TOKENS_TP16 = 4
-# Maximum decode tokens for fused wq+ssmax+rope epilogue (mma_n=8 bucket) and tp4_wo 128b AR-push.
+_ML4_MOE_AR_PUSH_ROWS_TP8 = frozenset({1, 3, 4, 5, 6, 7, 8})
+_ML4_MOE_AR_PUSH_ROWS_TP16 = frozenset({2, 3, 4, 7})
+# Maximum decode tokens for fused wq+ssmax+rope epilogue (mma_n=8 bucket) and wo 128b AR-push.
 _ML4_WQ_SSMAX_MAX_TOKENS = 8
+_ML4_WO_AR_PUSH_MIN_TOKENS_TP16 = 4
 _ML4_WO_AR_PUSH_MAX_TOKENS = 16
 # Upper context workspace ceiling (1.125 GiB): holds one 1M-context request whole and keeps
 # layer 35's shared NoPE latent cached across all 9 sharer layers up to 512K context KV.
@@ -407,16 +409,24 @@ def _run_parallel_in_capture(
 
 
 def _wo_ar_push_for_core(core: "MistralLarge4TpModelingV2") -> tuple | None:
-    """Return TP4 ``wo`` 128-bit multicast AR-push tuple when Lamport skip-publish is available."""
+    """Return ``wo`` 128-bit multicast AR-push tuple for TP4/TP16 when skip-publish is available."""
     lamport = getattr(core, "_lamport", None)
     if (
-        core.tp_size == 4
+        core.tp_size in (4, 16)
         and lamport is not None
         and getattr(lamport, "fused_skip_publish", None) is not None
         and getattr(lamport, "fused_quant_skip_publish", None) is not None
     ):
         return ar_push_tuple_from_lamport(lamport, ar_push=2)
     return None
+
+
+def _wo_ar_for_rows(wo_ar: tuple | None, tp_size: int, rows: int) -> tuple | None:
+    if wo_ar is None or rows > _ML4_WO_AR_PUSH_MAX_TOKENS:
+        return None
+    if tp_size == 16 and rows < _ML4_WO_AR_PUSH_MIN_TOKENS_TP16:
+        return None
+    return wo_ar
 
 
 def _precompile_target_gemv(
@@ -436,7 +446,7 @@ def _precompile_target_gemv(
     for m in sorted(set(m_buckets)):
         precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m)
         precompile_ml4_gemv(L0.wo, L0.wo_s_r128c4, m)
-        if wo_ar is not None and m <= _ML4_WO_AR_PUSH_MAX_TOKENS:
+        if _wo_ar_for_rows(wo_ar, core.tp_size, m) is not None:
             precompile_ml4_gemv(L0.wo, L0.wo_s_r128c4, m, ar=wo_ar)
         if dense_layer is not None:
             precompile_ml4_gemv(dense_layer.mlp_gu, dense_layer.mlp_gu_s_r128c4, m)
@@ -2132,7 +2142,7 @@ class DecodeTarget:
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
         residual = h
         spec_metadata = kwargs.get("spec_metadata")
-        wo_ar = self._wo_ar_push if rows <= _ML4_WO_AR_PUSH_MAX_TOKENS else None
+        wo_ar = _wo_ar_for_rows(self._wo_ar_push, core.tp_size, rows)
         for layer_idx, L in enumerate(self._layers):
             attn_out = self._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen, iss)
             partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s, ar=wo_ar)
@@ -2726,11 +2736,12 @@ class LowMDecodeTarget:
             )
             else None
         )
-        self._ar_push_max_tokens = (
-            _ML4_MOE_AR_PUSH_MAX_TOKENS_TP16
-            if core.moe_inter == _ML4_MOE_TP16_INTER
-            else _ML4_MOE_ENGINE_MAX_TOKENS
-        )
+        if core.moe_inter == _ML4_MOE_TP16_INTER:
+            self._ar_push_rows = _ML4_MOE_AR_PUSH_ROWS_TP16
+        elif core.moe_inter == _ML4_MOE_TP4_INTER:
+            self._ar_push_rows = frozenset(range(1, _ML4_MOE_ENGINE_MAX_TOKENS_TP4 + 1))
+        else:
+            self._ar_push_rows = _ML4_MOE_AR_PUSH_ROWS_TP8
 
     def forward(
         self,
@@ -2772,8 +2783,8 @@ class LowMDecodeTarget:
         x = flashinfer_rmsnorm(h, decode._norm0, core.eps)
         residual = h
         spec_metadata = kwargs.get("spec_metadata")
-        wo_ar = decode._wo_ar_push if rows <= _ML4_WO_AR_PUSH_MAX_TOKENS else None
-        ar_push = self._ar_push if rows <= self._ar_push_max_tokens else None
+        wo_ar = _wo_ar_for_rows(decode._wo_ar_push, core.tp_size, rows)
+        ar_push = self._ar_push if rows in self._ar_push_rows else None
         for layer_idx, L in enumerate(decode._layers):
             attn_out = decode._attention(step, L, x, pos, req_idx, topk_buf, scratch, skip_gen, iss)
             partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s_r128c4, weight_scale_dg=L.wo_s, ar=wo_ar)
