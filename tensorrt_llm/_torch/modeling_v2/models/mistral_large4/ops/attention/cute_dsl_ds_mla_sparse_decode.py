@@ -84,7 +84,11 @@ class _WorkspacePool:
         return torch.empty(self._partials_len, dtype=torch.float32, device=self._device)
 
     def _alloc_bar(self) -> torch.Tensor:
-        return torch.zeros((3, self._max_rows), dtype=torch.int32, device=self._device)
+        return torch.zeros(
+            (3, self._max_rows * _kernel.COOP_BAR_ROW_STRIDE),
+            dtype=torch.int32,
+            device=self._device,
+        )
 
     def _slot_index(self) -> int | None:
         sid = int(torch.cuda.current_stream(self._device).cuda_stream)
@@ -154,9 +158,26 @@ def _use_evict_first_kv(num_heads: int, num_splits: int) -> bool:
     return num_heads <= 8
 
 
-def _coop_evict_first_kv(num_heads: int, rows: int) -> bool:
-    """Whether single-launch cooperative ns=32 uses L2::evict_first for (heads, rows)."""
-    return num_heads == 4 or (num_heads == 8 and rows == 1)
+def _coop_direct_vup_modes(num_heads: int) -> tuple[tuple[int, bool], ...]:
+    """Compiled (num_splits, evict_first_kv) cooperative combine+V-up variants per head count."""
+    if num_heads == 4:
+        return ((32, False),)
+    if num_heads == 8:
+        return ((32, True), (32, False))
+    return ((32, True),)
+
+
+def _coop_direct_vup_key(num_heads: int, rows: int, num_splits: int) -> tuple[int, bool] | None:
+    """Select single-launch cooperative combine+V-up variant for winning low-row (H, M, ns) cells."""
+    if num_splits != 32:
+        return None
+    if num_heads == 4:
+        return (32, False)
+    if num_heads == 8:
+        return (32, rows == 1)
+    if num_heads == 16:
+        return (32, True)
+    return None
 
 
 def _select_low_row_direct_splits(
@@ -204,12 +225,11 @@ def build(device_id: int, *, num_heads: int) -> CompiledDsMlaSparseDecode:
                 )
                 for ns in GLOBAL_SPLITS
             }
-            coop_ev_modes = (True, False) if num_heads == 8 else (num_heads == 4,)
             coop_direct_vup_fns = {
-                (32, ev): _kernel.compile_coop_direct_vup_variant(
-                    num_heads, 32, device_id, evict_first_kv=ev
+                (ns, ev): _kernel.compile_coop_direct_vup_variant(
+                    num_heads, ns, device_id, evict_first_kv=ev
                 )
-                for ev in coop_ev_modes
+                for ns, ev in _coop_direct_vup_modes(num_heads)
             }
             vup_keys: set[tuple[int, int]] = set()
             for r in range(1, GLOBAL_DIRECT_MAX_ROWS + 1):
@@ -1278,10 +1298,9 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
             else GLOBAL_SPLITS[0]
         )
         workspace = _acquire_workspace(rows, ns, compiled, q.device)
-        coop_key = (ns, _coop_evict_first_kv(compiled.num_heads, rows))
+        coop_key = _coop_direct_vup_key(compiled.num_heads, rows, ns) if direct else None
         if (
-            direct
-            and ns == 32
+            coop_key is not None
             and compiled.coop_direct_vup_fns is not None
             and coop_key in compiled.coop_direct_vup_fns
             and rows * ns <= compiled.num_sms
