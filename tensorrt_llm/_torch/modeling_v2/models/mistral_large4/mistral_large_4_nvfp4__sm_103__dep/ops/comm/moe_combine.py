@@ -27,6 +27,38 @@ _ML4_DEP4 = dict(world_size=4, hidden=6144, eps=1e-5, one_shot_max_rows=1024)
 _ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, eps=1e-5, one_shot_max_rows=1024)
 
 
+def moe_combine_epilogue(
+    routed: torch.Tensor,
+    shared: torch.Tensor,
+    residual: Optional[torch.Tensor],
+    norm_weight: Optional[torch.Tensor],
+    eps: float,
+    *,
+    emit_fp8: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse ``routed + shared`` with optional in-place residual add, RMSNorm, and FP8 quant."""
+    if residual is None:
+        routed.add_(shared)
+        if emit_fp8:
+            fp8_codes, fp8_scale = fp8_quantize_1x128_packed_ue8m0(routed)
+            return routed, fp8_codes, fp8_scale
+        return routed
+    if routed.is_cuda and routed.shape[1] % 128 == 0:
+        out, fp8_codes, fp8_scale, _ = add2_rmsnorm_fp8_quantize(
+            routed, shared, residual, norm_weight, eps, emit_fp8=emit_fp8
+        )
+        if emit_fp8:
+            assert fp8_codes is not None and fp8_scale is not None
+            return out, fp8_codes, fp8_scale
+        return out
+    routed.add_(shared)
+    out, _ = flashinfer_fused_add_rmsnorm(routed, residual, norm_weight, eps)
+    if emit_fp8:
+        fp8_codes, fp8_scale = fp8_quantize_1x128_packed_ue8m0(out)
+        return out, fp8_codes, fp8_scale
+    return out
+
+
 class MoeCombine(OpWrapper):
     """Combine expert partials across attention-DP ranks, add ``shared``, and optionally update
     ``residual`` in place and apply RMSNorm.
@@ -50,6 +82,10 @@ class MoeCombine(OpWrapper):
         Cell(
             why="dep4 large-step NCCL reducescatter combine with fused add + RMSNorm (counts > 1024)",
             spec=dict(_ML4_DEP4, counts=(1025, 600, 128, 16), norm=True, backend="nccl"),
+        ),
+        Cell(
+            why="dep8 two-node large-step MNNVL AlltoAll combine with fused add + RMSNorm",
+            spec=dict(_ML4_DEP8, counts=(2048,) * 8, norm=True, backend="a2a"),
         ),
         Cell(
             why="dep8 two-node large-step NCCL combine with fused add + RMSNorm (counts > 1024)",
@@ -87,26 +123,7 @@ class MoeCombine(OpWrapper):
         else:
             sizes = None if len(set(counts)) == 1 else list(counts)
             routed = reducescatter(partial, sizes, comm.dp_group, comm.dp_pg)
-        if residual is None:
-            routed.add_(shared)
-            if emit_fp8:
-                fp8_codes, fp8_scale = fp8_quantize_1x128_packed_ue8m0(routed)
-                return routed, fp8_codes, fp8_scale
-            return routed
-        if routed.is_cuda and routed.shape[1] % 128 == 0:
-            out, fp8_codes, fp8_scale, _ = add2_rmsnorm_fp8_quantize(
-                routed, shared, residual, norm_weight, eps, emit_fp8=emit_fp8
-            )
-            if emit_fp8:
-                assert fp8_codes is not None and fp8_scale is not None
-                return out, fp8_codes, fp8_scale
-            return out
-        routed.add_(shared)
-        out, _ = flashinfer_fused_add_rmsnorm(routed, residual, norm_weight, eps)
-        if emit_fp8:
-            fp8_codes, fp8_scale = fp8_quantize_1x128_packed_ue8m0(out)
-            return out, fp8_codes, fp8_scale
-        return out
+        return moe_combine_epilogue(routed, shared, residual, norm_weight, eps, emit_fp8=emit_fp8)
 
     def reference(
         self,
@@ -136,9 +153,8 @@ class MoeCombine(OpWrapper):
         mlp = (routed.float() + shared.float()).to(torch.bfloat16)
         if residual is None:
             return mlp, None
-        h = residual.float() + mlp.float()
-        new_residual = h.to(torch.bfloat16)
-        x = h.double()
+        new_residual = (residual.float() + mlp.float()).to(torch.bfloat16)
+        x = new_residual.double()
         inv = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
         return (x * inv * norm_weight.double()).to(torch.bfloat16), new_residual
 

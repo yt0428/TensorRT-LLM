@@ -247,8 +247,9 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
     assert use_one_shot((16384,) * 4, comm_dep4_tiled)
     assert use_one_shot((16384, 36, 36, 36), comm_dep4_tiled)
     assert use_one_shot((2049, 2048, 1024, 1), comm_dep4_tiled)
-    assert M._EXPERT_CALL_TOKENS_CHUNKED[4] == 65536
-    assert M._ONE_SHOT_ROWS[4] == 2048
+    assert M._EXPERT_CALL_TOKENS_CHUNKED == {4: 65536, 8: 65536}
+    assert M._ONE_SHOT_ROWS == {4: 2048, 8: 1024}
+    assert M._A2A_WORLDS == (4, 8)
 
 
 @pytest.mark.cpu_only
@@ -368,18 +369,20 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     ov_events: list[str] = []
 
     class _FakeStream:
-        def __init__(self, name: str) -> None:
+        def __init__(self, name: str, log: list[str] = ov_events) -> None:
             self.name = name
+            self.log = log
 
         def wait_event(self, ev) -> None:
-            ov_events.append(f"{self.name}.wait({ev.name})")
+            self.log.append(f"{self.name}.wait({ev.name})")
 
     class _FakeEvent:
-        def __init__(self, name: str) -> None:
+        def __init__(self, name: str, log: list[str] = ov_events) -> None:
             self.name = name
+            self.log = log
 
         def record(self, stream) -> None:
-            ov_events.append(f"{self.name}.record({stream.name})")
+            self.log.append(f"{self.name}.record({stream.name})")
 
     main_s, side_s = _FakeStream("main"), _FakeStream("side")
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: main_s)
@@ -451,7 +454,157 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     assert ov_res is residual and ov_fp8 == ("sc_fp8", "ss_fp8")
     assert torch.equal(ov_out, torch.full((4, 8), 5.0, dtype=torch.bfloat16))
 
-    # Lazy MoeAlltoAllWorkspace allocation & hybrid tiled-Lamport vs A2A routing crossover.
+    # A2A high-priority _comm_stream combine overlap (event-synced, zero record_stream)
+    # and non-overlap rank ordering (a2a_combine before dense_prequant) for W=4 and W=8.
+    a2a_events: list[str] = []
+    main_a2a = _FakeStream("main", a2a_events)
+    comm_s = _FakeStream("comm_hi", a2a_events)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: main_a2a)
+    a2a_sentinel = object()
+    a2a_target = M.PrefillTarget.__new__(M.PrefillTarget)
+    a2a_target._moe_fork = _FakeEvent("fork", a2a_events)
+    a2a_target._moe_join = _FakeEvent("join", a2a_events)
+    a2a_target._moe_done = _FakeEvent("done", a2a_events)
+    a2a_target._comm_stream = comm_s
+    a2a_target.core = SimpleNamespace(
+        eps=1e-5,
+        topk=4,
+        local_experts=16,
+        expert_call_tokens=65536,
+        moe_comm=MoeCommHandle(
+            lamport=lamport_sentinel,
+            a2a=a2a_sentinel,
+            dp_group=list(range(8)),
+            dp_pg=None,
+            hidden=8,
+            one_shot_max_rows=1024,
+            tiled_lamport=True,
+        ),
+    )
+
+    class _FakeCudaNoRecordTensor(_NoRecordStreamTensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def fake_a2a_combine(routed_all, a2a_ws):
+        a2a_events.append("a2a_combine")
+        assert routed_all is routed_out and a2a_ws is a2a_sentinel
+        return routed_out.as_subclass(_NoRecordStreamTensor)
+
+    def fake_a2a_dense(inp_c, inp_s, L, out=None):
+        a2a_events.append("dense_prequant")
+        assert out is None
+        return shared_out
+
+    def fake_a2a_epilogue(routed, shared, res, next_norm, eps, *, emit_fp8=False):
+        a2a_events.append(f"epilogue(fp8={emit_fp8})")
+        assert shared is shared_out and res is residual
+        val = routed + shared + res
+        return (val, "ac_fp8", "as_fp8") if emit_fp8 else val
+
+    a2a_target._dense_prequant = fake_a2a_dense
+    monkeypatch.setattr(M, "a2a_moe_combine", fake_a2a_combine)
+    monkeypatch.setattr(M, "moe_combine_epilogue", fake_a2a_epilogue)
+    o_fp8_hi = torch.ones((2049, 8), dtype=torch.uint8).as_subclass(_FakeCudaNoRecordTensor)
+    o_fp8_s_hi = torch.ones((2049, 1), dtype=torch.int32).as_subclass(_FakeCudaNoRecordTensor)
+    a2a_pack = [o, o_fp8_hi, o_fp8_s_hi, fp4_c, fp4_s]
+    a2a_out, a2a_fp8, a2a_res = a2a_target._moe(
+        a2a_pack, L_moe, residual, (2049,) * 8, shared_buf=None, emit_fp8=True
+    )
+    assert a2a_pack == []
+    assert a2a_events == [
+        "fork.record(main)",
+        "comm_hi.wait(fork)",
+        "a2a_combine",
+        "join.record(comm_hi)",
+        "dense_prequant",
+        "main.wait(join)",
+        "epilogue(fp8=True)",
+        "done.record(main)",
+        "comm_hi.wait(done)",
+    ]
+    assert a2a_res is residual and a2a_fp8 == ("ac_fp8", "as_fp8")
+    assert torch.equal(a2a_out, torch.full((4, 8), 10.0, dtype=torch.bfloat16))
+
+    a2a_events.clear()
+    o_fp8_lo = torch.ones((36, 8), dtype=torch.uint8).as_subclass(_FakeCudaNoRecordTensor)
+    o_fp8_s_lo = torch.ones((36, 1), dtype=torch.int32).as_subclass(_FakeCudaNoRecordTensor)
+    a2a_lo_pack = [o, o_fp8_lo, o_fp8_s_lo, fp4_c, fp4_s]
+    a2a_lo_out, a2a_lo_fp8, _ = a2a_target._moe(
+        a2a_lo_pack,
+        L_moe,
+        residual,
+        (16384, 16384, 16384, 16384, 16384, 36, 36, 36),
+        shared_buf=None,
+        emit_fp8=False,
+    )
+    assert a2a_lo_pack == []
+    assert a2a_events == ["a2a_combine", "dense_prequant", "epilogue(fp8=False)"]
+    assert a2a_lo_fp8 is None
+    assert torch.equal(a2a_lo_out, torch.full((4, 8), 10.0, dtype=torch.bfloat16))
+
+    # DecodeTarget._moe on A2A and >expert_call_tokens fallback must pass finalize=False,
+    # avoid record_stream, and call a2a_moe_combine before _dense on A2A steps.
+    dec_events: list[str] = []
+    dec_finalize_flags: list[bool] = []
+    dec_target = M.DecodeTarget.__new__(M.DecodeTarget)
+    dec_target.core = a2a_target.core
+    dec_target._dense = lambda inp, L: dec_events.append("dec_dense") or shared_out
+
+    def fake_dec_codes(m, inp):
+        dec_events.append("dec_codes")
+        return fp4_c, fp4_s
+
+    def fake_dec_routed(core, m, gathered, out, finalize=False):
+        dec_events.append(f"dec_routed(finalize={finalize})")
+        dec_finalize_flags.append(finalize)
+        return routed_out
+
+    monkeypatch.setattr(M, "_own_codes", fake_dec_codes)
+    monkeypatch.setattr(M, "_routed_experts", fake_dec_routed)
+    a2a_events.clear()
+    dec_out, dec_res = dec_target._moe(
+        o, L_moe, residual, (16384, 16384, 16384, 16384, 16384, 36, 36, 36)
+    )
+    assert dec_finalize_flags == [False]
+    assert dec_events == ["dec_codes", "dec_routed(finalize=False)", "dec_dense"]
+    assert a2a_events == ["a2a_combine", "epilogue(fp8=False)"]
+    assert dec_res is residual
+    assert torch.equal(dec_out, torch.full((4, 8), 10.0, dtype=torch.bfloat16))
+
+    # DecodeTarget._moe when one_shot=True but sum(counts) > expert_call_tokens also uses finalize=False.
+    dec_events.clear()
+    dec_finalize_flags.clear()
+    dec_target.core = SimpleNamespace(
+        eps=1e-5,
+        topk=4,
+        local_experts=16,
+        expert_call_tokens=16000,
+        moe_comm=a2a_target.core.moe_comm,
+    )
+    dec_out2, _ = dec_target._moe(o, L_moe, residual, (16384, 36, 36, 36, 36, 36, 36, 36))
+    assert dec_finalize_flags == [False]
+    assert dec_events == ["dec_codes", "dec_routed(finalize=False)", "dec_dense"]
+    assert torch.equal(dec_out2, torch.full((4, 8), 10.0, dtype=torch.bfloat16))
+
+    # DecodeTarget._moe eager use_sparse=True avoids record_stream on ragged steps.
+    dec_events.clear()
+    dec_target.core = a2a_target.core
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        M,
+        "lamport_moe_combine_sparse",
+        lambda perm, idx, gw, ids_own, sh, res, nn, eps, counts, le, ws, *, emit_fp8=False: (
+            dec_events.append(f"dec_sparse(le={le},fp8={emit_fp8})"),
+            sh + res,
+        )[1],
+    )
+    dec_out3, _ = dec_target._moe(o, L_moe, residual, (16384, 36, 36, 36, 36, 36, 36, 36))
+    assert dec_events == ["dec_codes", "dec_dense", "dec_sparse(le=16,fp8=False)"]
+    assert torch.equal(dec_out3, shared_out + residual)
+
+    # Lazy MoeAlltoAllWorkspace allocation & hybrid tiled-Lamport vs A2A routing crossover (W=4, 8).
     a2a_builds: list[tuple] = []
     monkeypatch.setattr(ws_mod, "build_moe_comm_workspace", lambda *a: "ws")
     monkeypatch.setattr(
@@ -459,16 +612,39 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         "build_moe_alltoall",
         lambda *a: (a2a_builds.append(a), "lazy_a2a")[1],
     )
-    fake_mapping = SimpleNamespace(tp_group=[0, 1, 2, 3], tp_rank=0)
-    h = ws_mod.build_moe_comm_handle(fake_mapping, 6144, 128, 4, 16384, 2048, 4, None)
-    assert h.tiled_lamport is True and h.a2a is None and a2a_builds == []
-    assert ws_mod.use_one_shot((2048,) * 4, h) is True
-    assert ws_mod.use_one_shot((16384, 36, 36, 36), h) is True
-    assert ws_mod.use_one_shot((16384, 16384, 36, 36), h) is True
-    assert ws_mod.use_one_shot((16384,) * 4, h) is False
-    assert ws_mod.use_one_shot((3072,) * 4, h) is False
-    assert ws_mod.get_a2a(h) == "lazy_a2a" and len(a2a_builds) == 1
-    assert ws_mod.get_a2a(h) == "lazy_a2a" and len(a2a_builds) == 1
+    fake_mapping4 = SimpleNamespace(tp_group=[0, 1, 2, 3], tp_rank=0)
+    h4 = ws_mod.build_moe_comm_handle(fake_mapping4, 6144, 128, 4, 16384, 2048, M._A2A_WORLDS, None)
+    assert h4.tiled_lamport is True and h4.a2a is None and a2a_builds == []
+    assert ws_mod.use_one_shot((2048,) * 4, h4) is True
+    assert ws_mod.use_one_shot((16384, 36, 36, 36), h4) is True
+    assert ws_mod.use_one_shot((16384, 16384, 36, 36), h4) is True
+    assert ws_mod.use_one_shot((16384, 16384, 16384, 36), h4) is False
+    assert ws_mod.use_one_shot((16384,) * 4, h4) is False
+    assert ws_mod.use_one_shot((3072,) * 4, h4) is False
+    assert ws_mod.get_a2a(h4) == "lazy_a2a" and len(a2a_builds) == 1
+    assert ws_mod.get_a2a(h4) == "lazy_a2a" and len(a2a_builds) == 1
+
+    fake_mapping8 = SimpleNamespace(tp_group=list(range(8)), tp_rank=0)
+    h8 = ws_mod.build_moe_comm_handle(fake_mapping8, 6144, 128, 4, 16384, 1024, M._A2A_WORLDS, None)
+    assert h8.tiled_lamport is True and h8.a2a is None and len(a2a_builds) == 1
+    assert ws_mod.use_one_shot((1024,) * 8, h8) is True
+    assert ws_mod.use_one_shot((4096, 36, 36, 36, 36, 36, 36, 36), h8) is False
+    assert ws_mod.use_one_shot((8192, 36, 36, 36, 36, 36, 36, 36), h8) is False
+    assert ws_mod.use_one_shot((16384, 36, 36, 36, 36, 36, 36, 36), h8) is True
+    assert ws_mod.use_one_shot((16384, 16384, 36, 36, 36, 36, 36, 36), h8) is True
+    assert ws_mod.use_one_shot((16384, 16384, 16384, 36, 36, 36, 36, 36), h8) is False
+    assert ws_mod.use_one_shot((16384, 16384, 16384, 16384, 36, 36, 36, 36), h8) is False
+    assert ws_mod.use_one_shot((16384, 16384, 16384, 16384, 16384, 36, 36, 36), h8) is False
+    assert ws_mod.use_one_shot((16384,) * 8, h8) is False
+    assert ws_mod.use_one_shot((2048,) * 8, h8) is False
+    assert ws_mod.get_a2a(h8) == "lazy_a2a" and len(a2a_builds) == 2
+
+    # Disagg DEP8 GEN (max_num_tokens=256 <= 1024) keeps _a2a_spec=None (0 HBM).
+    h8_gen = ws_mod.build_moe_comm_handle(
+        fake_mapping8, 6144, 128, 4, 256, 1024, M._A2A_WORLDS, None
+    )
+    assert h8_gen.tiled_lamport is True and h8_gen._a2a_spec is None
+    assert ws_mod.get_a2a(h8_gen) is None and len(a2a_builds) == 2
     assert M._PREFILL_OVERLAP_MIN_ROWS == 2049 and M._PREFILL_OVERLAP_MAX_ROWS == 16384
 
     # PrefillTarget._attention runs _indexer before allocating q_buf.

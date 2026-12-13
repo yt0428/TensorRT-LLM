@@ -255,6 +255,25 @@ class LamportMoeCombineSparse(OpWrapper):
                 _ML4_DEP8, counts=(512, 1, 16, 129, 1, 40, 200, 3), local_experts=16, norm=True
             ),
         ),
+        Cell(
+            why="dep8 two-node tiled multi-round sparse finalize+combine at 4096 uniform with RMSNorm",
+            spec=dict(_ML4_DEP8, counts=(4096,) * 8, local_experts=16, norm=True),
+        ),
+        Cell(
+            why="dep8 two-node tiled multi-round sparse finalize+combine at ragged 1P7D with RMSNorm",
+            spec=dict(
+                _ML4_DEP8, counts=(16384, 36, 36, 36, 36, 36, 36, 36), local_experts=16, norm=True
+            ),
+        ),
+        Cell(
+            why="dep8 two-node tiled multi-round sparse finalize+combine at tile-boundary with RMSNorm",
+            spec=dict(
+                _ML4_DEP8,
+                counts=(1025, 1024, 512, 1, 2048, 36, 36, 36),
+                local_experts=16,
+                norm=True,
+            ),
+        ),
     )
 
     note = """

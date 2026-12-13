@@ -15,6 +15,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from ._moe_workspace import MoeAlltoAllWorkspace
 
 _ML4_DEP4 = dict(world_size=4, hidden=6144, num_experts=128, top_k=4, max_rows=16384)
+_ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, num_experts=128, top_k=4, max_rows=16384)
 
 
 def a2a_moe_combine_payload(
@@ -54,6 +55,22 @@ class A2aMoeCombine(OpWrapper):
         Cell(
             why="dep4 hotspot routing: every partial returned from rank 0 only",
             spec=dict(_ML4_DEP4, counts=(4096,) * 4, routing="hotspot"),
+        ),
+        Cell(
+            why="dep8 two-node prefill step at max_num_tokens on every rank (uniform routing)",
+            spec=dict(_ML4_DEP8, counts=(16384,) * 8, routing="uniform"),
+        ),
+        Cell(
+            why="dep8 two-node ragged counts spanning both sides of the one-shot workspace threshold",
+            spec=dict(_ML4_DEP8, counts=(16384, 9001, 513, 2, 4096, 128, 36, 1), routing="uniform"),
+        ),
+        Cell(
+            why="dep8 two-node every row on four distinct ranks: four partials summed per row",
+            spec=dict(_ML4_DEP8, counts=(4096,) * 8, routing="spread"),
+        ),
+        Cell(
+            why="dep8 two-node hotspot routing: every partial returned from rank 0 only",
+            spec=dict(_ML4_DEP8, counts=(2048,) * 8, routing="hotspot"),
         ),
     )
 

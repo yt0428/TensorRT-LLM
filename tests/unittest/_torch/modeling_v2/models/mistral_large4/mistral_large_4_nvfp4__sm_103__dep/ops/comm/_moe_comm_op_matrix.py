@@ -709,9 +709,14 @@ def _run_one_mpi_rank() -> int:
     ):
         _validating(e)
     WS = build_moe_comm_workspace(HIDDEN, 2048 if WORLD == 4 else 1024, RANK, WORLD)
-    if WORLD == 4:
+    if WORLD in (4, 8):
         mapping = Mapping(
-            world_size=WORLD, rank=RANK, tp_size=WORLD, moe_ep_size=WORLD, enable_attention_dp=True
+            world_size=WORLD,
+            rank=RANK,
+            gpus_per_node=torch.cuda.device_count(),
+            tp_size=WORLD,
+            moe_ep_size=WORLD,
+            enable_attention_dp=True,
         )
         A2A = build_moe_alltoall(mapping, EXPERTS, TOPK, A2A_ROWS, HIDDEN)
 

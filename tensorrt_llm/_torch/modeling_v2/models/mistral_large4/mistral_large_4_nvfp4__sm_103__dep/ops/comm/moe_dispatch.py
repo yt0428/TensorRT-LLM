@@ -52,6 +52,10 @@ class MoeDispatch(OpWrapper):
             spec=dict(_ML4_DEP4, counts=(1025, 600, 128, 16), backend="nccl"),
         ),
         Cell(
+            why="dep8 two-node large-step MNNVL AlltoAll dispatch above one-shot threshold",
+            spec=dict(_ML4_DEP8, counts=(2048,) * 8, backend="a2a"),
+        ),
+        Cell(
             why="dep8 two-node large-step NCCL dispatch (counts > 1024)",
             spec=dict(_ML4_DEP8, counts=(1025, 16, 64, 513, 1, 32, 128, 8), backend="nccl"),
         ),

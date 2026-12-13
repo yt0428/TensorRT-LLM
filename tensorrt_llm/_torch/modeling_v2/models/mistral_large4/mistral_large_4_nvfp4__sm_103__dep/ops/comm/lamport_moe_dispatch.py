@@ -81,6 +81,18 @@ class LamportMoeDispatch(OpWrapper):
             why="dep8 two-node eager ragged counts up to the 1024-row workspace limit",
             spec=dict(_ML4_DEP8, counts=(1024, 1, 16, 257, 1, 40, 300, 3)),
         ),
+        Cell(
+            why="dep8 two-node tiled multi-round push dispatch at 4096 uniform rows/rank",
+            spec=dict(_ML4_DEP8, counts=(4096,) * 8),
+        ),
+        Cell(
+            why="dep8 two-node tiled multi-round push dispatch at extreme ragged 1P7D",
+            spec=dict(_ML4_DEP8, counts=(16384, 36, 36, 36, 36, 36, 36, 36)),
+        ),
+        Cell(
+            why="dep8 two-node tiled multi-round push dispatch at tile-boundary ragged",
+            spec=dict(_ML4_DEP8, counts=(1025, 1024, 512, 1, 2048, 36, 36, 36)),
+        ),
     )
 
     note = """
