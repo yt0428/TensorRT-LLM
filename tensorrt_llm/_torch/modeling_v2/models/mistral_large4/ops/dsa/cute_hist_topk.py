@@ -61,6 +61,11 @@ ISS_DEFAULT_L_THRESH_BY_WORLD: dict[int, int] = {
     8: BASE_MAX_SHARD,
     16: BASE_MAX_SHARD,
 }
+#: Batch-aware bypass cutoffs for W=8/16.
+ISS_B1_L_THRESH_TP8: int = 49152
+ISS_B1_L_THRESH_TP16: int = 65536
+ISS_B2_L_THRESH: int = 49152
+ISS_B3_L_THRESH: int = 16384
 #: Row count threshold above which 4-CTA clusters keep total CTAs compact on 152-SM SM103.
 ISS_COMPACT_CLUSTER_MIN_ROWS: int = 9
 #: DeepGEMM paged MQA logits schedule block granularity.
@@ -72,6 +77,17 @@ _TOKEN_BITS = 21
 def default_l_thresh(world_size: int) -> int:
     """Default device-side bypass cutoff for ``world_size``."""
     return ISS_DEFAULT_L_THRESH_BY_WORLD.get(int(world_size), ISS_DEFAULT_L_THRESH)
+
+
+def iss_l_thresh(world_size: int, num_seqs: int) -> int:
+    """Batch- and world-size-aware device-side bypass threshold for ISS decode Top-K."""
+    if world_size in (8, 16):
+        if num_seqs >= 3:
+            return ISS_B3_L_THRESH
+        if num_seqs >= 2:
+            return ISS_B2_L_THRESH
+        return ISS_B1_L_THRESH_TP16 if world_size == 16 else ISS_B1_L_THRESH_TP8
+    return default_l_thresh(world_size)
 
 
 def shard_size(kv_len: int, group_size: int) -> int:

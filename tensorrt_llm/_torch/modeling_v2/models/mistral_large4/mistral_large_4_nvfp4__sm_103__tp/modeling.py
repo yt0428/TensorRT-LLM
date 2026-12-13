@@ -180,8 +180,8 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dsa.cute_hist_top
     build_hist_topk_workspace,
     cute_hist_shard_meta,
     cute_hist_topk,
-    default_l_thresh,
     hist_topk_supported,
+    iss_l_thresh,
     max_shard_for_world,
     shard_capacity,
     should_use_iss,
@@ -777,7 +777,9 @@ class MistralLarge4TpModelingV2(DecoderModel):
                 logger.info(
                     f"[ML4-ISS-CuTe] initialized ISS-{self.tp_size} workspace "
                     f"(max_shard={max_shard_for_world(self.tp_size)}, "
-                    f"l_thresh={default_l_thresh(self.tp_size)})"
+                    f"l_thresh_b1={iss_l_thresh(self.tp_size, 1)}, "
+                    f"b2={iss_l_thresh(self.tp_size, 2)}, "
+                    f"b3+={iss_l_thresh(self.tp_size, 3)})"
                 )
         self.tp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
         self._prefill = PrefillTarget(self)
@@ -862,7 +864,6 @@ class MistralLarge4TpModelingV2(DecoderModel):
                 for contiguous in (False, True)
             }
         max_shard = max_shard_for_world(self.tp_size)
-        l_thresh = default_l_thresh(self.tp_size)
         if (
             self._hist_workspace is not None
             and md.tokens_per_block > 0
@@ -887,7 +888,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
                         self.tp_size,
                         self.tp_rank,
                         md.tokens_per_block,
-                        l_thresh,
+                        iss_l_thresh(self.tp_size, b),
                     )
                     buf["schedule"].copy_(
                         get_paged_mqa_logits_metadata(
@@ -935,7 +936,7 @@ class MistralLarge4TpModelingV2(DecoderModel):
         ):
             return None
         cap = min(self._max_ctx_len, max_shard_for_world(self.tp_size))
-        l_thresh = default_l_thresh(self.tp_size)
+        l_thresh = iss_l_thresh(self.tp_size, num_seqs)
         kv_lens_cuda = step["kv_lens_cuda"][:num_seqs]
         buffers = self._ensure_hist_buffers(num_seqs, cap, tokens_per_block, kv_lens_cuda.device)
         buffers["l_thresh"] = l_thresh

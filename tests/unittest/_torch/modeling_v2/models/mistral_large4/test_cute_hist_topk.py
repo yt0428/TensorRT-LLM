@@ -19,6 +19,10 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._hist_topk_de
     workspace_words,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dsa.cute_hist_topk import (
+    ISS_B1_L_THRESH_TP8,
+    ISS_B1_L_THRESH_TP16,
+    ISS_B2_L_THRESH,
+    ISS_B3_L_THRESH,
     ISS_DEFAULT_L_THRESH,
     build_local_hist_topk_workspace,
     canonical_rows,
@@ -26,6 +30,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dsa.cute_hist_top
     cute_hist_topk,
     default_l_thresh,
     hist_topk_supported,
+    iss_l_thresh,
     shard_capacity,
     should_use_iss,
 )
@@ -58,6 +63,15 @@ def test_should_use_iss_static_eligibility(monkeypatch: pytest.MonkeyPatch) -> N
     assert default_l_thresh(4) == 32768
     assert default_l_thresh(8) == ISS_DEFAULT_L_THRESH
     assert default_l_thresh(16) == ISS_DEFAULT_L_THRESH
+    assert iss_l_thresh(4, 1) == 32768
+    assert iss_l_thresh(4, 4) == 32768
+    assert iss_l_thresh(8, 1) == ISS_B1_L_THRESH_TP8 == 49152
+    assert iss_l_thresh(8, 2) == ISS_B2_L_THRESH == 49152
+    assert iss_l_thresh(8, 3) == ISS_B3_L_THRESH == 16384
+    assert iss_l_thresh(8, 16) == ISS_B3_L_THRESH == 16384
+    assert iss_l_thresh(16, 1) == ISS_B1_L_THRESH_TP16 == 65536
+    assert iss_l_thresh(16, 2) == ISS_B2_L_THRESH == 49152
+    assert iss_l_thresh(16, 4) == ISS_B3_L_THRESH == 16384
 
     monkeypatch.delenv("TLLM_TEST_MNNVL", raising=False)
     monkeypatch.setattr(platform, "machine", lambda: "aarch64")
@@ -88,6 +102,8 @@ def test_should_use_iss_static_eligibility(monkeypatch: pytest.MonkeyPatch) -> N
     ("group_size", "ranks", "l_thresh"),
     [
         (4, (0, 2, 3), 32768),
+        (8, (0, 3, 7), 16384),
+        (8, (0, 3, 7), 49152),
         (8, (0, 3, 7), ISS_DEFAULT_L_THRESH),
     ],
 )
@@ -96,15 +112,17 @@ def test_cute_hist_shard_meta_bypass_and_sharded(
 ) -> None:
     dev = torch.device("cuda")
     kv_lens = torch.tensor(
-        [32768, 65536, 110000, 131072, 355000, 575000, 1048576, 1048584],
+        [16384, 16385, 32768, 49152, 49153, 65536, 131072, 355000, 575000, 1048576, 1048584],
         dtype=torch.int32,
         device=dev,
     )
     max_pages = (1048584 + 31) // 32
-    bt = torch.arange(8 * max_pages, dtype=torch.int32, device=dev).view(8, max_pages)
-    shard_ctx = torch.empty(8, dtype=torch.int32, device=dev)
+    bt = torch.arange(len(kv_lens) * max_pages, dtype=torch.int32, device=dev).view(
+        len(kv_lens), max_pages
+    )
+    shard_ctx = torch.empty(len(kv_lens), dtype=torch.int32, device=dev)
     cap = max_shard_for_world(group_size)
-    shard_bt = torch.empty((8, cap // 32), dtype=torch.int32, device=dev)
+    shard_bt = torch.empty((len(kv_lens), cap // 32), dtype=torch.int32, device=dev)
 
     for rank in ranks:
         cute_hist_shard_meta(kv_lens, bt, shard_ctx, shard_bt, group_size, rank, 32, l_thresh)
