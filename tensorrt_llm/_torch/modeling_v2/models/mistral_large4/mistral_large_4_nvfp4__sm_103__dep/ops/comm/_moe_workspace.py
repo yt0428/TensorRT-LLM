@@ -489,10 +489,14 @@ def build_moe_comm_handle(
     one_shot_max_rows: int,
     a2a_world: int | Sequence[int],
     dp_pg: Optional[object],
+    lamport_max_rows: Optional[int] = None,
 ) -> MoeCommHandle:
     """Build the rank's load-time MoE communication workspaces and select the large-step backend."""
     dp_group = list(mapping.tp_group)
-    lamport = build_moe_comm_workspace(hidden, one_shot_max_rows, mapping.tp_rank, len(dp_group))
+    ring_rows = (
+        one_shot_max_rows if lamport_max_rows is None else max(one_shot_max_rows, lamport_max_rows)
+    )
+    lamport = build_moe_comm_workspace(hidden, ring_rows, mapping.tp_rank, len(dp_group))
     a2a_worlds = (a2a_world,) if isinstance(a2a_world, int) else tuple(a2a_world)
     tiled_lamport = len(dp_group) in a2a_worlds
     a2a_spec = (
@@ -523,16 +527,13 @@ def use_one_shot(counts: Sequence[int], comm: MoeCommHandle) -> bool:
         if widest <= comm.one_shot_max_rows or not _has_a2a(comm):
             return True
         world = len(comm.dp_group)
-        if world > 4:
-            # At W=8 (one_shot_max_rows=1024), multi-round tiled Lamport incurs 2x as many
-            # inter-node barrier rounds as W=4 and would exceed the 65536-token sparse-combine cap
-            # by 4P4D; MNNVL A2A wins across widest <= 8192 and fill > 33%, while tiled sparse
+        if world == 4:
+            return False
+        if world == 8:
+            # At W=8, MNNVL A2A wins across widest <= 8192 and fill > 33%, while tiled sparse
             # Lamport wins on extreme ragged large steps (1P7D/2P6D at widest > 8192).
             return widest > 8192 and 3 * sum(counts) <= world * widest
-        # Multi-round tiled sparse Lamport avoids world * widest A2A padding on ragged steps
-        # (fill <= 60%, e.g. 1-2 prefill ranks alongside decode ranks); when most ranks hold
-        # large uniform batches, 1-hop MNNVL A2A avoids the 2-hop Lamport ring copy.
-        return 5 * sum(counts) <= 3 * world * widest
+        return widest > 8192 and 20 * sum(counts) <= 3 * world * widest
     if widest > comm.one_shot_max_rows:
         return False
     return not _has_a2a(comm) or sum(counts) <= _A2A_ONE_SHOT_TOTAL_ROWS

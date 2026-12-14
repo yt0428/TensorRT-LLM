@@ -134,9 +134,11 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
     monkeypatch.setattr(M, "get_mla_metadata", lambda: (None, None))
     assert M._small_ctx_decode_threshold(32768) == 0
     assert M._small_ctx_decode_threshold(65536) == 0
-    assert M._small_ctx_decode_threshold(131072) == 81
-    assert M._small_ctx_decode_threshold(330000) == 330
-    assert M._small_ctx_decode_threshold(524288) == 573
+    assert M._small_ctx_decode_threshold(131072) == 0
+    assert M._small_ctx_decode_threshold(200000) == 215
+    assert M._small_ctx_decode_threshold(322000) == 596
+    assert M._small_ctx_decode_threshold(330000) == 621
+    assert M._small_ctx_decode_threshold(524288) == 1024
     assert M._small_ctx_decode_threshold(1048576) == 1024
 
     room = 1 << 20
@@ -247,8 +249,10 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
     assert use_one_shot((16384,) * 4, comm_dep4_tiled)
     assert use_one_shot((16384, 36, 36, 36), comm_dep4_tiled)
     assert use_one_shot((2049, 2048, 1024, 1), comm_dep4_tiled)
-    assert M._EXPERT_CALL_TOKENS_CHUNKED == {4: 65536, 8: 65536}
-    assert M._ONE_SHOT_ROWS == {4: 2048, 8: 1024}
+    assert M._EXPERT_CALL_TOKENS == {4: 131072, 8: 65536, 16: 131072}
+    assert M._EXPERT_CALL_TOKENS_CHUNKED == {4: 65536, 8: 65536, 16: 131072}
+    assert M._ONE_SHOT_ROWS == {4: 1024, 8: 256, 16: 128}
+    assert M._LAMPORT_TILE_ROWS == {4: 1024, 8: 1024, 16: 512}
     assert M._A2A_WORLDS == (4, 8)
 
 
@@ -604,20 +608,32 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     assert dec_events == ["dec_codes", "dec_dense", "dec_sparse(le=16,fp8=False)"]
     assert torch.equal(dec_out3, shared_out + residual)
 
-    # Lazy MoeAlltoAllWorkspace allocation & hybrid tiled-Lamport vs A2A routing crossover (W=4, 8).
+    # Lazy MoeAlltoAllWorkspace allocation & hybrid tiled-Lamport vs A2A routing crossover (W=4, 8, 16).
     a2a_builds: list[tuple] = []
-    monkeypatch.setattr(ws_mod, "build_moe_comm_workspace", lambda *a: "ws")
+    lamport_builds: list[tuple] = []
+    monkeypatch.setattr(
+        ws_mod,
+        "build_moe_comm_workspace",
+        lambda *a: (lamport_builds.append(a), "ws")[1],
+    )
     monkeypatch.setattr(
         ws_mod,
         "build_moe_alltoall",
         lambda *a: (a2a_builds.append(a), "lazy_a2a")[1],
     )
     fake_mapping4 = SimpleNamespace(tp_group=[0, 1, 2, 3], tp_rank=0)
-    h4 = ws_mod.build_moe_comm_handle(fake_mapping4, 6144, 128, 4, 16384, 2048, M._A2A_WORLDS, None)
+    h4 = ws_mod.build_moe_comm_handle(
+        fake_mapping4, 6144, 128, 4, 16384, 1024, M._A2A_WORLDS, None, lamport_max_rows=1024
+    )
     assert h4.tiled_lamport is True and h4.a2a is None and a2a_builds == []
-    assert ws_mod.use_one_shot((2048,) * 4, h4) is True
-    assert ws_mod.use_one_shot((16384, 36, 36, 36), h4) is True
-    assert ws_mod.use_one_shot((16384, 16384, 36, 36), h4) is True
+    assert lamport_builds[-1] == (6144, 1024, 0, 4)
+    assert ws_mod.use_one_shot((1024,) * 4, h4) is True
+    assert ws_mod.use_one_shot((1536,) * 4, h4) is False
+    assert ws_mod.use_one_shot((2048,) * 4, h4) is False
+    assert ws_mod.use_one_shot((4096, 36, 36, 36), h4) is False
+    assert ws_mod.use_one_shot((8192, 8192, 36, 36), h4) is False
+    assert ws_mod.use_one_shot((16384, 36, 36, 36), h4) is False
+    assert ws_mod.use_one_shot((16384, 16384, 36, 36), h4) is False
     assert ws_mod.use_one_shot((16384, 16384, 16384, 36), h4) is False
     assert ws_mod.use_one_shot((16384,) * 4, h4) is False
     assert ws_mod.use_one_shot((3072,) * 4, h4) is False
@@ -625,9 +641,15 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     assert ws_mod.get_a2a(h4) == "lazy_a2a" and len(a2a_builds) == 1
 
     fake_mapping8 = SimpleNamespace(tp_group=list(range(8)), tp_rank=0)
-    h8 = ws_mod.build_moe_comm_handle(fake_mapping8, 6144, 128, 4, 16384, 1024, M._A2A_WORLDS, None)
+    h8 = ws_mod.build_moe_comm_handle(
+        fake_mapping8, 6144, 128, 4, 16384, 256, M._A2A_WORLDS, None, lamport_max_rows=1024
+    )
     assert h8.tiled_lamport is True and h8.a2a is None and len(a2a_builds) == 1
-    assert ws_mod.use_one_shot((1024,) * 8, h8) is True
+    assert lamport_builds[-1] == (6144, 1024, 0, 8)
+    assert ws_mod.use_one_shot((256,) * 8, h8) is True
+    assert ws_mod.use_one_shot((384,) * 8, h8) is False
+    assert ws_mod.use_one_shot((512,) * 8, h8) is False
+    assert ws_mod.use_one_shot((1024,) * 8, h8) is False
     assert ws_mod.use_one_shot((4096, 36, 36, 36, 36, 36, 36, 36), h8) is False
     assert ws_mod.use_one_shot((8192, 36, 36, 36, 36, 36, 36, 36), h8) is False
     assert ws_mod.use_one_shot((16384, 36, 36, 36, 36, 36, 36, 36), h8) is True
@@ -639,12 +661,25 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     assert ws_mod.use_one_shot((2048,) * 8, h8) is False
     assert ws_mod.get_a2a(h8) == "lazy_a2a" and len(a2a_builds) == 2
 
-    # Disagg DEP8 GEN (max_num_tokens=256 <= 1024) keeps _a2a_spec=None (0 HBM).
+    # Disagg DEP8 GEN (max_num_tokens=256 <= 256) keeps _a2a_spec=None (0 HBM) and 256-row ring.
     h8_gen = ws_mod.build_moe_comm_handle(
-        fake_mapping8, 6144, 128, 4, 256, 1024, M._A2A_WORLDS, None
+        fake_mapping8, 6144, 128, 4, 256, 256, M._A2A_WORLDS, None, lamport_max_rows=256
     )
     assert h8_gen.tiled_lamport is True and h8_gen._a2a_spec is None
+    assert lamport_builds[-1] == (6144, 256, 0, 8)
     assert ws_mod.get_a2a(h8_gen) is None and len(a2a_builds) == 2
+
+    fake_mapping16 = SimpleNamespace(tp_group=list(range(16)), tp_rank=0)
+    h16 = ws_mod.build_moe_comm_handle(
+        fake_mapping16, 6144, 128, 4, 8192, 128, (4, 8, 16), None, lamport_max_rows=512
+    )
+    assert h16.tiled_lamport is True and h16._a2a_spec is not None
+    assert lamport_builds[-1] == (6144, 512, 0, 16)
+    assert ws_mod.use_one_shot((128,) * 16, h16) is True
+    assert ws_mod.use_one_shot((256,) * 16, h16) is False
+    assert ws_mod.use_one_shot((8192,) + (36,) * 15, h16) is False
+    assert ws_mod.use_one_shot((16384, 16384) + (36,) * 14, h16) is True
+    assert ws_mod.use_one_shot((16384, 16384, 16384) + (36,) * 13, h16) is False
     assert M._PREFILL_OVERLAP_MIN_ROWS == 2049 and M._PREFILL_OVERLAP_MAX_ROWS == 16384
 
     # PrefillTarget._attention runs _indexer before allocating q_buf.

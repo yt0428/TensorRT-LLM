@@ -190,10 +190,12 @@ _PREFILL_LOGITS_LARGE_NK = _PREFILL_LOGITS_LARGE_NK_BUDGET // 296
 _TOPK_VERIFY_COLUMNS = (20480, 1048584)
 _TOPK_VERIFY_ROWS = tuple(range(4, 257, 4))
 # Max gathered tokens per MoE runner call (per world size, eager vs chunked prefill).
-_EXPERT_CALL_TOKENS = {4: 131072, 8: 32768}
-_EXPERT_CALL_TOKENS_CHUNKED = {4: 65536, 8: 65536}
-# Lamport MoE workspace tile rows per rank (288 MiB 3-slot symm ring at both dep4 and dep8).
-_ONE_SHOT_ROWS = {4: 2048, 8: 1024}
+_EXPERT_CALL_TOKENS = {4: 131072, 8: 65536, 16: 131072}
+_EXPERT_CALL_TOKENS_CHUNKED = {4: 65536, 8: 65536, 16: 131072}
+# Max per-rank rows routed to single-round broadcast Lamport before switching to MNNVL A2A.
+_ONE_SHOT_ROWS = {4: 1024, 8: 256, 16: 128}
+# Lamport symmetric ring tile rows per rank (decoupled from broadcast crossover for W>=8 tiled steps).
+_LAMPORT_TILE_ROWS = {4: 1024, 8: 1024, 16: 512}
 # World sizes using tiled Lamport with lazy MNNVL alltoall fallback.
 _A2A_WORLDS = (4, 8)
 # Zero-record_stream event-synced side-stream shared-MLP overlap window in PrefillTarget._moe.
@@ -201,10 +203,10 @@ _PREFILL_OVERLAP_MIN_ROWS = 2049
 _PREFILL_OVERLAP_MAX_ROWS = 16384
 # Upper context workspace ceiling (1.125 GiB): holds one 1M-context request whole.
 _CTX_WORKSPACE_MAX_ROWS = 1 << 20
-# 64-head DEP small-delta crossover: above 64K KV, paged-FP8 decode beats dequant-gather + prefill.
-_CTX_SMALL_DECODE_MIN_KV = 1 << 16
+# 64-head DEP small-delta crossover: above 128K KV, paged-FP8 decode beats dequant-gather + prefill.
+_CTX_SMALL_DECODE_MIN_KV = 1 << 17
 _CTX_SMALL_DECODE_MAX_ROWS = 1024
-_CTX_SMALL_DECODE_KV_PER_ROW = 800
+_CTX_SMALL_DECODE_KV_PER_ROW = 320
 
 
 def _prefill_logits_budget(max_num_tokens: int, max_seq_len: int) -> int:
@@ -479,9 +481,11 @@ class MistralLarge4DepModelingV2(DecoderModel):
             mapping = self.model_config.mapping
             self.dp_pg = mapping.tp_group_pg.boxed() if mpi_disabled() else None
             one_shot_rows = _ONE_SHOT_ROWS.get(len(mapping.tp_group), 1024)
+            lamport_rows = _LAMPORT_TILE_ROWS.get(len(mapping.tp_group), one_shot_rows)
             max_num_tokens = int(self.model_config.max_num_tokens or 0)
             if max_num_tokens > 0:
                 one_shot_rows = min(one_shot_rows, max_num_tokens)
+                lamport_rows = min(lamport_rows, max_num_tokens)
             self.moe_comm = build_moe_comm_handle(
                 mapping,
                 self.hidden,
@@ -491,6 +495,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
                 one_shot_rows,
                 _A2A_WORLDS,
                 self.dp_pg,
+                lamport_max_rows=lamport_rows,
             )
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
