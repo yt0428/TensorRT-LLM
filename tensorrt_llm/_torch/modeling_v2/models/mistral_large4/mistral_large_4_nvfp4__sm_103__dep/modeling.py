@@ -45,6 +45,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from tensorrt_llm import deep_gemm as _deep_gemm
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
@@ -201,6 +202,11 @@ _A2A_WORLDS = (4, 8)
 # Zero-record_stream event-synced side-stream shared-MLP overlap window in PrefillTarget._moe.
 _PREFILL_OVERLAP_MIN_ROWS = 2049
 _PREFILL_OVERLAP_MAX_ROWS = 16384
+# Max per-rank token count for skip_empty Triton moe_finalize on A2A PrefillTarget._moe steps.
+_PREFILL_SKIP_EMPTY_MAX_ROWS = 8192
+# SM split for disjoint CUDA Green Contexts overlapping shared_mlp and a2a_moe_combine on GB300.
+_PREFILL_GREEN_SHARED_SMS = 120
+_PREFILL_GREEN_MIN_COMM_SMS = 16
 # Upper context workspace ceiling (1.125 GiB): holds one 1M-context request whole.
 _CTX_WORKSPACE_MAX_ROWS = 1 << 20
 # 64-head DEP small-delta crossover: above 128K KV, paged-FP8 decode beats dequant-gather + prefill.
@@ -281,7 +287,13 @@ def _routed_experts_permuted(
 
 
 def _routed_experts(
-    core: "MistralLarge4DepModelingV2", m, gathered, out=None, finalize: bool = False
+    core: "MistralLarge4DepModelingV2",
+    m,
+    gathered,
+    out=None,
+    finalize: bool = False,
+    *,
+    skip_empty: bool = False,
 ) -> torch.Tensor:
     """Run this rank's NVFP4 expert window over dispatched rows in bounded chunks."""
     codes, scales, ids, weights = gathered
@@ -304,7 +316,8 @@ def _routed_experts(
         )  # fmt: skip
         if finalize:
             permuted, _, idx = part
-            moe_finalize(permuted, idx, weights[lo:hi], routed_all[lo:hi])
+            moe_finalize(permuted, idx, weights[lo:hi], routed_all[lo:hi], skip_empty=skip_empty)
+            del permuted, idx
             continue
         part = part[0]
         if out is not None:
@@ -755,6 +768,66 @@ def _dspark_block(
     return x
 
 
+def _build_green_streams(
+    device: int, shared_sms: int
+) -> (
+    tuple[torch.cuda.ExternalStream, torch.cuda.ExternalStream, int, list[tuple[object, object]]]
+    | None
+):
+    """Split device SMs into disjoint Green Context streams for shared MLP and A2A combine."""
+    if not hasattr(_deep_gemm, "set_num_sms") or not hasattr(_deep_gemm, "get_num_sms"):
+        return None
+    total_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    if total_sms < shared_sms + _PREFILL_GREEN_MIN_COMM_SMS:
+        return None
+    try:
+        from cuda.bindings import driver as drv
+
+        def _ck(res, what: str):
+            err = res[0] if isinstance(res, tuple) else res
+            if int(err) != 0:
+                raise RuntimeError(f"{what} failed: {err}")
+            return res[1] if len(res) == 2 else res[1:]
+
+        dev = _ck(drv.cuDeviceGet(device), "cuDeviceGet")
+        full = _ck(
+            drv.cuDeviceGetDevResource(dev, drv.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM),
+            "cuDeviceGetDevResource",
+        )
+        res_list, _groups, rem = _ck(
+            drv.cuDevSmResourceSplitByCount(1, full, 0, shared_sms),
+            "cuDevSmResourceSplitByCount",
+        )
+        r_shared, r_comm = res_list[0], rem
+        actual_shared = int(r_shared.sm.smCount)
+        actual_comm = int(r_comm.sm.smCount)
+        if actual_shared < 2 or actual_comm < _PREFILL_GREEN_MIN_COMM_SMS:
+            return None
+        handles: list[tuple[object, object]] = []
+        streams: list[torch.cuda.ExternalStream] = []
+        for r in (r_shared, r_comm):
+            desc = _ck(drv.cuDevResourceGenerateDesc([r], 1), "cuDevResourceGenerateDesc")
+            gctx = _ck(
+                drv.cuGreenCtxCreate(
+                    desc, dev, drv.CUgreenCtxCreate_flags.CU_GREEN_CTX_DEFAULT_STREAM
+                ),
+                "cuGreenCtxCreate",
+            )
+            cstream = _ck(
+                drv.cuGreenCtxStreamCreate(gctx, drv.CUstream_flags.CU_STREAM_NON_BLOCKING, 0),
+                "cuGreenCtxStreamCreate",
+            )
+            handles.append((gctx, cstream))
+            streams.append(torch.cuda.ExternalStream(int(cstream), device=f"cuda:{device}"))
+        return streams[0], streams[1], actual_shared, handles
+    except (ImportError, RuntimeError, OSError) as exc:
+        logger.warning(
+            f"modeling_v2 Mistral Large 4 NVFP4: Green Context SM split unavailable ({exc}); "
+            "falling back to standard _comm_stream"
+        )
+        return None
+
+
 class PrefillTarget:
     """Context-bearing steps (and mixed steps with generation rows behind context rows)."""
 
@@ -768,12 +841,24 @@ class PrefillTarget:
         self._gvr_prefill_warmed = False
         self._moe_fork = torch.cuda.Event()
         self._moe_join = torch.cuda.Event()
+        self._shared_join = torch.cuda.Event()
         self._moe_done = torch.cuda.Event()
-        self._comm_stream = (
-            torch.cuda.Stream(device=torch.cuda.current_device(), priority=-1)
-            if torch.cuda.is_available()
-            else None
-        )
+        self._shared_green_stream: torch.cuda.ExternalStream | None = None
+        self._shared_green_sms = 0
+        self._green_handles: list[tuple[object, object]] = []
+        self._comm_stream: torch.cuda.Stream | None = None
+        if torch.cuda.is_available():
+            dev = torch.cuda.current_device()
+            green = _build_green_streams(dev, _PREFILL_GREEN_SHARED_SMS)
+            if green is not None:
+                (
+                    self._shared_green_stream,
+                    self._comm_stream,
+                    self._shared_green_sms,
+                    self._green_handles,
+                ) = green
+            else:
+                self._comm_stream = torch.cuda.Stream(device=dev, priority=-1)
 
     def _check_step_contract(self, md) -> None:
         if not self._contract_pending:
@@ -1003,8 +1088,11 @@ class PrefillTarget:
         v_up_fp8_quantize_into(lat, L.v_b_t, codes, scale_buf, row_offset, scale_end)
 
     def _dense_prequant(self, o_fp8, o_fp8_s, L, out: torch.Tensor | None = None):
-        gu = fp8_prequantized_swap_ab_gemm(
-            o_fp8, o_fp8_s, L.mlp_gu, L.mlp_gu_s, torch.bfloat16, True
+        gu = torch.empty(
+            (o_fp8.shape[0], L.mlp_gu.shape[0]), dtype=torch.bfloat16, device=o_fp8.device
+        )
+        fp8_prequantized_swap_ab_gemm(
+            o_fp8, o_fp8_s, L.mlp_gu, L.mlp_gu_s, torch.bfloat16, True, out=gu
         )
         codes, scale = silu_and_mul_fp8_quantize(gu)
         del gu
@@ -1040,8 +1128,14 @@ class PrefillTarget:
             del o
             gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
             del codes, scales, weights
+            skip_empty = max(counts) <= _PREFILL_SKIP_EMPTY_MAX_ROWS
             routed_all = _routed_experts(
-                core, m, gathered, moe_combine_payload(counts, core.moe_comm)
+                core,
+                m,
+                gathered,
+                moe_combine_payload(counts, core.moe_comm),
+                finalize=skip_empty,
+                skip_empty=skip_empty,
             )
             del gathered, ids
             rows = o_fp8.shape[0]
@@ -1052,15 +1146,38 @@ class PrefillTarget:
             )
             if comm_stream is not None:
                 main = torch.cuda.current_stream()
-                self._moe_fork.record(main)
-                comm_stream.wait_event(self._moe_fork)
-                with torch.cuda.stream(comm_stream):
-                    routed = a2a_moe_combine(routed_all, a2a)
-                    self._moe_join.record(comm_stream)
-                shared = self._dense_prequant(o_fp8, o_fp8_s, L)
-                del o_fp8, o_fp8_s
-                main.wait_event(self._moe_join)
-                del routed_all
+                shared_stream = getattr(self, "_shared_green_stream", None)
+                if shared_stream is not None:
+                    shared = torch.empty(
+                        (rows, core.hidden), dtype=residual.dtype, device=residual.device
+                    )
+                    self._moe_fork.record(main)
+                    comm_stream.wait_event(self._moe_fork)
+                    shared_stream.wait_event(self._moe_fork)
+                    with torch.cuda.stream(comm_stream):
+                        routed = a2a_moe_combine(routed_all, a2a)
+                        self._moe_join.record(comm_stream)
+                    orig_sms = _deep_gemm.get_num_sms()
+                    _deep_gemm.set_num_sms(self._shared_green_sms)
+                    try:
+                        with torch.cuda.stream(shared_stream):
+                            self._dense_prequant(o_fp8, o_fp8_s, L, out=shared)
+                            self._shared_join.record(shared_stream)
+                    finally:
+                        _deep_gemm.set_num_sms(orig_sms)
+                    main.wait_event(self._moe_join)
+                    main.wait_event(self._shared_join)
+                    del o_fp8, o_fp8_s, routed_all
+                else:
+                    self._moe_fork.record(main)
+                    comm_stream.wait_event(self._moe_fork)
+                    with torch.cuda.stream(comm_stream):
+                        routed = a2a_moe_combine(routed_all, a2a)
+                        self._moe_join.record(comm_stream)
+                    shared = self._dense_prequant(o_fp8, o_fp8_s, L)
+                    del o_fp8, o_fp8_s
+                    main.wait_event(self._moe_join)
+                    del routed_all
                 res = moe_combine_epilogue(
                     routed, shared, residual, L.next_norm, core.eps, emit_fp8=emit_fp8
                 )
@@ -1245,7 +1362,11 @@ class PrefillTarget:
         else:
             q = self._linear_fp8(x, L.wq, L.wq_s)
         q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
-        ssmax_scaling_fused_q(q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope)
+        rope_table = core._rope.indexer if (L.rope and L.owner) else None
+        ssmax_scaling_fused_q(
+            q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope,
+            rope_table=rope_table,
+        )  # fmt: skip
         bmm_out(
             torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
             torch.transpose(fq[..., : core.kv_lora], 0, 1),
@@ -1253,7 +1374,7 @@ class PrefillTarget:
         del q, q3
         if L.owner:
             ds_mla_rope_append(
-                self._latent(x, L, s.nope_lat), fq, pos, core._rope.indexer, req_idx,
+                self._latent(x, L, s.nope_lat), None, pos, core._rope.indexer, req_idx,
                 step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
             )  # fmt: skip
         codes = q_buf.view(torch.float8_e4m3fn)[: rows * core.heads * core.v_dim].view(

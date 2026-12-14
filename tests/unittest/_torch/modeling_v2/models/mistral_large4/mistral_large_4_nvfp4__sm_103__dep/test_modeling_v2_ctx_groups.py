@@ -336,8 +336,11 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         calls.append("payload")
         return None
 
-    def fake_routed(core, m, gathered, out):
+    routed_flags: list[tuple[bool, bool]] = []
+
+    def fake_routed(core, m, gathered, out, finalize=False, *, skip_empty=False):
         calls.append("routed")
+        routed_flags.append((finalize, skip_empty))
         assert gathered == ("g_codes", "g_scales", "g_ids", "g_weights")
         return routed_out
 
@@ -512,11 +515,13 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     monkeypatch.setattr(M, "moe_combine_epilogue", fake_a2a_epilogue)
     o_fp8_hi = torch.ones((2049, 8), dtype=torch.uint8).as_subclass(_FakeCudaNoRecordTensor)
     o_fp8_s_hi = torch.ones((2049, 1), dtype=torch.int32).as_subclass(_FakeCudaNoRecordTensor)
+    routed_flags.clear()
     a2a_pack = [o, o_fp8_hi, o_fp8_s_hi, fp4_c, fp4_s]
     a2a_out, a2a_fp8, a2a_res = a2a_target._moe(
         a2a_pack, L_moe, residual, (2049,) * 8, shared_buf=None, emit_fp8=True
     )
     assert a2a_pack == []
+    assert routed_flags == [(True, True)]
     assert a2a_events == [
         "fork.record(main)",
         "comm_hi.wait(fork)",
@@ -531,7 +536,70 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     assert a2a_res is residual and a2a_fp8 == ("ac_fp8", "as_fp8")
     assert torch.equal(a2a_out, torch.full((4, 8), 10.0, dtype=torch.bfloat16))
 
+    # Green-Context disjoint-SM A2A overlap path: verifies event ordering and set_num_sms restore.
     a2a_events.clear()
+    routed_flags.clear()
+    shared_green_s = _FakeStream("shared_green", a2a_events)
+    a2a_target._shared_green_stream = shared_green_s
+    a2a_target._shared_green_sms = 120
+    a2a_target._shared_join = _FakeEvent("shared_join", a2a_events)
+    a2a_target.core.hidden = 8
+    dg_sms_log: list[int] = []
+    monkeypatch.setattr(M._deep_gemm, "get_num_sms", lambda: 152)
+    monkeypatch.setattr(M._deep_gemm, "set_num_sms", lambda n: dg_sms_log.append(int(n)))
+
+    def fake_a2a_dense_green(inp_c, inp_s, L, out=None):
+        a2a_events.append("dense_prequant(out)")
+        assert out is not None and out.shape == (2049, 8)
+        out.fill_(3.0)
+        return out
+
+    a2a_target._dense_prequant = fake_a2a_dense_green
+    green_res = torch.full((2049, 8), 2.0, dtype=torch.bfloat16)
+    green_routed = torch.full((2049, 8), 5.0, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        M,
+        "a2a_moe_combine",
+        lambda routed_all, a2a_ws: (a2a_events.append("a2a_combine"), green_routed)[1],
+    )
+    monkeypatch.setattr(
+        M,
+        "moe_combine_epilogue",
+        lambda routed, shared, res, next_norm, eps, *, emit_fp8=False: (
+            a2a_events.append(f"epilogue(fp8={emit_fp8})"),
+            (routed + shared + res, "gc_fp8", "gs_fp8") if emit_fp8 else (routed + shared + res),
+        )[1],
+    )
+    green_pack = [o, o_fp8_hi, o_fp8_s_hi, fp4_c, fp4_s]
+    green_out, green_fp8, _ = a2a_target._moe(
+        green_pack, L_moe, green_res, (2049,) * 8, shared_buf=None, emit_fp8=True
+    )
+    assert green_pack == []
+    assert routed_flags == [(True, True)]
+    assert dg_sms_log == [120, 152]
+    assert a2a_events == [
+        "fork.record(main)",
+        "comm_hi.wait(fork)",
+        "shared_green.wait(fork)",
+        "a2a_combine",
+        "join.record(comm_hi)",
+        "dense_prequant(out)",
+        "shared_join.record(shared_green)",
+        "main.wait(join)",
+        "main.wait(shared_join)",
+        "epilogue(fp8=True)",
+        "done.record(main)",
+        "comm_hi.wait(done)",
+    ]
+    assert green_fp8 == ("gc_fp8", "gs_fp8")
+    assert torch.equal(green_out, torch.full((2049, 8), 10.0, dtype=torch.bfloat16))
+
+    a2a_target._shared_green_stream = None
+    a2a_target._dense_prequant = fake_a2a_dense
+    monkeypatch.setattr(M, "a2a_moe_combine", fake_a2a_combine)
+    monkeypatch.setattr(M, "moe_combine_epilogue", fake_a2a_epilogue)
+    a2a_events.clear()
+    routed_flags.clear()
     o_fp8_lo = torch.ones((36, 8), dtype=torch.uint8).as_subclass(_FakeCudaNoRecordTensor)
     o_fp8_s_lo = torch.ones((36, 1), dtype=torch.int32).as_subclass(_FakeCudaNoRecordTensor)
     a2a_lo_pack = [o, o_fp8_lo, o_fp8_s_lo, fp4_c, fp4_s]
@@ -544,6 +612,7 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         emit_fp8=False,
     )
     assert a2a_lo_pack == []
+    assert routed_flags == [(False, False)]
     assert a2a_events == ["a2a_combine", "dense_prequant", "epilogue(fp8=False)"]
     assert a2a_lo_fp8 is None
     assert torch.equal(a2a_lo_out, torch.full((4, 8), 10.0, dtype=torch.bfloat16))
