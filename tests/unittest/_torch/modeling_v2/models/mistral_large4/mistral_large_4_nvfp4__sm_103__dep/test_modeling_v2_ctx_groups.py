@@ -253,7 +253,118 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
     assert M._EXPERT_CALL_TOKENS_CHUNKED == {4: 65536, 8: 65536, 16: 131072}
     assert M._ONE_SHOT_ROWS == {4: 1024, 8: 256, 16: 128}
     assert M._LAMPORT_TILE_ROWS == {4: 1024, 8: 1024, 16: 512}
-    assert M._A2A_WORLDS == (4, 8)
+    assert M._A2A_WORLDS == (4, 8, 16)
+
+
+@pytest.mark.cpu_only
+def test_sparse_lamport_dispatch_helpers_and_reference(monkeypatch) -> None:
+    """Host checks for sparse Lamport dispatch layout, adaptive recv_batch, reference, and plumbing."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.kernels.comm import (  # noqa: E501
+        _moe_lamport_sparse_dispatch_cute as cute_k,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm import (  # noqa: E501
+        _moe_workspace as ws_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm import (  # noqa: E501
+        lamport_moe_dispatch as disp_mod,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm import (  # noqa: E501
+        moe_dispatch as unified_mod,
+    )
+
+    codes_v4, scales_v4, payload_v4 = cute_k.payload_v4_for(6144)
+    assert (codes_v4, scales_v4, payload_v4) == (192, 24, 217)
+    for max_rows in (1, 16, 512, 1024, 2048):
+        pbase = cute_k.payload_base_bytes_for(max_rows)
+        assert pbase % 128 == 0 and pbase >= max_rows * 16
+        assert pbase + max_rows * payload_v4 * 16 <= max_rows * 6144 * 2
+
+    # Adaptive recv_batch: W=8 caps at 4 (avoids wave tail); W=16 reaches 8 at M>=80 on 152 SMs.
+    assert disp_mod._select_recv_batch(3, 16, 152) == 1
+    assert disp_mod._select_recv_batch(7, 16, 152) == 1
+    assert disp_mod._select_recv_batch(7, 32, 152) == 2
+    assert disp_mod._select_recv_batch(7, 64, 152) == 4
+    assert disp_mod._select_recv_batch(7, 96, 152) == 4
+    assert disp_mod._select_recv_batch(7, 256, 152) == 4
+    assert disp_mod._select_recv_batch(15, 16, 152) == 2
+    assert disp_mod._select_recv_batch(15, 32, 152) == 4
+    assert disp_mod._select_recv_batch(15, 64, 152) == 4
+    assert disp_mod._select_recv_batch(15, 80, 152) == 8
+    assert disp_mod._select_recv_batch(15, 96, 152) == 8
+
+    # Sparse routing gate: W=4 and W=8 M<=32 stay on broadcast; W=8 M>=33 and all W=16 use sparse.
+    assert not disp_mod._use_sparse_cute((64,) * 4, SimpleNamespace(world=4), 32)
+    assert not disp_mod._use_sparse_cute((16,) * 8, SimpleNamespace(world=8), 16)
+    assert not disp_mod._use_sparse_cute((32,) * 8, SimpleNamespace(world=8), 16)
+    assert disp_mod._use_sparse_cute((33,) * 8, SimpleNamespace(world=8), 16)
+    assert disp_mod._use_sparse_cute((64,) * 8, SimpleNamespace(world=8), 16)
+    assert disp_mod._use_sparse_cute((1,) * 16, SimpleNamespace(world=16), 8)
+    assert disp_mod._use_sparse_cute((16,) * 16, SimpleNamespace(world=16), 8)
+
+    # Reference replaces 0x8000 sentinel with 0x0000 and marks non-hit rows' ids as -1 when sparse.
+    hidden, topk, world, local_experts = 256, 4, 16, 8
+    per_rank = []
+    for r in range(world):
+        codes = torch.full((2, hidden // 2), r + 1, dtype=torch.uint8)
+        codes.view(torch.int16)[0, 0] = -32768
+        scales = torch.full((2 * hidden // 16,), r + 10, dtype=torch.uint8)
+        scales.view(torch.int16)[0] = -32768
+        # Row 0 routes to rank 1 ([8, 16)); row 1 routes only to rank 0 ([0, 8)).
+        ids = torch.tensor([[8, 9, 10, 11], [0, 1, 2, 3]], dtype=torch.int32)
+        weights = torch.full((2, topk), 0.25, dtype=torch.bfloat16)
+        weights.view(torch.int16)[0, 0] = -32768
+        per_rank.append((codes, scales, ids, weights))
+
+    fake_ws = SimpleNamespace(rank=1, world=world)
+    bcast_ref = disp_mod.lamport_moe_dispatch.reference(per_rank, (2,) * world, fake_ws)
+    sparse_ref = disp_mod.lamport_moe_dispatch.reference(
+        per_rank, (2,) * world, fake_ws, local_experts=local_experts
+    )
+    assert int((sparse_ref[0].view(torch.int16) == -32768).sum().item()) == 0
+    assert int((sparse_ref[1].view(torch.int16) == -32768).sum().item()) == 0
+    assert int((sparse_ref[3].view(torch.int16) == -32768).sum().item()) == 0
+    # Broadcast keeps row 1 ids [0,1,2,3]; sparse masks non-hit row 1 ids to -1 on rank 1.
+    assert torch.equal(bcast_ref[2][1], torch.tensor([0, 1, 2, 3], dtype=torch.int32))
+    assert torch.equal(sparse_ref[2][0], torch.tensor([8, 9, 10, 11], dtype=torch.int32))
+    assert torch.equal(sparse_ref[2][1], torch.tensor([-1, -1, -1, -1], dtype=torch.int32))
+    # W=8 M<=32 reference matches broadcast (keeps row 1 ids intact).
+    w8_small_ref = disp_mod.lamport_moe_dispatch.reference(
+        per_rank[:8], (2,) * 8, SimpleNamespace(rank=1, world=8), local_experts=16
+    )
+    assert torch.equal(w8_small_ref[2][1], torch.tensor([0, 1, 2, 3], dtype=torch.int32))
+
+    # build_moe_comm_handle populates local_experts and moe_dispatch forwards it to lamport dispatch.
+    monkeypatch.setattr(
+        ws_mod,
+        "build_moe_comm_workspace",
+        lambda h, r, rk, w: SimpleNamespace(
+            hidden=h, max_rows=r, rank=rk, world=w, buffer=torch.empty(0)
+        ),
+    )
+    fake_mapping = SimpleNamespace(tp_group=list(range(8)), tp_rank=2)
+    handle = ws_mod.build_moe_comm_handle(
+        fake_mapping,
+        hidden=6144,
+        num_experts=128,
+        top_k=4,
+        max_num_tokens=4096,
+        one_shot_max_rows=256,
+        a2a_world=(4, 8, 16),
+        dp_pg=None,
+        lamport_max_rows=1024,
+    )
+    assert handle.local_experts == 16
+    seen: list[int] = []
+    monkeypatch.setattr(
+        unified_mod,
+        "lamport_moe_dispatch",
+        lambda c, s, i, w, counts, ws, *, local_experts=0: (
+            seen.append(local_experts) or (c, s, i, w)
+        ),
+    )
+    dummy = torch.empty((1, 1))
+    unified_mod.moe_dispatch(dummy, dummy, dummy, dummy, (16,) * 8, handle)
+    assert seen == [16]
 
 
 @pytest.mark.cpu_only

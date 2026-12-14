@@ -464,6 +464,7 @@ class MoeCommHandle:
     hidden: int
     one_shot_max_rows: int
     tiled_lamport: bool = False
+    local_experts: int = 0
     _a2a_spec: Optional[tuple[Mapping, int, int, int]] = None
     _a2a_cache: list[Optional[MoeAlltoAllWorkspace]] = field(default_factory=lambda: [None])
 
@@ -506,6 +507,24 @@ def build_moe_comm_handle(
         if max_num_tokens > one_shot_max_rows and len(dp_group) in a2a_worlds
         else None
     )
+    world = len(dp_group)
+    local_experts = num_experts // world if (world > 0 and num_experts % world == 0) else 0
+    if (
+        local_experts > 0
+        and top_k == 4
+        and hidden % 256 == 0
+        and 8 <= world <= 16
+        and isinstance(getattr(lamport, "buffer", None), torch.Tensor)
+        and lamport.buffer.is_cuda
+    ):
+        from .lamport_moe_dispatch import precompile_sparse_dispatch
+
+        precompile_sparse_dispatch(
+            lamport.buffer.device.index,
+            hidden=hidden,
+            world=world,
+            local_experts=local_experts,
+        )
     return MoeCommHandle(
         lamport=lamport,
         a2a=None,
@@ -514,6 +533,7 @@ def build_moe_comm_handle(
         hidden=hidden,
         one_shot_max_rows=one_shot_max_rows,
         tiled_lamport=tiled_lamport,
+        local_experts=local_experts,
         _a2a_spec=a2a_spec,
     )
 

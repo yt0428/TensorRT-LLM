@@ -71,7 +71,15 @@ class MoeDispatch(OpWrapper):
         comm: MoeCommHandle,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if use_one_shot(counts, comm):
-            return lamport_moe_dispatch(codes, scales, ids, weights, counts, comm.lamport)
+            return lamport_moe_dispatch(
+                codes,
+                scales,
+                ids,
+                weights,
+                counts,
+                comm.lamport,
+                local_experts=getattr(comm, "local_experts", 0),
+            )
         scales_2d = scales.view(codes.shape[0], codes.shape[1] // 8)
         a2a = get_a2a(comm)
         if a2a is not None:
@@ -98,7 +106,12 @@ class MoeDispatch(OpWrapper):
         comm: MoeCommHandle,
     ):
         if use_one_shot(counts, comm):
-            return lamport_moe_dispatch.reference(per_rank_inputs, counts, comm.lamport)
+            return lamport_moe_dispatch.reference(
+                per_rank_inputs,
+                counts,
+                comm.lamport,
+                local_experts=getattr(comm, "local_experts", 0),
+            )
         a2a = get_a2a(comm)
         if a2a is not None:
             per_rank_2d = [
