@@ -5958,27 +5958,57 @@ class PerfOptimizeV2Workflow:
             system_prompt=system_prompt,
             current_commit=self._current_head(),
         )
-        self.turn_executor.run(
-            TurnRequest(
-                role="planner",
-                task_id="planner",
-                task_kind="planner",
-                what=f"plan revision {self._planner_seq}",
-                prompt=prepared.prompt,
-                fallback_prompt=prepared.fallback_prompt,
-                system_prompt=system_prompt,
-                backend=agent.backend,
-                model=agent.model,
-                reasoning_effort=agent.reasoning_effort,
-                extra_mcp_servers=agent.extra_mcp_servers,
-                cwd=self.workspace,
-                decision_file=decision_path,
-                dispatch_file=dispatch_path,
-                fork_from=prepared.fork_from,
-                attempt=self._planner_seq,
-                priority=Priority.PLANNER,
+        try:
+            self.turn_executor.run(
+                TurnRequest(
+                    role="planner",
+                    task_id="planner",
+                    task_kind="planner",
+                    what=f"plan revision {self._planner_seq}",
+                    prompt=prepared.prompt,
+                    fallback_prompt=prepared.fallback_prompt,
+                    system_prompt=system_prompt,
+                    backend=agent.backend,
+                    model=agent.model,
+                    reasoning_effort=agent.reasoning_effort,
+                    extra_mcp_servers=agent.extra_mcp_servers,
+                    cwd=self.workspace,
+                    decision_file=decision_path,
+                    dispatch_file=dispatch_path,
+                    fork_from=prepared.fork_from,
+                    attempt=self._planner_seq,
+                    priority=Priority.PLANNER,
+                )
             )
-        )
+        except TurnTimeout:
+            try:
+                recovered_payload = read_and_validate_decision(
+                    "planner", decision_path, dispatch_path, strict=True
+                )
+            except DecisionValidationError:
+                recovered_payload = None
+            if recovered_payload is None:
+                raise
+            rec_dec = str(recovered_payload.get("decision") or "")
+            if rec_dec == "GRAPH_UPDATED":
+                rec_raw = recovered_payload.get("graph_path")
+                rec_file = (
+                    Path(rec_raw)
+                    if isinstance(rec_raw, str) and rec_raw.strip()
+                    else proposed_graph_path
+                )
+                if not rec_file.is_absolute():
+                    rec_file = self.workspace / rec_file
+                if not rec_file.is_file():
+                    raise
+                try:
+                    PerfGraph.load(rec_file)
+                except Exception:
+                    raise
+            self.log(
+                f"[planner] turn {self._planner_seq} timed out, but recovered valid "
+                f"decision file {decision_path.name} ({rec_dec}); adopting"
+            )
 
         try:
             payload = read_and_validate_decision(

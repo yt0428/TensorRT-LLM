@@ -738,3 +738,85 @@ def test_executor_system_prompt_and_turn_prompt_bundle(tmp_path: Path) -> None:
     assert "site_a.yaml" in dispatch_prompt
     assert "cluster-a-workflow" in dispatch_prompt
     assert "reference_recipes" in dispatch_prompt
+
+
+def test_build_planner_prompt_bounds_large_graph_and_falsified(tmp_path: Path) -> None:
+    """Large graphs compress terminal tasks in planner prompts while keeping active tasks inline."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    BlackboardStore(ws)
+
+    tasks: list[PerfTask] = []
+    for i in range(60):
+        tasks.append(
+            PerfTask(
+                id=f"scout-old-{i:03d}",
+                kind="frontier_scout",
+                goal=f"Historical scout {i} " + ("x" * 180),
+                status="done",
+                pool="bench",
+                gpus=4,
+            )
+        )
+    tasks.append(
+        PerfTask(
+            id="opt-active-001",
+            kind="optimize",
+            goal="Active optimization task that must remain inline in full YAML",
+            status="waiting_job",
+            waiting_job_id="ab-opt-active-001-abcdef",
+            pool="bench",
+            gpus=8,
+            priority="required",
+        )
+    )
+    tasks.append(
+        PerfTask(
+            id="opt-pending-002",
+            kind="optimize",
+            goal="Pending optimization task",
+            status="pending",
+            depends_on=["scout-old-059"],
+            pool="dev",
+            gpus=4,
+        )
+    )
+    graph = PerfGraph(tasks=tasks)
+    turn = PlannerTurn(
+        events=[],
+        graph=graph,
+        frontier=FrontierState(version=5, points=[]),
+        refusals=[],
+        resources={"max_parallel": 10},
+        e2e_reconcile_owed=0,
+    )
+    long_falsified = [
+        {
+            "hypothesis_id": f"hyp-{i}",
+            "task_id": f"opt-fail-{i}",
+            "summary": f"Long failure explanation {i}: " + ("detail " * 200),
+            "evidence": {"delta": -0.05},
+        }
+        for i in range(5)
+    ]
+
+    prompt = build_planner_prompt(
+        turn,
+        workspace=ws,
+        decision_path=ws / "tasks" / "planner" / "decisions" / "planner-a1-001.yaml",
+        proposed_graph_path=ws / "tasks" / "planner" / "proposed" / "graph-001.yaml",
+        ledger=AttributionLedger(),
+        falsified=long_falsified,
+    )
+
+    assert "Active (non-terminal) tasks YAML (`2` task(s))" in prompt
+    assert "opt-active-001" in prompt
+    assert "opt-pending-002" in prompt
+    assert "ab-opt-active-001-abcdef" in prompt
+    assert f"`{ws / 'graph.yaml'}`" in prompt
+    assert "Omitted 20 older terminal task(s)" in prompt
+    # Old terminal task goals must NOT be dumped verbatim in the YAML block.
+    assert "Historical scout 000" not in prompt
+    assert "Historical scout 0 " not in prompt
+    # Falsified summaries are truncated cleanly.
+    assert len(prompt) < 25_000

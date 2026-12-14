@@ -6150,3 +6150,90 @@ def test_executor_timeout_adopts_written_job_handle_or_fails_gracefully(tmp_path
     with pytest.raises(RuntimeError, match="executor dispatch timed out"):
         wf._dispatch_run_request_via_executor(req_retry)
     assert not stale_ej.exists()
+
+
+def test_planner_turn_timeout_recovers_valid_decision(tmp_path: Path) -> None:
+    """_run_planner adopts a valid decision+graph already written before TurnTimeout."""
+    from agent_flow.workflows.perf_optimize_v2.agents.turns import TurnTimeout
+    from agent_flow.workflows.perf_optimize_v2.run.graph import PerfGraph, PerfTask
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import PlannerTurn
+
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_planner_timeout"
+    spool = tmp_path / "spool_planner_timeout"
+    spool.mkdir(parents=True)
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(lambda _m, _p: "unused"),
+        poll_s=0.01,
+    )
+    wf.system_prompts["planner"] = "test planner system prompt"
+    graph = PerfGraph(
+        tasks=[
+            PerfTask(
+                id="scout-1",
+                kind="frontier_scout",
+                goal="Initial scout",
+                status="done",
+                pool="bench",
+                gpus=4,
+            )
+        ]
+    )
+    turn = PlannerTurn(
+        events=[],
+        graph=graph,
+        frontier=wf.blackboard.load_frontier(),
+        refusals=[],
+        resources={"max_parallel": 4},
+        e2e_reconcile_owed=0,
+    )
+
+    # Case 1: Planner writes valid proposed graph + decision file then ACP times out -> recovered!
+    def _timeout_after_writing_valid_graph(turn_req: Any) -> Any:
+        proposed = ws / "tasks" / "planner" / "proposed" / f"graph-{wf._planner_seq:03d}.yaml"
+        proposed.parent.mkdir(parents=True, exist_ok=True)
+        new_graph = PerfGraph(
+            tasks=[
+                *graph.tasks,
+                PerfTask(
+                    id="opt-recovered",
+                    kind="optimize",
+                    goal="Recovered after timeout",
+                    status="pending",
+                    pool="dev",
+                    gpus=4,
+                ),
+            ]
+        )
+        new_graph.save(proposed)
+        turn_req.decision_file.parent.mkdir(parents=True, exist_ok=True)
+        turn_req.decision_file.write_text(
+            yaml.safe_dump(
+                {
+                    "decision": "GRAPH_UPDATED",
+                    "summary": "Added opt-recovered before timeout",
+                    "graph_path": str(proposed),
+                }
+            ),
+            encoding="utf-8",
+        )
+        raise TurnTimeout("planner timed out after writing decision")
+
+    wf.turn_executor.run = _timeout_after_writing_valid_graph  # type: ignore[method-assign]
+    answer = wf._plan(turn)
+    assert answer.decision == "GRAPH_UPDATED"
+    assert answer.graph is not None
+    assert "opt-recovered" in answer.graph.by_id()
+
+    # Case 2: Planner times out without writing a decision file -> still raises TurnTimeout.
+    def _timeout_without_file(turn_req: Any) -> Any:
+        raise TurnTimeout("planner timed out with no decision")
+
+    wf.turn_executor.run = _timeout_without_file  # type: ignore[method-assign]
+    with pytest.raises(TurnTimeout):
+        wf._plan(turn)
