@@ -65,6 +65,9 @@ _FUSED_OPTIONS = dict(
 #: function of the row count alone, and every rank derives the row count from the same
 #: batch, so all ranks take the same side.
 TWOSHOT_ABOVE = 3072
+#: SM103 NVLS two-shot crossover row counts for world in (8, 16) (`rows > cutoff` runs two-shot).
+_SM103_NVLS_TWOSHOT_ABOVE = {8: 640, 16: 384}
+_SM103_TWOSHOT_MAX_CTAS = 152
 #: On SM103 at world >= 8, one-shot fused collectives switch from 8 CTAs/row to 4 CTAs/row
 #: x 256 threads/CTA at and above this row count to cut cluster-reduction overhead.
 MID_ROWS_MIN = 12
@@ -72,6 +75,38 @@ _MID_CTAS_PER_ROW = 4
 _MID_THREADS_PER_BLOCK = 256
 _TP16_LOW_CTAS_PER_ROW = 8
 _TP16_LOW_THREADS_PER_BLOCK = 96
+
+
+def twoshot_above_for_world(world: int, *, use_mc: bool, is_sm103: bool) -> int:
+    """Row count above which fused collectives switch from one-shot to two-shot."""
+    if is_sm103 and use_mc:
+        if world >= 16:
+            return _SM103_NVLS_TWOSHOT_ABOVE[16]
+        if world >= 8:
+            return _SM103_NVLS_TWOSHOT_ABOVE[8]
+    return TWOSHOT_ABOVE
+
+
+def _twoshot_compile_opts(
+    hidden: int, world: int, *, use_mc: bool, is_sm103: bool
+) -> dict[str, object]:
+    """Two-shot compile options: 152-SM NVLS SHARP on SM103 world in (8, 16) with multicast."""
+    if not (is_sm103 and use_mc and world in (8, 16)):
+        return {}
+    tpb = _ar._TWOSHOT_THREADS_PER_BLOCK
+    for candidate in (768, 384, 256):
+        if hidden % (candidate * 8) == 0:
+            tpb = candidate
+            break
+    return dict(
+        direct=0,
+        max_ctas=_SM103_TWOSHOT_MAX_CTAS,
+        consumer_ctas=0,
+        rows_per_cta=2,
+        threads_per_block=tpb,
+        clear_mode=2,
+        early_release_sum=True,
+    )
 
 
 def _rendezvous_env_describes(rank: int, world: int) -> bool:
@@ -191,6 +226,8 @@ class LamportWorkspace:
     fused_add2_mid: object = None
     fused_skip_publish_mid: object = None
     fused_quant_skip_publish_mid: object = None
+    #: Row count above which fused collectives switch from one-shot to two-shot.
+    twoshot_above: int = TWOSHOT_ABOVE
 
 
 def build_workspace(
@@ -226,17 +263,10 @@ def build_workspace(
     buffer = symm_mem.empty((_PING_PONG, world, numel), dtype=torch.bfloat16, device=dev)
     # Every slot starts not-ready, or the first exchange reads uninitialized memory as data.
     buffer.view(torch.int16).fill_(_NEG_ZERO_BF16)
-    flag_blocks = max(1, (max_rows + _TWOSHOT_ROWS_PER_CTA - 1) // _TWOSHOT_ROWS_PER_CTA)
-    flags = symm_mem.empty(
-        (_PING_PONG, _TWOSHOT_FLAG_REGIONS, flag_blocks), dtype=torch.int32, device=dev
-    ).zero_()
     group = dist.group.WORLD
     name = getattr(group, "group_name", group)
     bh = symm_mem.rendezvous(buffer, group=name)
-    fh = symm_mem.rendezvous(flags, group=name)
     peer_buffers = [bh.get_buffer(peer, buffer.shape, buffer.dtype) for peer in range(world)]
-    peer_flags = [fh.get_buffer(peer, flags.shape, flags.dtype) for peer in range(world)]
-    state = torch.zeros(_SIGNAL_STATE, dtype=torch.int32, device=dev)
     try:
         mc = int(getattr(bh, "multicast_ptr", 0) or 0)
     except Exception:  # noqa: BLE001 -- no multicast on this fabric is an answer
@@ -246,21 +276,32 @@ def build_workspace(
     agreed = torch.tensor([1 if mc != 0 else 0], dtype=torch.int32, device=dev)
     dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
     use_mc = bool(agreed.item())
+    cap = torch.cuda.get_device_capability(dev)
+    is_sm103 = cap == (10, 3)
+    twoshot_opts = _twoshot_compile_opts(hidden, world, use_mc=use_mc, is_sm103=is_sm103)
+    twoshot_rows_per_cta = int(twoshot_opts.get("rows_per_cta", _TWOSHOT_ROWS_PER_CTA))
+    ws_twoshot_above = twoshot_above_for_world(world, use_mc=use_mc, is_sm103=is_sm103)
+    flag_blocks = max(1, (max_rows + twoshot_rows_per_cta - 1) // twoshot_rows_per_cta)
+    flags = symm_mem.empty(
+        (_PING_PONG, _TWOSHOT_FLAG_REGIONS, flag_blocks), dtype=torch.int32, device=dev
+    ).zero_()
+    fh = symm_mem.rendezvous(flags, group=name)
+    peer_flags = [fh.get_buffer(peer, flags.shape, flags.dtype) for peer in range(world)]
+    state = torch.zeros(_SIGNAL_STATE, dtype=torch.int32, device=dev)
 
     use_pdl = get_env_enable_pdl()
     common = dict(use_ready_flags=False, use_pdl=use_pdl)
     # Parallel-wave peer polling + L2::evict_first sentinel clearing is enabled across
     # all TP sizes on SM103; SM107 defers to the kernel's world_size >= 8 default.
-    cap = torch.cuda.get_device_capability(dev)
     if parallel_poll_peers is not None:
         parallel_poll_kw = {"parallel_poll_peers": bool(parallel_poll_peers)}
-    elif cap == (10, 3):
+    elif is_sm103:
         parallel_poll_kw = {"parallel_poll_peers": True}
     elif cap == (10, 7):
         parallel_poll_kw = {}
     else:
         parallel_poll_kw = {"parallel_poll_peers": False}
-    sm103_parallel = cap == (10, 3) and parallel_poll_kw.get("parallel_poll_peers", False)
+    sm103_parallel = is_sm103 and parallel_poll_kw.get("parallel_poll_peers", False)
     low_fused_geom: dict[str, int] = {}
     low_quant_geom: dict[str, int] = {}
     if sm103_parallel and world == 16 and hidden % (_TP16_LOW_CTAS_PER_ROW * 16) == 0:
@@ -465,6 +506,7 @@ def build_workspace(
         eps=eps,
         use_pdl=use_pdl,
         pdl_release_policy=_PDL_POLICY,
+        **twoshot_opts,
     )
     fused_twoshot_quant = None
     if twoshot_quant:
@@ -476,6 +518,7 @@ def build_workspace(
             eps=eps,
             use_pdl=use_pdl,
             pdl_release_policy=_PDL_POLICY,
+            **twoshot_opts,
         )
     return LamportWorkspace(
         hidden=hidden,
@@ -502,6 +545,7 @@ def build_workspace(
         fused_add2_mid=fused_add2_mid,
         fused_skip_publish_mid=fused_skip_publish_mid,
         fused_quant_skip_publish_mid=fused_quant_skip_publish_mid,
+        twoshot_above=ws_twoshot_above,
     )
 
 

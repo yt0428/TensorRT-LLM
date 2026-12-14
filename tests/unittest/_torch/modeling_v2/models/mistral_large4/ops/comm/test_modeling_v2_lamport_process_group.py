@@ -270,12 +270,19 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert recorded["quant_skip_publish"]["elide_self_rank"] is False
     assert ws_mc.fused_twoshot_quant == "twoshot_quant"
     assert recorded["twoshot_quant"]["pdl_release_policy"] == "output_safe"
+    # SM103 world=4 preserves HEAD two-shot defaults and TWOSHOT_ABOVE unchanged.
+    assert "direct" not in recorded["twoshot"]
+    assert "clear_mode" not in recorded["twoshot"]
+    assert tuple(ws_mc.flags.shape) == (3, 2, 8192)
+    assert ws_mc.twoshot_above == _lamport.TWOSHOT_ABOVE
+    assert ws_no_mc.twoshot_above == _lamport.TWOSHOT_ABOVE
+    assert "direct" not in recorded["pure"]
     assert ws.fused_twoshot_quant is None
     assert ws_mc.fused_mid is None
 
-    # SM103 world=8 and world=16 with hidden=6144 compile dual-geometry mid-M kernels (c4_t256)
-    # and elide_self_rank=True on skip_publish; world=16 low-M uses c8_t96.
-    for world_sz, expect_low_tpb in ((8, None), (16, 96)):
+    # SM103 world=8 and world=16 with hidden=6144 compile dual-geometry mid-M kernels (c4_t256),
+    # elide_self_rank=True on skip_publish, and 152-SM NVLS two-shot (rows_per_cta=2, tpb=768).
+    for world_sz, expect_low_tpb, expect_ts_above in ((8, None, 640), (16, 96, 384)):
         recorded.clear()
         ws_w = _lamport.build_workspace(
             hidden=6144,
@@ -291,6 +298,15 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
         assert ws_w.fused_add2_mid == "fused_add2_mid"
         assert ws_w.fused_skip_publish_mid == "fused_skip_publish_mid"
         assert ws_w.fused_quant_skip_publish_mid == "quant_skip_publish_mid"
+        assert ws_w.twoshot_above == expect_ts_above
+        assert tuple(ws_w.flags.shape) == (3, 2, 32)
+        assert recorded["twoshot"]["direct"] == 0
+        assert recorded["twoshot"]["max_ctas"] == 152
+        assert recorded["twoshot"]["consumer_ctas"] == 0
+        assert recorded["twoshot"]["rows_per_cta"] == 2
+        assert recorded["twoshot"]["threads_per_block"] == 768
+        assert recorded["twoshot"]["clear_mode"] == 2
+        assert recorded["twoshot"]["early_release_sum"] is True
         assert recorded["fused"].get("fused_threads_per_block") == expect_low_tpb
         assert recorded["quant"].get("threads_per_block") == expect_low_tpb
         assert recorded["fused_mid"]["ctas_per_row"] == 4

@@ -26,8 +26,15 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport impo
     build_workspace as build_workspace,
 )
 
-#: The most rows the one-shot fused variants take; `cute_dsl_allreduce_add_rmsnorm` runs two-shot above it.
+#: The default row cutoff above which fused collectives switch to two-shot; per-workspace
+#: SM103 NVLS cutoffs live on `workspace.twoshot_above`.
 ONE_SHOT_ROWS = TWOSHOT_ABOVE
+
+
+def _twoshot_above(workspace: LamportWorkspace) -> int:
+    return int(getattr(workspace, "twoshot_above", TWOSHOT_ABOVE))
+
+
 #: NVFP4: two e2m1 codes per byte, one e4m3 scale per 16 columns.
 _E2M1_PER_BYTE = 2
 _SF_VEC = 16
@@ -373,11 +380,12 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         skip_publish: bool = False,
     ) -> torch.Tensor:
         rows = int(partial.shape[0])
+        twoshot_cutoff = _twoshot_above(workspace)
         if rows > workspace.max_rows and not torch.cuda.is_current_stream_capturing():
             raise ValueError(f"{rows} rows exceed the collective's budget of {workspace.max_rows}")
         if skip_publish:
-            if rows > TWOSHOT_ABOVE:
-                raise ValueError(f"skip_publish is one-shot only ({rows} rows > {TWOSHOT_ABOVE})")
+            if rows > twoshot_cutoff:
+                raise ValueError(f"skip_publish is one-shot only ({rows} rows > {twoshot_cutoff})")
             if workspace.fused_skip_publish is None:
                 raise ValueError("the workspace was built without skip_publish support")
             compiled = (
@@ -385,7 +393,7 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
                 if rows >= MID_ROWS_MIN and workspace.fused_skip_publish_mid is not None
                 else workspace.fused_skip_publish
             )
-        elif rows > TWOSHOT_ABOVE:
+        elif rows > twoshot_cutoff:
             compiled = workspace.fused_twoshot
         elif rows >= MID_ROWS_MIN and workspace.fused_mid is not None:
             compiled = workspace.fused_mid
@@ -433,8 +441,9 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         ):
             raise ValueError("residual_out must match residual shape, dtype, and device")
         if skip_publish:
-            assert rows <= TWOSHOT_ABOVE, (
-                f"skip_publish is one-shot only ({rows} rows > {TWOSHOT_ABOVE})"
+            twoshot_cutoff = _twoshot_above(workspace)
+            assert rows <= twoshot_cutoff, (
+                f"skip_publish is one-shot only ({rows} rows > {twoshot_cutoff})"
             )
             assert workspace.fused_skip_publish is not None, (
                 "the workspace was built without skip_publish support"
@@ -491,11 +500,12 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
         skip_publish: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         rows = int(partial.shape[0])
+        twoshot_cutoff = _twoshot_above(workspace)
         check_rows(rows, workspace)
         norm = torch.empty_like(partial)
         if skip_publish:
-            if rows > ONE_SHOT_ROWS:
-                raise ValueError(f"skip_publish is one-shot only ({rows} rows > {ONE_SHOT_ROWS})")
+            if rows > twoshot_cutoff:
+                raise ValueError(f"skip_publish is one-shot only ({rows} rows > {twoshot_cutoff})")
             if workspace.fused_quant_skip_publish is None:
                 raise ValueError("the workspace was built without skip_publish support")
             compiled = (
@@ -503,7 +513,7 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
                 if rows >= MID_ROWS_MIN and workspace.fused_quant_skip_publish_mid is not None
                 else workspace.fused_quant_skip_publish
             )
-        elif rows <= ONE_SHOT_ROWS:
+        elif rows <= twoshot_cutoff:
             compiled = (
                 workspace.fused_quant_mid
                 if rows >= MID_ROWS_MIN and workspace.fused_quant_mid is not None
@@ -565,8 +575,9 @@ class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
         if skip_publish:
-            assert rows <= ONE_SHOT_ROWS, (
-                f"skip_publish is one-shot only ({rows} rows > {ONE_SHOT_ROWS})"
+            twoshot_cutoff = _twoshot_above(workspace)
+            assert rows <= twoshot_cutoff, (
+                f"skip_publish is one-shot only ({rows} rows > {twoshot_cutoff})"
             )
             assert workspace.fused_quant_skip_publish is not None, (
                 "the workspace was built without skip_publish support"
@@ -625,7 +636,7 @@ class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
     ) -> torch.Tensor:
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
-        if rows <= ONE_SHOT_ROWS:
+        if rows <= _twoshot_above(workspace):
             assert workspace.fused_add2 is not None, (
                 "the workspace was built without add_second_input"
             )
@@ -675,7 +686,7 @@ class CuteDslAllreduceAdd2Rmsnorm(OpWrapper):
     ) -> None:
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
-        if rows <= ONE_SHOT_ROWS:
+        if rows <= _twoshot_above(workspace):
             assert workspace.fused_add2 is not None, (
                 "the workspace was built without add_second_input"
             )

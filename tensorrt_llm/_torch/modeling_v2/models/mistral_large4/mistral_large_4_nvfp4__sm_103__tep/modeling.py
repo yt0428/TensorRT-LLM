@@ -1536,7 +1536,8 @@ class PrefillTarget:
                 del partial
                 routed, shared = self._mlp(o, L, xq, xs, shared_buf=shared_buf)
                 del o, xq, xs
-                if rows <= _LAMPORT_ONE_SHOT_ROWS:
+                twoshot_cutoff = getattr(core._lamport, "twoshot_above", _LAMPORT_ONE_SHOT_ROWS)
+                if rows <= twoshot_cutoff:
                     x = allreduce_add2_rmsnorm(
                         routed,
                         shared,
