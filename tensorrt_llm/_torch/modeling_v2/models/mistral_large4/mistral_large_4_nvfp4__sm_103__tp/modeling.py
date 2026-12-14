@@ -239,17 +239,28 @@ from ..runtime_hooks import build_tp_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from ..weights_tp import prepare_decode_v_b
 from . import weights as _weights
+from .ops.gemm.ml4_bf16_fused_gemv import BF16_FUSED_MAX_TOKENS as _ML4_BF16_FUSED_MAX_TOKENS
+from .ops.gemm.ml4_bf16_fused_gemv import (
+    ml4_ix_wk_wp_cache_update,
+    ml4_wkv_a_rmsnorm_rope_append,
+    precompile_ix_wk_wp,
+    precompile_wkv_a_append,
+)
 from .ops.gemm.ml4_ix_q_fused import DEFAULT_MAX_TOKENS as _ML4_IXQ_DEFAULT_MAX_TOKENS
 from .ops.gemm.ml4_ix_q_fused import TRITON_LN_MIN_TOKENS as _ML4_IXQ_TRITON_MIN_TOKENS
 from .ops.gemm.ml4_ix_q_fused import ml4_ix_q_fused
 from .ops.gemm.ml4_ix_q_fused import precompile as precompile_ml4_ix_q_fused
 from .ops.gemm.ml4_mx_gemv import MAX_TOKENS as _ML4_GEMV_MAX_TOKENS
 from .ops.gemm.ml4_mx_gemv import MMA_WIDTHS as _ML4_GEMV_MMA_WIDTHS
+from .ops.gemm.ml4_mx_gemv import Q_ABSORB_MAX_TOKENS as _ML4_Q_ABSORB_GEMV_MAX_TOKENS
 from .ops.gemm.ml4_mx_gemv import (
     ar_push_tuple_from_lamport,
     ml4_mx_gemv,
+    ml4_mx_gemv_q_absorb,
     ml4_mx_gemv_swiglu,
+    precompile_q_absorb,
     prepare_r128c4_weight_scale,
+    serves_q_absorb,
 )
 from .ops.gemm.ml4_mx_gemv import precompile as precompile_ml4_gemv
 from .ops.moe.ml4_moe_kernel import HIDDEN as _ML4_MOE_HIDDEN
@@ -453,6 +464,16 @@ def _precompile_target_gemv(
         if not use_q_absorb:
             precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=True, ssmax_apply_rope=True)
         precompile_ml4_gemv(L0.wq, L0.wq_s_r128c4, m, ssmax_rope=False)
+    if (
+        core.kv_lora == 512
+        and core.qk_dim == 128
+        and core.rope_dim == 64
+        and serves_q_absorb(L0.wq.shape[0], L0.wq.shape[1], 1)
+    ):
+        precompile_q_absorb(L0.wq, L0.wq_s_r128c4, True, pos_dtype=torch.int32)
+        precompile_q_absorb(L0.wq, L0.wq_s_r128c4, False, pos_dtype=torch.int32)
+    if ix_layer is not None and core.hidden % 2048 == 0:
+        precompile_ix_wk_wp(core.hidden, L0.wq.device, pos_dtype=torch.int32)
     if use_q_absorb and core.max_num_tokens > 0:
         qa_rows = [1] + ([17] if core.max_num_tokens > 16 else [])
         dummy_rope = torch.zeros((1, core.rope_dim), dtype=torch.float32, device=L0.wq.device)
@@ -863,6 +884,18 @@ class MistralLarge4TpModelingV2(DecoderModel):
                 contiguous: build_ix_k_cache(dev, is_neox=False, cache_contiguous=contiguous)
                 for contiguous in (False, True)
             }
+        if (
+            self.kv_lora == 512
+            and self.rope_dim == 64
+            and self.hidden % 2048 == 0
+            and md.tokens_per_block > 0
+        ):
+            precompile_wkv_a_append(
+                self.hidden,
+                torch.device("cuda", dev),
+                tpb=md.tokens_per_block,
+                pos_dtype=torch.int32,
+            )
         max_shard = max_shard_for_world(self.tp_size)
         if (
             self._hist_workspace is not None
@@ -1868,20 +1901,68 @@ class DecodeTarget:
         flashinfer_rmsnorm(kv, L.kv_norm, core.eps, out=nope_lat[:, : core.kv_lora])
         return nope_lat
 
+    def _append_latent(self, step, x, pos, req_idx, L, nope_lat):
+        """Compute `[RMSNorm(c_kv) | k_pe]` and append to the fp8_ds_mla latent pool."""
+        core = self.core
+        if (
+            x.shape[0] <= _ML4_BF16_FUSED_MAX_TOKENS
+            and pos.dtype == torch.int32
+            and core.kv_lora == 512
+            and core.rope_dim == 64
+            and core.hidden % 2048 == 0
+        ):
+            ml4_wkv_a_rmsnorm_rope_append(
+                x,
+                L.wkv_a,
+                L.kv_norm,
+                core.eps,
+                pos,
+                core._rope.indexer,
+                req_idx,
+                step["block_table"],
+                step["latent_pool"],
+                core._pool_row[L.index],
+                L.rope,
+            )
+            return
+        lat = self._latent(x, L, nope_lat)
+        ds_mla_rope_append(
+            lat, None, pos, core._rope.indexer, req_idx,
+            step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
+        )  # fmt: skip
+
     def _indexer_keys(self, step, x, pos, L):
-        """Project and scatter this step's indexer keys directly from the strided `kw` slice."""
+        """Project and scatter this step's indexer keys, returning `kw_w` `[rows, 32]`."""
         core = self.core
         ix = L.indexer
         table = core._rope.indexer if ix.rope else core._rope.identity
-        kw = cublas_mm(x, ix.wk_wp)
         k_pool = step["ix_pools"][L.index]
+        if (
+            x.shape[0] <= _ML4_BF16_FUSED_MAX_TOKENS
+            and pos.dtype == torch.int32
+            and core.idx_dim == 128
+            and core.rope_dim == 64
+            and core.hidden % 2048 == 0
+        ):
+            return ml4_ix_wk_wp_cache_update(
+                x,
+                ix.wk_wp,
+                ix.k_norm_w,
+                ix.k_norm_b,
+                pos,
+                table,
+                k_pool,
+                step["slot_mapping_fp8"],
+                step["slot_mapping_scale"],
+            )
+        kw = cublas_mm(x, ix.wk_wp)
         cute_dsl_indexer_k_cache_update(
             kw[:, : core.idx_dim], ix.k_norm_w, ix.k_norm_b, pos,
             table.view(-1, 2, core.rope_dim // 2), k_pool,
             step["slot_mapping_fp8"], step["slot_mapping_scale"], x.shape[0],
             is_neox=False, compiled=core._ix_k[k_pool.is_contiguous()], validate=False,
         )  # fmt: skip
-        return kw
+        return kw[:, core.idx_dim :]
 
     def _indexer(
         self,
@@ -1925,7 +2006,7 @@ class DecodeTarget:
             core.idx_weight_scale,
             q_fp8,
             weights,
-            kw_w=kw[:, core.idx_dim :],
+            kw_w=kw,
             weight_scale_dg=ix.wq_b_s,
             keys_ready=keys_ready,
         )
@@ -2111,14 +2192,19 @@ class DecodeTarget:
             if L.indexer is not None and not skip_gen:
                 self._indexer(step, x, pos, L, topk_buf, False, iss, kw=kw, keys_ready=keys_ready)
             if latent_on_main:
-                lat = self._latent(x, L, s.nope_lat)
-                ds_mla_rope_append(
-                    lat, None, pos, core._rope.indexer, req_idx,
-                    step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
-                )  # fmt: skip
+                self._append_latent(step, x, pos, req_idx, L, s.nope_lat)
 
+        use_single_q_absorb = (
+            rows <= _ML4_Q_ABSORB_GEMV_MAX_TOKENS
+            and pos.dtype == torch.int32
+            and core.kv_lora == 512
+            and core.qk_dim == 128
+            and core.rope_dim == 64
+            and serves_q_absorb(L.wq.shape[0], L.wq.shape[1], rows)
+        )
         use_fused_q_absorb = (
-            rows <= _ML4_Q_ABSORB_MAX_TOKENS
+            not use_single_q_absorb
+            and rows <= _ML4_Q_ABSORB_MAX_TOKENS
             and core.heads in _ML4_Q_ABSORB_HEADS
             and core.kv_lora == 512
             and core.qk_dim == 128
@@ -2127,7 +2213,20 @@ class DecodeTarget:
         )
 
         def query():
-            if use_fused_q_absorb:
+            if use_single_q_absorb:
+                ml4_mx_gemv_q_absorb(
+                    x,
+                    L.wq,
+                    L.wq_s_r128c4,
+                    L.k_b,
+                    pos,
+                    L.ssmax_s,
+                    L.ssmax_b,
+                    fq,
+                    L.rope,
+                    rope_table=rope_table,
+                )
+            elif use_fused_q_absorb:
                 q = ml4_mx_gemv(x, L.wq, L.wq_s_r128c4, weight_scale_dg=L.wq_s)
                 q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
                 ssmax_q_absorb_rope(
@@ -2175,11 +2274,7 @@ class DecodeTarget:
                     torch.transpose(fq[..., : core.kv_lora], 0, 1),
                 )  # fmt: skip
             if L.owner and not latent_on_main:
-                lat = self._latent(x, L, s.nope_lat)
-                ds_mla_rope_append(
-                    lat, None, pos, core._rope.indexer, req_idx,
-                    step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
-                )  # fmt: skip
+                self._append_latent(step, x, pos, req_idx, L, s.nope_lat)
 
         if (L.indexer is not None and not skip_gen) or latent_on_main:
             _run_parallel_in_capture(select, query, self._latent_fork, self._latent_join, side)

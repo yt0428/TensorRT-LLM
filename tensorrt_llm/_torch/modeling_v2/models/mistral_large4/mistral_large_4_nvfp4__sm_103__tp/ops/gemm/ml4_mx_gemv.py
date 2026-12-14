@@ -40,16 +40,22 @@ __all__ = [
     "ML4_GEMV_CONFIGS",
     "ML4_GEMV_MAX_M",
     "ML4_PROJECTIONS",
+    "Q_ABSORB_CONFIGS",
+    "Q_ABSORB_MAX_TOKENS",
     "Ml4MxGemv",
+    "Ml4MxGemvQAbsorb",
     "Ml4MxGemvSwiglu",
     "ar_push_tuple_from_lamport",
     "get_config",
     "ml4_mx_gemv",
+    "ml4_mx_gemv_q_absorb",
     "ml4_mx_gemv_swiglu",
     "precompile",
+    "precompile_q_absorb",
     "prepare_r128c4_weight_scale",
     "r128c4_to_deepgemm_weight_scale",
     "serves",
+    "serves_q_absorb",
 ]
 
 MAX_TOKENS = 48
@@ -860,5 +866,351 @@ class Ml4MxGemvSwiglu(OpWrapper):
             )
 
 
+Q_ABSORB_MAX_TOKENS = 8
+Q_ABSORB_CONFIGS: dict[tuple[int, int], tuple[int, int, int]] = {
+    (512, 6144): (8, 6, 0),  # TP16: 4 heads x 8 = 32 CTAs (beats split=16 cluster overhead)
+    (1024, 6144): (8, 4, 0),  # TP8: 8 heads x 8 = 64 CTAs (matches ML4_GEMV_CONFIGS)
+    (2048, 6144): (4, 12, 0),  # TP4: 16 heads x 4 = 64 CTAs (matches ML4_GEMV_CONFIGS)
+}
+_Q_ABSORB_COMPILED: dict[tuple, object] = {}
+
+
+def _q_absorb_smem_bytes(ring: int, tiles: int, split: int, is_rope: bool) -> int:
+    nope = 64 if is_rope else 128
+    kb_cols = 512 // split
+    return (
+        ring * (128 * 128)
+        + ((ring * 512 + 1023) // 1024) * 1024
+        + tiles * (8 * 128)
+        + ((tiles * 512 + 1023) // 1024) * 1024
+        + ((nope * kb_cols * 2 + 1023) // 1024) * 1024
+        + nope * 16
+        + split * (128 // split) * (8 + 4) * 4
+        + (2048 if is_rope else 0)
+        + 2048
+    )
+
+
+def serves_q_absorb(n: int, k: int, m: int, *, cfg: Optional[tuple] = None) -> bool:
+    """Return True iff ``(m, n, k)`` is served by the fused ``wq + ssmax + rope + k_b`` kernel."""
+    if m <= 0 or m > Q_ABSORB_MAX_TOKENS or n % 128 != 0 or k % 128 != 0:
+        return False
+    resolved = cfg or Q_ABSORB_CONFIGS.get((n, k))
+    if resolved is None:
+        return False
+    split = int(resolved[0])
+    if split not in (4, 8, 16) or (k // 128) % split != 0:
+        return False
+    tiles = (k // 128) // split
+    return _q_absorb_smem_bytes(min(int(resolved[1]), tiles, 2), tiles, split, False) <= _SMEM_LIMIT
+
+
+def _run_q_absorb(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    k_b: torch.Tensor,
+    positions: torch.Tensor,
+    ss_s: torch.Tensor,
+    ss_b: torch.Tensor,
+    out: torch.Tensor,
+    is_rope: bool,
+    rope_table: Optional[torch.Tensor] = None,
+    *,
+    cfg: Optional[tuple] = None,
+    use_pdl: Optional[bool] = None,
+    compile_only: bool = False,
+) -> Optional[torch.Tensor]:
+    import cuda.bindings.driver as cuda_driver
+    import cutlass.cute as cute
+
+    from ...kernels.gemm import _ml4_mx_gemv_dsl as base_dsl
+    from ...kernels.gemm import _ml4_mx_gemv_q_absorb_dsl as qa_dsl
+
+    if x.dtype != torch.bfloat16 or x.dim() != 2 or not x.is_contiguous() or x.data_ptr() % 16 != 0:
+        return None
+    m, k = x.shape
+    n, w_k = weight.shape
+    if w_k != k or not serves_q_absorb(n, k, m, cfg=cfg):
+        return None
+    heads = n // 128
+    nope = 64 if is_rope else 128
+    if (
+        k_b.dtype != torch.bfloat16
+        or not k_b.is_contiguous()
+        or tuple(k_b.shape) != (heads, nope, 512)
+        or positions.dtype not in (torch.int32, torch.int64)
+        or not positions.is_contiguous()
+        or tuple(positions.shape) != (m,)
+        or ss_s.dtype != torch.bfloat16
+        or ss_b.dtype != torch.bfloat16
+        or tuple(ss_s.shape) != (heads,)
+        or tuple(ss_b.shape) != (heads,)
+        or out.dtype != torch.bfloat16
+        or tuple(out.shape) != (m, heads, 576)
+        or out.stride(2) != 1
+        or out.stride(0) % 8 != 0
+        or out.stride(1) % 8 != 0
+        or out.data_ptr() % 16 != 0
+    ):
+        return None
+    rope_ptr = 0
+    rope_max_pos = 0
+    if is_rope:
+        if (
+            rope_table is None
+            or rope_table.dim() != 2
+            or rope_table.shape[1] != 64
+            or rope_table.dtype != torch.float32
+            or not rope_table.is_contiguous()
+        ):
+            return None
+        rope_ptr = int(rope_table.data_ptr())
+        rope_max_pos = int(rope_table.shape[0] - 1)
+
+    resolved = cfg or Q_ABSORB_CONFIGS[(n, k)]
+    split = int(resolved[0])
+    tiles = (k // 128) // split
+    ring = min(int(resolved[1]), tiles)
+    while ring > 2 and _q_absorb_smem_bytes(ring, tiles, split, bool(is_rope)) > _SMEM_LIMIT:
+        ring -= 1
+    contig = bool(resolved[2]) if len(resolved) > 2 else _CONTIG
+    a_tmem = bool(resolved[3]) if len(resolved) > 3 else _A_TMEM
+    if a_tmem and base_dsl.tmem_cols(ring, 1, True, tiles, qa_dsl.Q_ABSORB_MMA_N) > 512:
+        a_tmem = False
+    pos_i64 = positions.dtype == torch.int64
+    if use_pdl is None:
+        use_pdl = get_env_enable_pdl()
+
+    key = (n, k, split, ring, contig, a_tmem, bool(is_rope), pos_i64, bool(use_pdl))
+    dev = x.device
+    w0 = weight.view(torch.uint8)
+    wsf0 = weight_scale.view(torch.uint8).reshape(-1)
+    kb_u16 = k_b.view(torch.uint16).reshape(heads * nope, 512)
+    x_words = x.view(torch.int32).reshape(-1)
+
+    tensor_args = (_arg(w0), _arg(wsf0), _arg(kb_u16), _arg(x_words))
+    scalar_args = (
+        int(m),
+        int(positions.data_ptr()),
+        int(ss_s.data_ptr()),
+        int(ss_b.data_ptr()),
+        int(out.data_ptr()),
+        int(ss_s.stride(0)),
+        int(ss_b.stride(0)),
+        int(out.stride(0)),
+        int(out.stride(1)),
+        rope_ptr,
+        rope_max_pos,
+    )
+    stream = cuda_driver.CUstream(torch.cuda.current_stream(dev).cuda_stream)
+
+    fn = _Q_ABSORB_COMPILED.get(key)
+    if fn is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"ml4_mx_gemv_q_absorb must be precompiled before CUDA graph capture for "
+                f"shape ({m}, {n}, {k}, is_rope={is_rope})"
+            )
+        with _LOCK:
+            fn = _Q_ABSORB_COMPILED.get(key)
+            if fn is None:
+                kernel_obj = qa_dsl.Ml4MxGemvQAbsorbKernel(
+                    n_out=n,
+                    k_in=k,
+                    split=split,
+                    ring=ring,
+                    contig=contig,
+                    a_tmem=a_tmem,
+                    is_rope=bool(is_rope),
+                    pos_i64=pos_i64,
+                    use_pdl=bool(use_pdl),
+                )
+                fn = _Q_ABSORB_COMPILED[key] = cute.compile(
+                    kernel_obj,
+                    *tensor_args,
+                    *scalar_args,
+                    stream,
+                )
+    if not compile_only:
+        fn(*tensor_args, *scalar_args, stream)
+    return out
+
+
+def precompile_q_absorb(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    is_rope: bool,
+    *,
+    pos_dtype: torch.dtype = torch.int32,
+    use_pdl: Optional[bool] = None,
+    cfg: Optional[tuple] = None,
+) -> bool:
+    """Precompile ``Ml4MxGemvQAbsorbKernel`` for ``(weight.shape, is_rope, pos_dtype)``."""
+    n, k = tuple(weight.shape)
+    if not serves_q_absorb(n, k, 1, cfg=cfg):
+        return False
+    dev = weight.device
+    heads = n // 128
+    nope = 64 if is_rope else 128
+    x = torch.zeros((1, k), dtype=torch.bfloat16, device=dev)
+    k_b = torch.zeros((heads, nope, 512), dtype=torch.bfloat16, device=dev)
+    pos = torch.zeros((1,), dtype=pos_dtype, device=dev)
+    ss_s = torch.zeros((heads,), dtype=torch.bfloat16, device=dev)
+    ss_b = torch.ones((heads,), dtype=torch.bfloat16, device=dev)
+    out = torch.empty((1, heads, 576), dtype=torch.bfloat16, device=dev)
+    rope_table = torch.zeros((1, 64), dtype=torch.float32, device=dev) if is_rope else None
+    res = _run_q_absorb(
+        x,
+        weight,
+        weight_scale,
+        k_b,
+        pos,
+        ss_s,
+        ss_b,
+        out,
+        is_rope,
+        rope_table,
+        cfg=cfg,
+        use_pdl=use_pdl,
+        compile_only=True,
+    )
+    return res is not None
+
+
+class Ml4MxGemvQAbsorb(OpWrapper):
+    """Single-launch ``wq + SSMax + RoPE + q_nope @ k_b -> fused_q[M, H, 576]`` for M <= 8."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="ML4 SM103 TP8 wq+ssmax+rope+k_b RoPE M=4 (H=8, split=16)",
+            spec=dict(m=4, heads=8, rope=True),
+        ),
+        Cell(
+            why="ML4 SM103 TP8 wq+ssmax+rope+k_b RoPE M=8 (H=8, split=16)",
+            spec=dict(m=8, heads=8, rope=True),
+        ),
+        Cell(
+            why="ML4 SM103 TP8 wq+ssmax+k_b NoPE M=4 (H=8, split=16)",
+            spec=dict(m=4, heads=8, rope=False),
+        ),
+        Cell(
+            why="ML4 SM103 TP16 wq+ssmax+rope+k_b RoPE M=4 (H=4, split=16)",
+            spec=dict(m=4, heads=4, rope=True),
+        ),
+        Cell(
+            why="ML4 SM103 TP16 wq+ssmax+k_b NoPE M=8 (H=4, split=16)",
+            spec=dict(m=8, heads=4, rope=False),
+        ),
+    )
+
+    def __call__(
+        self,
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        k_b: torch.Tensor,
+        positions: torch.Tensor,
+        ss_s: torch.Tensor,
+        ss_b: torch.Tensor,
+        out: torch.Tensor,
+        is_rope: bool,
+        rope_table: Optional[torch.Tensor] = None,
+        *,
+        cfg: Optional[tuple] = None,
+        use_pdl: Optional[bool] = None,
+    ) -> torch.Tensor:
+        res = _run_q_absorb(
+            input,
+            weight,
+            weight_scale,
+            k_b,
+            positions,
+            ss_s,
+            ss_b,
+            out,
+            is_rope,
+            rope_table,
+            cfg=cfg,
+            use_pdl=use_pdl,
+        )
+        if res is None:
+            raise ValueError(
+                f"ml4_mx_gemv_q_absorb: unsupported operands "
+                f"(x={tuple(input.shape)}, w={tuple(weight.shape)}, k_b={tuple(k_b.shape)}, "
+                f"is_rope={is_rope})"
+            )
+        return res
+
+    def reference(
+        self,
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        k_b: torch.Tensor,
+        positions: torch.Tensor,
+        ss_s: torch.Tensor,
+        ss_b: torch.Tensor,
+        out: torch.Tensor,
+        is_rope: bool,
+        rope_table: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        del kwargs
+        m = input.shape[0]
+        heads = weight.shape[0] // 128
+        nope = 64 if is_rope else 128
+        q = _reference_linear(input, weight, weight_scale).reshape(m, heads, 128)
+        ref_out = torch.empty_like(out)
+        scaled = torch.empty_like(q)
+        _ssmax_fused_q(
+            q,
+            positions,
+            ss_s,
+            ss_b,
+            scaled,
+            ref_out[..., 512:],
+            is_rope,
+            rope_table=rope_table,
+        )
+        ref_out[..., :512].copy_(
+            torch.bmm(scaled[..., :nope].float().transpose(0, 1), k_b.float())
+            .transpose(0, 1)
+            .to(torch.bfloat16)
+        )
+        return ref_out
+
+    def is_valid(
+        self,
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        k_b: torch.Tensor,
+        positions: torch.Tensor,
+        ss_s: torch.Tensor,
+        ss_b: torch.Tensor,
+        out: torch.Tensor,
+        is_rope: bool,
+        rope_table: Optional[torch.Tensor] = None,
+        *,
+        cfg: Optional[tuple] = None,
+        use_pdl: Optional[bool] = None,
+    ) -> None:
+        del weight_scale, use_pdl
+        m, k = input.shape
+        n, w_k = weight.shape
+        assert w_k == k and serves_q_absorb(n, k, m, cfg=cfg)
+        heads = n // 128
+        nope = 64 if is_rope else 128
+        assert tuple(k_b.shape) == (heads, nope, 512) and k_b.is_contiguous()
+        assert tuple(out.shape) == (m, heads, 576) and out.stride(2) == 1
+        assert tuple(positions.shape) == (m,)
+        assert tuple(ss_s.shape) == (heads,) and tuple(ss_b.shape) == (heads,)
+        if is_rope:
+            assert rope_table is not None and rope_table.shape[1] == 64
+
+
 ml4_mx_gemv = Ml4MxGemv()
+ml4_mx_gemv_q_absorb = Ml4MxGemvQAbsorb()
 ml4_mx_gemv_swiglu = Ml4MxGemvSwiglu()

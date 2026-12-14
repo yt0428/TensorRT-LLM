@@ -2284,6 +2284,19 @@ def _dsmla_coop_direct_vup_kernel(
     prims.bar_warp_sync(0xFFFFFFFF)
 
     if cutlass.const_expr(num_kt > 1):
+        if cutlass.const_expr(num_kt == 2):
+            # For num_kt == 2 (num_splits == 16), sKV[0] (72 KB) is dead as soon as kt=0's PV MMA
+            # completes (kv_empty[0]), while W_IDX is idle. Prefetch v_b (<= 64 KB) into sKV[0]
+            # immediately so HBM latency overlaps with all of kt=1 + W_CORR + barrier + combine.
+            if warp == W_IDX:
+                _wait(kv_empty.data_ptr(), cutlass.Int32(0))
+                if prims.elect_sync():
+                    prims.mbarrier_arrive_expect_tx(vb_bar, v_bytes)
+                    src0 = vb_base_addr + (
+                        cutlass.Int64(head_base) * cutlass.Int64(128) + cutlass.Int64(v_slot)
+                    ) * cutlass.Int64(D_NOPE * 2)
+                    _cp_async_bulk_1d(sVb_addr, src0, cutlass.Int32(v_bytes), vb_bar_addr)
+                prims.bar_warp_sync(0xFFFFFFFF)
         if cutlass.const_expr(num_kt > 2):
             if warp == W_IDX:
                 for kt in cutlass.range(1, num_kt, 1, unroll=1):
@@ -2527,7 +2540,7 @@ def _dsmla_coop_direct_vup_kernel(
                     prims.tcgen05_commit(p_empty.data_ptr() + pst, group=prims.CTAGroup.CTA_1)
                 prims.tcgen05_commit(o_full, group=prims.CTAGroup.CTA_1)
             prims.bar_warp_sync(0xFFFFFFFF)
-        if cutlass.const_expr(not has_ded_vb):
+        if cutlass.const_expr((not has_ded_vb) and (num_kt != 2)):
             _wait(o_full, (cutlass.Int32(num_kt) - cutlass.Int32(1)) % cutlass.Int32(2))
             if prims.elect_sync():
                 prims.mbarrier_arrive_expect_tx(vb_bar, v_bytes)

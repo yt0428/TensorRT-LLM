@@ -641,11 +641,11 @@ def test_global_split_row_gate(num_sms, global_fns, global_rows) -> None:
         assert pick_vup_blocks(4, 8, 152) == 8
         assert pick_vup_blocks(8, 8, 152) == 4
         assert pick_vup_blocks(16, 8, 152) == 2
-        assert _coop_direct_vup_modes(4) == ((32, False),)
+        assert _coop_direct_vup_modes(4) == ((32, False), (16, False))
         assert _coop_direct_vup_modes(8) == ((32, True), (32, False))
         assert _coop_direct_vup_modes(16) == ((32, True),)
         assert _coop_direct_vup_key(4, 4, 32) == (32, False)
-        assert _coop_direct_vup_key(4, 8, 16) is None
+        assert _coop_direct_vup_key(4, 8, 16) == (16, False)
         assert _coop_direct_vup_key(4, 16, 8) is None
         assert _coop_direct_vup_key(4, 20, 4) is None
         assert _coop_direct_vup_key(8, 1, 32) == (32, True)
