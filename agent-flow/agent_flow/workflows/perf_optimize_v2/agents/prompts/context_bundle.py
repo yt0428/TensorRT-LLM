@@ -49,6 +49,11 @@ _RECEIPT_SUFFIX = ".receipt.yaml"
 _MAX_DIFF_CHARS = 8000
 _MAX_OVERLAY_CHARS = 4000
 _MAX_FALSIFIED_ENTRIES = 20
+_MAX_FALSIFIED_SUMMARY_CHARS = 360
+_TERMINAL_TASK_STATUSES: frozenset[str] = frozenset({"done", "failed", "abandoned"})
+_MAX_INLINE_GRAPH_TASKS = 30
+_MAX_INLINE_GRAPH_YAML_CHARS = 48_000
+_MAX_SUMMARY_TERMINAL_ROWS = 40
 
 
 def render_tag_section(tag: str) -> str:
@@ -224,7 +229,11 @@ def format_concurrency_telemetry(
     return "\n".join(lines)
 
 
-def format_graph_summary(graph: PerfGraph) -> str:
+def format_graph_summary(
+    graph: PerfGraph,
+    *,
+    max_terminal_rows: int | None = None,
+) -> str:
     """Render current ``graph.yaml`` status counts and task table."""
     if not graph.tasks:
         return "*(Task graph is currently empty — emit the initial campaign graph.)*"
@@ -238,7 +247,18 @@ def format_graph_summary(graph: PerfGraph) -> str:
         "| Task ID | Kind | Status | Priority | Pool/GPUs | Depends On | Tags |",
         "|---|---|---|---|---|---|---|",
     ]
-    for task in graph.tasks:
+    omitted_terminal = 0
+    if max_terminal_rows is None:
+        shown_tasks = list(graph.tasks)
+    else:
+        cap = max(0, int(max_terminal_rows))
+        active_tasks = [t for t in graph.tasks if t.status not in _TERMINAL_TASK_STATUSES]
+        terminal_tasks = [t for t in graph.tasks if t.status in _TERMINAL_TASK_STATUSES]
+        omitted_terminal = max(0, len(terminal_tasks) - cap)
+        kept_terminal = terminal_tasks[-cap:] if cap > 0 else []
+        kept_ids = {t.id for t in active_tasks} | {t.id for t in kept_terminal}
+        shown_tasks = [t for t in graph.tasks if t.id in kept_ids]
+    for task in shown_tasks:
         deps = ", ".join(task.depends_on) if task.depends_on else "-"
         if task.depends_on_soft:
             soft = ", ".join(f"~{d}" for d in task.depends_on_soft)
@@ -249,7 +269,72 @@ def format_graph_summary(graph: PerfGraph) -> str:
             f"| `{task.id}` | `{task.kind}` | `{task.status}`{extra} | `{task.priority}` | "
             f"`{task.pool}`/{task.gpus} | {deps} | {tags} |"
         )
+    if omitted_terminal > 0:
+        lines.append(
+            f"\n*(Omitted {omitted_terminal} older terminal task(s) from this summary table; "
+            "read full `graph.yaml` on disk if historical details are needed.)*"
+        )
     return "\n".join(lines)
+
+
+def _compact_task_dict_for_prompt(task: PerfTask) -> dict[str, Any]:
+    """Strip bulky nested serving/disagg dicts when active YAML exceeds prompt budget."""
+    data = task.as_dict()
+    for key in ("serving_config", "disagg_spec"):
+        val = data.get(key)
+        if isinstance(val, dict) and len(yaml.safe_dump(val, sort_keys=False)) > 600:
+            data[key] = f"<omitted {len(val)}-key dict; see graph.yaml>"
+    return data
+
+
+def _render_planner_graph_section(
+    graph: PerfGraph,
+    *,
+    graph_path: Path,
+    proposed_graph_path: Path,
+    max_attempts: int,
+) -> str:
+    """Render ``## Current Task Graph`` with bounded prompt size on large graphs."""
+    header = f"## Current Task Graph (`graph.yaml`, max_attempts={max_attempts})"
+    if len(graph.tasks) <= _MAX_INLINE_GRAPH_TASKS:
+        full_yaml = yaml.safe_dump(
+            {"tasks": [t.as_dict() for t in graph.tasks]},
+            sort_keys=False,
+            allow_unicode=True,
+        ).strip()
+        if len(full_yaml) <= _MAX_INLINE_GRAPH_YAML_CHARS:
+            return f"{header}\n\n{format_graph_summary(graph)}\n\n```yaml\n{full_yaml}\n```"
+
+    summary_md = format_graph_summary(graph, max_terminal_rows=_MAX_SUMMARY_TERMINAL_ROWS)
+    active_tasks = [t for t in graph.tasks if t.status not in _TERMINAL_TASK_STATUSES]
+    terminal_count = len(graph.tasks) - len(active_tasks)
+    active_yaml = yaml.safe_dump(
+        {"tasks": [t.as_dict() for t in active_tasks]},
+        sort_keys=False,
+        allow_unicode=True,
+    ).strip()
+    compacted_note = ""
+    if len(active_yaml) > _MAX_INLINE_GRAPH_YAML_CHARS:
+        active_yaml = yaml.safe_dump(
+            {"tasks": [_compact_task_dict_for_prompt(t) for t in active_tasks]},
+            sort_keys=False,
+            allow_unicode=True,
+        ).strip()
+        compacted_note = " (bulky nested `serving_config`/`disagg_spec` dicts summarized)"
+    pointer_md = (
+        f"- Full task graph on disk (`{len(graph.tasks)}` total tasks; "
+        f"`{terminal_count}` terminal task(s) omitted from inline YAML): `{graph_path}`\n"
+        f"- When emitting `GRAPH_UPDATED`, load and update `{graph_path}` directly "
+        f"(e.g. via a Python YAML script writing `{proposed_graph_path}`) so historical "
+        "terminal task IDs referenced by `depends_on` are preserved."
+    )
+    return (
+        f"{header}\n\n"
+        f"{summary_md}\n\n"
+        f"{pointer_md}\n\n"
+        f"Active (non-terminal) tasks YAML (`{len(active_tasks)}` task(s)){compacted_note}:\n\n"
+        f"```yaml\n{active_yaml}\n```"
+    )
 
 
 def format_falsified_blacklist(
@@ -265,6 +350,8 @@ def format_falsified_blacklist(
     for entry in shown:
         hyp = entry.get("hypothesis_id") or entry.get("task_id") or "unknown"
         summary = str(entry.get("summary", "")).strip()
+        if len(summary) > _MAX_FALSIFIED_SUMMARY_CHARS:
+            summary = summary[: _MAX_FALSIFIED_SUMMARY_CHARS - 3].rstrip() + "..."
         evidence = entry.get("evidence")
         ev_str = (
             f" | evidence: `{json.dumps(evidence, sort_keys=True, ensure_ascii=False)[:240]}`"
@@ -465,16 +552,14 @@ def build_planner_prompt(
         f"## Attribution Ledger & Provisional Debt (`blackboard/ledger.yaml`)\n\n{ledger_md}"
     )
 
-    # 7. Current graph.yaml snapshot.
-    graph_yaml = yaml.safe_dump(
-        {"tasks": [t.as_dict() for t in turn.graph.tasks]},
-        sort_keys=False,
-        allow_unicode=True,
-    ).strip()
+    # 7. Current graph.yaml snapshot (bounded on large graphs).
     sections.append(
-        f"## Current Task Graph (`graph.yaml`, max_attempts={max_attempts})\n\n"
-        f"{format_graph_summary(turn.graph)}\n\n"
-        f"```yaml\n{graph_yaml}\n```"
+        _render_planner_graph_section(
+            turn.graph,
+            graph_path=ws / "graph.yaml",
+            proposed_graph_path=Path(proposed_graph_path),
+            max_attempts=max_attempts,
+        )
     )
 
     # 8. Falsified hypotheses + Layer-1 blackboard pull pointers.
