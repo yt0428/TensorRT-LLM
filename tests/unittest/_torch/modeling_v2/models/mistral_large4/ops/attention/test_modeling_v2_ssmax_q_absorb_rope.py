@@ -156,7 +156,7 @@ def test_rows_independent_and_positions_dtypes(pos_dtype: torch.dtype, rope: boo
 @pytest.mark.parametrize(
     "case",
     [
-        "tokens_gt_32",
+        "tokens_gt_128",
         "unsupported_heads",
         "wrong_kb_k",
         "overlap_q",
@@ -174,16 +174,16 @@ def test_guard_refuses(case: str) -> None:
         apply_rope=True,
     )
     q, k_b, positions, s, b, fq, rope_table = _build(spec, 17)
-    if case == "tokens_gt_32":
-        q = torch.zeros((36, 16, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
-        positions = torch.zeros((36,), dtype=torch.int32, device="cuda")
-        fq = torch.zeros((36, 16, LAT_DIM), dtype=torch.bfloat16, device="cuda")
+    if case == "tokens_gt_128":
+        q = torch.zeros((132, 16, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+        positions = torch.zeros((132,), dtype=torch.int32, device="cuda")
+        fq = torch.zeros((132, 16, LAT_DIM), dtype=torch.bfloat16, device="cuda")
     elif case == "unsupported_heads":
-        q = torch.zeros((8, 64, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
-        k_b = torch.zeros((64, ROPE_DIM, KV_LORA_RANK), dtype=torch.bfloat16, device="cuda")
-        s = torch.zeros((64,), dtype=torch.bfloat16, device="cuda")
-        b = torch.zeros((64,), dtype=torch.bfloat16, device="cuda")
-        fq = torch.zeros((8, 64, LAT_DIM), dtype=torch.bfloat16, device="cuda")
+        q = torch.zeros((8, 32, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+        k_b = torch.zeros((32, ROPE_DIM, KV_LORA_RANK), dtype=torch.bfloat16, device="cuda")
+        s = torch.zeros((32,), dtype=torch.bfloat16, device="cuda")
+        b = torch.zeros((32,), dtype=torch.bfloat16, device="cuda")
+        fq = torch.zeros((8, 32, LAT_DIM), dtype=torch.bfloat16, device="cuda")
     elif case == "wrong_kb_k":
         k_b = torch.zeros((16, HEAD_DIM, KV_LORA_RANK), dtype=torch.bfloat16, device="cuda")
     elif case == "overlap_q":

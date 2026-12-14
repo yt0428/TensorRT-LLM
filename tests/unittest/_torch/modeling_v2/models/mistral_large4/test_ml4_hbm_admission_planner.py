@@ -110,13 +110,13 @@ def test_rank_plan_cap_calibration() -> None:
     planner = Ml4HbmAwareAdmissionPlanner(rank_hbm_tokens=3_819_168, max_util_for_resume=0.985)
     assert planner.rank_plan_cap == int(3_819_168 * 0.985)
 
-    # Lever-1b max_util_for_resume=0.990 is honored directly up to MAX_PLAN_CAP_UTIL (0.990).
-    planner.configure_rank_capacity(3_858_560, 0.990)
-    assert planner.rank_plan_cap == int(3_858_560 * 0.990)
+    # max_util_for_resume=0.994 is honored directly up to MAX_PLAN_CAP_UTIL (0.994).
+    planner.configure_rank_capacity(3_858_560, 0.994)
+    assert planner.rank_plan_cap == int(3_858_560 * 0.994)
 
-    # Values above MAX_PLAN_CAP_UTIL (0.990) are clamped to 0.990.
-    planner.configure_rank_capacity(3_858_560, 0.995)
-    assert planner.rank_plan_cap == int(3_858_560 * 0.990)
+    # Values above MAX_PLAN_CAP_UTIL (0.994) are clamped to 0.994.
+    planner.configure_rank_capacity(3_858_560, 0.998)
+    assert planner.rank_plan_cap == int(3_858_560 * 0.994)
 
     # Lower max_util_for_resume values are honored directly.
     planner.configure_rank_capacity(3_819_168, 0.950)
@@ -226,9 +226,9 @@ def test_count_slack_tie_breaking_prevents_batch_skew() -> None:
 
 def test_osl_headroom_per_request_guards_fit_and_preserves_oversized_fallback() -> None:
     planner = Ml4HbmAwareAdmissionPlanner(rank_hbm_tokens=1_000_000, max_util_for_resume=0.985)
-    assert planner.osl_headroom_per_request == 1536
-    # cap = 985_000. Rank 0 has 20 active reqs -> 20 * 1536 = 30_720 OSL headroom.
-    # Raw load 900_000 + 80_000 = 980_000 <= 985_000, but effective load 930_720 + 80_000 = 1_010_720 > cap.
+    assert planner.osl_headroom_per_request == 768
+    # cap = 985_000. Rank 0 has 20 active reqs -> 20 * 768 = 15_360 OSL headroom.
+    # Raw load 900_000 + 80_000 = 980_000 <= 985_000, but effective load 915_360 + 80_000 = 995_360 > cap.
     plan_blocked = planner.plan(
         candidate_tokens=[80_000],
         candidate_forced=[False],
@@ -240,11 +240,11 @@ def test_osl_headroom_per_request_guards_fit_and_preserves_oversized_fallback() 
     )
     assert plan_blocked == []
 
-    # A 54_000 prompt fits rank 0 (930_720 + 54_000 = 984_720 <= 985_000); a second 1_000 prompt in
-    # the same round must account for the +1536 OSL headroom of the newly admitted request
-    # (984_720 + 1_536 = 986_256 > 985_000) and stay queued.
+    # A 69_000 prompt fits rank 0 (915_360 + 69_000 = 984_360 <= 985_000); a second 1_000 prompt in
+    # the same round must account for the +768 OSL headroom of the newly admitted request
+    # (984_360 + 768 + 1_000 = 986_128 > 985_000) and stay queued.
     plan_seq = planner.plan(
-        candidate_tokens=[54_000, 1_000],
+        candidate_tokens=[69_000, 1_000],
         candidate_forced=[False, False],
         rank_tokens=[900_000],
         rank_num_requests=[20],

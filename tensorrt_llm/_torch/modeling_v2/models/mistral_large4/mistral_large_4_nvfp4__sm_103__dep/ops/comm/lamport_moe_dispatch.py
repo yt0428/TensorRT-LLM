@@ -16,12 +16,13 @@ from ._moe_workspace import MoeCommWorkspace
 from ._moe_workspace import build_moe_comm_workspace as build_moe_comm_workspace
 
 #: The most ranks the kernel's row counts address.
-_MAX_WORLD = 8
+_MAX_WORLD = 16
 #: A gathered row travels zero-padded to 16 B, eight 16-bit words.
 _ROW_ALIGN = 8
 
 _ML4_DEP4 = dict(world_size=4, hidden=6144, topk=4, max_rows=2048)
 _ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, topk=4, max_rows=1024)
+_ML4_DEP16 = dict(world_size=16, nodes=4, hidden=6144, topk=4, max_rows=512)
 _MOE_LAYERS = 71
 
 
@@ -92,6 +93,24 @@ class LamportMoeDispatch(OpWrapper):
         Cell(
             why="dep8 two-node tiled multi-round push dispatch at tile-boundary ragged",
             spec=dict(_ML4_DEP8, counts=(1025, 1024, 512, 1, 2048, 36, 36, 36)),
+        ),
+        Cell(
+            why="dep16 four-node decode graph at 64 rows/rank, captured and replayed",
+            spec=dict(_ML4_DEP16, counts=(64,) * 16, graph=True, sites=_MOE_LAYERS),
+        ),
+        Cell(
+            why="dep16 four-node eager ragged counts up to the 512-row workspace limit",
+            spec=dict(
+                _ML4_DEP16,
+                counts=(512, 1, 16, 257, 1, 40, 300, 3, 128, 64, 32, 9, 511, 2, 17, 80),
+            ),
+        ),
+        Cell(
+            why="dep16 four-node tiled multi-round push dispatch at tile-boundary ragged",
+            spec=dict(
+                _ML4_DEP16,
+                counts=(513, 512, 256, 1, 1024, 36, 36, 36, 64, 64, 128, 128, 512, 16, 4, 8),
+            ),
         ),
     )
 

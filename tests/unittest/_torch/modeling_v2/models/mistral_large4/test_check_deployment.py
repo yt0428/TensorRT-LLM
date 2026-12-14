@@ -103,6 +103,7 @@ def _llm_args(*, use_v2_kv: bool = True, kv_dtype: str = "auto", tpb: int = 32) 
         ("sm103_tep", (10, 3), ("tep", 8, {}), {}, None, None),
         ("sm103_dep", (10, 3), ("dep", 4, {}), {}, None, None),
         ("sm103_dep", (10, 3), ("dep", 8, {}), {}, None, None),
+        ("sm103_dep", (10, 3), ("dep", 16, {}), {}, None, None),
         ("sm103_tp", (10, 3), ("tp", 4, {}), {}, None, None),
         ("sm103_tp", (10, 3), ("tp", 8, {}), {}, None, None),
         ("sm107_tep", (10, 7), ("tep", 4, {}), {}, None, None),

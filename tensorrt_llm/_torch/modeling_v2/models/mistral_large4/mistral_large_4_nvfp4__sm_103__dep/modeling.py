@@ -159,6 +159,7 @@ from ..common import _prefill_logits_budget as _shared_prefill_logits_budget
 from ..common import _step_common as _shared_step_common
 from ..deployment import check_deployment as _check_deployment
 from ..draft import DraftModel as _BaseDraftModel
+from ..ops.attention.ssmax_q_absorb_rope import ssmax_q_absorb_rope
 from ..runtime_hooks import build_dep_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
@@ -198,7 +199,12 @@ _ONE_SHOT_ROWS = {4: 1024, 8: 256, 16: 128}
 # Lamport symmetric ring tile rows per rank (decoupled from broadcast crossover for W>=8 tiled steps).
 _LAMPORT_TILE_ROWS = {4: 1024, 8: 1024, 16: 512}
 # World sizes using tiled Lamport with lazy MNNVL alltoall fallback.
-_A2A_WORLDS = (4, 8)
+_A2A_WORLDS = (4, 8, 16)
+# Upper decode token counts using fused ssmax_q_absorb_rope on H=64 decode steps (RoPE vs NoPE).
+_SSMAX_ABSORB_MAX_ROWS = 128
+_SSMAX_ABSORB_NOPE_MAX_ROWS = 96
+# Minimum sequence batch size where FlashMLA s_q=next_n beats s_q=1 on SM103 H=64 decode.
+_FLASH_MLA_SQ_MIN_SEQS = 20
 # Zero-record_stream event-synced side-stream shared-MLP overlap window in PrefillTarget._moe.
 _PREFILL_OVERLAP_MIN_ROWS = 2049
 _PREFILL_OVERLAP_MAX_ROWS = 16384
@@ -1727,6 +1733,7 @@ class DecodeTarget:
             else:
                 kw = self._indexer_keys(step, x, pos, L)
 
+        use_fused_q = rows <= (_SSMAX_ABSORB_MAX_ROWS if L.rope else _SSMAX_ABSORB_NOPE_MAX_ROWS)
         latent = None
         latent_on_main = L.owner and L.indexer is None and capturing
 
@@ -1736,7 +1743,13 @@ class DecodeTarget:
                 self._indexer(step, x, pos, L, topk_buf, False, kw=kw, keys_ready=keys_ready)
             if latent_on_main:
                 latent = self._latent(x, L, s.nope_lat)
-                self._latent_ready.record()
+                if use_fused_q:
+                    ds_mla_rope_append(
+                        latent, None, pos, core._rope.indexer, req_idx,
+                        step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
+                    )  # fmt: skip
+                else:
+                    self._latent_ready.record()
             return convert_req_index_to_global(
                 req_idx, step["block_table"], topk_buf, step["tokens_per_block"], core.idx_topk,
                 core._stride_factor, core._pool_row[L.kv_source],
@@ -1745,30 +1758,42 @@ class DecodeTarget:
         def query():
             q = self._linear_fp8(x, L.wq, L.wq_s)
             q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
-            ssmax_scaling_fused_q(
-                q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
-            )
-            bmm_out(
-                torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
-                torch.transpose(fq[..., : core.kv_lora], 0, 1),
-            )  # fmt: skip
-            if L.owner:
-                if latent_on_main:
-                    self._latent_ready.wait()
-                    lat = latent
-                else:
+            if use_fused_q:
+                rope_table = core._rope.indexer if L.rope else None
+                ssmax_q_absorb_rope(
+                    q3, L.k_b, pos, L.ssmax_s, L.ssmax_b, fq, L.rope, rope_table=rope_table
+                )
+                if L.owner and not latent_on_main:
                     lat = self._latent(x, L, s.nope_lat)
-                ds_mla_rope_append(
-                    lat, fq, pos, core._rope.indexer, req_idx,
-                    step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
+                    ds_mla_rope_append(
+                        lat, None, pos, core._rope.indexer, req_idx,
+                        step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
+                    )  # fmt: skip
+            else:
+                ssmax_scaling_fused_q(
+                    q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
+                )
+                bmm_out(
+                    torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
+                    torch.transpose(fq[..., : core.kv_lora], 0, 1),
                 )  # fmt: skip
+                if L.owner:
+                    if latent_on_main:
+                        self._latent_ready.wait()
+                        lat = latent
+                    else:
+                        lat = self._latent(x, L, s.nope_lat)
+                    ds_mla_rope_append(
+                        lat, fq, pos, core._rope.indexer, req_idx,
+                        step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
+                    )  # fmt: skip
 
         slots, _ = _run_parallel_in_capture(
             select, query, self._latent_fork, self._latent_join, side
         )
         lat = flash_mla_sparse_decode(
             s.fused_q, step["latent_kv"], slots, s.sched, core.softmax_scale, None,
-            topk_length=s.topk_len,
+            topk_length=s.topk_len, s_q=s.s_q,
         )  # fmt: skip
         return mla_v_up_fp8_block_scale_linear(lat, L.v_b_t, L.wo, L.wo_s)
 
@@ -1807,13 +1832,20 @@ class DecodeTarget:
             if skip_gen
             else torch.empty([rows, core.idx_topk], dtype=torch.int32, device=dev)
         )
+        next_n = rows // num_seqs
+        s_q = next_n if next_n > 1 and num_seqs >= _FLASH_MLA_SQ_MIN_SEQS else 1
+        kv_lens = step["kv_lens_cuda"][:num_seqs]
+        topk_len = (
+            torch.clamp(kv_lens, 0, core.idx_topk)
+            if s_q > 1
+            else _selection_lengths(kv_lens, next_n, core.idx_topk)
+        )
         scratch = SimpleNamespace(
             fused_q=torch.empty([rows, _FLASH_MLA_HEADS, core.lat_dim], dtype=h.dtype, device=dev),
             nope_lat=torch.zeros([rows, core.lat_dim], dtype=h.dtype, device=dev),
             sched=get_mla_metadata()[0],
-            topk_len=_selection_lengths(
-                step["kv_lens_cuda"][:num_seqs], rows // num_seqs, core.idx_topk
-            ),
+            topk_len=topk_len,
+            s_q=s_q,
         )
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)

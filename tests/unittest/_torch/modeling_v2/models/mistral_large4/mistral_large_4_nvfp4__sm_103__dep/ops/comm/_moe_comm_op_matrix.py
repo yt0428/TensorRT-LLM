@@ -708,8 +708,10 @@ def _run_one_mpi_rank() -> int:
         unified_combine,
     ):
         _validating(e)
-    WS = build_moe_comm_workspace(HIDDEN, 2048 if WORLD == 4 else 1024, RANK, WORLD)
-    if WORLD in (4, 8):
+    WS = build_moe_comm_workspace(
+        HIDDEN, 2048 if WORLD == 4 else (512 if WORLD == 16 else 1024), RANK, WORLD
+    )
+    if WORLD in (4, 8, 16):
         mapping = Mapping(
             world_size=WORLD,
             rank=RANK,

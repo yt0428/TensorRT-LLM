@@ -43,41 +43,137 @@ SLOTS = tl.constexpr(3)
 
 
 @triton.jit
-def _count(q, c0, c1, c2, c3, c4, c5, c6, c7):
+def _count(
+    q, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, WORLD: tl.constexpr
+):
     """Rank ``q``'s row count."""
-    n = tl.where(q == 0, c0, 0) + tl.where(q == 1, c1, 0) + tl.where(q == 2, c2, 0)
-    n += tl.where(q == 3, c3, 0) + tl.where(q == 4, c4, 0) + tl.where(q == 5, c5, 0)
-    return n + tl.where(q == 6, c6, 0) + tl.where(q == 7, c7, 0)
+    n = (
+        tl.where(q == 0, c0, 0)
+        + tl.where(q == 1, c1, 0)
+        + tl.where(q == 2, c2, 0)
+        + tl.where(q == 3, c3, 0)
+    )
+    if WORLD > 4:
+        n += (
+            tl.where(q == 4, c4, 0)
+            + tl.where(q == 5, c5, 0)
+            + tl.where(q == 6, c6, 0)
+            + tl.where(q == 7, c7, 0)
+        )
+    if WORLD > 8:
+        n += (
+            tl.where(q == 8, c8, 0)
+            + tl.where(q == 9, c9, 0)
+            + tl.where(q == 10, c10, 0)
+            + tl.where(q == 11, c11, 0)
+            + tl.where(q == 12, c12, 0)
+            + tl.where(q == 13, c13, 0)
+            + tl.where(q == 14, c14, 0)
+            + tl.where(q == 15, c15, 0)
+        )
+    return n
 
 
 @triton.jit
-def _rcount(q, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows):
+def _rcount(
+    q,
+    c0,
+    c1,
+    c2,
+    c3,
+    c4,
+    c5,
+    c6,
+    c7,
+    c8,
+    c9,
+    c10,
+    c11,
+    c12,
+    c13,
+    c14,
+    c15,
+    row_off,
+    tile_rows,
+    WORLD: tl.constexpr,
+):
     """Rank ``q``'s active row count in the tile ``[row_off, row_off + tile_rows)``."""
-    rem = _count(q, c0, c1, c2, c3, c4, c5, c6, c7) - row_off
+    rem = (
+        _count(q, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, WORLD)
+        - row_off
+    )
     return tl.maximum(0, tl.minimum(tile_rows, rem))
 
 
 @triton.jit
-def _offset(q, c0, c1, c2, c3, c4, c5, c6, c7):
+def _offset(
+    q, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, WORLD: tl.constexpr
+):
     """Rank ``q``'s first gathered row: the counts of the ranks before it."""
     n = tl.where(q > 0, c0, 0) + tl.where(q > 1, c1, 0) + tl.where(q > 2, c2, 0)
-    n += tl.where(q > 3, c3, 0) + tl.where(q > 4, c4, 0) + tl.where(q > 5, c5, 0)
-    return n + tl.where(q > 6, c6, 0)
+    if WORLD > 4:
+        n += (
+            tl.where(q > 3, c3, 0)
+            + tl.where(q > 4, c4, 0)
+            + tl.where(q > 5, c5, 0)
+            + tl.where(q > 6, c6, 0)
+        )
+    if WORLD > 8:
+        n += (
+            tl.where(q > 7, c7, 0)
+            + tl.where(q > 8, c8, 0)
+            + tl.where(q > 9, c9, 0)
+            + tl.where(q > 10, c10, 0)
+            + tl.where(q > 11, c11, 0)
+            + tl.where(q > 12, c12, 0)
+            + tl.where(q > 13, c13, 0)
+            + tl.where(q > 14, c14, 0)
+        )
+    return n
 
 
 @triton.jit
-def _widest(c0, c1, c2, c3, c4, c5, c6, c7):
+def _widest(
+    c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, WORLD: tl.constexpr
+):
     """The largest rank's row count."""
-    return tl.maximum(
-        tl.maximum(tl.maximum(c0, c1), tl.maximum(c2, c3)),
-        tl.maximum(tl.maximum(c4, c5), tl.maximum(c6, c7)),
-    )
+    m = tl.maximum(tl.maximum(c0, c1), tl.maximum(c2, c3))
+    if WORLD > 4:
+        m = tl.maximum(m, tl.maximum(tl.maximum(c4, c5), tl.maximum(c6, c7)))
+    if WORLD > 8:
+        m8 = tl.maximum(tl.maximum(c8, c9), tl.maximum(c10, c11))
+        m12 = tl.maximum(tl.maximum(c12, c13), tl.maximum(c14, c15))
+        m = tl.maximum(m, tl.maximum(m8, m12))
+    return m
 
 
 @triton.jit
-def _rwidest(c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows):
+def _rwidest(
+    c0,
+    c1,
+    c2,
+    c3,
+    c4,
+    c5,
+    c6,
+    c7,
+    c8,
+    c9,
+    c10,
+    c11,
+    c12,
+    c13,
+    c14,
+    c15,
+    row_off,
+    tile_rows,
+    WORLD: tl.constexpr,
+):
     """The largest rank's active row count in the tile ``[row_off, row_off + tile_rows)``."""
-    rem = _widest(c0, c1, c2, c3, c4, c5, c6, c7) - row_off
+    rem = (
+        _widest(c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, WORLD)
+        - row_off
+    )
     return tl.maximum(0, tl.minimum(tile_rows, rem))
 
 
@@ -106,7 +202,28 @@ def _advance(state, programs):
 
 
 @triton.jit
-def _store_remote(step, off, vals, mask, r0, r1, r2, r3, r4, r5, r6, WORLD: tl.constexpr):
+def _store_remote(
+    step,
+    off,
+    vals,
+    mask,
+    r0,
+    r1,
+    r2,
+    r3,
+    r4,
+    r5,
+    r6,
+    r7,
+    r8,
+    r9,
+    r10,
+    r11,
+    r12,
+    r13,
+    r14,
+    WORLD: tl.constexpr,
+):
     """Store ``vals`` to remote peer ``(rank + step + 1) % WORLD`` via a direct 16B-aligned ptr."""
     if WORLD > 1:
         if step == 0:
@@ -129,10 +246,54 @@ def _store_remote(step, off, vals, mask, r0, r1, r2, r3, r4, r5, r6, WORLD: tl.c
     if WORLD > 7:
         if step == 6:
             tl.store(r6 + off, vals, mask=mask)
+    if WORLD > 8:
+        if step == 7:
+            tl.store(r7 + off, vals, mask=mask)
+    if WORLD > 9:
+        if step == 8:
+            tl.store(r8 + off, vals, mask=mask)
+    if WORLD > 10:
+        if step == 9:
+            tl.store(r9 + off, vals, mask=mask)
+    if WORLD > 11:
+        if step == 10:
+            tl.store(r10 + off, vals, mask=mask)
+    if WORLD > 12:
+        if step == 11:
+            tl.store(r11 + off, vals, mask=mask)
+    if WORLD > 13:
+        if step == 12:
+            tl.store(r12 + off, vals, mask=mask)
+    if WORLD > 14:
+        if step == 13:
+            tl.store(r13 + off, vals, mask=mask)
+    if WORLD > 15:
+        if step == 14:
+            tl.store(r14 + off, vals, mask=mask)
 
 
 @triton.jit
-def _store_remote_all(off, vals, mask, r0, r1, r2, r3, r4, r5, r6, WORLD: tl.constexpr):
+def _store_remote_all(
+    off,
+    vals,
+    mask,
+    r0,
+    r1,
+    r2,
+    r3,
+    r4,
+    r5,
+    r6,
+    r7,
+    r8,
+    r9,
+    r10,
+    r11,
+    r12,
+    r13,
+    r14,
+    WORLD: tl.constexpr,
+):
     """Store ``vals`` to every remote peer via direct 16B-aligned peer buffer pointers."""
     if WORLD > 1:
         tl.store(r0 + off, vals, mask=mask)
@@ -148,10 +309,47 @@ def _store_remote_all(off, vals, mask, r0, r1, r2, r3, r4, r5, r6, WORLD: tl.con
         tl.store(r5 + off, vals, mask=mask)
     if WORLD > 7:
         tl.store(r6 + off, vals, mask=mask)
+    if WORLD > 8:
+        tl.store(r7 + off, vals, mask=mask)
+    if WORLD > 9:
+        tl.store(r8 + off, vals, mask=mask)
+    if WORLD > 10:
+        tl.store(r9 + off, vals, mask=mask)
+    if WORLD > 11:
+        tl.store(r10 + off, vals, mask=mask)
+    if WORLD > 12:
+        tl.store(r11 + off, vals, mask=mask)
+    if WORLD > 13:
+        tl.store(r12 + off, vals, mask=mask)
+    if WORLD > 14:
+        tl.store(r13 + off, vals, mask=mask)
+    if WORLD > 15:
+        tl.store(r14 + off, vals, mask=mask)
 
 
 @triton.jit
-def _ack_send(slot_base, rank, region, ack_off, r0, r1, r2, r3, r4, r5, r6, WORLD: tl.constexpr):
+def _ack_send(
+    slot_base,
+    rank,
+    region,
+    ack_off,
+    r0,
+    r1,
+    r2,
+    r3,
+    r4,
+    r5,
+    r6,
+    r7,
+    r8,
+    r9,
+    r10,
+    r11,
+    r12,
+    r13,
+    r14,
+    WORLD: tl.constexpr,
+):
     """Program 0 sends a 1-word non-sentinel ack to every remote peer in the active slot."""
     zero = tl.zeros((), dtype=tl.int16)
     off = slot_base + tl.cast(rank, tl.int64) * region + tl.cast(ack_off, tl.int64)
@@ -169,6 +367,22 @@ def _ack_send(slot_base, rank, region, ack_off, r0, r1, r2, r3, r4, r5, r6, WORL
         tl.store(r5 + off, zero)
     if WORLD > 7:
         tl.store(r6 + off, zero)
+    if WORLD > 8:
+        tl.store(r7 + off, zero)
+    if WORLD > 9:
+        tl.store(r8 + off, zero)
+    if WORLD > 10:
+        tl.store(r9 + off, zero)
+    if WORLD > 11:
+        tl.store(r10 + off, zero)
+    if WORLD > 12:
+        tl.store(r11 + off, zero)
+    if WORLD > 13:
+        tl.store(r12 + off, zero)
+    if WORLD > 14:
+        tl.store(r13 + off, zero)
+    if WORLD > 15:
+        tl.store(r14 + off, zero)
 
 
 @triton.jit
@@ -446,6 +660,14 @@ def _dispatch_store(codes, scales, ids, weights, r, row, lanes, CODES, SCALES, I
         "c5",
         "c6",
         "c7",
+        "c8",
+        "c9",
+        "c10",
+        "c11",
+        "c12",
+        "c13",
+        "c14",
+        "c15",
         "row_off",
         "tile_rows",
         "ack_off",
@@ -468,6 +690,14 @@ def dispatch_kernel(
     r4,
     r5,
     r6,
+    r7,
+    r8,
+    r9,
+    r10,
+    r11,
+    r12,
+    r13,
+    r14,
     state,
     rank,
     c0,
@@ -478,6 +708,14 @@ def dispatch_kernel(
     c5,
     c6,
     c7,
+    c8,
+    c9,
+    c10,
+    c11,
+    c12,
+    c13,
+    c14,
+    c15,
     region,
     row_off,
     tile_rows,
@@ -508,14 +746,76 @@ def dispatch_kernel(
     slot_base = slot.to(tl.int64) * WORLD * region
     if SYNC_ACK:
         if pid == 0:
-            _ack_send(slot_base, rank, region, ack_off, r0, r1, r2, r3, r4, r5, r6, WORLD)
+            _ack_send(
+                slot_base,
+                rank,
+                region,
+                ack_off,
+                r0,
+                r1,
+                r2,
+                r3,
+                r4,
+                r5,
+                r6,
+                r7,
+                r8,
+                r9,
+                r10,
+                r11,
+                r12,
+                r13,
+                r14,
+                WORLD,
+            )
     lanes = tl.arange(0, BLOCK)
     in_row = lanes < ROW
-    n_own = _rcount(rank, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows)
-    own = _offset(rank, c0, c1, c2, c3, c4, c5, c6, c7)
-    widest = _rwidest(c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows)
+    n_own = _rcount(
+        rank,
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+        c8,
+        c9,
+        c10,
+        c11,
+        c12,
+        c13,
+        c14,
+        c15,
+        row_off,
+        tile_rows,
+        WORLD,
+    )
+    own = _offset(rank, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, WORLD)
+    widest = _rwidest(
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+        c8,
+        c9,
+        c10,
+        c11,
+        c12,
+        c13,
+        c14,
+        c15,
+        row_off,
+        tile_rows,
+        WORLD,
+    )
     # Send: this rank's row row_off + j to rank q's slot region `rank`, or to its own outputs.
-    # Direct rotated peer pointers (r0..r6) preserve 16-byte store vectorization over NVLink.
+    # Direct rotated peer pointers (r0..r14) preserve 16-byte store vectorization over NVLink.
     if MULTI_PEER_SEND:
         for j in range(pid, n_own, programs):
             row = _dispatch_row(
@@ -538,7 +838,27 @@ def dispatch_kernel(
             dst_off = (
                 slot_base + tl.cast(rank, tl.int64) * region + tl.cast(j, tl.int64) * ROW + lanes
             )
-            _store_remote_all(dst_off, row, in_row, r0, r1, r2, r3, r4, r5, r6, WORLD)
+            _store_remote_all(
+                dst_off,
+                row,
+                in_row,
+                r0,
+                r1,
+                r2,
+                r3,
+                r4,
+                r5,
+                r6,
+                r7,
+                r8,
+                r9,
+                r10,
+                r11,
+                r12,
+                r13,
+                r14,
+                WORLD,
+            )
     else:
         for i in range(pid, n_own * WORLD, programs):
             j = i // WORLD
@@ -568,7 +888,28 @@ def dispatch_kernel(
                     + tl.cast(j, tl.int64) * ROW
                     + lanes
                 )
-                _store_remote(k - 1, dst_off, row, in_row, r0, r1, r2, r3, r4, r5, r6, WORLD)
+                _store_remote(
+                    k - 1,
+                    dst_off,
+                    row,
+                    in_row,
+                    r0,
+                    r1,
+                    r2,
+                    r3,
+                    r4,
+                    r5,
+                    r6,
+                    r7,
+                    r8,
+                    r9,
+                    r10,
+                    r11,
+                    r12,
+                    r13,
+                    r14,
+                    WORLD,
+                )
     # Receive: rank q's row j out of this rank's slot region q, clearing sentinels with
     # non-polluting streaming stores after the output writes.
     if WORLD > 1:
@@ -577,7 +918,28 @@ def dispatch_kernel(
         for i in range(pid, rem_peers * widest, programs):
             q = (i % rem_peers + 1 + rank) % WORLD
             j = i // rem_peers
-            if j < _rcount(q, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows):
+            if j < _rcount(
+                q,
+                c0,
+                c1,
+                c2,
+                c3,
+                c4,
+                c5,
+                c6,
+                c7,
+                c8,
+                c9,
+                c10,
+                c11,
+                c12,
+                c13,
+                c14,
+                c15,
+                row_off,
+                tile_rows,
+                WORLD,
+            ):
                 src = (
                     buf
                     + slot_base
@@ -591,7 +953,28 @@ def dispatch_kernel(
                     out_scales,
                     out_ids,
                     out_weights,
-                    _offset(q, c0, c1, c2, c3, c4, c5, c6, c7) + row_off + j,
+                    _offset(
+                        q,
+                        c0,
+                        c1,
+                        c2,
+                        c3,
+                        c4,
+                        c5,
+                        c6,
+                        c7,
+                        c8,
+                        c9,
+                        c10,
+                        c11,
+                        c12,
+                        c13,
+                        c14,
+                        c15,
+                        WORLD,
+                    )
+                    + row_off
+                    + j,
                     row,
                     lanes,
                     CODES,
@@ -619,6 +1002,14 @@ def dispatch_kernel(
         "c5",
         "c6",
         "c7",
+        "c8",
+        "c9",
+        "c10",
+        "c11",
+        "c12",
+        "c13",
+        "c14",
+        "c15",
         "eps",
         "row_off",
         "tile_rows",
@@ -640,6 +1031,14 @@ def combine_kernel(
     r4,
     r5,
     r6,
+    r7,
+    r8,
+    r9,
+    r10,
+    r11,
+    r12,
+    r13,
+    r14,
     state,
     rank,
     c0,
@@ -650,6 +1049,14 @@ def combine_kernel(
     c5,
     c6,
     c7,
+    c8,
+    c9,
+    c10,
+    c11,
+    c12,
+    c13,
+    c14,
+    c15,
     region,
     eps,
     row_off,
@@ -678,18 +1085,104 @@ def combine_kernel(
     slot_base = slot.to(tl.int64) * WORLD * region
     if SYNC_ACK:
         if pid == 0:
-            _ack_send(slot_base, rank, region, ack_off, r0, r1, r2, r3, r4, r5, r6, WORLD)
+            _ack_send(
+                slot_base,
+                rank,
+                region,
+                ack_off,
+                r0,
+                r1,
+                r2,
+                r3,
+                r4,
+                r5,
+                r6,
+                r7,
+                r8,
+                r9,
+                r10,
+                r11,
+                r12,
+                r13,
+                r14,
+                WORLD,
+            )
     cols = tl.arange(0, BLOCK)
     live = cols < H
-    widest = _rwidest(c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows)
+    widest = _rwidest(
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+        c8,
+        c9,
+        c10,
+        c11,
+        c12,
+        c13,
+        c14,
+        c15,
+        row_off,
+        tile_rows,
+        WORLD,
+    )
     if WORLD > 1:
         rem_peers: tl.constexpr = WORLD - 1
         for i in range(pid, rem_peers * widest, programs):
             step = i % rem_peers
             q = (step + 1 + rank) % WORLD
             j = i // rem_peers
-            if j < _rcount(q, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows):
-                r = tl.cast(_offset(q, c0, c1, c2, c3, c4, c5, c6, c7) + row_off + j, tl.int64)
+            if j < _rcount(
+                q,
+                c0,
+                c1,
+                c2,
+                c3,
+                c4,
+                c5,
+                c6,
+                c7,
+                c8,
+                c9,
+                c10,
+                c11,
+                c12,
+                c13,
+                c14,
+                c15,
+                row_off,
+                tile_rows,
+                WORLD,
+            ):
+                r = tl.cast(
+                    _offset(
+                        q,
+                        c0,
+                        c1,
+                        c2,
+                        c3,
+                        c4,
+                        c5,
+                        c6,
+                        c7,
+                        c8,
+                        c9,
+                        c10,
+                        c11,
+                        c12,
+                        c13,
+                        c14,
+                        c15,
+                        WORLD,
+                    )
+                    + row_off
+                    + j,
+                    tl.int64,
+                )
                 words = tl.load(partial + r * H + cols, mask=live, other=0.0).to(
                     tl.int16, bitcast=True
                 )
@@ -697,9 +1190,51 @@ def combine_kernel(
                 dst_off = (
                     slot_base + tl.cast(rank, tl.int64) * region + tl.cast(j, tl.int64) * H + cols
                 )
-                _store_remote(step, dst_off, words, live, r0, r1, r2, r3, r4, r5, r6, WORLD)
-    n_own = _rcount(rank, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows)
-    own = _offset(rank, c0, c1, c2, c3, c4, c5, c6, c7)
+                _store_remote(
+                    step,
+                    dst_off,
+                    words,
+                    live,
+                    r0,
+                    r1,
+                    r2,
+                    r3,
+                    r4,
+                    r5,
+                    r6,
+                    r7,
+                    r8,
+                    r9,
+                    r10,
+                    r11,
+                    r12,
+                    r13,
+                    r14,
+                    WORLD,
+                )
+    n_own = _rcount(
+        rank,
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+        c8,
+        c9,
+        c10,
+        c11,
+        c12,
+        c13,
+        c14,
+        c15,
+        row_off,
+        tile_rows,
+        WORLD,
+    )
+    own = _offset(rank, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, WORLD)
     sentinel = tl.full([BLOCK], SENTINEL, tl.int16)
     for j in range(pid, n_own, programs):
         slot_row = tl.cast(j, tl.int64) * H + cols
@@ -751,6 +1286,14 @@ def combine_kernel(
         "c5",
         "c6",
         "c7",
+        "c8",
+        "c9",
+        "c10",
+        "c11",
+        "c12",
+        "c13",
+        "c14",
+        "c15",
         "eps",
         "row_off",
         "tile_rows",
@@ -776,6 +1319,14 @@ def sparse_combine_kernel(
     r4,
     r5,
     r6,
+    r7,
+    r8,
+    r9,
+    r10,
+    r11,
+    r12,
+    r13,
+    r14,
     state,
     rank,
     c0,
@@ -786,6 +1337,14 @@ def sparse_combine_kernel(
     c5,
     c6,
     c7,
+    c8,
+    c9,
+    c10,
+    c11,
+    c12,
+    c13,
+    c14,
+    c15,
     region,
     eps,
     row_off,
@@ -824,9 +1383,50 @@ def sparse_combine_kernel(
     slot_base = slot.to(tl.int64) * WORLD * region
     if SYNC_ACK:
         if pid == 0:
-            _ack_send(slot_base, rank, region, ack_off, r0, r1, r2, r3, r4, r5, r6, WORLD)
+            _ack_send(
+                slot_base,
+                rank,
+                region,
+                ack_off,
+                r0,
+                r1,
+                r2,
+                r3,
+                r4,
+                r5,
+                r6,
+                r7,
+                r8,
+                r9,
+                r10,
+                r11,
+                r12,
+                r13,
+                r14,
+                WORLD,
+            )
     perm_st = tl.cast(perm_st, tl.int64)
-    widest = _rwidest(c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows)
+    widest = _rwidest(
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+        c8,
+        c9,
+        c10,
+        c11,
+        c12,
+        c13,
+        c14,
+        c15,
+        row_off,
+        tile_rows,
+        WORLD,
+    )
     tile_offs = tl.arange(0, BLOCK_H)
 
     if WORLD > 1:
@@ -838,8 +1438,53 @@ def sparse_combine_kernel(
             step = row_task % rem_peers
             q = (step + 1 + rank) % WORLD
             j = row_task // rem_peers
-            if j < _rcount(q, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows):
-                r = tl.cast(_offset(q, c0, c1, c2, c3, c4, c5, c6, c7) + row_off + j, tl.int64)
+            if j < _rcount(
+                q,
+                c0,
+                c1,
+                c2,
+                c3,
+                c4,
+                c5,
+                c6,
+                c7,
+                c8,
+                c9,
+                c10,
+                c11,
+                c12,
+                c13,
+                c14,
+                c15,
+                row_off,
+                tile_rows,
+                WORLD,
+            ):
+                r = tl.cast(
+                    _offset(
+                        q,
+                        c0,
+                        c1,
+                        c2,
+                        c3,
+                        c4,
+                        c5,
+                        c6,
+                        c7,
+                        c8,
+                        c9,
+                        c10,
+                        c11,
+                        c12,
+                        c13,
+                        c14,
+                        c15,
+                        WORLD,
+                    )
+                    + row_off
+                    + j,
+                    tl.int64,
+                )
                 idx_base = idx_ptr + r * TOPK
                 p_k0 = tl.load(idx_base + 0)
                 p_k1 = tl.load(idx_base + 1) if TOPK > 1 else -1
@@ -893,10 +1538,52 @@ def sparse_combine_kernel(
                         + tl.cast(j, tl.int64) * H
                         + cols
                     )
-                    _store_remote(step, dst_off, words, live, r0, r1, r2, r3, r4, r5, r6, WORLD)
+                    _store_remote(
+                        step,
+                        dst_off,
+                        words,
+                        live,
+                        r0,
+                        r1,
+                        r2,
+                        r3,
+                        r4,
+                        r5,
+                        r6,
+                        r7,
+                        r8,
+                        r9,
+                        r10,
+                        r11,
+                        r12,
+                        r13,
+                        r14,
+                        WORLD,
+                    )
 
-    n_own = _rcount(rank, c0, c1, c2, c3, c4, c5, c6, c7, row_off, tile_rows)
-    own = _offset(rank, c0, c1, c2, c3, c4, c5, c6, c7)
+    n_own = _rcount(
+        rank,
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+        c8,
+        c9,
+        c10,
+        c11,
+        c12,
+        c13,
+        c14,
+        c15,
+        row_off,
+        tile_rows,
+        WORLD,
+    )
+    own = _offset(rank, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, WORLD)
     sentinel = tl.full([BLOCK_H], SENTINEL, tl.int16)
     num_experts: tl.constexpr = WORLD * LOCAL_EXPERTS
     max_rem: tl.constexpr = 3 if WORLD <= 4 else 4
@@ -1202,7 +1889,26 @@ def sparse_combine_kernel(
                         tl.store(out + io_row_off, (hf * inv * w).to(tl.bfloat16), mask=live)
         if EMIT_FP8:
             if pid == 0 and row_off == 0:
-                n_own_total = _count(rank, c0, c1, c2, c3, c4, c5, c6, c7)
+                n_own_total = _count(
+                    rank,
+                    c0,
+                    c1,
+                    c2,
+                    c3,
+                    c4,
+                    c5,
+                    c6,
+                    c7,
+                    c8,
+                    c9,
+                    c10,
+                    c11,
+                    c12,
+                    c13,
+                    c14,
+                    c15,
+                    WORLD,
+                )
                 WORDS_P: tl.constexpr = BLOCK_H // 512
                 num_words = ((H // 128) + 3) // 4
                 for pr in range(n_own_total, scale_ld):

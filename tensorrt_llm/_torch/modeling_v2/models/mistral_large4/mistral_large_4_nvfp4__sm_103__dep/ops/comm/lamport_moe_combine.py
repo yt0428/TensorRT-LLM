@@ -18,13 +18,14 @@ from ..moe.moe_finalize import moe_finalize
 from ._moe_workspace import MoeCommWorkspace
 
 #: The most ranks the kernel's row counts address.
-_MAX_WORLD = 8
+_MAX_WORLD = 16
 #: Column tile width for fused sparse combine (8192 covers H=6144 in one pass, 8 warps, 0 spills).
 _SPARSE_BLOCK_H = 8192
 _SPARSE_WARPS = 8
 
 _ML4_DEP4 = dict(world_size=4, hidden=6144, eps=1e-5, max_rows=2048)
 _ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, eps=1e-5, max_rows=1024)
+_ML4_DEP16 = dict(world_size=16, nodes=4, hidden=6144, eps=1e-5, max_rows=512)
 _MOE_LAYERS = 71
 
 
@@ -66,6 +67,18 @@ class LamportMoeCombine(OpWrapper):
         Cell(
             why="dep8 two-node eager ragged counts up to 1024 with fused residual and RMSNorm",
             spec=dict(_ML4_DEP8, counts=(1024, 1, 16, 257, 1, 40, 300, 3), norm=True),
+        ),
+        Cell(
+            why="dep16 four-node decode graph at 64 rows/rank with fused residual and RMSNorm",
+            spec=dict(_ML4_DEP16, counts=(64,) * 16, norm=True, graph=True, sites=_MOE_LAYERS),
+        ),
+        Cell(
+            why="dep16 four-node eager ragged counts up to 512 with fused residual and RMSNorm",
+            spec=dict(
+                _ML4_DEP16,
+                counts=(512, 1, 16, 257, 1, 40, 300, 3, 128, 64, 32, 9, 511, 2, 17, 80),
+                norm=True,
+            ),
         ),
     )
 
@@ -271,6 +284,35 @@ class LamportMoeCombineSparse(OpWrapper):
                 _ML4_DEP8,
                 counts=(1025, 1024, 512, 1, 2048, 36, 36, 36),
                 local_experts=16,
+                norm=True,
+            ),
+        ),
+        Cell(
+            why="dep16 sparse fused finalize+combine decode graph at 64 rows/rank with RMSNorm, 71 sites",
+            spec=dict(
+                _ML4_DEP16,
+                counts=(64,) * 16,
+                local_experts=8,
+                norm=True,
+                graph=True,
+                sites=_MOE_LAYERS,
+            ),
+        ),
+        Cell(
+            why="dep16 sparse fused finalize+combine eager ragged counts up to 512 with RMSNorm",
+            spec=dict(
+                _ML4_DEP16,
+                counts=(512, 1, 16, 129, 1, 40, 200, 3, 128, 64, 32, 9, 511, 2, 17, 80),
+                local_experts=8,
+                norm=True,
+            ),
+        ),
+        Cell(
+            why="dep16 four-node tiled multi-round sparse finalize+combine at tile-boundary with RMSNorm",
+            spec=dict(
+                _ML4_DEP16,
+                counts=(513, 512, 256, 1, 1024, 36, 36, 36, 64, 64, 128, 128, 512, 16, 4, 8),
+                local_experts=8,
                 norm=True,
             ),
         ),

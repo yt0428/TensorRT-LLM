@@ -31,8 +31,8 @@ HEAD_DIM = 128
 KV_LORA_RANK = 512
 ROPE_DIM = 64
 LAT_DIM = KV_LORA_RANK + ROPE_DIM
-MAX_TOKENS = 32
-SUPPORTED_HEADS = (4, 8, 16)
+MAX_TOKENS = 128
+SUPPORTED_HEADS = (4, 8, 16, 64)
 LONG_MAX_SEQ_LEN = 1048576
 
 _MLA = dict(
@@ -74,22 +74,16 @@ def _ssmax_q_absorb_rope_kernel(
     ROPE: tl.constexpr,
     APPLY_ROPE: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    M_TILES: tl.constexpr,
     BLOCK_N: tl.constexpr,
     N_TILES: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
     h = tl.program_id(0).to(tl.int64)
     pid_n = tl.program_id(1)
-    m = tl.arange(0, BLOCK_M)
-    m_mask = m < M
 
-    # Position-only SSMax scale is independent of the producer wq output, so compute before PDL wait.
-    pos_raw = tl.load(pos_ptr + m, mask=m_mask, other=0)
-    pos_f = tl.maximum(pos_raw, 0).to(tl.float32)
-    lp = _round_bf16(libdevice.log(pos_f + 1.0))
     s_val = _round_bf16(tl.load(s_ptr + h * s_st).to(tl.float32))
     b_val = _round_bf16(tl.load(b_ptr + h * b_st).to(tl.float32))
-    scale = _round_bf16(_round_bf16(lp * s_val) + b_val)
 
     q_base = q_ptr + h * q_sh
     fq_base = fq_ptr + h * fq_sh
@@ -105,14 +99,26 @@ def _ssmax_q_absorb_rope_kernel(
             )
             if USE_PDL:
                 gdc_wait()
-            a_raw = tl.load(
-                q_base + m[:, None].to(tl.int64) * q_sm + k[None, :],
-                mask=m_mask[:, None],
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
-            a = (a_raw * scale[:, None]).to(tl.bfloat16)
-            acc = tl.dot(a, b, out_dtype=tl.float32)
+            for m_idx in tl.static_range(M_TILES):
+                m = m_idx * BLOCK_M + tl.arange(0, BLOCK_M)
+                m_mask = m < M
+                pos_raw = tl.load(pos_ptr + m, mask=m_mask, other=0)
+                pos_f = tl.maximum(pos_raw, 0).to(tl.float32)
+                lp = _round_bf16(libdevice.log(pos_f + 1.0))
+                scale = _round_bf16(_round_bf16(lp * s_val) + b_val)
+                a_raw = tl.load(
+                    q_base + m[:, None].to(tl.int64) * q_sm + k[None, :],
+                    mask=m_mask[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+                a = (a_raw * scale[:, None]).to(tl.bfloat16)
+                acc = tl.dot(a, b, out_dtype=tl.float32)
+                tl.store(
+                    fq_base + m[:, None].to(tl.int64) * fq_sm + n[None, :],
+                    acc.to(tl.bfloat16),
+                    mask=m_mask[:, None],
+                )
         else:
             k0 = tl.arange(0, 64)
             k1 = 64 + k0
@@ -126,45 +132,46 @@ def _ssmax_q_absorb_rope_kernel(
             )
             if USE_PDL:
                 gdc_wait()
-            a0_raw = tl.load(
-                q_base + m[:, None].to(tl.int64) * q_sm + k0[None, :],
-                mask=m_mask[:, None],
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
-            a1_raw = tl.load(
-                q_base + m[:, None].to(tl.int64) * q_sm + k1[None, :],
-                mask=m_mask[:, None],
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
-            a0 = (a0_raw * scale[:, None]).to(tl.bfloat16)
-            a1 = (a1_raw * scale[:, None]).to(tl.bfloat16)
-            acc = tl.dot(a0, b0, out_dtype=tl.float32)
-            acc = tl.dot(a1, b1, acc, out_dtype=tl.float32)
-        tl.store(
-            fq_base + m[:, None].to(tl.int64) * fq_sm + n[None, :],
-            acc.to(tl.bfloat16),
-            mask=m_mask[:, None],
-        )
+            for m_idx in tl.static_range(M_TILES):
+                m = m_idx * BLOCK_M + tl.arange(0, BLOCK_M)
+                m_mask = m < M
+                pos_raw = tl.load(pos_ptr + m, mask=m_mask, other=0)
+                pos_f = tl.maximum(pos_raw, 0).to(tl.float32)
+                lp = _round_bf16(libdevice.log(pos_f + 1.0))
+                scale = _round_bf16(_round_bf16(lp * s_val) + b_val)
+                a0_raw = tl.load(
+                    q_base + m[:, None].to(tl.int64) * q_sm + k0[None, :],
+                    mask=m_mask[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+                a0 = (a0_raw * scale[:, None]).to(tl.bfloat16)
+                acc = tl.dot(a0, b0, out_dtype=tl.float32)
+                a1_raw = tl.load(
+                    q_base + m[:, None].to(tl.int64) * q_sm + k1[None, :],
+                    mask=m_mask[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+                a1 = (a1_raw * scale[:, None]).to(tl.bfloat16)
+                acc = tl.dot(a1, b1, acc, out_dtype=tl.float32)
+                tl.store(
+                    fq_base + m[:, None].to(tl.int64) * fq_sm + n[None, :],
+                    acc.to(tl.bfloat16),
+                    mask=m_mask[:, None],
+                )
     else:
         d = tl.arange(0, 64)
-        if ROPE:
-            if APPLY_ROPE:
-                safe_pos = tl.minimum(tl.maximum(pos_raw.to(tl.int64), 0), max_pos)
-                half = tl.arange(0, 32)
-                qc = tl.load(
-                    rope_ptr + safe_pos[:, None] * 64 + half[None, :],
-                    mask=m_mask[:, None],
-                    other=0.0,
-                )
-                qs = tl.load(
-                    rope_ptr + safe_pos[:, None] * 64 + 32 + half[None, :],
-                    mask=m_mask[:, None],
-                    other=0.0,
-                )
-                if USE_PDL:
-                    gdc_wait()
+        if USE_PDL:
+            gdc_wait()
+        for m_idx in tl.static_range(M_TILES):
+            m = m_idx * BLOCK_M + tl.arange(0, BLOCK_M)
+            m_mask = m < M
+            if ROPE:
+                pos_raw = tl.load(pos_ptr + m, mask=m_mask, other=0)
+                pos_f = tl.maximum(pos_raw, 0).to(tl.float32)
+                lp = _round_bf16(libdevice.log(pos_f + 1.0))
+                scale = _round_bf16(_round_bf16(lp * s_val) + b_val)
                 hi_raw = tl.load(
                     q_base + m[:, None].to(tl.int64) * q_sm + (64 + d[None, :]),
                     mask=m_mask[:, None],
@@ -172,39 +179,41 @@ def _ssmax_q_absorb_rope_kernel(
                     eviction_policy="evict_first",
                 ).to(tl.float32)
                 hi = (hi_raw * scale[:, None]).to(tl.bfloat16)
-                q0, q1 = tl.split(tl.reshape(hi, [BLOCK_M, 32, 2]))
-                q0 = q0.to(tl.float32)
-                q1 = q1.to(tl.float32)
-                r0 = (q0 * qc - q1 * qs).to(tl.bfloat16)
-                r1 = (q0 * qs + q1 * qc).to(tl.bfloat16)
-                tl.store(
-                    fq_base + m[:, None].to(tl.int64) * fq_sm + (512 + d[None, :]),
-                    tl.reshape(tl.join(r0, r1), [BLOCK_M, 64]),
-                    mask=m_mask[:, None],
-                )
+                if APPLY_ROPE:
+                    safe_pos = tl.minimum(tl.maximum(pos_raw.to(tl.int64), 0), max_pos)
+                    half = tl.arange(0, 32)
+                    qc = tl.load(
+                        rope_ptr + safe_pos[:, None] * 64 + half[None, :],
+                        mask=m_mask[:, None],
+                        other=0.0,
+                    )
+                    qs = tl.load(
+                        rope_ptr + safe_pos[:, None] * 64 + 32 + half[None, :],
+                        mask=m_mask[:, None],
+                        other=0.0,
+                    )
+                    q0, q1 = tl.split(tl.reshape(hi, [BLOCK_M, 32, 2]))
+                    q0 = q0.to(tl.float32)
+                    q1 = q1.to(tl.float32)
+                    r0 = (q0 * qc - q1 * qs).to(tl.bfloat16)
+                    r1 = (q0 * qs + q1 * qc).to(tl.bfloat16)
+                    tl.store(
+                        fq_base + m[:, None].to(tl.int64) * fq_sm + (512 + d[None, :]),
+                        tl.reshape(tl.join(r0, r1), [BLOCK_M, 64]),
+                        mask=m_mask[:, None],
+                    )
+                else:
+                    tl.store(
+                        fq_base + m[:, None].to(tl.int64) * fq_sm + (512 + d[None, :]),
+                        hi,
+                        mask=m_mask[:, None],
+                    )
             else:
-                if USE_PDL:
-                    gdc_wait()
-                hi_raw = tl.load(
-                    q_base + m[:, None].to(tl.int64) * q_sm + (64 + d[None, :]),
-                    mask=m_mask[:, None],
-                    other=0.0,
-                    eviction_policy="evict_first",
-                ).to(tl.float32)
-                hi = (hi_raw * scale[:, None]).to(tl.bfloat16)
                 tl.store(
                     fq_base + m[:, None].to(tl.int64) * fq_sm + (512 + d[None, :]),
-                    hi,
+                    tl.zeros([BLOCK_M, 64], dtype=tl.bfloat16),
                     mask=m_mask[:, None],
                 )
-        else:
-            if USE_PDL:
-                gdc_wait()
-            tl.store(
-                fq_base + m[:, None].to(tl.int64) * fq_sm + (512 + d[None, :]),
-                tl.zeros([BLOCK_M, 64], dtype=tl.bfloat16),
-                mask=m_mask[:, None],
-            )
     if USE_PDL:
         gdc_launch_dependents()
 
@@ -242,6 +251,20 @@ class SSMaxQAbsorbRope(OpWrapper):
                 spec=dict(_MLA, heads=16, tokens=8, rope=True, apply_rope=False, graph=False),
             ),
         )
+        + tuple(
+            Cell(
+                why=f"sm103 dep decode M={m:>3} H=64 rope+table, captured",
+                spec=dict(_MLA, heads=64, tokens=m, rope=True, apply_rope=True, graph=True),
+            )
+            for m in (16, 32, 64, 80, 96, 128)
+        )
+        + tuple(
+            Cell(
+                why=f"sm103 dep decode M={m:>3} H=64 NoPE K=128, captured",
+                spec=dict(_MLA, heads=64, tokens=m, rope=False, apply_rope=False, graph=True),
+            )
+            for m in (32, 64, 96, 128)
+        )
     )
 
     note = """
@@ -278,7 +301,8 @@ class SSMaxQAbsorbRope(OpWrapper):
             return fused_q
         k = k_b.shape[1]
         block_m = 16 if tokens <= 16 else 32
-        block_n = 64 if heads == 16 else 32
+        m_tiles = triton.cdiv(tokens, block_m)
+        block_n = 64 if heads >= 16 else 32
         n_tiles = KV_LORA_RANK // block_n
         pdl = get_env_enable_pdl()
         apply_rope = bool(rope) and rope_table is not None
@@ -306,6 +330,7 @@ class SSMaxQAbsorbRope(OpWrapper):
             ROPE=bool(rope),
             APPLY_ROPE=apply_rope,
             BLOCK_M=block_m,
+            M_TILES=m_tiles,
             BLOCK_N=block_n,
             N_TILES=n_tiles,
             USE_PDL=pdl,

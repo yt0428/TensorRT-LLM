@@ -39,8 +39,8 @@ from tensorrt_llm.quantization.utils.fp8_utils import (
 
 pytestmark = pytest.mark.cpu_only
 
-#: The worlds the table serves: four ranks on one node, eight over two nodes of four (dep8).
-WORLDS = (4, 8)
+#: The worlds the table serves: four ranks on one node, eight over two nodes, sixteen over four (dep16).
+WORLDS = (4, 8, 16)
 #: Devices per GB300 node on this cluster: one node holds four ranks, two hold eight.
 GPUS_PER_NODE = 4
 
@@ -57,7 +57,7 @@ _each_rank = pytest.mark.parametrize(
 
 #: Per world, a rank's declared routed experts and all its language-model parameters with the
 #: whole lm_head (GiB), as the table declares them at `_CONFIG`.
-_DECLARED_GIB = {4: (134.79, 156.80), 8: (67.39, 89.41)}
+_DECLARED_GIB = {4: (134.79, 156.80), 8: (67.39, 89.41), 16: (33.70, 55.71)}
 
 #: The language-model configuration surface the table reads, at the checkpoint's values. The
 #: checkpoint's configuration adds its vision encoder, whose rows are checked against the
@@ -210,7 +210,9 @@ def _layers_of(declared, name: str) -> dict[int, tuple]:
 
 
 @pytest.mark.parametrize(
-    "world, rank", [(4, 0), (8, 0), (8, 7)], ids=["world4-rank0", "world8-rank0", "world8-rank7"]
+    "world, rank",
+    [(4, 0), (8, 0), (8, 7), (16, 0), (16, 15)],
+    ids=["world4-rank0", "world8-rank0", "world8-rank7", "world16-rank0", "world16-rank15"],
 )
 def test_layer_sets_and_per_rank_shapes(world, rank):
     """Which layers carry which weight, at what per-rank shape: all 64 heads of `wq`, `wkv_b`,
@@ -771,7 +773,7 @@ def test_tiny_load_refuses_a_vocab_parallel_lm_head(world):
         W.MODEL_WEIGHTS.load(model, _tiny_checkpoint(world))
 
 
-@pytest.mark.parametrize("world", [4, 8])
+@pytest.mark.parametrize("world", [4, 8, 16])
 def test_native_dspark_manifest_shards_and_off_coverage(world):
     native = {
         "n_layers": 3,

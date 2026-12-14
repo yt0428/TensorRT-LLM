@@ -38,6 +38,8 @@ _ACK_WORDS = 32
 _INVALID_TOKEN_EXPERT_ID = -1
 #: Total-row ceiling where one-shot Lamport beats MNNVL AlltoAll when tiled Lamport is off.
 _A2A_ONE_SHOT_TOTAL_ROWS = 3072
+#: Maximum remote peer buffer pointers passed to the Lamport Triton kernels (supports world <= 16).
+_MAX_REMOTE_PEERS = 15
 
 
 @dataclass(frozen=True)
@@ -77,16 +79,16 @@ class MoeCommWorkspace:
         return self.max_rows * self.hidden
 
     def remote_peers(self, dtype: torch.dtype = torch.int16) -> tuple[torch.Tensor, ...]:
-        """Return 7 remote peer buffer views in rotated order ``(rank + 1..world-1) % world``,
+        """Return 15 remote peer buffer views in rotated order ``(rank + 1..world-1) % world``,
         padded with ``self.buffer`` for unused peer slots so Triton sees 16B-aligned pointer args."""
         self_v = self.buffer.view(dtype)
         if not self.peer_buffers:
-            return (self_v,) * 7
+            return (self_v,) * _MAX_REMOTE_PEERS
         rems = [
             self.peer_buffers[(self.rank + step) % self.world].view(dtype)
             for step in range(1, self.world)
         ]
-        while len(rems) < 7:
+        while len(rems) < _MAX_REMOTE_PEERS:
             rems.append(self_v)
         return tuple(rems)
 
