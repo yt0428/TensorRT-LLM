@@ -38,7 +38,8 @@ import os
 import sys
 import threading
 import weakref
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 from typing import Callable, List, Optional, Sequence
 
 import numpy as np
@@ -61,6 +62,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import (
 )
 from tensorrt_llm._torch.utils import get_global_attrs, get_model_extra_attrs
 from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
+from tensorrt_llm.bindings.executor import KvCacheRetentionConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils import (
     copy_batch_block_offsets_to_device,
@@ -722,21 +724,150 @@ class _IncrementalBlockOffsetPatcher:
 
 
 class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
-    """``MistralLarge4CacheManager`` with incremental KV block-offset patching.
+    """``MistralLarge4CacheManager`` with incremental block-offset patching and static retention.
 
     Preserves the owner-only ``fp8_ds_mla`` latent pool and every layout accessor of
-    :class:`MistralLarge4CacheManager`, while routing ``copy_batch_block_offsets``
-    through :class:`_IncrementalBlockOffsetPatcher` whenever an ``H2DSkipCache``
-    scope is active on the engine.
+    :class:`MistralLarge4CacheManager`, routes ``copy_batch_block_offsets`` through
+    :class:`_IncrementalBlockOffsetPatcher` whenever an ``H2DSkipCache`` scope is active,
+    and applies a static non-TTL retention filter on disk-backed block-reuse pools so
+    short first-turn prompts drop at HBM instead of offloading to Host/Disk.
     """
 
+    AUTO_COLD_TIER_OFFLOAD_MIN_PRIORITY: int = 35
+    RETENTION_DROP_PRIORITY: int = 30
+    RETENTION_KEEP_PRIORITY: int = 50
+    RETENTION_SHORT_T0_MAX_TOKENS: int = 16384
+    RETENTION_SEEN_CONV_CAP: int = 65536
+
     def __init__(self, *args, **kwargs) -> None:
+        self._ml4_cold_tier_offload_min_priority: int = 0
+        self._ml4_seen_conv_ids: OrderedDict[object, None] = OrderedDict()
         super().__init__(*args, **kwargs)
         self._kv_offset_ints: List[int] = self.kv_offset.tolist()
         self._uncached_block_offset_gen: int = 0
         self._block_offset_patcher = _IncrementalBlockOffsetPatcher()
         self._registered_hbm_planners: tuple[Ml4HbmAwareAdmissionPlanner, ...] = ()
         self._maybe_register_hbm_admission_capacity()
+        if self._is_static_retention_filter_active():
+            logger.info(
+                f"{_LOG}: static non-TTL KV retention filter active "
+                f"(cold_tier_offload_min_priority={self._ml4_cold_tier_offload_min_priority}, "
+                f"drop_prio={self.RETENTION_DROP_PRIORITY}, "
+                f"keep_prio={self.RETENTION_KEEP_PRIORITY}, "
+                f"short_t0_max_tokens={self.RETENTION_SHORT_T0_MAX_TOKENS})"
+            )
+
+    def _is_static_retention_filter_active(self) -> bool:
+        return (
+            getattr(self, "_ml4_cold_tier_offload_min_priority", 0) > self.RETENTION_DROP_PRIORITY
+            and getattr(self, "enable_block_reuse", False)
+            and not getattr(self, "is_draft", False)
+            and not getattr(self, "is_estimating_kv_cache", False)
+        )
+
+    def _build_manager_config(
+        self,
+        kv_cache_config,
+        *,
+        tokens_per_block: int,
+        cache_tiers,
+    ):
+        config = super()._build_manager_config(
+            kv_cache_config,
+            tokens_per_block=tokens_per_block,
+            cache_tiers=cache_tiers,
+        )
+        if (
+            getattr(kv_cache_config, "enable_block_reuse", False)
+            and not getattr(self, "is_draft", False)
+            and not getattr(self, "is_estimating_kv_cache", False)
+            and bool(getattr(kv_cache_config, "disk_cache_path", None))
+            and getattr(kv_cache_config, "cold_tier_offload_min_priority", None) is None
+        ):
+            config = replace(
+                config,
+                cold_tier_offload_min_priority=self.AUTO_COLD_TIER_OFFLOAD_MIN_PRIORITY,
+            )
+        self._ml4_cold_tier_offload_min_priority = int(
+            getattr(config, "cold_tier_offload_min_priority", 0)
+        )
+        return config
+
+    @staticmethod
+    def _conversation_id_for_request(req) -> object:
+        conv_params = getattr(req, "py_conversation_params", None)
+        return getattr(conv_params, "conversation_id", None) if conv_params is not None else None
+
+    def _mark_conversation_seen(self, conv_id: object) -> bool:
+        seen = getattr(self, "_ml4_seen_conv_ids", None)
+        if seen is None:
+            seen = OrderedDict()
+            self._ml4_seen_conv_ids = seen
+        if conv_id in seen:
+            seen.move_to_end(conv_id)
+            return False
+        seen[conv_id] = None
+        if len(seen) > self.RETENTION_SEEN_CONV_CAP:
+            seen.popitem(last=False)
+        return True
+
+    def _retention_config_for_request(self, req) -> Optional[KvCacheRetentionConfig]:
+        base = super()._retention_config_for_request(req)
+        if (
+            base is not None
+            or getattr(req, "is_dummy", False)
+            or not self._is_static_retention_filter_active()
+        ):
+            return base
+
+        token_range_cls = KvCacheRetentionConfig.TokenRangeRetentionConfig
+        keep_prio = self.RETENTION_KEEP_PRIORITY
+        drop_prio = self.RETENTION_DROP_PRIORITY
+        prompt_len = int(getattr(req, "prompt_len", 0) or 0)
+        conv_id = self._conversation_id_for_request(req)
+        seen = getattr(self, "_ml4_seen_conv_ids", None)
+        is_first_turn = conv_id is not None and (seen is None or conv_id not in seen)
+
+        if is_first_turn and 0 < prompt_len < self.RETENTION_SHORT_T0_MAX_TOKENS:
+            probed = self.probe_context_reuse(req)
+            matched = max(0, min(int(probed) if probed is not None else 0, prompt_len))
+            if matched < prompt_len:
+                if matched > 0:
+                    ranges = [
+                        token_range_cls(0, matched, keep_prio, None),
+                        token_range_cls(matched, None, drop_prio, None),
+                    ]
+                else:
+                    ranges = [token_range_cls(0, None, drop_prio, None)]
+                return KvCacheRetentionConfig(
+                    ranges,
+                    decode_retention_priority=drop_prio,
+                    decode_duration_ms=None,
+                )
+
+        return KvCacheRetentionConfig(
+            [token_range_cls(0, None, keep_prio, None)],
+            decode_retention_priority=keep_prio,
+            decode_duration_ms=None,
+        )
+
+    def prepare_context_cache(self, req, reuse_limit: Optional[int] = None) -> Optional[int]:
+        req_id = getattr(req, "py_request_id", None)
+        kv_cache_map = getattr(self, "kv_cache_map", None)
+        was_present = req_id in kv_cache_map if kv_cache_map is not None else True
+        res = super().prepare_context_cache(req, reuse_limit)
+        if (
+            not was_present
+            and kv_cache_map is not None
+            and req_id in kv_cache_map
+            and getattr(req, "is_first_context_chunk", False)
+            and not getattr(req, "is_dummy", False)
+            and self._is_static_retention_filter_active()
+        ):
+            conv_id = self._conversation_id_for_request(req)
+            if conv_id is not None:
+                self._mark_conversation_seen(conv_id)
+        return res
 
     def _resolve_primary_max_num_blocks(self) -> int:
         block_counts = getattr(type(self), "get_primary_block_counts", None)
@@ -856,6 +987,9 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
         for planner in getattr(self, "_registered_hbm_planners", ()):
             planner.reset_rank_capacity()
         self._registered_hbm_planners = ()
+        seen = getattr(self, "_ml4_seen_conv_ids", None)
+        if seen is not None:
+            seen.clear()
         self._block_offset_patcher.clear()
         super().shutdown()
 
@@ -1427,9 +1561,7 @@ def _build_runtime_hooks(
         admission_planner = Ml4HbmAwareAdmissionPlanner()
         _DEP_HBM_PLANNERS.add(admission_planner)
     return RuntimeHooks(
-        kv_cache_manager_cls=(
-            MistralLarge4PerfCacheManager if graph_worker else MistralLarge4CacheManager
-        ),
+        kv_cache_manager_cls=MistralLarge4PerfCacheManager,
         attention_backend_cls=MistralLarge4SteadyDSABackend if steady_decode else None,
         pack_step_inputs=graph_worker,
         pack_parallel_scatter=graph_worker,

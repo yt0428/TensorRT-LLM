@@ -182,7 +182,8 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
     assert not hasattr(dep_graph.executor_events, "disable_gc")
 
     dep_eager = build_dep_runtime_hooks(mapping, use_cuda_graph=False)
-    assert dep_eager.kv_cache_manager_cls is MistralLarge4CacheManager
+    assert dep_eager.kv_cache_manager_cls is MistralLarge4PerfCacheManager
+    assert issubclass(dep_eager.kv_cache_manager_cls, MistralLarge4CacheManager)
     assert dep_eager.attention_backend_cls is None
     assert dep_eager.steady_decode_prepare is False
     assert dep_eager.pack_spec_rng_uploads is False
