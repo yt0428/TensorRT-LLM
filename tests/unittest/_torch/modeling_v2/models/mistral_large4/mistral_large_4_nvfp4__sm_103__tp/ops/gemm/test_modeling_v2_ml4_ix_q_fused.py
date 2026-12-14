@@ -44,9 +44,9 @@ def test_ix_q_fused_sm103_config_and_log_helper() -> None:
     assert N_TILES * cfg.split <= 152
     assert smem_bytes(cfg) <= 220 * 1024
     assert tmem_cols(cfg.ring, 48 // cfg.split, cfg.a_tmem) <= 512
-    for m in (1, 4):
+    for m in (1, 4, 5, 8):
         assert serves(m)
-    assert not serves(5)
+    assert not serves(9)
     assert serves(8, cfg=DEFAULT_CONFIG)
     assert not serves(9, cfg=DEFAULT_CONFIG)
     for pos in (0, 1, 7, 128, 2048, 65535, 1048575):
@@ -182,8 +182,10 @@ def test_external_kw_w_and_cuda_graph_replay() -> None:
     assert ml4_ix_q_fused(*args, kw_w=inp["kw_w"], cfg=l2_cfg)
     _assert_parity(q_out, w_out, ref_q, ref_w)
 
-    # Explicit max_m=8 fused kernel verification
+    # Explicit max_m=8 fused kernel verification (including large channel-0 outlier)
     inp8 = _make_inputs(8, seed=908, rope=True)
+    inp8["x"][:, 0] = 200.0
+    inp8["kw_w"] = (inp8["x"].float() @ inp8["wp"].float().t()).to(torch.bfloat16)
     q8 = torch.empty((8, HEADS, HEAD_DIM), dtype=torch.float8_e4m3fn, device="cuda")
     w8 = torch.empty((8, HEADS), dtype=torch.float32, device="cuda")
     args8 = (

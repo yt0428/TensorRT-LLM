@@ -6,9 +6,9 @@
 Fuses the per-leader-layer indexer Q path into a single tcgen05 CuTe DSL launch (128 CTAs <= 152
 SMs on GB300):
 
-1. ``ix_q_input_norm`` — 1-pass shift-invariant FP32 LayerNorm over ``K = 6144`` with bf16 output
-   rounding, parallelized across 32 threads/token (``M <= 4``) or 16 threads/token (``M <= 8``)
-   and hidden behind weight TMA/TMEM staging.
+1. ``ix_q_input_norm`` — 2-pass cancellation-free Chan's parallel-variance FP32 LayerNorm over
+   ``K = 6144`` with bf16 output rounding, parallelized across 32 threads/token (``M <= 4``) or
+   16 threads/token (``M <= 8``) using SMEM-cached ``x`` and hidden behind weight TMA/TMEM staging.
 2. ``ix_wq_b`` — ``[M, 6144] x [4096, 6144]^T`` FP8_PB_WO block-scaled GEMV (``N = 4096`` =
    ``32 heads x 128 head_dim``, so every ``CTA_M = 128`` N-tile maps 1:1 to one indexer head),
    supporting both cluster DSMEM reduction (``split in {4, 8}``) and cluster-free L2 partial
@@ -71,7 +71,7 @@ K_TILES = K_IN // CTA_K  # 48
 N_TILES = N_OUT // CTA_M  # 32
 MMA_N = 8
 MAX_TOKENS = 8
-DEFAULT_MAX_TOKENS = 4
+DEFAULT_MAX_TOKENS = 8
 THREADS = 256
 SF_ATOM_BYTES = 512
 SF_ATOM_U16 = SF_ATOM_BYTES // 2
@@ -95,9 +95,12 @@ class IxQFusedConfig:
 
 
 CANDIDATE_CONFIGS: tuple[IxQFusedConfig, ...] = (
-    IxQFusedConfig("cluster", 4, 11, False, True, True),
+    IxQFusedConfig("cluster", 4, 7, True, True, True),
+    IxQFusedConfig("cluster", 4, 6, True, True, True),
+    IxQFusedConfig("cluster", 4, 8, True, True, True),
+    IxQFusedConfig("cluster", 4, 9, True, True, True),
     IxQFusedConfig("cluster", 4, 8, False, True, True),
-    IxQFusedConfig("cluster", 4, 11, True, True, True),
+    IxQFusedConfig("cluster", 4, 9, False, True, True),
     IxQFusedConfig("l2", 4, 11, False, True, False),
     IxQFusedConfig("l2", 6, 4, False, True, False),
     IxQFusedConfig("l2", 6, 6, False, True, False),
@@ -107,8 +110,8 @@ CANDIDATE_CONFIGS: tuple[IxQFusedConfig, ...] = (
     IxQFusedConfig("l2", 8, 3, False, False, False),
 )
 
-# 32 heads * split=4 = 128 CTAs <= 152 SMs on GB300 (single wave); ring=8 empirically fastest.
-DEFAULT_CONFIG = IxQFusedConfig("cluster", 4, 8, False, True, True)
+# 32 heads * split=4 = 128 CTAs <= 152 SMs on GB300 (single wave).
+DEFAULT_CONFIG = IxQFusedConfig("cluster", 4, 7, True, True, True)
 
 _LOCK = threading.Lock()
 _COMPILED: dict[tuple, object] = {}
@@ -140,16 +143,22 @@ def tmem_cols(ring: int, my_tiles: int, a_tmem: bool = True, mma_n: int = MMA_N)
     return cols
 
 
-def smem_bytes(cfg: IxQFusedConfig) -> int:
+def smem_bytes(cfg: IxQFusedConfig, max_m: int = MAX_TOKENS) -> int:
     """Estimated per-CTA shared memory usage in bytes for ``cfg``."""
     my_tiles = K_TILES // cfg.split
     ring = min(cfg.ring, my_tiles)
-    mb = cfg.split * (CTA_M // cfg.split) * (MMA_N + 4) * 4 if cfg.reduce_mode == "cluster" else 0
+    if cfg.reduce_mode == "cluster" and cfg.split > 1:
+        mb = cfg.split * (CTA_M // cfg.split) * max_m * 4
+        ln_cache = (max_m + 2) * my_tiles * 64 * 4
+    else:
+        mb = 0
+        ln_cache = 0
     return (
         ring * (W_TILE_BYTES + SF_ATOM_BYTES)
         + my_tiles * (MMA_N * CTA_K + SF_ATOM_BYTES)
         + mb
-        + 2048
+        + ln_cache
+        + 4096
     )
 
 
@@ -370,7 +379,7 @@ def _run(
             wp.dtype != torch.bfloat16
             or tuple(wp.shape) != (HEADS, K_IN)
             or not wp.is_contiguous()
-            or wp.data_ptr() % 8 != 0
+            or wp.data_ptr() % 16 != 0
         ):
             return False
     else:
@@ -438,7 +447,7 @@ def _run(
         _arg(ssmax_s.view(torch.int32), align=4),
         _arg(ssmax_b.view(torch.int32), align=4),
         _arg(cos_sin.reshape(-1), align=4),
-        _arg(wp_arg, align=8 if inline_wp else 4),
+        _arg(wp_arg, align=16 if inline_wp else 4),
         _arg(kw_bf16_arg, align=2),
         int(kw_stride_i),
         float(head_weight_scale),
@@ -567,7 +576,7 @@ class Ml4IxQFused(OpWrapper):
             spec=dict(m=4, rope=False),
         ),
         Cell(
-            why="ML4 SM103 indexer Q M=8 (>DEFAULT_MAX_TOKENS fallback to LN+GEMV+ssmax_q_side)",
+            why="ML4 SM103 fused indexer Q (LN+wq_b+SSMax+RoPE+E4M3), M=8 (DSpark B2)",
             spec=dict(m=8, rope=True),
         ),
         Cell(

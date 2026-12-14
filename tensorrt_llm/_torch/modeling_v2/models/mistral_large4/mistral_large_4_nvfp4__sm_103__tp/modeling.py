@@ -548,12 +548,14 @@ def _precompile_target_gemv(
             False,
         )
     if ix_layer is not None and core.max_num_tokens > 0:
-        precompile_ml4_ix_q_fused(
-            ix_layer.indexer.wq_b,
-            ix_layer.indexer.wq_b_s_r128c4,
-            min(_ML4_IXQ_DEFAULT_MAX_TOKENS, core.max_num_tokens),
-            inline_wp=False,
-        )
+        for m_ix in (4, _ML4_IXQ_DEFAULT_MAX_TOKENS):
+            if m_ix == 4 or core.max_num_tokens > 4:
+                precompile_ml4_ix_q_fused(
+                    ix_layer.indexer.wq_b,
+                    ix_layer.indexer.wq_b_s_r128c4,
+                    min(m_ix, core.max_num_tokens),
+                    inline_wp=True,
+                )
         if core.max_num_tokens >= _ML4_IXQ_TRITON_MIN_TOKENS:
             dummy_x = torch.zeros(
                 (_ML4_IXQ_TRITON_MIN_TOKENS, core.hidden),
@@ -603,6 +605,7 @@ def _layer_views(
                     else None
                 ),
                 wk_wp=w[p + "ix_wk_wp"].t(),
+                wp=w[p + "ix_wk_wp"][w[p + "ix_k_norm_w"].shape[0] :].contiguous(),
                 k_norm_w=w[p + "ix_k_norm_w"],
                 k_norm_b=w[p + "ix_k_norm_b"],
                 ssmax_s=w[p + "ix_ssmax_s"],
@@ -2006,6 +2009,7 @@ class DecodeTarget:
             core.idx_weight_scale,
             q_fp8,
             weights,
+            wp=getattr(ix, "wp", None),
             kw_w=kw,
             weight_scale_dg=ix.wq_b_s,
             keys_ready=keys_ready,
