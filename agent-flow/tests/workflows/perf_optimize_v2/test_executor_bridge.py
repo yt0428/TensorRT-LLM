@@ -1615,3 +1615,217 @@ def test_workflow_async_paired_ab_passes_baseline_sha_and_upgrades_legacy_single
     assert waiting3 is None
     assert len(submitted) == 1
     assert receipt3 is not None and receipt3.verdict == "NEED_PAIRED_AB"
+
+
+def test_dev_job_run_request_validation_and_agent_driven_submit(tmp_path: Path) -> None:
+    """submit_dev_job rejects site leaks and passes cluster-agnostic dev_job RunRequests to dispatch_fn."""
+    ws = tmp_path / "ws_dev_job"
+    wt = tmp_path / "worktree"
+    wt.mkdir(parents=True)
+    req_dir = ws / "tasks" / "opt-dev" / "dev_jobs" / "ut"
+    req_dir.mkdir(parents=True)
+    req_path = req_dir / "run_request.json"
+    out_dir = req_dir / "out"
+    spool_b = tmp_path / "spool_b"
+    spool_b.mkdir()
+    watch_file = spool_b / "done" / "dev-opt-dev-123456.rc"
+
+    dispatched: list[RunRequest] = []
+
+    def _dispatch(req: RunRequest) -> ExecutorJobHandle:
+        dispatched.append(req)
+        return ExecutorJobHandle(
+            job_id="dev-opt-dev-123456",
+            watch_path=str(watch_file),
+            site_id="site-b",
+            slurm_job_id="998877",
+            spool=str(spool_b),
+            out_dir=req.out_dir,
+        )
+
+    ops = OpsMemoryStore(ws / "ops_memory")
+    agent_exec = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=_dispatch,
+        site_config_paths=(str(tmp_path / "site-a.yaml"),),
+    )
+    task = PerfTask(id="opt-dev", kind="optimize", goal="verify kernel", gpus=1)
+
+    # 1. Valid cluster-agnostic dev_job request dispatches cleanly and returns normalized metadata.
+    req_path.write_text(
+        json.dumps(
+            {
+                "phase": "dev_job",
+                "job_name": "ut-fast-op",
+                "command": "pytest -q tests/test_fast_op.py",
+                "gpus": 2,
+                "nodes": 1,
+                "wall_s": 1800,
+                "disk_tier": True,
+                "env": {"TORCH_COMPILE_DEBUG": "0"},
+                "out_dir": str(out_dir),
+                "artifact_paths": ["report.json"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = agent_exec.submit_dev_job(
+        task,
+        req_path,
+        repo_path=wt,
+        commit_sha="deadbeef1234",
+    )
+    assert len(dispatched) == 1
+    req = dispatched[0]
+    assert req.phase == "dev_job"
+    assert req.task_id == "opt-dev"
+    assert req.command == "pytest -q tests/test_fast_op.py"
+    assert req.gpus == 2
+    assert req.nodes == 1
+    assert req.wall_s == 1800
+    assert req.disk_tier is True
+    assert req.repo_path == str(wt)
+    assert req.commit_sha == "deadbeef1234"
+    assert req.out_dir == str(out_dir.resolve())
+    assert req.env == {"TORCH_COMPILE_DEBUG": "0"}
+    assert req.artifact_paths == ("report.json",)
+    assert req.executor_job_path == str((out_dir / "executor_job.json").resolve())
+    assert res["job_id"] == "dev-opt-dev-123456"
+    assert res["watch_path"] == str(watch_file)
+    assert res["site_id"] == "site-b"
+    assert res["slurm_job_id"] == "998877"
+    assert res["spool"] == str(spool_b)
+    assert res["out_dir"] == str(out_dir.resolve())
+    assert res["request_path"] == str(req_path.resolve())
+
+    # 2. Cluster-specific infra keys are strictly forbidden in Optimizer dev_job requests.
+    for forbidden_key, forbidden_val in (
+        ("site", "site-a"),
+        ("site_id", "site-a"),
+        ("spool", "/mnt/site-a/spools/main"),
+        ("spool_dir", "/mnt/site-a/spools/main"),
+        ("slurm_job_id", "12345"),
+        ("partition", "batch"),
+    ):
+        bad_path = req_dir / f"bad_{forbidden_key}.json"
+        bad_path.write_text(
+            json.dumps(
+                {
+                    "phase": "dev_job",
+                    "command": "echo hi",
+                    "gpus": 1,
+                    forbidden_key: forbidden_val,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="cluster-agnostic"):
+            agent_exec.submit_dev_job(task, bad_path, repo_path=wt)
+
+    # 3. Missing/empty command or wrong phase fails validation without invoking dispatch_fn.
+    empty_cmd = req_dir / "empty_cmd.json"
+    empty_cmd.write_text(
+        json.dumps({"phase": "dev_job", "command": "   ", "gpus": 1}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="command"):
+        agent_exec.submit_dev_job(task, empty_cmd, repo_path=wt)
+
+    wrong_phase = req_dir / "wrong_phase.json"
+    wrong_phase.write_text(
+        json.dumps({"phase": "bench", "command": "echo hi", "gpus": 1}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="dev_job"):
+        agent_exec.submit_dev_job(task, wrong_phase, repo_path=wt)
+    assert len(dispatched) == 1
+
+    # 4. rebind_job updates in-memory tracking cleanly.
+    new_watch = spool_b / "done" / "dev-opt-dev-999999.rc"
+    rebound = agent_exec.rebind_job(
+        "dev-opt-dev-123456",
+        {"job_id": "dev-opt-dev-999999", "watch_path": str(new_watch), "site_id": "site-c"},
+    )
+    assert rebound["job_id"] == "dev-opt-dev-999999"
+    assert rebound["watch_path"] == str(new_watch)
+    assert rebound["site_id"] == "site-c"
+
+
+def test_probe_job_progress_pending_running_done_and_activity_mtime(tmp_path: Path) -> None:
+    """AgentDrivenExecutor.probe_job_progress tracks pending/running states and latest log/output mtime."""
+    import os
+
+    ws = tmp_path / "ws_probe"
+    ws.mkdir()
+    spool = tmp_path / "spool"
+    for sub in ("pending", "running", "done", "logs"):
+        (spool / sub).mkdir(parents=True)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    job_id = "dev-opt-1-abcdef"
+    watch = spool / "done" / f"{job_id}.rc"
+    task = PerfTask(
+        id="opt-1",
+        kind="optimize",
+        goal="probe progress",
+        waiting_job_id=job_id,
+        waiting_spool=str(spool),
+        waiting_watch_path=str(watch),
+        waiting_site_id="site-a",
+    )
+    ops = OpsMemoryStore(ws / "ops_memory")
+    agent_exec = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=lambda req: ExecutorJobHandle(job_id=job_id, watch_path=str(watch)),
+    )
+    agent_exec.rebind_job(
+        job_id,
+        {
+            "job_id": job_id,
+            "watch_path": str(watch),
+            "spool": str(spool),
+            "out_dir": str(out_dir),
+            "site_id": "site-a",
+        },
+    )
+
+    # Unknown before any spool files exist.
+    snap0 = agent_exec.probe_job_progress(task, job_id, str(spool))
+    assert snap0["state"] == "unknown"
+    assert snap0["latest_activity_epoch"] is None
+
+    # Pending script present -> pending with no activity yet.
+    pend_script = spool / "pending" / f"{job_id}.sh"
+    pend_script.write_text("#!/bin/bash\n", encoding="utf-8")
+    snap1 = agent_exec.probe_job_progress(task, job_id, str(spool))
+    assert snap1["state"] == "pending"
+    assert snap1["idle_for_s"] is None
+
+    # Running script + log file + newer out_dir artifact -> running, latest_activity_epoch tracks newest.
+    pend_script.unlink()
+    run_script = spool / "running" / f"{job_id}.sh"
+    run_script.write_text("#!/bin/bash\n", encoding="utf-8")
+    log_file = spool / "logs" / f"{job_id}.log"
+    log_file.write_text("step 1\n", encoding="utf-8")
+    out_file = out_dir / "progress.json"
+    out_file.write_text('{"step": 2}\n', encoding="utf-8")
+    now_ts = time.time()
+    os.utime(run_script, (now_ts - 120, now_ts - 120))
+    os.utime(log_file, (now_ts - 50, now_ts - 50))
+    os.utime(out_file, (now_ts - 5, now_ts - 5))
+
+    snap2 = agent_exec.probe_job_progress(task, job_id, str(spool))
+    assert snap2["state"] == "running"
+    assert snap2["log_path"] == str(log_file)
+    assert snap2["latest_activity_epoch"] is not None
+    assert abs(float(snap2["latest_activity_epoch"]) - (now_ts - 5)) < 2.0
+    assert snap2["idle_for_s"] is not None and float(snap2["idle_for_s"]) < 10.0
+
+    # Stale running script + stale log + stale out file -> large idle_for_s triggers stall checks.
+    os.utime(out_file, (now_ts - 300, now_ts - 300))
+    os.utime(log_file, (now_ts - 300, now_ts - 300))
+    os.utime(run_script, (now_ts - 300, now_ts - 300))
+    snap3 = agent_exec.probe_job_progress(task, job_id, str(spool))
+    assert snap3["state"] == "running"
+    assert snap3["idle_for_s"] is not None and float(snap3["idle_for_s"]) >= 290.0

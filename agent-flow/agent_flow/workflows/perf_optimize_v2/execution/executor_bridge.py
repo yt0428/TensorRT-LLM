@@ -18,8 +18,9 @@ import posixpath
 import shlex
 import shutil
 import threading
+import time
 import uuid
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -46,7 +47,24 @@ CONTROL_PROVENANCE_FILENAME = "control_provenance.json"
 DISAGG_SPEC_FILENAME = "disagg_spec.yaml"
 DEFAULT_WATCH_POLL_INTERVAL_S: float = 15.0
 DEFAULT_EXEC_RECIPE_ID = "agent_executor_dispatch"
-VALID_RUN_PHASES: tuple[str, ...] = ("bench", "sweep", "profile", "milestone", "ab_sanity")
+VALID_RUN_PHASES: tuple[str, ...] = (
+    "bench",
+    "sweep",
+    "profile",
+    "milestone",
+    "ab_sanity",
+    "dev_job",
+)
+_FORBIDDEN_DEV_JOB_INFRA_KEYS: tuple[str, ...] = (
+    "site",
+    "site_id",
+    "spool",
+    "spool_dir",
+    "slurm_job_id",
+    "partition",
+    "account",
+    "qos",
+)
 
 _NON_BENCH_SUMMARY_JSON_NAMES: frozenset[str] = frozenset(
     {
@@ -268,6 +286,13 @@ class RunRequest:
     baseline_repo_path: str = ""
     baseline_serving_config_path: str = ""
     paired_ab_rounds: int = 0
+    command: str = ""
+    nodes: int | None = None
+    wall_s: int | None = None
+    disk_tier: bool = False
+    env: dict[str, str] = field(default_factory=dict)
+    artifact_paths: tuple[str, ...] = ()
+    job_name: str = ""
 
     def __post_init__(self) -> None:
         req_id, tid = str(self.request_id).strip(), str(self.task_id).strip()
@@ -299,6 +324,19 @@ class RunRequest:
             raise ValueError(
                 f"RunRequest.concurrency must be positive or None; got {self.concurrency!r}"
             )
+        if self.nodes is not None and (
+            isinstance(self.nodes, bool) or not isinstance(self.nodes, int) or self.nodes <= 0
+        ):
+            raise ValueError(f"RunRequest.nodes must be positive or None; got {self.nodes!r}")
+        if self.wall_s is not None and (
+            isinstance(self.wall_s, bool) or not isinstance(self.wall_s, int) or self.wall_s <= 0
+        ):
+            raise ValueError(f"RunRequest.wall_s must be positive or None; got {self.wall_s!r}")
+        command = str(self.command).strip()
+        if phase == "dev_job" and not command:
+            raise ValueError("RunRequest.command must be non-empty when phase='dev_job'")
+        if self.env is not None and not isinstance(self.env, Mapping):
+            raise ValueError("RunRequest.env must be a mapping of environment variables")
         if not isinstance(self.run_spec, RunSpec):
             raise ValueError("RunRequest.run_spec must be a tcb.RunSpec instance")
 
@@ -315,6 +353,13 @@ class RunRequest:
             "executor_job_path": exec_job,
             "created_at": str(self.created_at).strip() or _utc_now_iso(),
             "run_l1_logits": bool(self.run_l1_logits),
+            "command": command,
+            "disk_tier": bool(self.disk_tier),
+            "env": {str(k).strip(): str(v) for k, v in (self.env or {}).items() if str(k).strip()},
+            "artifact_paths": tuple(
+                str(p).strip() for p in (self.artifact_paths or ()) if str(p).strip()
+            ),
+            "job_name": str(self.job_name).strip(),
             "sweep_points": tuple(
                 copy.deepcopy(dict(pt))
                 for pt in (self.sweep_points or ())
@@ -350,6 +395,8 @@ class RunRequest:
         data["run_spec"] = self.run_spec.to_dict()
         data["sweep_points"] = [copy.deepcopy(pt) for pt in self.sweep_points]
         data["site_config_paths"] = list(self.site_config_paths)
+        data["env"] = dict(self.env)
+        data["artifact_paths"] = list(self.artifact_paths)
         return data
 
     @classmethod
@@ -361,6 +408,9 @@ class RunRequest:
         spec = raw_spec if isinstance(raw_spec, RunSpec) else RunSpec.from_dict(raw_spec)  # type: ignore[arg-type]
         raw_conc = data.get("concurrency")
         raw_ab_rounds = data.get("paired_ab_rounds", 0)
+        raw_nodes = data.get("nodes")
+        raw_wall_s = data.get("wall_s")
+        raw_env = data.get("env")
         return cls(
             request_id=str(data["request_id"]),
             task_id=str(data["task_id"]),
@@ -389,6 +439,13 @@ class RunRequest:
             baseline_repo_path=str(data.get("baseline_repo_path", "")),
             baseline_serving_config_path=str(data.get("baseline_serving_config_path", "")),
             paired_ab_rounds=0 if raw_ab_rounds is None else int(raw_ab_rounds),
+            command=str(data.get("command", "")),
+            nodes=None if raw_nodes is None else int(raw_nodes),
+            wall_s=None if raw_wall_s is None else int(raw_wall_s),
+            disk_tier=bool(data.get("disk_tier", False)),
+            env=dict(raw_env) if isinstance(raw_env, Mapping) else {},
+            artifact_paths=tuple(data.get("artifact_paths") or ()),
+            job_name=str(data.get("job_name", "")),
         )
 
     def write_json(self, path: str | Path | None = None) -> Path:
@@ -1506,6 +1563,240 @@ class AgentDrivenExecutor:
             extra_env=extra_env,
         )
 
+    def submit_dev_job(
+        self,
+        task: Any,
+        request_path: Path | str,
+        *,
+        repo_path: Path | str | None = None,
+        commit_sha: str = "",
+        default_out_dir: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Thin 0-token pass-through for an Optimizer-authored ``dev_job`` ``run_request.json``.
+
+        Reads Optimizer's cluster-agnostic ``run_request.json``, enriches control-plane
+        fields (``request_id``, ``task_id``, ``run_spec``, ``site_config_paths``,
+        ``executor_job_path``) without altering Optimizer's ``command`` or resource intent,
+        and dispatches exclusively through the ``Executor`` agent.
+        """
+        req_path = Path(request_path).resolve()
+        if not req_path.is_file():
+            raise FileNotFoundError(f"dev_job run_request file does not exist: {req_path}")
+        raw_text = req_path.read_text(encoding="utf-8")
+        try:
+            raw = json.loads(raw_text)
+        except ValueError:
+            raw = yaml.safe_load(raw_text)
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"dev_job run_request at {req_path} must be a JSON/YAML mapping")
+
+        forbidden = [
+            key
+            for key in _FORBIDDEN_DEV_JOB_INFRA_KEYS
+            if raw.get(key) is not None and str(raw.get(key)).strip()
+        ]
+        if forbidden:
+            raise ValueError(
+                f"dev_job run_request at {req_path} must be cluster-agnostic; "
+                f"forbidden infra field(s) {forbidden} belong exclusively to Executor"
+            )
+
+        raw_phase = str(raw.get("phase") or "dev_job").strip().lower()
+        if raw_phase != "dev_job":
+            raise ValueError(f"SUBMIT_JOB expects phase='dev_job' in {req_path}; got {raw_phase!r}")
+
+        command = str(raw.get("command") or "").strip()
+        if not command:
+            raise ValueError(f"dev_job run_request at {req_path} must define a non-empty 'command'")
+
+        raw_gpus = raw.get("gpus")
+        if raw_gpus is None:
+            eff_gpus = _positive_int(_field(task, "gpus")) or 1
+        elif isinstance(raw_gpus, bool) or not isinstance(raw_gpus, int) or raw_gpus < 0:
+            raise ValueError(
+                f"dev_job run_request.gpus must be a non-negative int; got {raw_gpus!r}"
+            )
+        else:
+            eff_gpus = int(raw_gpus)
+
+        raw_nodes = raw.get("nodes")
+        if raw_nodes is None:
+            eff_nodes: int | None = None
+        else:
+            eff_nodes = _positive_int(raw_nodes)
+            if eff_nodes is None:
+                raise ValueError(f"dev_job run_request.nodes must be positive; got {raw_nodes!r}")
+
+        raw_wall = raw.get("wall_s")
+        if raw_wall is None:
+            eff_wall: int | None = None
+        else:
+            eff_wall = _positive_int(raw_wall)
+            if eff_wall is None:
+                raise ValueError(f"dev_job run_request.wall_s must be positive; got {raw_wall!r}")
+
+        raw_env = raw.get("env")
+        if raw_env is None:
+            env_map: dict[str, str] = {}
+        elif isinstance(raw_env, Mapping):
+            env_map = {str(k).strip(): str(v) for k, v in raw_env.items() if str(k).strip()}
+        else:
+            raise ValueError("dev_job run_request.env must be a mapping")
+
+        raw_artifacts = raw.get("artifact_paths")
+        if raw_artifacts is None:
+            artifact_paths: tuple[str, ...] = ()
+        elif isinstance(raw_artifacts, (list, tuple)):
+            artifact_paths = tuple(str(p).strip() for p in raw_artifacts if str(p).strip())
+        else:
+            raise ValueError("dev_job run_request.artifact_paths must be a list of paths")
+
+        task_id = str(_field(task, "id") or raw.get("task_id") or "dev_job").strip()
+        raw_out = str(raw.get("out_dir") or "").strip()
+        if raw_out:
+            out_p = Path(raw_out)
+            out_path = (
+                out_p.resolve() if out_p.is_absolute() else (req_path.parent / out_p).resolve()
+            )
+        elif default_out_dir is not None and str(default_out_dir).strip():
+            out_path = Path(default_out_dir).resolve()
+        else:
+            out_path = (req_path.parent / "out").resolve()
+        out_path.mkdir(parents=True, exist_ok=True)
+
+        eff_repo = (
+            str(raw.get("repo_path") or raw.get("worktree") or "").strip()
+            or str(repo_path or "").strip()
+            or str(_field(_field(self.task_spec, "identity"), "trtllm_repo_path", "") or "").strip()
+        )
+        eff_commit = str(raw.get("commit_sha") or commit_sha or "").strip()
+        disk_tier = bool(raw.get("disk_tier", False))
+        job_name = str(raw.get("job_name") or "").strip()
+        request_id = str(raw.get("request_id") or "").strip() or (
+            f"dev_job-{task_id}-{uuid.uuid4().hex[:8]}"
+        )
+        recipe_id, recipe_sha1 = self._default_recipe(max(1, eff_gpus), "agg")
+        scenario = _field(self.task_spec, "scenario")
+        cfg_digest = compute_config_sha256(
+            {
+                "command": command,
+                "env": env_map,
+                "gpus": eff_gpus,
+                "nodes": eff_nodes,
+                "wall_s": eff_wall,
+                "disk_tier": disk_tier,
+            }
+        )
+        run_spec = build_run_spec(
+            run_id=request_id,
+            task_id=task_id,
+            expected_commit_sha=eff_commit,
+            expected_config_sha256=cfg_digest,
+            scenario_sha1=str(_field(scenario, "scenario_sha1", "") or "").strip(),
+            exec_recipe_id=recipe_id,
+            exec_recipe_sha1=recipe_sha1,
+            expected_gpus=eff_gpus,
+            deployment="agg",
+            locked_env=env_map,
+        )
+        exec_job_path = out_path / EXECUTOR_JOB_FILENAME
+        request = RunRequest(
+            request_id=request_id,
+            task_id=task_id,
+            phase="dev_job",
+            commit_sha=eff_commit,
+            repo_path=eff_repo,
+            deployment="agg",
+            gpus=eff_gpus,
+            run_l1_logits=False,
+            out_dir=str(out_path),
+            run_spec=run_spec,
+            site_config_paths=self.site_config_paths,
+            reference_recipes_dir=self.reference_recipes_dir,
+            executor_job_path=str(exec_job_path),
+            command=command,
+            nodes=eff_nodes,
+            wall_s=eff_wall,
+            disk_tier=disk_tier,
+            env=env_map,
+            artifact_paths=artifact_paths,
+            job_name=job_name,
+        )
+        exec_job_path.unlink(missing_ok=True)
+        request.write_json(req_path)
+        out_req_path = out_path / RUN_REQUEST_FILENAME
+        if out_req_path.resolve() != req_path:
+            request.write_json(out_req_path)
+
+        raw_handle = self.dispatch_fn(request)
+        if raw_handle is None and exec_job_path.is_file():
+            handle = ExecutorJobHandle.read_json(exec_job_path)
+        elif isinstance(raw_handle, ExecutorJobHandle):
+            handle = raw_handle
+        elif isinstance(raw_handle, Mapping):
+            handle = ExecutorJobHandle.from_dict(raw_handle)
+        else:
+            raise TypeError(
+                f"dispatch_fn must return ExecutorJobHandle or mapping, got {type(raw_handle).__name__}"
+            )
+        if not handle.out_dir:
+            handle = replace(handle, out_dir=str(out_path))
+        handle.write_json(exec_job_path)
+
+        eff_recipe_id = handle.exec_recipe_id or run_spec.exec_recipe_id
+        eff_recipe_sha1 = handle.exec_recipe_sha1 or run_spec.exec_recipe_sha1
+        eff_run_spec = replace(
+            run_spec, exec_recipe_id=eff_recipe_id, exec_recipe_sha1=eff_recipe_sha1
+        )
+        meta: dict[str, Any] = {
+            "job_id": handle.job_id,
+            "watch_path": handle.watch_path,
+            "spool": handle.spool or str(Path(handle.watch_path).parent),
+            "out_dir": handle.out_dir,
+            "request_id": request.request_id,
+            "request_path": str(req_path),
+            "executor_job_path": str(exec_job_path),
+            "phase": "dev_job",
+            "commit_sha": eff_commit,
+            "deployment": "agg",
+            "gpus": eff_gpus,
+            "total_gpus": eff_gpus,
+            "nodes": eff_nodes,
+            "wall_s": eff_wall,
+            "disk_tier": disk_tier,
+            "command": command,
+            "artifact_paths": list(artifact_paths),
+            "job_name": job_name,
+            "site_id": handle.site_id,
+            "slurm_job_id": handle.slurm_job_id,
+            "exec_recipe_id": eff_recipe_id,
+            "exec_recipe_sha1": eff_recipe_sha1,
+            "token": handle.token,
+            "submitted_at": handle.submitted_at,
+            "run_spec": eff_run_spec.to_dict(),
+        }
+        with self._lock:
+            self._jobs[handle.job_id] = dict(meta)
+        return meta
+
+    def rebind_job(
+        self,
+        old_job_id: str,
+        new_meta: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Update in-memory watch tracking when Executor re-dispatches a stalled job."""
+        new_job_id = str(new_meta.get("job_id") or "").strip()
+        if not new_job_id:
+            raise ValueError("rebind_job requires a non-empty 'job_id'")
+        with self._lock:
+            prev = dict(self._jobs.get(old_job_id) or {})
+            merged = {**prev, **{k: v for k, v in new_meta.items() if v is not None and v != ""}}
+            merged["job_id"] = new_job_id
+            if old_job_id and old_job_id != new_job_id:
+                self._jobs.pop(old_job_id, None)
+            self._jobs[new_job_id] = merged
+        return dict(merged)
+
     def _candidate_local_paths(self, raw_path: str, *, site_id: str = "") -> list[Path]:
         cleaned = str(raw_path or "").strip()
         if not cleaned:
@@ -1559,8 +1850,12 @@ class AgentDrivenExecutor:
                     wp,
                     str(meta.get("token") or ""),
                     str(meta.get("out_dir") or meta.get("local_out_dir") or ""),
-                    str(meta.get("site_id") or ""),
+                    str(meta.get("site_id") or getattr(task, "waiting_site_id", "") or ""),
                 )
+        task_watch = str(getattr(task, "waiting_watch_path", "") or "").strip()
+        task_site = str(getattr(task, "waiting_site_id", "") or "").strip()
+        if task_watch:
+            return task_watch, "", "", task_site
         cleaned = str(spool or "").strip()
         if cleaned and job_id:
             sp = Path(cleaned)
@@ -1568,9 +1863,114 @@ class AgentDrivenExecutor:
                 (str(sp) if sp.suffix in (".rc", ".json") else str(sp / "done" / f"{job_id}.rc")),
                 "",
                 "",
-                "",
+                task_site,
             )
-        return "", "", "", ""
+        return "", "", "", task_site
+
+    def probe_job_progress(self, task: Any, job_id: str, spool: str = "") -> dict[str, Any]:
+        """Pure-local, cluster-agnostic 0-token progress probe for stall/queue-starvation checks."""
+        watch_path, _token, out_dir, site_id = self._resolve_watch_context(task, job_id, spool)
+        slurm_job_id = ""
+        request_path = ""
+        executor_job_path = ""
+        with self._lock:
+            rec = dict(self._jobs.get(job_id) or {})
+        if not rec:
+            task_id = str(getattr(task, "id", "") or "").strip()
+            if task_id:
+                saved = _read_json_safe(self.workspace / "tasks" / task_id / "async_job.json")
+                meta = saved.get("meta") if isinstance(saved, Mapping) else None
+                if isinstance(meta, Mapping) and str(meta.get("job_id") or "").strip() == job_id:
+                    rec = dict(meta)
+        slurm_job_id = str(rec.get("slurm_job_id") or "").strip()
+        request_path = str(rec.get("request_path") or "").strip()
+        executor_job_path = str(rec.get("executor_job_path") or "").strip()
+
+        state = "unknown"
+        latest_activity: float | None = None
+        log_path = ""
+
+        def _bump_mtime(p: Path) -> None:
+            nonlocal latest_activity
+            try:
+                mt = p.stat().st_mtime
+            except OSError:
+                return
+            if latest_activity is None or mt > latest_activity:
+                latest_activity = mt
+
+        for cand in self._candidate_local_paths(watch_path, site_id=site_id):
+            if cand.parent.name != "done":
+                continue
+            spool_root = cand.parent.parent
+            running_json = spool_root / "running" / f"{job_id}.json"
+            running_sh = spool_root / "running" / f"{job_id}.sh"
+            pending_sh = spool_root / "pending" / f"{job_id}.sh"
+            try:
+                if running_json.is_file() or running_sh.is_file():
+                    state = "running"
+                    if running_json.is_file():
+                        _bump_mtime(running_json)
+                    elif running_sh.is_file():
+                        _bump_mtime(running_sh)
+                elif pending_sh.is_file() and state == "unknown":
+                    state = "pending"
+            except OSError:
+                pass
+            logs_dir = spool_root / "logs"
+            try:
+                if logs_dir.is_dir():
+                    primary_log = logs_dir / f"{job_id}.log"
+                    if primary_log.is_file():
+                        if not log_path:
+                            log_path = str(primary_log)
+                        _bump_mtime(primary_log)
+                    for entry in logs_dir.glob(f"{job_id}.*"):
+                        if entry.is_file() and entry.suffix in (".log", ".out", ".err", ".jsonl"):
+                            if not log_path:
+                                log_path = str(entry)
+                            _bump_mtime(entry)
+            except OSError:
+                pass
+            if state != "unknown" or log_path:
+                break
+
+        if out_dir:
+            for out_cand in self._candidate_local_paths(out_dir, site_id=site_id):
+                try:
+                    if not out_cand.is_dir():
+                        continue
+                    for child in out_cand.iterdir():
+                        if child.name in (RUN_REQUEST_FILENAME, EXECUTOR_JOB_FILENAME):
+                            continue
+                        if child.is_file():
+                            _bump_mtime(child)
+                        elif child.is_dir():
+                            _bump_mtime(child)
+                            try:
+                                for grand in child.iterdir():
+                                    if grand.is_file():
+                                        _bump_mtime(grand)
+                            except OSError:
+                                pass
+                    break
+                except OSError:
+                    continue
+
+        now_epoch = time.time()
+        idle_for_s = max(0.0, now_epoch - latest_activity) if latest_activity is not None else None
+        return {
+            "state": state,
+            "latest_activity_epoch": latest_activity,
+            "idle_for_s": idle_for_s,
+            "watch_path": watch_path,
+            "out_dir": out_dir,
+            "site_id": site_id,
+            "slurm_job_id": slurm_job_id,
+            "request_path": request_path,
+            "executor_job_path": executor_job_path,
+            "log_path": log_path,
+        }
 
     def poll_job(self, task: Any, job_id: str, spool: str = "") -> ExecutorPollResult:
         """Pure local 0-token completion poll for ``job_id`` across all configured site mounts."""

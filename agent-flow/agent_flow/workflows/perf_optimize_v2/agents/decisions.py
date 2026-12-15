@@ -84,15 +84,36 @@ DECISIONS: dict[str, tuple[Decision, ...]] = {
             ),
         ),
         Decision(
+            name="SUBMIT_JOB",
+            when=(
+                "you need remote GPU/compute execution (compilation, unit tests, microbenchmarks, "
+                "or verification) and have written a cluster-agnostic `run_request.json` "
+                "(`phase: dev_job`, `command`, `gpus`, optional `nodes`, `wall_s`, `disk_tier`, "
+                "`env`, `out_dir`, `artifact_paths`) under your task directory without naming "
+                "any site, spool, or lease; point to it via `request_path`"
+            ),
+            then=(
+                "the orchestrator forwards `request_path` unchanged to the `Executor` agent "
+                "(which exclusively handles site health routing, lease management, and submission), "
+                "releases your slot at 0 tokens as `waiting_job`, and wakes you automatically "
+                "with `rc`, `site_id`, `out_dir`, and `watch_path` once complete"
+            ),
+            finishes=False,
+            suspends=True,
+            urgent=False,
+            required_keys=("request_path",),
+            optional_keys=("fork_from", "resume_hint", "note"),
+        ),
+        Decision(
             name="WAITING_JOB",
             when=(
-                "you submitted an async GPU job via `spoolctl launch` and have no further "
-                "local work until it completes; name `job_id` (and optional `spool`, `fork_from`, "
-                "`resume_hint`)"
+                "legacy compatibility fallback ONLY when resuming an already-submitted external "
+                "job that has a pre-existing `job_id` (prefer `SUBMIT_JOB` with `run_request.json` "
+                "for all new GPU work)"
             ),
             then=(
                 "the worker releases its agent slot at 0 tokens, enters `waiting_job`, and the "
-                "orchestrator wakes it as soon as `<spool>/done/<job_id>.rc` appears"
+                "orchestrator wakes it once the job's completion marker appears"
             ),
             finishes=False,
             suspends=True,
@@ -342,6 +363,7 @@ DECISIONS: dict[str, tuple[Decision, ...]] = {
                 "recipe_overrides",
                 "cancelled_jobs",
                 "requeue_tasks",
+                "rebound_jobs",
                 "note",
                 "artifacts",
             ),
@@ -558,6 +580,7 @@ def validate_decision_payload(role: str, payload: Any) -> dict[str, Any]:
                 errors.append(f"'{role}.{decision_name}.{int_key}' must be a positive integer")
 
     for str_key in (
+        "request_path",
         "point_id",
         "topology",
         "regime",
@@ -686,6 +709,30 @@ def validate_decision_payload(role: str, payload: Any) -> dict[str, Any]:
                     f"'{role}.{decision_name}.{str_list_key}' must be a list of non-empty strings"
                 )
 
+    if "rebound_jobs" in payload and payload["rebound_jobs"] is not None:
+        raw_rebound = payload["rebound_jobs"]
+        if not isinstance(raw_rebound, Mapping):
+            errors.append(f"'{role}.{decision_name}.rebound_jobs' must be a mapping")
+        else:
+            for task_key, job_val in raw_rebound.items():
+                if not isinstance(task_key, str) or not task_key.strip():
+                    errors.append(
+                        f"'{role}.{decision_name}.rebound_jobs' keys must be non-empty task IDs"
+                    )
+                    continue
+                if not isinstance(job_val, Mapping):
+                    errors.append(
+                        f"'{role}.{decision_name}.rebound_jobs.{task_key}' must be a mapping"
+                    )
+                    continue
+                for req_field in ("job_id", "watch_path"):
+                    fv = job_val.get(req_field)
+                    if not isinstance(fv, str) or not fv.strip():
+                        errors.append(
+                            f"'{role}.{decision_name}.rebound_jobs.{task_key}.{req_field}' "
+                            "must be a non-empty string"
+                        )
+
     if role == "executor" and "artifacts" in payload and payload["artifacts"] is not None:
         raw_arts = payload["artifacts"]
         if not isinstance(raw_arts, list) or not all(
@@ -715,6 +762,7 @@ def validate_decision_payload(role: str, payload: Any) -> dict[str, Any]:
     if "disagg_spec" in normalized and isinstance(normalized["disagg_spec"], Mapping):
         normalized["disagg_spec"] = dict(normalized["disagg_spec"])
     for str_key in (
+        "request_path",
         "point_id",
         "topology",
         "regime",
@@ -743,6 +791,19 @@ def validate_decision_payload(role: str, payload: Any) -> dict[str, Any]:
     for str_list_key in ("cancelled_jobs", "requeue_tasks"):
         if str_list_key in normalized and isinstance(normalized[str_list_key], list):
             normalized[str_list_key] = [str(item).strip() for item in normalized[str_list_key]]
+    if "rebound_jobs" in normalized and isinstance(normalized["rebound_jobs"], Mapping):
+        normalized["rebound_jobs"] = {
+            str(k).strip(): {
+                str(ik).strip(): (
+                    str(iv).strip()
+                    if isinstance(iv, str) or (str(ik).strip() == "slurm_job_id" and iv is not None)
+                    else iv
+                )
+                for ik, iv in v.items()
+            }
+            for k, v in normalized["rebound_jobs"].items()
+            if isinstance(v, Mapping)
+        }
     return normalized
 
 

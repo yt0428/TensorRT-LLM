@@ -974,12 +974,9 @@ def build_optimizer_prompt(
     )
     falsified_entries = list(falsified) if falsified is not None else bb.load_falsified()
     index_path = Path(blackboard_index_path) if blackboard_index_path is not None else bb.index_path
-    spool_ctx = resolve_optimizer_spool_context(
-        spool_executor=spool_executor,
-        spool_dir=spool_dir,
-        enable_auto_lease=enable_auto_lease,
-        resources=resources,
-    )
+    # Keep legacy optional kwargs accepted for backward compatibility without leaking site/spool
+    # routing details into Optimizer prompts (Executor owns the single execution plane).
+    _ = (spool_executor, spool_dir, enable_auto_lease, resources)
 
     sections: list[str] = [
         f"# Optimization Task: `{task.id}` (attempt {task.attempts})\n\n"
@@ -1022,10 +1019,22 @@ def build_optimizer_prompt(
     resume_lines: list[str] = []
     if resume_context:
         if resume_context.get("job_id"):
+            job_bits = [f"rc=`{resume_context.get('rc')}`"]
+            if resume_context.get("site_id"):
+                job_bits.append(f"site=`{resume_context['site_id']}`")
+            if resume_context.get("out_dir"):
+                job_bits.append(f"out_dir=`{resume_context['out_dir']}`")
+            if resume_context.get("watch_path"):
+                job_bits.append(f"watch_path=`{resume_context['watch_path']}`")
+            elif resume_context.get("spool"):
+                job_bits.append(f"spool=`{resume_context['spool']}`")
             resume_lines.append(
-                f"- Completed async GPU job: `{resume_context['job_id']}` "
-                f"(rc=`{resume_context.get('rc')}`, spool=`{resume_context.get('spool', '')}`)"
+                f"- Completed async GPU job: `{resume_context['job_id']}` ("
+                + ", ".join(job_bits)
+                + ")"
             )
+        if resume_context.get("reason") and not conflict_files:
+            resume_lines.append(f"- Job completion reason: `{resume_context['reason']}`")
         if resume_context.get("detail") and not conflict_files:
             resume_lines.append(f"- Job completion detail: {resume_context['detail']}")
         if resume_context.get("resume_hint"):
@@ -1034,9 +1043,10 @@ def build_optimizer_prompt(
         resume_lines.append(f"- Saved `resume_hint`: {task.resume_hint}")
     if resume_lines:
         sections.append(
-            "## Resumed Turn Context (`WAITING_JOB` Completed)\n\n"
-            "Your earlier async job finished; inspect its outputs and continue from where you "
-            "left off without repeating already completed work:\n\n" + "\n".join(resume_lines)
+            "## Resumed Turn Context (`SUBMIT_JOB` / `WAITING_JOB` Completed)\n\n"
+            "Your earlier async job finished; inspect its outputs under `out_dir` and continue "
+            "from where you left off without repeating already completed work:\n\n"
+            + "\n".join(resume_lines)
         )
 
     sections.append("## Dependency Task Receipts\n\n" + _format_dependency_receipts(receipts))
@@ -1056,65 +1066,43 @@ def build_optimizer_prompt(
         f"- Peer full turn archives live read-only under `{ws / TASKS_DIRNAME}/<task_id>/turns/`."
     )
 
-    healthy_spool = str(spool_ctx["spool_dir"] or "")
-    cli_spool = str(spool_ctx["cli_spool_dir"] or "")
-    spoolctl_path = str(spool_ctx["spoolctl_path"])
-    healthy_site_id = str(spool_ctx["healthy_site_id"] or "")
-    unavail_sites = tuple(spool_ctx["unavailable_sites"] or ())
-    auto_lease_enabled = bool(spool_ctx["enable_auto_lease"])
-
-    spool_guidance_lines: list[str] = []
-    if healthy_spool:
-        site_tag = f" (healthy site `{healthy_site_id}`)" if healthy_site_id else ""
-        spool_guidance_lines.append(
-            f"- Active healthy spool{site_tag}: `{healthy_spool}`"
-            + (f" (local mount: `{cli_spool}`)" if cli_spool and cli_spool != healthy_spool else "")
-        )
-        spool_guidance_lines.append(f"- Staged `spoolctl` wrapper: `{spoolctl_path}`")
-    if unavail_sites:
-        blocked_desc = ", ".join(
-            f"`{sid}`" + (f" (`{sp}`)" if sp else "") for sid, sp in unavail_sites
-        )
-        spool_guidance_lines.append(
-            f"- **Do NOT submit** to currently unavailable / maintenance-blocked site(s): {blocked_desc}."
-        )
-    if auto_lease_enabled:
-        target_for_cmd = cli_spool or healthy_spool or "<healthy_spool>"
-        spool_guidance_lines.append(
-            "- **Cold-Spool Auto-Lease Submission**: this campaign has automatic lease "
-            "provisioning enabled, so a healthy spool may have 0 live watchers (cold pool) "
-            "before your job triggers a new lease. Always set `PERFOPT_ALLOW_COLD_SPOOL=1` "
-            "(or pass `--allow-cold`) with the staged `_compute/spoolctl.py` wrapper so "
-            "`spoolctl launch` queues into `pending/` with exit `0` instead of failing with "
-            "`exit 70`:\n\n"
-            "  ```bash\n"
-            f"  PERFOPT_ALLOW_COLD_SPOOL=1 SPOOL={target_for_cmd} "
-            f"python3 {spoolctl_path} launch --allow-cold --gpus <N|all> --wall 2h "
-            "--tree <worktree> <job_name> '<command>'\n"
-            "  ```"
-        )
-
-    spool_example_val = healthy_spool or "<spool_dir>"
-    spool_guidance_block = (
-        "\n\n### Healthy Spool & Auto-Lease Submission\n\n" + "\n".join(spool_guidance_lines)
-        if spool_guidance_lines
-        else ""
-    )
-
+    dev_job_dir = ws / TASKS_DIRNAME / task.id / "dev_jobs" / "<slug>"
+    dev_req_example = dev_job_dir / "run_request.json"
+    dev_out_example = dev_job_dir / "out"
+    default_gpus = task.gpus if task.gpus > 0 else 1
     sections.append(
-        "## Async GPU Job Suspension (`WAITING_JOB` Protocol)\n\n"
-        "If you launch a long GPU benchmark/profiling job via `spoolctl launch`, "
-        "do **NOT** sleep or poll inside this turn. Immediately write your decision YAML with:\n\n"
-        "```yaml\n"
-        "decision: WAITING_JOB\n"
-        'summary: "Launched <description> via spoolctl launch"\n'
-        'job_id: "<returned_job_id>"\n'
-        f'spool: "{spool_example_val}"\n'
-        'resume_hint: "<exact artifact path and next verification step when woken>"\n'
+        "## Remote GPU Execution via Executor (`SUBMIT_JOB` Protocol)\n\n"
+        "**Single Execution Plane**: do **NOT** invoke `spoolctl`, hardcode any cluster site or "
+        "spool path, or manage Slurm leases directly. All remote GPU/compute jobs (compilation, "
+        "unit tests, microbenchmarks, stop-gate checks) go exclusively through the `Executor` "
+        "agent, which handles site health/queue routing, lease management, and failover.\n\n"
+        "1. Write a cluster-agnostic `run_request.json` under your task directory "
+        f"(e.g., `{dev_req_example}`) declaring only your business command and resource needs "
+        "(no `site`, `site_id`, or `spool` fields):\n\n"
+        "```json\n"
+        "{\n"
+        '  "phase": "dev_job",\n'
+        '  "job_name": "<short_slug>",\n'
+        '  "command": "pytest -q tests/... && python3 bench.py --out $OUT_DIR/result.json",\n'
+        f'  "gpus": {default_gpus},\n'
+        '  "nodes": 1,\n'
+        '  "wall_s": 2700,\n'
+        '  "disk_tier": false,\n'
+        '  "env": {},\n'
+        f'  "out_dir": "{dev_out_example}",\n'
+        '  "artifact_paths": ["result.json"]\n'
+        "}\n"
         "```\n\n"
-        "Python will release your agent slot at 0 tokens and wake you automatically when "
-        "`<spool>/done/<job_id>.rc` appears."
-        f"{spool_guidance_block}\n\n"
+        "2. Immediately end your turn (do **NOT** sleep or poll) by writing your decision YAML:\n\n"
+        "```yaml\n"
+        "decision: SUBMIT_JOB\n"
+        'summary: "Submit <description> via Executor dev_job"\n'
+        f'request_path: "{dev_req_example}"\n'
+        'resume_hint: "<exact artifact path under out_dir and next verification step when woken>"\n'
+        "```\n\n"
+        "Python forwards `request_path` unchanged to `Executor`, releases your slot at 0 tokens, "
+        "monitors for stalls, and wakes you automatically with `rc`, `site_id`, `out_dir`, and "
+        "`watch_path` once the job completes.\n\n"
         "Do **NOT** self-sign or write `bench_receipt.json` or anything under `<workspace>/receipts/`: "
         "submit committed code + `candidate_overlay.yaml` + optional `artifacts` paths, and let "
         "Python's independent `CheckRunner` measure and sign HMAC receipts."
@@ -1439,28 +1427,68 @@ def build_executor_prompt(
     if clean_mode == "dispatch":
         exec_job_target = str(req_map.get("executor_job_path") or "<out_dir>/executor_job.json")
         out_dir_target = str(req_map.get("out_dir") or "<out_dir>")
-        sections.append(
-            "## Dispatch Execution Protocol (0-Token Suspension)\n\n"
-            "1. Select the best healthy site from the declared `site*.yaml` configs and "
-            "`ops_memory/` (respecting quarantined `bad_nodes`, active `site_cooldowns`, and "
-            "`env_quirks`).\n"
-            "2. Reuse an existing compatible allocation/lease or provision one on demand; launch "
-            "the workload using the frozen `canonical_serving_config_path` (and optional "
-            "`disagg_spec_path`), propagating `run_spec` (`expected_commit_sha`, "
-            "`expected_config_sha256`, `nonce`, `locked_env`, `expected_gpus`) so the job writes "
-            f"`provenance.json` and outputs under `{out_dir_target}`.\n"
-            f"3. Write `{exec_job_target}` and **immediately end your turn** with "
-            "`decision: JOB_SUBMITTED` (`job_id` and locally `stat`-able `watch_path`, plus "
-            "`site_id`, `slurm_job_id`, `exec_recipe_id`, `exec_recipe_sha1`).\n"
-            "4. **Do NOT sleep or poll** waiting for GPU completion: Python's `executor_bridge.py` "
-            "polls `watch_path` locally at 0 LLM tokens and runs deterministic TCB verification "
-            "once finished."
-        )
+        req_phase = str(req_map.get("phase") or "").strip().lower()
+        if req_phase == "dev_job":
+            sections.append(
+                "## Dispatch Execution Protocol (`dev_job` — 0-Token Suspension)\n\n"
+                "1. Select the best healthy site from the declared `site*.yaml` configs and "
+                "`ops_memory/` (respecting `disk_tier`, quarantined `bad_nodes`, active "
+                "`site_cooldowns`, queue depth, and `env_quirks`).\n"
+                "2. Stage/sync the task worktree (`repo_path` / `commit_sha`), reuse or provision "
+                "a compatible allocation/lease (`gpus`, `nodes`, `wall_s`), and launch the "
+                "Optimizer's `command` verbatim with requested `env` and `OUT_DIR` pointed at "
+                f"`{out_dir_target}`.\n"
+                f"3. Write `{exec_job_target}` and **immediately end your turn** with "
+                "`decision: JOB_SUBMITTED` (`job_id` and locally `stat`-able `watch_path`, plus "
+                "`site_id`, `slurm_job_id`, `out_dir`, `spool`).\n"
+                "4. **Do NOT sleep or poll** waiting for GPU completion: Python's "
+                "`executor_bridge.py` polls `watch_path` locally at 0 LLM tokens and wakes the "
+                "Optimizer automatically once finished."
+            )
+        else:
+            sections.append(
+                "## Dispatch Execution Protocol (0-Token Suspension)\n\n"
+                "1. Select the best healthy site from the declared `site*.yaml` configs and "
+                "`ops_memory/` (respecting quarantined `bad_nodes`, active `site_cooldowns`, and "
+                "`env_quirks`).\n"
+                "2. Reuse an existing compatible allocation/lease or provision one on demand; launch "
+                "the workload using the frozen `canonical_serving_config_path` (and optional "
+                "`disagg_spec_path`), propagating `run_spec` (`expected_commit_sha`, "
+                "`expected_config_sha256`, `nonce`, `locked_env`, `expected_gpus`) so the job writes "
+                f"`provenance.json` and outputs under `{out_dir_target}`.\n"
+                f"3. Write `{exec_job_target}` and **immediately end your turn** with "
+                "`decision: JOB_SUBMITTED` (`job_id` and locally `stat`-able `watch_path`, plus "
+                "`site_id`, `slurm_job_id`, `exec_recipe_id`, `exec_recipe_sha1`).\n"
+                "4. **Do NOT sleep or poll** waiting for GPU completion: Python's `executor_bridge.py` "
+                "polls `watch_path` locally at 0 LLM tokens and runs deterministic TCB verification "
+                "once finished."
+            )
     else:
         sections.append(
             "## Infrastructure Incidents & Fault Events\n\n"
             + _format_execution_incidents(incidents)
         )
+        has_stall_check = any(
+            isinstance(inc, Mapping) and str(inc.get("kind") or "") == "WAITING_JOB_STALL_CHECK"
+            for inc in incidents
+        )
+        if has_stall_check:
+            sections.append(
+                "## Stalled Waiting-Job Self-Healing Protocol (`WAITING_JOB_STALL_CHECK`)\n\n"
+                "1. Inspect the job's queue state, active/pending leases, and log tail on the "
+                "reported site (batch checks in one shell call).\n"
+                "2. If the job is legitimately running and advancing, emit `INFRA_RESOLVED` with "
+                "evidence so the 0-token watcher continues uninterrupted.\n"
+                "3. If the job is queue-starved or wedged while a healthy peer site is available: "
+                "cancel the wedged job/lease, record `site_cooldowns` / `bad_nodes` / `env_quirks` "
+                "as needed, and EITHER:\n"
+                "   - **Transparent failover**: re-dispatch `request_path` onto the healthy peer "
+                "site and return `OPS_ACTION_APPLIED` with `rebound_jobs: {<task_id>: {job_id, "
+                "watch_path, site_id, slurm_job_id, spool, out_dir}}` so Python seamlessly "
+                "switches `watch_path` without waking the worker, OR\n"
+                "   - **Wake & requeue**: write `rc=75` (or pass `requeue_tasks: [<task_id>]` in "
+                "`OPS_ACTION_APPLIED`) so the task retries cleanly without deducting attempts."
+            )
         sections.append(
             "## Blocked / Impacted Tasks\n\n" + _format_blocked_tasks_for_ops(blocked_tasks)
         )

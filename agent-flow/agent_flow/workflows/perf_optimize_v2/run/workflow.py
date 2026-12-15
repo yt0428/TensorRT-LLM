@@ -150,6 +150,8 @@ from .orchestrator import (
     DEFAULT_MAX_PARALLEL_TASKS,
     DEFAULT_POLL_S,
     DEFAULT_REVISION_CAP,
+    DEFAULT_WAITING_JOB_STALL_COOLDOWN_S,
+    DEFAULT_WAITING_JOB_STALL_S,
     MILESTONES_FILENAME,
     PLANNER_RETRY_S,
     CallbackPerfServices,
@@ -1460,6 +1462,8 @@ class PerfOptimizeV2Workflow:
         executor_cooldown_s: float = DEFAULT_EXECUTOR_COOLDOWN_S,
         executor_dispatch_timeout_s: float = DEFAULT_EXECUTOR_DISPATCH_TIMEOUT_S,
         executor_incident_timeout_s: float = DEFAULT_EXECUTOR_INCIDENT_TIMEOUT_S,
+        waiting_job_stall_s: float = DEFAULT_WAITING_JOB_STALL_S,
+        waiting_job_stall_cooldown_s: float = DEFAULT_WAITING_JOB_STALL_COOLDOWN_S,
         enable_auto_lease: bool = False,
         lease_tick_fn: Callable[[], Mapping[str, Any] | None] | None = None,
         lease_tick_interval_s: float = DEFAULT_LEASE_TICK_INTERVAL_S,
@@ -1502,6 +1506,8 @@ class PerfOptimizeV2Workflow:
         self.executor_cooldown_s = max(0.0, float(executor_cooldown_s))
         self.executor_dispatch_timeout_s = max(0.001, float(executor_dispatch_timeout_s))
         self.executor_incident_timeout_s = max(0.001, float(executor_incident_timeout_s))
+        self.waiting_job_stall_s = float(waiting_job_stall_s)
+        self.waiting_job_stall_cooldown_s = max(0.0, float(waiting_job_stall_cooldown_s))
         self.enable_auto_lease = bool(enable_auto_lease)
         self._lease_tick_fn = lease_tick_fn
         self.lease_tick_interval_s = max(0.0, float(lease_tick_interval_s))
@@ -1963,6 +1969,7 @@ class PerfOptimizeV2Workflow:
             "env_quirks": 0,
             "site_cooldowns": 0,
             "recipe_overrides": 0,
+            "rebound_jobs": 0,
         }
         summary = str(payload.get("summary") or "").strip()
 
@@ -2138,6 +2145,87 @@ class PerfOptimizeV2Workflow:
                     verified_site=verified_site,
                 )
                 counts["recipe_overrides"] += 1
+
+        raw_rebound = payload.get("rebound_jobs")
+        if isinstance(raw_rebound, Mapping):
+            rebind_fn = (
+                getattr(self.spool_executor, "rebind_job", None)
+                if self.spool_executor is not None
+                else None
+            )
+            for raw_tid, raw_job in raw_rebound.items():
+                tid = str(raw_tid).strip()
+                if not tid or not isinstance(raw_job, Mapping):
+                    continue
+                new_job_id = str(raw_job.get("job_id") or "").strip()
+                new_watch = str(raw_job.get("watch_path") or "").strip()
+                if not new_job_id or not new_watch:
+                    continue
+                new_spool = str(raw_job.get("spool") or "").strip() or str(Path(new_watch).parent)
+                new_site = str(raw_job.get("site_id") or "").strip()
+                new_slurm = str(raw_job.get("slurm_job_id") or "").strip()
+                new_out = str(raw_job.get("out_dir") or "").strip()
+                new_token = str(raw_job.get("token") or "").strip()
+
+                saved = self._read_async_job(tid)
+                old_job_id = str((saved or {}).get("job_id") or "").strip()
+                if saved is not None:
+                    meta = dict(saved.get("meta") or {})
+                    meta["job_id"] = new_job_id
+                    meta["watch_path"] = new_watch
+                    meta["spool"] = new_spool
+                    if new_site:
+                        meta["site_id"] = new_site
+                    if new_slurm:
+                        meta["slurm_job_id"] = new_slurm
+                    if new_out:
+                        meta["out_dir"] = new_out
+                    if new_token:
+                        meta["token"] = new_token
+                    meta["submitted_at"] = utc_now()
+                    self._write_async_job(
+                        tid,
+                        phase=str(saved.get("phase") or "dev_job"),
+                        job_id=new_job_id,
+                        spool=new_spool,
+                        meta=meta,
+                        context=saved.get("context")
+                        if isinstance(saved.get("context"), Mapping)
+                        else None,
+                    )
+                    ej_path_raw = str(meta.get("executor_job_path") or "").strip()
+                    if ej_path_raw:
+                        try:
+                            ExecutorJobHandle(
+                                job_id=new_job_id,
+                                watch_path=new_watch,
+                                out_dir=str(meta.get("out_dir") or ""),
+                                site_id=str(meta.get("site_id") or ""),
+                                slurm_job_id=str(meta.get("slurm_job_id") or ""),
+                                exec_recipe_id=str(meta.get("exec_recipe_id") or ""),
+                                exec_recipe_sha1=str(meta.get("exec_recipe_sha1") or ""),
+                                token=str(meta.get("token") or ""),
+                                spool=new_spool,
+                            ).write_json(ej_path_raw)
+                        except (OSError, ValueError):
+                            pass
+                if callable(rebind_fn):
+                    try:
+                        rebind_fn(
+                            old_job_id,
+                            {
+                                "job_id": new_job_id,
+                                "watch_path": new_watch,
+                                "spool": new_spool,
+                                "site_id": new_site,
+                                "slurm_job_id": new_slurm,
+                                "out_dir": new_out,
+                                "token": new_token,
+                            },
+                        )
+                    except Exception:
+                        pass
+                counts["rebound_jobs"] += 1
 
         return counts
 
@@ -2466,6 +2554,15 @@ class PerfOptimizeV2Workflow:
             "site",
             "task_id",
             "job_id",
+            "spool",
+            "watch_path",
+            "out_dir",
+            "slurm_job_id",
+            "request_path",
+            "executor_job_path",
+            "state",
+            "waited_s",
+            "idle_for_s",
             "stage_reached",
             "stage",
             "rc",
@@ -2526,20 +2623,25 @@ class PerfOptimizeV2Workflow:
                 try:
                     for t in list(self.orchestrator.graph.tasks):
                         if t.status == "waiting_job" or t.id in incident_task_ids:
-                            impacted_tasks.append(
-                                {
-                                    "task_id": t.id,
-                                    "kind": t.kind,
-                                    "status": t.status,
-                                    "pool": t.pool,
-                                    "gpus": t.gpus,
-                                    "reason": (
-                                        f"waiting_job={t.waiting_job_id}"
-                                        if t.waiting_job_id
-                                        else "impacted_by_infra_incident"
-                                    ),
-                                }
-                            )
+                            task_rec: dict[str, Any] = {
+                                "task_id": t.id,
+                                "kind": t.kind,
+                                "status": t.status,
+                                "pool": t.pool,
+                                "gpus": t.gpus,
+                                "reason": (
+                                    f"waiting_job={t.waiting_job_id}"
+                                    if t.waiting_job_id
+                                    else "impacted_by_infra_incident"
+                                ),
+                            }
+                            if t.waiting_watch_path:
+                                task_rec["watch_path"] = t.waiting_watch_path
+                            if t.waiting_site_id:
+                                task_rec["site_id"] = t.waiting_site_id
+                            if t.waiting_since:
+                                task_rec["waiting_since"] = t.waiting_since
+                            impacted_tasks.append(task_rec)
                 except Exception:
                     pass
 
@@ -3228,6 +3330,8 @@ class PerfOptimizeV2Workflow:
                         payload={
                             "job_id": rec_job_id,
                             "spool": rec_spool,
+                            "watch_path": str(meta.get("watch_path") or ""),
+                            "site_id": str(meta.get("site_id") or ""),
                             "resume_hint": resume_hint,
                             "phase": expected_phase,
                             "guard_detail": detail,
@@ -3309,6 +3413,9 @@ class PerfOptimizeV2Workflow:
             payload={
                 "job_id": job_id,
                 "spool": spool,
+                "watch_path": str(meta.get("watch_path") or ""),
+                "site_id": str(meta.get("site_id") or ""),
+                "out_dir": str(meta.get("out_dir") or ""),
                 "resume_hint": resume_hint,
                 "phase": phase,
             },
@@ -6061,6 +6168,182 @@ class PerfOptimizeV2Workflow:
             return Priority.CRITICAL
         return Priority.REQUIRED
 
+    def _resolve_dev_job_request_path(self, task: PerfTask, raw_path: str, worktree: Path) -> Path:
+        cleaned = str(raw_path or "").strip()
+        p = Path(cleaned)
+        if p.is_absolute():
+            return p.resolve()
+        for base in (
+            worktree,
+            self.workspace / TASKS_DIRNAME / task.id,
+            self.workspace,
+        ):
+            cand = (base / p).resolve()
+            if cand.is_file():
+                return cand
+        return (self.workspace / TASKS_DIRNAME / task.id / p).resolve()
+
+    def _enrich_dev_job_resume_context(
+        self,
+        task: PerfTask,
+        async_rec: Mapping[str, Any],
+        job_rc: int | None,
+        resume_context: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        meta = async_rec.get("meta") if isinstance(async_rec.get("meta"), Mapping) else {}
+        ctx_saved = (
+            async_rec.get("context") if isinstance(async_rec.get("context"), Mapping) else {}
+        )
+        merged: dict[str, Any] = dict(resume_context or {})
+        job_id = str(
+            merged.get("job_id") or async_rec.get("job_id") or meta.get("job_id") or ""
+        ).strip()
+        watch_path = str(merged.get("watch_path") or meta.get("watch_path") or "").strip()
+        site_id = str(merged.get("site_id") or meta.get("site_id") or "").strip()
+        out_dir = str(merged.get("out_dir") or meta.get("out_dir") or "").strip()
+        spool = str(
+            merged.get("spool") or async_rec.get("spool") or meta.get("spool") or ""
+        ).strip()
+        merged.update(
+            {
+                "phase": "dev_job",
+                "job_id": job_id,
+                "rc": job_rc if job_rc is not None else merged.get("rc"),
+                "spool": spool,
+                "watch_path": watch_path,
+                "out_dir": out_dir,
+                "site_id": site_id,
+                "slurm_job_id": str(meta.get("slurm_job_id") or "").strip(),
+                "request_path": str(meta.get("request_path") or "").strip(),
+            }
+        )
+        if not merged.get("fork_from") and ctx_saved.get("fork_from"):
+            merged["fork_from"] = str(ctx_saved["fork_from"])
+        if not merged.get("resume_hint") and ctx_saved.get("resume_hint"):
+            merged["resume_hint"] = str(ctx_saved["resume_hint"])
+
+        if watch_path and self.spool_executor is not None:
+            cand_fn = getattr(self.spool_executor, "_candidate_local_paths", None)
+            candidates = (
+                cand_fn(watch_path, site_id=site_id) if callable(cand_fn) else [Path(watch_path)]
+            )
+            for cand in candidates:
+                sidecar = cand.with_suffix(".json")
+                if sidecar.is_file():
+                    meta_json = read_json(sidecar)
+                    if isinstance(meta_json, Mapping):
+                        if meta_json.get("reason") and not merged.get("reason"):
+                            merged["reason"] = str(meta_json["reason"]).strip()
+                        if meta_json.get("detail") and not merged.get("detail"):
+                            merged["detail"] = str(meta_json["detail"]).strip()
+                        break
+        self._clear_async_job(task.id)
+        return merged
+
+    def _submit_optimizer_dev_job(
+        self,
+        task: PerfTask,
+        *,
+        worktree: Path,
+        session_id: str | None,
+        payload: Mapping[str, Any],
+        summary: str,
+    ) -> WorkerOutcome:
+        raw_req = str(payload.get("request_path") or "").strip()
+        req_path = self._resolve_dev_job_request_path(task, raw_req, worktree)
+        submit_fn = (
+            getattr(self.spool_executor, "submit_dev_job", None)
+            if self.spool_executor is not None
+            else None
+        )
+        if not callable(submit_fn):
+            return WorkerOutcome(
+                decision="BLOCKED",
+                blocked_reason="environment",
+                summary=(
+                    f"SUBMIT_JOB for {task.id} requires an Executor-backed spool_executor "
+                    "with submit_dev_job support"
+                ),
+                payload={**dict(payload), "request_path": str(req_path)},
+            )
+        head_sha = ""
+        if self.integrator is not None:
+            try:
+                head_sha = self.integrator.head(worktree)
+            except Exception:
+                head_sha = self._current_head()
+        default_out_dir = (
+            self.workspace
+            / TASKS_DIRNAME
+            / task.id
+            / "dev_jobs"
+            / f"{req_path.stem}-{uuid.uuid4().hex[:6]}"
+        )
+        try:
+            meta = submit_fn(
+                task,
+                req_path,
+                repo_path=worktree,
+                commit_sha=head_sha,
+                default_out_dir=default_out_dir,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            return WorkerOutcome(
+                decision="BLOCKED",
+                blocked_reason="invalid_run_request",
+                summary=f"invalid SUBMIT_JOB run_request ({req_path}): {exc}",
+                payload={**dict(payload), "request_path": str(req_path)},
+            )
+        except Exception as exc:
+            return WorkerOutcome(
+                decision="BLOCKED",
+                blocked_reason="environment",
+                summary=f"Executor dev_job dispatch failed for {task.id}: {exc}",
+                payload={**dict(payload), "request_path": str(req_path)},
+            )
+
+        job_id = str(meta.get("job_id") or "").strip()
+        watch_path = str(meta.get("watch_path") or "").strip()
+        spool = str(meta.get("spool") or "").strip()
+        site_id = str(meta.get("site_id") or "").strip()
+        out_dir = str(meta.get("out_dir") or "").strip()
+        fork_from = str(payload.get("fork_from") or session_id or "").strip()
+        resume_hint = str(payload.get("resume_hint") or "").strip()
+        if not job_id:
+            return WorkerOutcome(
+                decision="BLOCKED",
+                blocked_reason="environment",
+                summary=f"Executor dev_job dispatch for {task.id} returned no job_id",
+                payload={**dict(payload), "request_path": str(req_path), "meta": dict(meta)},
+            )
+        self._write_async_job(
+            task.id,
+            phase="dev_job",
+            job_id=job_id,
+            spool=spool,
+            meta=meta,
+            context={"fork_from": fork_from, "resume_hint": resume_hint},
+        )
+        return WorkerOutcome(
+            decision="WAITING_JOB",
+            summary=f"{summary} (dev_job={job_id}, site={site_id or 'default'})",
+            payload={
+                **dict(payload),
+                "job_id": job_id,
+                "watch_path": watch_path,
+                "spool": spool,
+                "site_id": site_id,
+                "out_dir": out_dir,
+                "slurm_job_id": str(meta.get("slurm_job_id") or ""),
+                "request_path": str(meta.get("request_path") or req_path),
+                "phase": "dev_job",
+            },
+            job_id=job_id,
+            spool=spool,
+            fork_from=fork_from,
+            resume_hint=resume_hint,
+        )
+
     def _run_optimizer_task(
         self,
         task: PerfTask,
@@ -6104,6 +6387,17 @@ class PerfOptimizeV2Workflow:
                 summary=f"{summary} ({int_outcome.detail})",
                 payload=base_payload,
                 landed=True,
+            )
+
+        effective_resume_context: Mapping[str, Any] | None = resume_context
+        dev_async_rec, dev_job_rc, dev_guard_out = self._guard_async_job_for_collect(
+            task, expected_phase="dev_job", resume_context=resume_context
+        )
+        if dev_guard_out is not None:
+            return dev_guard_out
+        if dev_async_rec is not None:
+            effective_resume_context = self._enrich_dev_job_resume_context(
+                task, dev_async_rec, dev_job_rc, resume_context
             )
 
         if (
@@ -6165,13 +6459,13 @@ class PerfOptimizeV2Workflow:
                 decision_path=decision_path,
                 worktree_path=worktree,
                 branch_name=branch,
-                resume_context=resume_context,
+                resume_context=effective_resume_context,
                 spool_executor=self.spool_executor,
                 enable_auto_lease=self.enable_auto_lease,
             )
             explicit_fork = (
-                str(resume_context.get("fork_from") or "").strip()
-                if isinstance(resume_context, Mapping)
+                str(effective_resume_context.get("fork_from") or "").strip()
+                if isinstance(effective_resume_context, Mapping)
                 else ""
             ) or task.fork_from.strip()
 
@@ -6229,6 +6523,15 @@ class PerfOptimizeV2Workflow:
             decision_file=decision_path,
             turn_dir=turn_dir,
         )
+
+        if decision == "SUBMIT_JOB":
+            return self._submit_optimizer_dev_job(
+                task,
+                worktree=worktree,
+                session_id=session_id,
+                payload=payload,
+                summary=summary,
+            )
 
         if decision == "WAITING_JOB":
             return WorkerOutcome(
@@ -7654,6 +7957,15 @@ class PerfOptimizeV2Workflow:
             snap["dev_pools"] = [s.name for s in self.task_spec.environment.dev_sessions()]
         return snap
 
+    def _probe_job_progress(self, task: PerfTask, job_id: str, spool: str) -> dict[str, Any] | None:
+        if self.spool_executor is not None and callable(
+            getattr(self.spool_executor, "probe_job_progress", None)
+        ):
+            res = self.spool_executor.probe_job_progress(task, job_id, spool)
+            if isinstance(res, Mapping):
+                return dict(res)
+        return None
+
     def _poll_job(
         self, task: PerfTask, job_id: str, spool: str
     ) -> JobPollResult | tuple[bool, int | None] | bool | None:
@@ -7663,6 +7975,9 @@ class PerfOptimizeV2Workflow:
             getattr(self.spool_executor, "poll_job", None)
         ):
             return _normalize_poll_result(self.spool_executor.poll_job(task, job_id, spool))
+        if task.waiting_watch_path:
+            local_watch = self._resolve_local_spool_dir(task.waiting_watch_path)
+            return _normalize_poll_result(poll_watch_path(local_watch))
         if spool and job_id:
             local_target = self._resolve_local_spool_dir(spool)
             watch_path = (
@@ -8115,6 +8430,7 @@ class PerfOptimizeV2Workflow:
             run_task_fn=self._run_task,
             free_gpus_fn=self._free_gpus,
             poll_job_fn=self._poll_job,
+            probe_job_progress_fn=self._probe_job_progress,
             final_check_fn=self._final_check_fn,
             resource_snapshot_fn=self._resource_snapshot,
             on_task_finished_fn=self._on_task_finished,
@@ -8143,6 +8459,8 @@ class PerfOptimizeV2Workflow:
             lease_tick_interval_s=self.lease_tick_interval_s,
             on_executor_incident=(self._run_executor_turn if self._executor_enabled() else None),
             executor_cooldown_s=self.executor_cooldown_s,
+            waiting_job_stall_s=self.waiting_job_stall_s,
+            waiting_job_stall_cooldown_s=self.waiting_job_stall_cooldown_s,
         )
 
         self._stopped_event.clear()

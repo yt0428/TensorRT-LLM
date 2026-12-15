@@ -100,9 +100,12 @@ class PerfTask:
     exclusive: bool = False
     #: Planner notification policy on task transitions: ``auto|on_done|on_any|silent``.
     notify_planner: str = "auto"
-    #: Async spool job metadata populated while ``status == "waiting_job"``.
+    #: Async job metadata populated while ``status == "waiting_job"``.
     waiting_job_id: str = ""
     waiting_spool: str = ""
+    waiting_watch_path: str = ""
+    waiting_site_id: str = ""
+    waiting_since: str = ""
     #: Pending approval ticket ID populated while ``status == "waiting_approval"``.
     waiting_approval_id: str = ""
     fork_from: str = ""
@@ -161,6 +164,9 @@ class PerfTask:
             notify_planner=str(data.get("notify_planner", "auto")),
             waiting_job_id=str(data.get("waiting_job_id", "")),
             waiting_spool=str(data.get("waiting_spool", "")),
+            waiting_watch_path=str(data.get("waiting_watch_path", "")),
+            waiting_site_id=str(data.get("waiting_site_id", "")),
+            waiting_since=str(data.get("waiting_since", "")),
             waiting_approval_id=str(data.get("waiting_approval_id", "")),
             fork_from=str(data.get("fork_from", "")),
             resume_hint=str(data.get("resume_hint", "")),
@@ -185,6 +191,9 @@ class PerfTask:
             "ref",
             "waiting_job_id",
             "waiting_spool",
+            "waiting_watch_path",
+            "waiting_site_id",
+            "waiting_since",
             "waiting_approval_id",
             "fork_from",
             "resume_hint",

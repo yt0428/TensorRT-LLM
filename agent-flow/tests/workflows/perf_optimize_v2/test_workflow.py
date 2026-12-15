@@ -6237,3 +6237,407 @@ def test_planner_turn_timeout_recovers_valid_decision(tmp_path: Path) -> None:
     wf.turn_executor.run = _timeout_without_file  # type: ignore[method-assign]
     with pytest.raises(TurnTimeout):
         wf._plan(turn)
+
+
+def test_optimizer_submit_job_thin_passthrough_suspend_and_resume(tmp_path: Path) -> None:
+    """Optimizer SUBMIT_JOB passes request_path to AgentDrivenExecutor, suspends at 0 tokens, and resumes."""
+    import threading
+    import time
+
+    from agent_flow.workflows.perf_optimize_v2.execution.executor_bridge import (
+        AgentDrivenExecutor,
+        ExecutorJobHandle,
+        RunRequest,
+    )
+    from agent_flow.workflows.perf_optimize_v2.execution.ops_memory import OpsMemoryStore
+
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_submit_job"
+    spool = tmp_path / "spool_submit_job"
+    for sub in ("pending", "running", "done", "logs"):
+        (spool / sub).mkdir(parents=True)
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    dispatched: list[RunRequest] = []
+    state: dict[str, Any] = {"planner_turns": 0, "opt_turns": 0, "resumed_prompts": []}
+
+    def _dispatch_dev(req: RunRequest) -> ExecutorJobHandle:
+        dispatched.append(req)
+        out_dir = Path(req.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        prefix = "dev" if req.phase == "dev_job" else req.phase
+        job_id = f"{prefix}-{req.task_id}-abc123"
+        watch = spool / "done" / f"{job_id}.rc"
+
+        def _finish() -> None:
+            time.sleep(0.05)
+            if req.phase == "dev_job":
+                (out_dir / "bench.json").write_text('{"latency_ms": 1.2}\n', encoding="utf-8")
+            else:
+                _write_agentx_json(
+                    out_dir / "summary.json", x_value=120.0, y_value=120000.0, num_gpus=8
+                )
+            (spool / "done" / f"{job_id}.json").write_text(
+                json.dumps({"rc": 0, "detail": f"{req.phase} ok"}), encoding="utf-8"
+            )
+            watch.write_text("0\n", encoding="utf-8")
+
+        threading.Thread(target=_finish, daemon=True).start()
+        return ExecutorJobHandle(
+            job_id=job_id,
+            watch_path=str(watch),
+            site_id="site-healthy",
+            slurm_job_id="778899",
+            spool=str(spool),
+            out_dir=str(out_dir),
+        )
+
+    def _agent(meta: dict[str, Any], prompt: str) -> str:
+        role = meta["role"]
+        dec_match = _DECISION_PATH_RE.search(prompt)
+        assert dec_match is not None
+        dec_path = Path(dec_match.group(1))
+        dec_path.parent.mkdir(parents=True, exist_ok=True)
+        if role == "planner":
+            state["planner_turns"] += 1
+            if state["planner_turns"] == 1:
+                gp_match = _PROPOSED_GRAPH_RE.search(prompt)
+                assert gp_match is not None
+                gp = Path(gp_match.group(1))
+                gp.parent.mkdir(parents=True, exist_ok=True)
+                gp.write_text(
+                    yaml.safe_dump(
+                        {
+                            "tasks": [
+                                {
+                                    "id": "opt-submit",
+                                    "kind": "optimize",
+                                    "goal": "Run dev_job microbench via SUBMIT_JOB",
+                                }
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "GRAPH_UPDATED",
+                            "summary": "Seed opt-submit",
+                            "graph_path": str(gp),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "seeded"
+            dec_path.write_text(
+                yaml.safe_dump({"decision": "DONE", "summary": "Complete"}),
+                encoding="utf-8",
+            )
+            return "done"
+
+        if role == "optimizer":
+            state["opt_turns"] += 1
+            if state["opt_turns"] == 1:
+                req_path = ws / "tasks" / "opt-submit" / "dev_jobs" / "mb" / "run_request.json"
+                out_dir = req_path.parent / "out"
+                req_path.parent.mkdir(parents=True, exist_ok=True)
+                req_path.write_text(
+                    json.dumps(
+                        {
+                            "phase": "dev_job",
+                            "job_name": "mb",
+                            "command": "python3 microbench.py --out $OUT_DIR/bench.json",
+                            "gpus": 1,
+                            "wall_s": 900,
+                            "out_dir": str(out_dir),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                dec_path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "decision": "SUBMIT_JOB",
+                            "summary": "Submit dev microbench via Executor",
+                            "request_path": str(req_path),
+                            "resume_hint": "Read out/bench.json and commit",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return "submitted"
+
+            state["resumed_prompts"].append(prompt)
+            wt = Path(meta["cwd"])
+            (wt / "models" / "fast_op.py").write_text(
+                "def run_op(x):\n    return x * 2\n", encoding="utf-8"
+            )
+            (wt / "tests").mkdir(exist_ok=True)
+            (wt / "tests" / "test_fast_op.py").write_text(
+                "from models.fast_op import run_op\n\ndef test_run_op():\n    assert run_op(4) == 8\n",
+                encoding="utf-8",
+            )
+            _git(wt, "add", "-A")
+            _git(wt, "commit", "-s", "-m", "apply microbench opt with behavioral test")
+            tip_sha = _git(wt, "rev-parse", "HEAD")
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "CANDIDATE_READY",
+                        "summary": "Verified microbench and committed",
+                        "commit_sha": tip_sha,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return "ready"
+
+        raise AssertionError(f"unexpected role {role}")
+
+    ops = OpsMemoryStore(ws / "ops_memory")
+    agent_exec = AgentDrivenExecutor(workspace=ws, ops_memory=ops, dispatch_fn=_dispatch_dev)
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(_agent),
+        spool_executor=agent_exec,
+        poll_s=0.02,
+        event_window_s=0.01,
+    )
+    res = wf.run()
+    assert res.verdict == "done"
+    # Single Execution Plane: both Optimizer dev_job AND CheckRunner bench went through AgentDrivenExecutor!
+    assert len(dispatched) == 2
+    assert dispatched[0].phase == "dev_job"
+    assert dispatched[0].command == "python3 microbench.py --out $OUT_DIR/bench.json"
+    assert dispatched[1].phase == "bench"
+    assert state["opt_turns"] == 2
+    assert len(state["resumed_prompts"]) == 1
+    resumed = state["resumed_prompts"][0]
+    assert "dev-opt-submit-abc123" in resumed
+    assert "site=`site-healthy`" in resumed
+    assert "Read out/bench.json and commit" in resumed
+
+
+def test_waiting_job_stall_detection_cooldown_rebind_and_requeue(tmp_path: Path) -> None:
+    """PerfGraphOrchestrator emits WAITING_JOB_STALL_CHECK with cooldown and applies rebind/requeue."""
+    import os
+    import threading
+    import time
+
+    from agent_flow.workflows.perf_optimize_v2.execution.executor_bridge import (
+        AgentDrivenExecutor,
+        ExecutorJobHandle,
+    )
+    from agent_flow.workflows.perf_optimize_v2.execution.ops_memory import OpsMemoryStore
+    from agent_flow.workflows.perf_optimize_v2.run.graph import PerfGraph, PerfTask
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import (
+        CallbackPerfServices,
+        PerfGraphOrchestrator,
+        PlannerAnswer,
+        WorkerOutcome,
+    )
+
+    ws = tmp_path / "ws_stall"
+    ws.mkdir()
+    spool_a = tmp_path / "spool_a"
+    spool_b = tmp_path / "spool_b"
+    for sp in (spool_a, spool_b):
+        for sub in ("pending", "running", "done", "logs"):
+            (sp / sub).mkdir(parents=True)
+
+    old_job = "dev-opt-p-111111"
+    new_job = "dev-opt-p-222222"
+    run_job = "dev-opt-r-333333"
+    ok_job = "dev-opt-ok-444444"
+    (spool_a / "pending" / f"{old_job}.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    old_ts = time.time() - 500.0
+    os.utime(spool_a / "pending" / f"{old_job}.sh", (old_ts, old_ts))
+
+    ops = OpsMemoryStore(ws / "ops_memory")
+    agent_exec = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=lambda req: ExecutorJobHandle(job_id="unused", watch_path=str(spool_a / "x")),
+    )
+
+    incidents_seen: list[dict[str, Any]] = []
+    worker_calls = {"opt-p": 0, "opt-r": 0, "opt-ok": 0}
+    rebound_watch = spool_b / "done" / f"{new_job}.rc"
+    stop_ok_hb = threading.Event()
+
+    def _run_worker(task: PerfTask, resume_ctx: dict[str, Any] | None) -> WorkerOutcome:
+        worker_calls[task.id] += 1
+        if task.id == "opt-p" and worker_calls["opt-p"] == 1:
+            wp = str(spool_a / "done" / f"{old_job}.rc")
+            agent_exec.rebind_job(
+                old_job,
+                {"job_id": old_job, "watch_path": wp, "spool": str(spool_a), "site_id": "site-a"},
+            )
+            return WorkerOutcome(
+                decision="WAITING_JOB",
+                summary="Suspended on site-a",
+                job_id=old_job,
+                spool=str(spool_a),
+                payload={"watch_path": wp, "site_id": "site-a"},
+            )
+        if task.id == "opt-r" and worker_calls["opt-r"] == 1:
+            wp = str(spool_a / "done" / f"{run_job}.rc")
+            run_sh = spool_a / "running" / f"{run_job}.sh"
+            run_sh.write_text("#!/bin/bash\n", encoding="utf-8")
+            log_p = spool_a / "logs" / f"{run_job}.log"
+            log_p.write_text("hung\n", encoding="utf-8")
+            os.utime(run_sh, (old_ts, old_ts))
+            os.utime(log_p, (old_ts, old_ts))
+            agent_exec.rebind_job(
+                run_job,
+                {"job_id": run_job, "watch_path": wp, "spool": str(spool_a), "site_id": "site-a"},
+            )
+            return WorkerOutcome(
+                decision="WAITING_JOB",
+                summary="Running hung job on site-a",
+                job_id=run_job,
+                spool=str(spool_a),
+                payload={"watch_path": wp, "site_id": "site-a"},
+            )
+        if task.id == "opt-ok" and worker_calls["opt-ok"] == 1:
+            wp = str(spool_b / "done" / f"{ok_job}.rc")
+            (spool_b / "running" / f"{ok_job}.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            ok_log = spool_b / "logs" / f"{ok_job}.log"
+            ok_log.write_text("progressing\n", encoding="utf-8")
+            agent_exec.rebind_job(
+                ok_job,
+                {"job_id": ok_job, "watch_path": wp, "spool": str(spool_b), "site_id": "site-b"},
+            )
+
+            def _hb() -> None:
+                while not stop_ok_hb.is_set():
+                    try:
+                        now = time.time()
+                        os.utime(ok_log, (now, now))
+                    except OSError:
+                        pass
+                    time.sleep(0.03)
+
+            threading.Thread(target=_hb, daemon=True).start()
+            return WorkerOutcome(
+                decision="WAITING_JOB",
+                summary="Active healthy job",
+                job_id=ok_job,
+                spool=str(spool_b),
+                payload={"watch_path": wp, "site_id": "site-b"},
+            )
+        return WorkerOutcome(decision="CANDIDATE_READY", summary="done")
+
+    def _poll_job(task: PerfTask, job_id: str, spool: str) -> tuple[bool, int | None]:
+        wp = (
+            Path(task.waiting_watch_path)
+            if task.waiting_watch_path
+            else Path(spool) / "done" / f"{job_id}.rc"
+        )
+        if wp.is_file():
+            return True, int(wp.read_text(encoding="utf-8").strip())
+        return False, None
+
+    def _handle_incidents(batch: Any) -> dict[str, Any]:
+        rebound: dict[str, Any] = {}
+        requeue: list[str] = []
+        for inc in batch:
+            incidents_seen.append(dict(inc))
+            tid = str(inc.get("task_id") or "")
+            if tid == "opt-p":
+                (spool_b / "running" / f"{new_job}.sh").write_text(
+                    "#!/bin/bash\n", encoding="utf-8"
+                )
+                agent_exec.rebind_job(
+                    old_job,
+                    {
+                        "job_id": new_job,
+                        "watch_path": str(rebound_watch),
+                        "site_id": "site-b",
+                        "spool": str(spool_b),
+                    },
+                )
+                rebound["opt-p"] = {
+                    "job_id": new_job,
+                    "watch_path": str(rebound_watch),
+                    "site_id": "site-b",
+                    "spool": str(spool_b),
+                }
+
+                def _complete_rebound() -> None:
+                    time.sleep(0.10)
+                    rebound_watch.write_text("0\n", encoding="utf-8")
+                    (spool_b / "done" / f"{ok_job}.rc").write_text("0\n", encoding="utf-8")
+                    stop_ok_hb.set()
+
+                threading.Thread(target=_complete_rebound, daemon=True).start()
+            elif tid == "opt-r":
+                requeue.append("opt-r")
+        return {
+            "decision": "OPS_ACTION_APPLIED",
+            "summary": "Handled stalled waiting_jobs",
+            "rebound_jobs": rebound,
+            "requeue_tasks": requeue,
+        }
+
+    planner_calls = {"n": 0}
+
+    def _plan(turn: Any) -> PlannerAnswer:
+        planner_calls["n"] += 1
+        if planner_calls["n"] == 1:
+            return PlannerAnswer(
+                decision="GRAPH_UPDATED",
+                summary="Seed 3 tasks",
+                graph=PerfGraph(
+                    tasks=[
+                        PerfTask(id="opt-p", kind="optimize", goal="pending stall failover"),
+                        PerfTask(id="opt-r", kind="optimize", goal="running silent stall requeue"),
+                        PerfTask(id="opt-ok", kind="optimize", goal="healthy active job"),
+                    ]
+                ),
+            )
+        if all(t.status == "done" for t in turn.graph.tasks):
+            return PlannerAnswer(decision="DONE", summary="All done")
+        return PlannerAnswer(decision="GRAPH_UPDATED", summary="keep going", graph=turn.graph)
+
+    services = CallbackPerfServices(
+        plan_fn=_plan,
+        run_task_fn=_run_worker,
+        poll_job_fn=_poll_job,
+        probe_job_progress_fn=agent_exec.probe_job_progress,
+    )
+    orch = PerfGraphOrchestrator(
+        services,
+        ws,
+        max_parallel=5,
+        poll_s=0.02,
+        event_window_s=0.01,
+        on_executor_incident=_handle_incidents,
+        executor_cooldown_s=0.0,
+        waiting_job_stall_s=0.15,
+        waiting_job_stall_cooldown_s=60.0,
+    )
+    try:
+        result = orch.run()
+    finally:
+        stop_ok_hb.set()
+    assert result == "done"
+    assert worker_calls["opt-p"] == 2
+    assert worker_calls["opt-r"] == 2
+    assert worker_calls["opt-ok"] == 2
+
+    stall_by_task = [
+        inc["task_id"] for inc in incidents_seen if inc.get("kind") == "WAITING_JOB_STALL_CHECK"
+    ]
+    assert stall_by_task.count("opt-p") == 1  # Cooldown prevented duplicate spam
+    assert stall_by_task.count("opt-r") == 1
+    assert "opt-ok" not in stall_by_task  # Healthy active job never triggered false positive
+
+    by_id = orch.graph.by_id()
+    assert by_id["opt-r"].attempts == 1  # Requeue did not burn extra attempt budget
+    assert by_id["opt-p"].status == "done"
+    assert by_id["opt-r"].status == "done"
+    assert by_id["opt-ok"].status == "done"

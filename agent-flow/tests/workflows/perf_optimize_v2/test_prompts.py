@@ -101,21 +101,24 @@ def test_strict_undefined_and_four_role_templates_single_source_decisions(tmp_pa
     with pytest.raises(jinja2.UndefinedError):
         render_template("common/decision_file.md.j2")
 
-    # All 4 role system prompts render and carry exact closed-set decisions from decisions.py.
+    # All 5 role system prompts render and carry exact closed-set decisions from decisions.py.
     prompts = build_system_prompts(spec, ws)
     assert set(prompts) == set(ROLES)
     for role, text in prompts.items():
         assert "## Evidence Discipline" in text
         assert "## Citation Discipline" in text
         assert "## Ending your turn" in text
-        assert "spoolctl" in text
         assert "spoolctl submit --async" not in text
         assert "no_lossy_quant" in text
         for decision_name in DECISIONS_BY_ROLE[role]:
             assert f"`{decision_name}`" in text
 
-    # Optimizer explicitly uses `spoolctl launch` and forbids self-signing BenchReceipt.
-    assert "spoolctl launch" in prompts["optimizer"]
+    # Executor retains full raw environment/spool details; Optimizer uses Single Execution Plane SUBMIT_JOB.
+    assert "spoolctl" in prompts["executor"]
+    assert "Single Execution Plane" in prompts["optimizer"]
+    assert "SUBMIT_JOB" in prompts["optimizer"]
+    assert "dev_job" in prompts["optimizer"]
+    assert "spoolctl launch" not in prompts["optimizer"]
     assert "Never Self-Sign `BenchReceipt`" in prompts["optimizer"]
     assert "CheckRunner" in prompts["optimizer"]
 
@@ -373,8 +376,10 @@ def test_build_optimizer_and_challenger_prompts(tmp_path: Path) -> None:
         worktree_path=ws / "worktrees" / "opt-moe",
         branch_name="perf-opt-v2/opt-moe",
         resume_context={
-            "job_id": "spool-job-7",
-            "spool": "/shared/spools/dev",
+            "job_id": "dev-job-7",
+            "site_id": "site-a",
+            "out_dir": str(ws / "tasks" / "opt-moe" / "dev_jobs" / "bench" / "out"),
+            "watch_path": "/shared/spools/dev/done/dev-job-7.rc",
             "rc": 0,
             "detail": "microbench finished",
             "resume_hint": "read microbench.json and sign BenchReceipt",
@@ -383,13 +388,16 @@ def test_build_optimizer_and_challenger_prompts(tmp_path: Path) -> None:
     assert "Fuse MoE topk routing" in opt_prompt
     assert "### Tag Guidance: `kernel`" in opt_prompt
     assert "### Tag Guidance: `host`" in opt_prompt
-    assert "spool-job-7" in opt_prompt
+    assert "dev-job-7" in opt_prompt
+    assert "site=`site-a`" in opt_prompt
     assert "read microbench.json and sign BenchReceipt" in opt_prompt
     assert "MoE dispatch takes 34% of decode step." in opt_prompt
     assert "hyp-cuda-graph-pad" in opt_prompt
     assert str(bb.index_path) in opt_prompt
-    assert "decision: WAITING_JOB" in opt_prompt
-    assert "spoolctl launch" in opt_prompt
+    assert "decision: SUBMIT_JOB" in opt_prompt
+    assert '"phase": "dev_job"' in opt_prompt
+    assert "request_path:" in opt_prompt
+    assert "spoolctl launch" not in opt_prompt
     assert "spoolctl submit --async" not in opt_prompt
     assert "CheckRunner" in opt_prompt
     assert "optimizer-a1-002.yaml" in opt_prompt
@@ -512,10 +520,13 @@ def test_planner_concurrency_telemetry_top_blockers_and_hard_causality_policy(
     assert "WARNING (Concurrency Starvation)" not in healthy_prompt
 
 
-def test_build_optimizer_prompt_injects_healthy_spool_and_cold_spool_auto_lease_guidance(
+def test_build_optimizer_prompt_enforces_single_execution_plane_without_leaking_sites(
     tmp_path: Path,
 ) -> None:
-    """Optimizer prompt injects healthy non-maintenance spool and PERFOPT_ALLOW_COLD_SPOOL=1 guidance."""
+    """Optimizer prompt routes via SUBMIT_JOB/dev_job without leaking site names or spoolctl paths."""
+    from agent_flow.workflows.perf_optimize_v2.agents.prompts.context_bundle import (
+        resolve_optimizer_spool_context,
+    )
     from agent_flow.workflows.perf_optimize_v2.execution.executor_bridge import (
         AgentDrivenExecutor,
         ExecutorJobHandle,
@@ -565,34 +576,106 @@ def test_build_optimizer_prompt_injects_healthy_spool_and_cold_spool_auto_lease_
         },
     )
 
-    prompt = build_optimizer_prompt(
-        task,
-        workspace=ws,
-        decision_path=ws / "tasks" / "opt-cold-spool" / "decisions" / "optimizer-a1-001.yaml",
-        spool_executor=agent_exec,
-        enable_auto_lease=True,
-    )
-    assert f"Active healthy spool (healthy site `site-a`): `{remote_a}`" in prompt
-    assert f'spool: "{remote_a}"' in prompt
-    assert "Do NOT submit" in prompt
-    assert "`site-b`" in prompt
-    assert "PERFOPT_ALLOW_COLD_SPOOL=1" in prompt
-    assert "--allow-cold" in prompt
-    assert "_compute/spoolctl.py" in prompt
-    assert "exit 70" in prompt
+    # Spool-context resolver still works for Executor/legacy callers.
+    ctx = resolve_optimizer_spool_context(spool_executor=agent_exec, enable_auto_lease=True)
+    assert ctx["healthy_site_id"] == "site-a"
+    assert ctx["spool_dir"] == remote_a
+    assert ("site-b", remote_b) in ctx["unavailable_sites"]
 
-    # Also works from a serialized AgentDrivenExecutor resource_snapshot() without the live executor.
-    prompt_from_res = build_optimizer_prompt(
-        task,
-        workspace=ws,
-        decision_path=ws / "tasks" / "opt-cold-spool" / "decisions" / "optimizer-a1-002.yaml",
-        resources=agent_exec.resource_snapshot(),
-        enable_auto_lease=True,
+    # Optimizer prompt itself never leaks site names, spool paths, or spoolctl launch commands.
+    for extra_kwargs in (
+        {"spool_executor": agent_exec, "enable_auto_lease": True},
+        {"resources": agent_exec.resource_snapshot(), "enable_auto_lease": True},
+    ):
+        prompt = build_optimizer_prompt(
+            task,
+            workspace=ws,
+            decision_path=ws / "tasks" / "opt-cold-spool" / "decisions" / "optimizer-a1-001.yaml",
+            **extra_kwargs,
+        )
+        assert "decision: SUBMIT_JOB" in prompt
+        assert '"phase": "dev_job"' in prompt
+        assert "Single Execution Plane" in prompt
+        assert remote_a not in prompt
+        assert remote_b not in prompt
+        assert "`site-a`" not in prompt
+        assert "`site-b`" not in prompt
+        assert "_compute/spoolctl.py" not in prompt
+        assert "spoolctl launch" not in prompt
+
+
+def test_executor_prompt_renders_dev_job_dispatch_and_stall_check_incident(
+    tmp_path: Path,
+) -> None:
+    """Executor prompt adapts cleanly for dev_job dispatch and WAITING_JOB_STALL_CHECK incidents."""
+    from agent_flow.workflows.perf_optimize_v2.agents.prompts.context_bundle import (
+        build_executor_prompt,
     )
-    assert f"Active healthy spool (healthy site `site-a`): `{remote_a}`" in prompt_from_res
-    assert f'spool: "{remote_a}"' in prompt_from_res
-    assert "`site-b`" in prompt_from_res
-    assert "PERFOPT_ALLOW_COLD_SPOOL=1" in prompt_from_res
+    from agent_flow.workflows.perf_optimize_v2.execution.executor_bridge import RunRequest
+    from agent_flow.workflows.perf_optimize_v2.execution.ops_memory import OpsMemoryStore
+    from agent_flow.workflows.perf_optimize_v2.execution.tcb import build_run_spec
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ops = OpsMemoryStore(ws / "ops_memory")
+
+    dev_req = RunRequest(
+        request_id="req-dev-1",
+        task_id="opt-kern",
+        phase="dev_job",
+        commit_sha="deadbeef1234",
+        repo_path=str(tmp_path / "wt"),
+        out_dir=str(ws / "tasks" / "opt-kern" / "dev_jobs" / "ut" / "out"),
+        gpus=2,
+        nodes=1,
+        command="pytest -q tests/test_moe.py",
+        job_name="ut-moe",
+        wall_s=1800,
+        disk_tier=False,
+        run_spec=build_run_spec(
+            run_id="req-dev-1",
+            task_id="opt-kern",
+            expected_commit_sha="deadbeef1234",
+            expected_config_sha256="a" * 64,
+            scenario_sha1="b" * 40,
+            exec_recipe_id="distilled_single_node_spool",
+            exec_recipe_sha1="c" * 40,
+            expected_gpus=2,
+            deployment="agg",
+        ),
+    )
+    dispatch_prompt = build_executor_prompt(
+        workspace=ws,
+        decision_path=ws / "tasks" / "executor" / "decisions" / "d1.yaml",
+        mode="dispatch",
+        ops_memory=ops,
+        run_request=dev_req,
+        run_request_path=ws / "tasks" / "opt-kern" / "dev_jobs" / "ut" / "run_request.json",
+    )
+    assert "Dispatch Execution Protocol (`dev_job` — 0-Token Suspension)" in dispatch_prompt
+    assert "pytest -q tests/test_moe.py" in dispatch_prompt
+    assert "decision: JOB_SUBMITTED" in dispatch_prompt
+
+    stall_prompt = build_executor_prompt(
+        workspace=ws,
+        decision_path=ws / "tasks" / "executor" / "decisions" / "i1.yaml",
+        mode="incident",
+        ops_memory=ops,
+        incidents=[
+            {
+                "kind": "WAITING_JOB_STALL_CHECK",
+                "task_id": "opt-kern",
+                "job_id": "dev-opt-kern-a1b2c3",
+                "site_id": "site-a",
+                "stall_reason": "pending_queue_starved",
+                "elapsed_s": 1200,
+            }
+        ],
+    )
+    assert "WAITING_JOB_STALL_CHECK" in stall_prompt
+    assert "Stalled Waiting-Job Self-Healing Protocol" in stall_prompt
+    assert "rebound_jobs" in stall_prompt
+    assert "requeue_tasks" in stall_prompt
 
 
 def test_executor_system_prompt_and_turn_prompt_bundle(tmp_path: Path) -> None:

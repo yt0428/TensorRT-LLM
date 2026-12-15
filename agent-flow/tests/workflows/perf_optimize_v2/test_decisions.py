@@ -240,6 +240,7 @@ def test_executor_role_registration_and_closed_set_decisions(tmp_path: Path) -> 
         "recipe_overrides",
         "cancelled_jobs",
         "requeue_tasks",
+        "rebound_jobs",
         "note",
         "artifacts",
     )
@@ -349,6 +350,8 @@ def test_executor_role_registration_and_closed_set_decisions(tmp_path: Path) -> 
         ("OPS_ACTION_APPLIED", {"recipe_overrides": ["not-a-map"]}, "recipe_overrides"),
         ("OPS_ACTION_APPLIED", {"cancelled_jobs": [""]}, "cancelled_jobs"),
         ("OPS_ACTION_APPLIED", {"requeue_tasks": [123]}, "requeue_tasks"),
+        ("OPS_ACTION_APPLIED", {"rebound_jobs": ["not-a-map"]}, "rebound_jobs"),
+        ("OPS_ACTION_APPLIED", {"rebound_jobs": {"t1": {"job_id": "j2"}}}, "watch_path"),
         ("OPS_ACTION_APPLIED", {"artifacts": "not-a-list"}, "artifacts"),
         ("NEED_AB_SANITY", {"site_id": "  "}, "site_id"),
         ("NEED_AB_SANITY", {"bad_nodes": ["n1"]}, "unknown"),
@@ -365,3 +368,70 @@ def test_executor_rejects_malformed_decision_payloads(
     payload = {"decision": decision, "summary": "ops update", **bad_fields}
     with pytest.raises(DecisionValidationError, match=match):
         validate_decision_payload("executor", payload)
+
+
+def test_optimizer_submit_job_and_executor_rebound_jobs_decisions() -> None:
+    """Optimizer SUBMIT_JOB requires request_path; Executor OPS_ACTION_APPLIED normalizes rebound_jobs."""
+    submit_spec = decision_spec("optimizer", "SUBMIT_JOB")
+    assert submit_spec.finishes is False
+    assert submit_spec.required_keys == ("request_path",)
+    assert submit_spec.optional_keys == ("fork_from", "resume_hint", "note")
+
+    ok = validate_decision_payload(
+        "optimizer",
+        {
+            "decision": "SUBMIT_JOB",
+            "summary": "Submit dev kernel test via Executor",
+            "request_path": " tasks/opt-1/dev_jobs/test/run_request.json ",
+            "resume_hint": "check out/result.json",
+        },
+    )
+    assert ok["decision"] == "SUBMIT_JOB"
+    assert ok["request_path"] == "tasks/opt-1/dev_jobs/test/run_request.json"
+
+    with pytest.raises(DecisionValidationError, match="request_path"):
+        validate_decision_payload(
+            "optimizer",
+            {"decision": "SUBMIT_JOB", "summary": "missing request path"},
+        )
+    with pytest.raises(DecisionValidationError, match="request_path"):
+        validate_decision_payload(
+            "optimizer",
+            {"decision": "SUBMIT_JOB", "summary": "blank path", "request_path": "   "},
+        )
+    with pytest.raises(DecisionValidationError, match="unknown"):
+        validate_decision_payload(
+            "optimizer",
+            {
+                "decision": "SUBMIT_JOB",
+                "summary": "forbids site leak",
+                "request_path": "req.json",
+                "spool": "/bad/spool",
+            },
+        )
+
+    rebound = validate_decision_payload(
+        "executor",
+        {
+            "decision": "OPS_ACTION_APPLIED",
+            "summary": "Failed over stalled waiting job to healthy peer site",
+            "rebound_jobs": {
+                "opt-1": {
+                    "job_id": " dev-opt-1-new ",
+                    "watch_path": " /mnt/peer/spools/main/done/dev-opt-1-new.rc ",
+                    "site_id": " site-b ",
+                    "slurm_job_id": 445566,
+                    "spool": " /mnt/peer/spools/main ",
+                    "out_dir": " /ws/tasks/opt-1/dev_jobs/test/out ",
+                }
+            },
+        },
+    )
+    assert rebound["rebound_jobs"]["opt-1"] == {
+        "job_id": "dev-opt-1-new",
+        "watch_path": "/mnt/peer/spools/main/done/dev-opt-1-new.rc",
+        "site_id": "site-b",
+        "slurm_job_id": "445566",
+        "spool": "/mnt/peer/spools/main",
+        "out_dir": "/ws/tasks/opt-1/dev_jobs/test/out",
+    }

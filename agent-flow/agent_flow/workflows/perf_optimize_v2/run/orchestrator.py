@@ -35,6 +35,7 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -82,6 +83,9 @@ DEFAULT_LEASE_TICK_INTERVAL_S = 60.0
 DEFAULT_STARVATION_WAKE_S = 180.0
 DEFAULT_STARVATION_COOLDOWN_S = 600.0
 CONCURRENCY_STARVATION_KIND = "CONCURRENCY_STARVATION"
+DEFAULT_WAITING_JOB_STALL_S = 1800.0
+DEFAULT_WAITING_JOB_STALL_COOLDOWN_S = 1800.0
+WAITING_JOB_STALL_CHECK_KIND = "WAITING_JOB_STALL_CHECK"
 MAX_REFUSALS = 3
 MAX_PLANNER_FAILURES = 5
 PLANNER_RETRY_S = 30.0
@@ -570,6 +574,9 @@ class CallbackPerfServices:
         Callable[[graph_mod.PerfTask, str, str], JobPollResult | tuple[bool, int | None] | bool]
         | None
     ) = None
+    probe_job_progress_fn: (
+        Callable[[graph_mod.PerfTask, str, str], Mapping[str, Any] | None] | None
+    ) = None
     final_check_fn: Callable[[], FinalCheckResult | Sequence[str]] | None = None
     resource_snapshot_fn: Callable[[], dict[str, Any]] | None = None
     stage_notes_fn: Callable[[], list[str]] | None = None
@@ -597,6 +604,13 @@ class CallbackPerfServices:
         if self.poll_job_fn is None:
             return None
         return self.poll_job_fn(task, job_id, spool)
+
+    def probe_job_progress(
+        self, task: graph_mod.PerfTask, job_id: str, spool: str
+    ) -> Mapping[str, Any] | None:
+        if self.probe_job_progress_fn is None:
+            return None
+        return self.probe_job_progress_fn(task, job_id, spool)
 
     def final_check(self) -> FinalCheckResult | Sequence[str] | None:
         if self.final_check_fn is None:
@@ -640,11 +654,27 @@ def _is_infra_failure(outcome: WorkerOutcome) -> bool:
     return outcome.decision.startswith("raised ") or outcome.decision == "INTEGRATION_FAILED"
 
 
-def _poll_spool_rc_file(spool: str, job_id: str) -> JobPollResult:
-    if not spool or not job_id:
-        return JobPollResult(done=False)
-    rc_path = Path(spool) / "done" / f"{job_id}.rc"
-    if not rc_path.is_file():
+def _parse_iso_epoch(raw: str) -> float | None:
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return None
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _poll_spool_rc_file(spool: str, job_id: str, *, watch_path: str = "") -> JobPollResult:
+    rc_path: Path | None = None
+    if watch_path:
+        rc_path = Path(watch_path)
+    elif spool and job_id:
+        sp = Path(spool)
+        rc_path = sp if sp.suffix in (".rc", ".json") else sp / "done" / f"{job_id}.rc"
+    if rc_path is None or not rc_path.is_file():
         return JobPollResult(done=False)
     try:
         raw = rc_path.read_text(encoding="utf-8").strip()
@@ -718,6 +748,8 @@ class PerfGraphOrchestrator:
         reserve_executor_slot: bool | None = None,
         starvation_wake_s: float = DEFAULT_STARVATION_WAKE_S,
         starvation_cooldown_s: float = DEFAULT_STARVATION_COOLDOWN_S,
+        waiting_job_stall_s: float = DEFAULT_WAITING_JOB_STALL_S,
+        waiting_job_stall_cooldown_s: float = DEFAULT_WAITING_JOB_STALL_COOLDOWN_S,
     ) -> None:
         self.s = services
         self.workspace = Path(workspace)
@@ -764,6 +796,10 @@ class PerfGraphOrchestrator:
         self.starvation_cooldown_s = max(0.0, float(starvation_cooldown_s))
         self._starvation_since: float | None = None
         self._last_starvation_wake_at: float | None = None
+        self.waiting_job_stall_s = float(waiting_job_stall_s)
+        self.waiting_job_stall_cooldown_s = max(0.0, float(waiting_job_stall_cooldown_s))
+        self._waiting_job_seen_at: dict[str, tuple[str, float]] = {}
+        self._waiting_job_stall_checked: dict[str, tuple[str, float]] = {}
         self._last_free_gpus: int | None = None
 
         self._graph_lock = threading.RLock()
@@ -985,6 +1021,8 @@ class PerfGraphOrchestrator:
         if isinstance(result, Mapping):
             decision = str(result.get("decision") or "").strip().upper()
             summary = str(result.get("summary") or "").strip()
+            if decision == "OPS_ACTION_APPLIED":
+                self._apply_executor_returned_task_actions(result, summary=summary)
             if decision == "INFRA_ESCALATE":
                 blocker = str(result.get("blocker") or summary or "unrecoverable infra fault")
                 self._note(
@@ -999,6 +1037,87 @@ class PerfGraphOrchestrator:
                 self._log(
                     f"[executor] completed with {decision}" + (f": {summary}" if summary else "")
                 )
+
+    def _apply_executor_returned_task_actions(
+        self,
+        result: Mapping[str, Any],
+        *,
+        summary: str = "",
+    ) -> None:
+        """Apply Executor ``rebound_jobs`` and ``requeue_tasks`` safely on the main thread."""
+        by_id = self.graph.by_id()
+        graph_dirty = False
+        events_dirty = False
+
+        raw_rebound = result.get("rebound_jobs")
+        if isinstance(raw_rebound, Mapping):
+            for raw_tid, raw_job in raw_rebound.items():
+                tid = str(raw_tid).strip()
+                if not tid or not isinstance(raw_job, Mapping):
+                    continue
+                task = by_id.get(tid)
+                if task is None or task.status != "waiting_job":
+                    continue
+                new_job_id = str(raw_job.get("job_id") or "").strip()
+                new_watch = str(raw_job.get("watch_path") or "").strip()
+                if not new_job_id or not new_watch:
+                    continue
+                old_job_id = task.waiting_job_id
+                task.waiting_job_id = new_job_id
+                task.waiting_watch_path = new_watch
+                new_spool = str(raw_job.get("spool") or "").strip()
+                task.waiting_spool = new_spool or str(Path(new_watch).parent)
+                new_site = str(raw_job.get("site_id") or "").strip()
+                if new_site:
+                    task.waiting_site_id = new_site
+                task.waiting_since = utc_now()
+                self._waiting_job_seen_at[tid] = (new_job_id, time.time())
+                self._waiting_job_stall_checked.pop(tid, None)
+                graph_dirty = True
+                self._log(
+                    f"[executor] rebound waiting_job for {tid}: {old_job_id} -> {new_job_id} "
+                    f"(site={task.waiting_site_id or '-'}, watch={new_watch})"
+                )
+
+        raw_requeue = result.get("requeue_tasks")
+        if isinstance(raw_requeue, Sequence) and not isinstance(raw_requeue, (str, bytes)):
+            for raw_tid in raw_requeue:
+                tid = str(raw_tid).strip()
+                task = by_id.get(tid)
+                if task is None or task.status != "waiting_job":
+                    continue
+                old_job_id = task.waiting_job_id
+                self._resume_contexts[tid] = {
+                    "job_id": old_job_id,
+                    "spool": task.waiting_spool,
+                    "watch_path": task.waiting_watch_path,
+                    "site_id": task.waiting_site_id,
+                    "rc": 75,
+                    "detail": summary or "requeued by Executor after infra self-heal",
+                    "requeued_by_executor": True,
+                    "fork_from": task.fork_from,
+                    "resume_hint": task.resume_hint,
+                }
+                task.status = "pending"
+                task.waiting_job_id = ""
+                task.waiting_spool = ""
+                task.waiting_watch_path = ""
+                task.waiting_site_id = ""
+                task.waiting_since = ""
+                self._waiting_job_seen_at.pop(tid, None)
+                self._waiting_job_stall_checked.pop(tid, None)
+                self._resumed.add(tid)
+                graph_dirty = True
+                events_dirty = True
+                self._log(
+                    f"[executor] requeued waiting_job task {tid} (old_job={old_job_id}) "
+                    "without deducting attempt budget"
+                )
+
+        if events_dirty:
+            self._save_events()
+        if graph_dirty:
+            self._save_graph()
 
     @property
     def is_force_stopped(self) -> bool:
@@ -1204,7 +1323,38 @@ class PerfGraphOrchestrator:
             custom = fn(task, job_id, spool)
             if custom is not None:
                 return _normalize_poll_result(custom)
-        return _poll_spool_rc_file(spool or self.default_spool, job_id)
+        return _poll_spool_rc_file(
+            spool or self.default_spool,
+            job_id,
+            watch_path=task.waiting_watch_path,
+        )
+
+    def _probe_job_progress(
+        self, task: graph_mod.PerfTask, job_id: str, spool: str
+    ) -> dict[str, Any]:
+        fn = getattr(self.s, "probe_job_progress", None)
+        if callable(fn):
+            try:
+                custom = fn(task, job_id, spool)
+            except Exception:
+                custom = None
+            if isinstance(custom, Mapping):
+                return dict(custom)
+        watch_path = task.waiting_watch_path or (
+            str(Path(spool) / "done" / f"{job_id}.rc") if spool and job_id else ""
+        )
+        return {
+            "state": "unknown",
+            "latest_activity_epoch": None,
+            "idle_for_s": None,
+            "watch_path": watch_path,
+            "out_dir": "",
+            "site_id": task.waiting_site_id,
+            "slurm_job_id": "",
+            "request_path": "",
+            "executor_job_path": "",
+            "log_path": "",
+        }
 
     def _final_check(self) -> FinalCheckResult:
         fn = getattr(self.s, "final_check", None)
@@ -1374,7 +1524,9 @@ class PerfGraphOrchestrator:
                 continue
             job_id = task.waiting_job_id
             spool = task.waiting_spool or self.default_spool
-            self._resume_contexts[task.id] = {
+            watch_path = task.waiting_watch_path
+            site_id = task.waiting_site_id
+            resume_ctx: dict[str, Any] = {
                 "job_id": job_id,
                 "spool": spool,
                 "rc": res.rc,
@@ -1382,9 +1534,19 @@ class PerfGraphOrchestrator:
                 "fork_from": task.fork_from,
                 "resume_hint": task.resume_hint,
             }
+            if watch_path:
+                resume_ctx["watch_path"] = watch_path
+            if site_id:
+                resume_ctx["site_id"] = site_id
+            self._resume_contexts[task.id] = resume_ctx
             task.status = "pending"
             task.waiting_job_id = ""
             task.waiting_spool = ""
+            task.waiting_watch_path = ""
+            task.waiting_site_id = ""
+            task.waiting_since = ""
+            self._waiting_job_seen_at.pop(task.id, None)
+            self._waiting_job_stall_checked.pop(task.id, None)
             self._resumed.add(task.id)
             woken.append(task.id)
             self._log(
@@ -1579,11 +1741,18 @@ class PerfGraphOrchestrator:
                     attempt=task.attempts,
                 )
             else:
+                prev_job_id = task.waiting_job_id
                 task.status = "waiting_job"
                 task.waiting_job_id = job_id
                 task.waiting_spool = (
                     outcome.spool or str(outcome.payload.get("spool") or "").strip()
                 )
+                task.waiting_watch_path = str(outcome.payload.get("watch_path") or "").strip()
+                task.waiting_site_id = str(outcome.payload.get("site_id") or "").strip()
+                if prev_job_id != job_id or not task.waiting_since:
+                    task.waiting_since = utc_now()
+                    self._waiting_job_seen_at[task.id] = (job_id, time.time())
+                    self._waiting_job_stall_checked.pop(task.id, None)
                 task.fork_from = (
                     outcome.fork_from or str(outcome.payload.get("fork_from") or "").strip()
                 )
@@ -1981,6 +2150,146 @@ class PerfGraphOrchestrator:
     # -------------------------------------------------------------- main loop
     def _has_waiting_jobs(self) -> bool:
         return any(t.status == "waiting_job" for t in self.graph.tasks)
+
+    def _waiting_job_start_epoch(self, task: graph_mod.PerfTask, now_epoch: float) -> float:
+        job_id = task.waiting_job_id
+        cached = self._waiting_job_seen_at.get(task.id)
+        if cached is not None and cached[0] == job_id:
+            return cached[1]
+        parsed = _parse_iso_epoch(task.waiting_since)
+        if parsed is None:
+            async_path = self.workspace / TASKS_DIRNAME / task.id / "async_job.json"
+            if async_path.is_file():
+                saved = read_json(async_path)
+                if isinstance(saved, Mapping) and str(saved.get("job_id") or "") == job_id:
+                    parsed = _parse_iso_epoch(str(saved.get("submitted_at") or ""))
+        start_epoch = parsed if parsed is not None else now_epoch
+        self._waiting_job_seen_at[task.id] = (job_id, start_epoch)
+        return start_epoch
+
+    def _has_queued_stall_incident(self, task_id: str, job_id: str) -> bool:
+        with self._executor_lock:
+            return any(
+                inc.get("kind") == WAITING_JOB_STALL_CHECK_KIND
+                and str(inc.get("task_id") or "") == task_id
+                and str(inc.get("job_id") or "") == job_id
+                for inc in self._pending_executor_incidents
+            )
+
+    def _check_waiting_job_stalls(self) -> None:
+        """Detect stalled or queue-starved ``waiting_job`` tasks and wake Executor with cooldown."""
+        if (
+            self.waiting_job_stall_s <= 0
+            or self._on_executor_incident is None
+            or self._paused_state is not None
+            or self._force_stopped
+            or self._stop_logged
+        ):
+            return
+
+        active_waiting = {
+            t.id: t.waiting_job_id
+            for t in self.graph.tasks
+            if t.status == "waiting_job" and t.waiting_job_id
+        }
+        for tid in list(self._waiting_job_seen_at):
+            if active_waiting.get(tid) != self._waiting_job_seen_at[tid][0]:
+                self._waiting_job_seen_at.pop(tid, None)
+        for tid in list(self._waiting_job_stall_checked):
+            if active_waiting.get(tid) != self._waiting_job_stall_checked[tid][0]:
+                self._waiting_job_stall_checked.pop(tid, None)
+
+        if not active_waiting:
+            return
+
+        now_epoch = time.time()
+        now_mono = time.monotonic()
+        for task in self.graph.tasks:
+            if task.status != "waiting_job" or not task.waiting_job_id:
+                continue
+            job_id = task.waiting_job_id
+            start_epoch = self._waiting_job_start_epoch(task, now_epoch)
+            waited_s = max(0.0, now_epoch - start_epoch)
+            if waited_s < self.waiting_job_stall_s:
+                continue
+
+            prev_check = self._waiting_job_stall_checked.get(task.id)
+            if (
+                prev_check is not None
+                and prev_check[0] == job_id
+                and (now_mono - prev_check[1]) < self.waiting_job_stall_cooldown_s
+            ):
+                continue
+            if self._has_queued_stall_incident(task.id, job_id):
+                continue
+
+            spool = task.waiting_spool or self.default_spool
+            probe = self._probe_job_progress(task, job_id, spool)
+            raw_idle = probe.get("idle_for_s")
+            idle_for_s = (
+                float(raw_idle)
+                if isinstance(raw_idle, (int, float)) and not isinstance(raw_idle, bool)
+                else None
+            )
+            if idle_for_s is not None and idle_for_s < self.waiting_job_stall_s:
+                continue
+
+            state = str(probe.get("state") or "unknown").strip()
+            site_id = str(probe.get("site_id") or task.waiting_site_id or "").strip()
+            watch_path = str(probe.get("watch_path") or task.waiting_watch_path or "").strip()
+            out_dir = str(probe.get("out_dir") or "").strip()
+            slurm_job_id = str(probe.get("slurm_job_id") or "").strip()
+            request_path = str(probe.get("request_path") or "").strip()
+            executor_job_path = str(probe.get("executor_job_path") or "").strip()
+            log_path = str(probe.get("log_path") or "").strip()
+            idle_label = f"{idle_for_s:.0f}s" if idle_for_s is not None else "no_activity"
+            detail = (
+                f"waiting_job {job_id} for task {task.id} has waited {waited_s:.0f}s "
+                f"(threshold={self.waiting_job_stall_s:.0f}s, state={state}, idle={idle_label}, "
+                f"site={site_id or 'unknown'}) with no completion marker or recent progress"
+            )
+            incident: dict[str, Any] = {
+                "kind": WAITING_JOB_STALL_CHECK_KIND,
+                "blame": "INFRA_FAULT",
+                "recommended_action": "inspect_queue_lease_or_failover",
+                "task_id": task.id,
+                "job_id": job_id,
+                "spool": spool,
+                "watch_path": watch_path,
+                "out_dir": out_dir,
+                "site_id": site_id,
+                "slurm_job_id": slurm_job_id,
+                "request_path": request_path,
+                "executor_job_path": executor_job_path,
+                "log_path": log_path,
+                "state": state,
+                "waited_s": round(waited_s, 1),
+                "idle_for_s": round(idle_for_s, 1) if idle_for_s is not None else None,
+                "detail": detail,
+            }
+            if self.queue_executor_incident(incident):
+                self._waiting_job_stall_checked[task.id] = (job_id, now_mono)
+                self._log(
+                    f"[waiting-stall] task {task.id} job {job_id} stalled "
+                    f"(waited={waited_s:.0f}s, state={state}, idle={idle_label}, "
+                    f"site={site_id or '-'}); queued {WAITING_JOB_STALL_CHECK_KIND} for Executor"
+                )
+                try:
+                    append_campaign_milestone(
+                        self.workspace,
+                        WAITING_JOB_STALL_CHECK_KIND,
+                        reason=detail,
+                        task_id=task.id,
+                        extra={
+                            "job_id": job_id,
+                            "site_id": site_id,
+                            "state": state,
+                            "waited_s": round(waited_s, 1),
+                            "idle_for_s": round(idle_for_s, 1) if idle_for_s is not None else None,
+                        },
+                    )
+                except OSError:
+                    pass
 
     def _check_concurrency_starvation(self) -> None:
         """Detect sustained concurrency starvation and wake Planner with cooldown."""
@@ -2436,6 +2745,7 @@ class PerfGraphOrchestrator:
             )
             if not idle_closing:
                 self._maybe_lease_tick()
+                self._check_waiting_job_stalls()
                 self._maybe_dispatch_executor(executor_pool)
 
             # 5. Evaluate completion / natural approval PAUSED / DONE veto / planner wakeup.
@@ -2545,6 +2855,8 @@ __all__ = [
     "DEFAULT_REVISION_CAP",
     "DEFAULT_STARVATION_COOLDOWN_S",
     "DEFAULT_STARVATION_WAKE_S",
+    "DEFAULT_WAITING_JOB_STALL_COOLDOWN_S",
+    "DEFAULT_WAITING_JOB_STALL_S",
     "DISPATCH_DIRNAME",
     "DONE",
     "ENVIRONMENT_FAILURE_RE",
@@ -2573,6 +2885,7 @@ __all__ = [
     "TASKS_DIRNAME",
     "URGENT_DECISIONS",
     "URGENT_OPERATOR_PREFIX",
+    "WAITING_JOB_STALL_CHECK_KIND",
     "WorkerOutcome",
     "append_campaign_milestone",
     "drain_approval_decisions",

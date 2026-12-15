@@ -61,6 +61,38 @@ def _summarize_code_policy(task_spec: TaskSpec) -> str:
     )
 
 
+def _describe_environment_for_role(role: str, task_spec: TaskSpec) -> str:
+    """Return role-scoped environment guidance enforcing the single Executor execution plane."""
+    env = task_spec.environment
+    if env is None:
+        return "Execution environment: local workstation (no remote execution pools declared)."
+    if role == "executor":
+        return env.describe()
+    from ...spec.site_schema import normalize_autotuner_cache_path
+
+    lines = [
+        f"Execution environment kind: `{env.kind}` (python: `{env.python}`).",
+    ]
+    if env.container_image:
+        lines.append(f"Container image: `{env.container_image}`.")
+    if env.autotuner_cache_dir:
+        lines.append(
+            f"Persistent AutoTuner cache: `{normalize_autotuner_cache_path(env.autotuner_cache_dir)}`."
+        )
+    if env.triton_cache_dir:
+        lines.append(f"Persistent Triton cache: `{env.triton_cache_dir}`.")
+    if env.flashinfer_cache_dir:
+        lines.append(f"Persistent FlashInfer cache: `{env.flashinfer_cache_dir}`.")
+    lines.append(
+        "Single Execution Plane: all remote GPU/compute jobs (compilation, unit tests, "
+        "microbenchmarks, correctness gates, and formal benchmarks) are routed exclusively "
+        "through the reserved `Executor` agent. Workers never call `spoolctl`, never hardcode "
+        "site names or spool paths, and never manage Slurm leases directly; Optimizers submit "
+        "cluster-agnostic `dev_job` requests via `decision: SUBMIT_JOB` (`request_path`)."
+    )
+    return "\n".join(lines)
+
+
 def render_role_system_prompt(
     role: str,
     task_spec: TaskSpec,
@@ -76,11 +108,7 @@ def render_role_system_prompt(
 
     ws = Path(workspace).resolve()
     facts = Path(host_facts_path) if host_facts_path is not None else ws / "host_facts.md"
-    env_desc = (
-        task_spec.environment.describe()
-        if task_spec.environment is not None
-        else "Execution environment: local workstation (no remote spool pools declared)."
-    )
+    env_desc = _describe_environment_for_role(role, task_spec)
     bans = ", ".join(task_spec.search_space.bans) if task_spec.search_space.bans else "none"
 
     common_ctx: dict[str, object] = {
