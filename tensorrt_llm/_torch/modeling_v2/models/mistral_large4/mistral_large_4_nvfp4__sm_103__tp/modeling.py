@@ -294,7 +294,6 @@ _ML4_MOE_ENGINE_MAX_TOKENS = 8
 _ML4_MOE_ENGINE_MAX_TOKENS_TP4 = 4
 _ML4_MOE_TP4_INTER = 1536
 _ML4_MOE_TP16_INTER = 384
-_ML4_MOE_AR_PUSH_ROWS_TP8 = frozenset({1, 3, 4, 5, 6, 7, 8})
 _ML4_MOE_AR_PUSH_ROWS_TP16 = frozenset({2, 3, 4, 7})
 # Maximum decode tokens for fused wq+ssmax+rope epilogue (mma_n=8 bucket) and wo 128b AR-push.
 _ML4_WQ_SSMAX_MAX_TOKENS = 8
@@ -2741,7 +2740,7 @@ class LowMDecodeTarget:
         elif core.moe_inter == _ML4_MOE_TP4_INTER:
             self._ar_push_rows = frozenset(range(1, _ML4_MOE_ENGINE_MAX_TOKENS_TP4 + 1))
         else:
-            self._ar_push_rows = _ML4_MOE_AR_PUSH_ROWS_TP8
+            self._ar_push_rows = frozenset(range(1, _ML4_MOE_ENGINE_MAX_TOKENS + 1))
 
     def forward(
         self,

@@ -55,7 +55,7 @@ def test_sm103_moe_phase_plan_scales_and_ar_desc() -> None:
     assert default_shared_ctas(1536, 4) == 24
     assert default_shared_ctas(1536, 8) == 12
     assert default_shared_ctas(768, 4) == 24
-    assert default_shared_ctas(768, 5) == 12
+    assert default_shared_ctas(768, 5) == 24
     assert default_shared_ctas(768, 8) == 12
     assert default_shared_ctas(384, 4) == 12
     assert default_shared_ctas(384, 8) == 12

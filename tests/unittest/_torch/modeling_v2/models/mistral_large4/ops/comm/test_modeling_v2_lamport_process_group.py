@@ -281,8 +281,11 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert ws_mc.fused_mid is None
 
     # SM103 world=8 and world=16 with hidden=6144 compile dual-geometry mid-M kernels (c4_t256),
-    # elide_self_rank=True on skip_publish, and 152-SM NVLS two-shot (rows_per_cta=2, tpb=768).
-    for world_sz, expect_low_tpb, expect_ts_above in ((8, None, 640), (16, 96, 384)):
+    # elide_self_rank on skip_publish for world>=16 only, and 152-SM NVLS two-shot (rows_per_cta=2, tpb=768).
+    for world_sz, expect_low_tpb, expect_ts_above, expect_elide in (
+        (8, None, 640, False),
+        (16, 96, 384, True),
+    ):
         recorded.clear()
         ws_w = _lamport.build_workspace(
             hidden=6144,
@@ -313,9 +316,9 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
         assert recorded["fused_mid"]["fused_threads_per_block"] == 256
         assert recorded["quant_mid"]["ctas_per_row"] == 4
         assert recorded["quant_mid"]["threads_per_block"] == 256
-        assert recorded["fused_skip_publish"]["elide_self_rank"] is True
-        assert recorded["fused_skip_publish_mid"]["elide_self_rank"] is True
-        assert recorded["quant_skip_publish_mid"]["elide_self_rank"] is True
+        assert recorded["fused_skip_publish"]["elide_self_rank"] is expect_elide
+        assert recorded["fused_skip_publish_mid"]["elide_self_rank"] is expect_elide
+        assert recorded["quant_skip_publish_mid"]["elide_self_rank"] is expect_elide
 
     # Other capabilities explicitly disable parallel_poll_peers on fused compiles.
     cap[0] = (10, 0)

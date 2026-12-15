@@ -324,7 +324,7 @@ def build_workspace(
     }
     skip_publish_opts = {
         **_FUSED_OPTIONS,
-        "elide_self_rank": bool(sm103_parallel and world >= 8),
+        "elide_self_rank": bool(sm103_parallel and world >= 16),
     }
     pure = _ar.compile_pure_for_rank(
         rank,
