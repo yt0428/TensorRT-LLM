@@ -72,7 +72,9 @@ from ..agents.turns import (
 from ..execution.executor_bridge import (
     RUN_REQUEST_FILENAME,
     AgentDrivenExecutor,
+    ExecutorDispatchError,
     ExecutorJobHandle,
+    InvalidRunRequestError,
     MountPathMapper,
     RunRequest,
     poll_watch_path,
@@ -2419,14 +2421,61 @@ class PerfOptimizeV2Workflow:
                     f"for request {request.request_id}: {exc}"
                 ) from exc
 
-            payload = read_and_validate_decision(
-                EXECUTOR_ROLE,
-                decision_path,
-                dispatch_path,
-                strict=True,
-            )
+            try:
+                payload = read_and_validate_decision(
+                    EXECUTOR_ROLE,
+                    decision_path,
+                    dispatch_path,
+                    strict=True,
+                )
+            except DecisionValidationError as exc:
+                raw_decision_name = ""
+                try:
+                    raw_dec = yaml.safe_load(decision_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_dec, Mapping):
+                        raw_decision_name = str(raw_dec.get("decision") or "").strip()
+                except Exception:
+                    raw_decision_name = ""
+                if raw_decision_name != "INFRA_ESCALATE":
+                    recovered = self._try_recover_executor_job_handle(
+                        request, min_mtime=dispatch_started_at
+                    )
+                    if recovered is not None:
+                        mark_decision_consumed(decision_path)
+                        self.log(
+                            f"[executor] dispatch turn {seq} wrote invalid decision for "
+                            f"{request.request_id} ({exc}), but recovered valid executor_job.json "
+                            f"(job_id={recovered.job_id}, watch={recovered.watch_path}); "
+                            "adopting submitted job"
+                        )
+                        try:
+                            append_campaign_milestone(
+                                self.workspace,
+                                "EXECUTOR_JOB_SUBMITTED",
+                                reason=(
+                                    "adopted valid executor_job.json after executor decision "
+                                    "validation error"
+                                ),
+                                task_id=request.task_id,
+                                extra={
+                                    "request_id": request.request_id,
+                                    "phase": request.phase,
+                                    "job_id": recovered.job_id,
+                                    "site_id": recovered.site_id,
+                                    "slurm_job_id": recovered.slurm_job_id,
+                                    "watch_path": recovered.watch_path,
+                                    "recovered_after_decision_validation_error": True,
+                                },
+                            )
+                        except OSError:
+                            pass
+                        return recovered
+                raise ExecutorDispatchError(
+                    f"executor wrote invalid decision at {decision_path} "
+                    f"for request {request.request_id}: {exc}"
+                ) from exc
             if payload is None:
-                raise RuntimeError(
+                raise ExecutorDispatchError(
                     f"executor wrote no fresh decision file at {decision_path} "
                     f"for request {request.request_id}"
                 )
@@ -6266,12 +6315,9 @@ class PerfOptimizeV2Workflow:
                 ),
                 payload={**dict(payload), "request_path": str(req_path)},
             )
-        head_sha = ""
-        if self.integrator is not None:
-            try:
-                head_sha = self.integrator.head(worktree)
-            except Exception:
-                head_sha = self._current_head()
+        head_sha = _git_stdout(worktree, "rev-parse", "HEAD") if worktree.is_dir() else ""
+        if not head_sha:
+            head_sha = self._current_head()
         default_out_dir = (
             self.workspace
             / TASKS_DIRNAME
@@ -6287,7 +6333,14 @@ class PerfOptimizeV2Workflow:
                 commit_sha=head_sha,
                 default_out_dir=default_out_dir,
             )
-        except (FileNotFoundError, ValueError) as exc:
+        except ExecutorDispatchError as exc:
+            return WorkerOutcome(
+                decision="BLOCKED",
+                blocked_reason="environment",
+                summary=f"Executor dev_job dispatch failed for {task.id}: {exc}",
+                payload={**dict(payload), "request_path": str(req_path)},
+            )
+        except (FileNotFoundError, InvalidRunRequestError) as exc:
             return WorkerOutcome(
                 decision="BLOCKED",
                 blocked_reason="invalid_run_request",

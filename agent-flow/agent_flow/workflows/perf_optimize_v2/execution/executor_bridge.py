@@ -84,6 +84,14 @@ _UNAVAILABLE_HEALTH_STATUSES: frozenset[str] = frozenset(
 )
 
 
+class InvalidRunRequestError(ValueError):
+    """Raised when an Optimizer-authored ``dev_job`` ``run_request.json`` fails validation."""
+
+
+class ExecutorDispatchError(RuntimeError):
+    """Raised when the ``Executor`` dispatch layer fails to submit or return a valid handle."""
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -1586,9 +1594,16 @@ class AgentDrivenExecutor:
         try:
             raw = json.loads(raw_text)
         except ValueError:
-            raw = yaml.safe_load(raw_text)
+            try:
+                raw = yaml.safe_load(raw_text)
+            except yaml.YAMLError as exc:
+                raise InvalidRunRequestError(
+                    f"dev_job run_request at {req_path} is not valid JSON or YAML: {exc}"
+                ) from exc
         if not isinstance(raw, Mapping):
-            raise ValueError(f"dev_job run_request at {req_path} must be a JSON/YAML mapping")
+            raise InvalidRunRequestError(
+                f"dev_job run_request at {req_path} must be a JSON/YAML mapping"
+            )
 
         forbidden = [
             key
@@ -1596,24 +1611,28 @@ class AgentDrivenExecutor:
             if raw.get(key) is not None and str(raw.get(key)).strip()
         ]
         if forbidden:
-            raise ValueError(
+            raise InvalidRunRequestError(
                 f"dev_job run_request at {req_path} must be cluster-agnostic; "
                 f"forbidden infra field(s) {forbidden} belong exclusively to Executor"
             )
 
         raw_phase = str(raw.get("phase") or "dev_job").strip().lower()
         if raw_phase != "dev_job":
-            raise ValueError(f"SUBMIT_JOB expects phase='dev_job' in {req_path}; got {raw_phase!r}")
+            raise InvalidRunRequestError(
+                f"SUBMIT_JOB expects phase='dev_job' in {req_path}; got {raw_phase!r}"
+            )
 
         command = str(raw.get("command") or "").strip()
         if not command:
-            raise ValueError(f"dev_job run_request at {req_path} must define a non-empty 'command'")
+            raise InvalidRunRequestError(
+                f"dev_job run_request at {req_path} must define a non-empty 'command'"
+            )
 
         raw_gpus = raw.get("gpus")
         if raw_gpus is None:
             eff_gpus = _positive_int(_field(task, "gpus")) or 1
         elif isinstance(raw_gpus, bool) or not isinstance(raw_gpus, int) or raw_gpus < 0:
-            raise ValueError(
+            raise InvalidRunRequestError(
                 f"dev_job run_request.gpus must be a non-negative int; got {raw_gpus!r}"
             )
         else:
@@ -1625,7 +1644,9 @@ class AgentDrivenExecutor:
         else:
             eff_nodes = _positive_int(raw_nodes)
             if eff_nodes is None:
-                raise ValueError(f"dev_job run_request.nodes must be positive; got {raw_nodes!r}")
+                raise InvalidRunRequestError(
+                    f"dev_job run_request.nodes must be positive; got {raw_nodes!r}"
+                )
 
         raw_wall = raw.get("wall_s")
         if raw_wall is None:
@@ -1633,7 +1654,9 @@ class AgentDrivenExecutor:
         else:
             eff_wall = _positive_int(raw_wall)
             if eff_wall is None:
-                raise ValueError(f"dev_job run_request.wall_s must be positive; got {raw_wall!r}")
+                raise InvalidRunRequestError(
+                    f"dev_job run_request.wall_s must be positive; got {raw_wall!r}"
+                )
 
         raw_env = raw.get("env")
         if raw_env is None:
@@ -1641,7 +1664,7 @@ class AgentDrivenExecutor:
         elif isinstance(raw_env, Mapping):
             env_map = {str(k).strip(): str(v) for k, v in raw_env.items() if str(k).strip()}
         else:
-            raise ValueError("dev_job run_request.env must be a mapping")
+            raise InvalidRunRequestError("dev_job run_request.env must be a mapping")
 
         raw_artifacts = raw.get("artifact_paths")
         if raw_artifacts is None:
@@ -1649,7 +1672,9 @@ class AgentDrivenExecutor:
         elif isinstance(raw_artifacts, (list, tuple)):
             artifact_paths = tuple(str(p).strip() for p in raw_artifacts if str(p).strip())
         else:
-            raise ValueError("dev_job run_request.artifact_paths must be a list of paths")
+            raise InvalidRunRequestError(
+                "dev_job run_request.artifact_paths must be a list of paths"
+            )
 
         task_id = str(_field(task, "id") or raw.get("task_id") or "dev_job").strip()
         raw_out = str(raw.get("out_dir") or "").strip()
@@ -1728,20 +1753,28 @@ class AgentDrivenExecutor:
         if out_req_path.resolve() != req_path:
             request.write_json(out_req_path)
 
-        raw_handle = self.dispatch_fn(request)
-        if raw_handle is None and exec_job_path.is_file():
-            handle = ExecutorJobHandle.read_json(exec_job_path)
-        elif isinstance(raw_handle, ExecutorJobHandle):
-            handle = raw_handle
-        elif isinstance(raw_handle, Mapping):
-            handle = ExecutorJobHandle.from_dict(raw_handle)
-        else:
-            raise TypeError(
-                f"dispatch_fn must return ExecutorJobHandle or mapping, got {type(raw_handle).__name__}"
-            )
-        if not handle.out_dir:
-            handle = replace(handle, out_dir=str(out_path))
-        handle.write_json(exec_job_path)
+        try:
+            raw_handle = self.dispatch_fn(request)
+            if raw_handle is None and exec_job_path.is_file():
+                handle = ExecutorJobHandle.read_json(exec_job_path)
+            elif isinstance(raw_handle, ExecutorJobHandle):
+                handle = raw_handle
+            elif isinstance(raw_handle, Mapping):
+                handle = ExecutorJobHandle.from_dict(raw_handle)
+            else:
+                raise TypeError(
+                    f"dispatch_fn must return ExecutorJobHandle or mapping, "
+                    f"got {type(raw_handle).__name__}"
+                )
+            if not handle.out_dir:
+                handle = replace(handle, out_dir=str(out_path))
+            handle.write_json(exec_job_path)
+        except ExecutorDispatchError:
+            raise
+        except Exception as exc:
+            raise ExecutorDispatchError(
+                f"Executor dispatch failed for {request.request_id}: {exc}"
+            ) from exc
 
         eff_recipe_id = handle.exec_recipe_id or run_spec.exec_recipe_id
         eff_recipe_sha1 = handle.exec_recipe_sha1 or run_spec.exec_recipe_sha1
@@ -2201,8 +2234,10 @@ __all__ = [
     "RUN_REQUEST_FILENAME",
     "VALID_RUN_PHASES",
     "AgentDrivenExecutor",
+    "ExecutorDispatchError",
     "ExecutorJobHandle",
     "ExecutorPollResult",
+    "InvalidRunRequestError",
     "MountPathMapper",
     "RunRequest",
     "inspect_collected_outputs",

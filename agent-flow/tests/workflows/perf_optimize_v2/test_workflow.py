@@ -6641,3 +6641,255 @@ def test_waiting_job_stall_detection_cooldown_rebind_and_requeue(tmp_path: Path)
     assert by_id["opt-p"].status == "done"
     assert by_id["opt-r"].status == "done"
     assert by_id["opt-ok"].status == "done"
+
+
+def test_submit_job_uses_worktree_head_and_classifies_executor_errors_as_environment(
+    tmp_path: Path,
+) -> None:
+    """_submit_optimizer_dev_job resolves worktree HEAD and treats Executor errors as environment."""
+    from agent_flow.workflows.perf_optimize_v2.agents.decisions import DecisionValidationError
+    from agent_flow.workflows.perf_optimize_v2.execution.executor_bridge import (
+        AgentDrivenExecutor,
+        ExecutorJobHandle,
+        RunRequest,
+    )
+    from agent_flow.workflows.perf_optimize_v2.execution.ops_memory import OpsMemoryStore
+
+    repo = _make_signed_repo(tmp_path)
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    ws = tmp_path / "ws_submit_wt_head"
+    spool = tmp_path / "spool_submit_wt_head"
+    for sub in ("pending", "running", "done", "logs"):
+        (spool / sub).mkdir(parents=True)
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    seen_requests: list[RunRequest] = []
+    mode = {"fail_dispatch": False}
+
+    def _dispatch(req: RunRequest) -> ExecutorJobHandle:
+        seen_requests.append(req)
+        if mode["fail_dispatch"]:
+            raise DecisionValidationError("simulated executor JOB_SUBMITTED schema failure")
+        return ExecutorJobHandle(
+            job_id="dev-opt-wt-111111",
+            watch_path=str(spool / "done" / "dev-opt-wt-111111.rc"),
+            site_id="site-a",
+            slurm_job_id="",
+            spool=str(spool),
+            out_dir=req.out_dir,
+        )
+
+    ops = OpsMemoryStore(ws / "ops_memory")
+    agent_exec = AgentDrivenExecutor(workspace=ws, ops_memory=ops, dispatch_fn=_dispatch)
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(lambda _meta, _prompt: "noop"),
+        spool_executor=agent_exec,
+    )
+    wf.preflight()
+    assert wf.integrator is not None
+    task = PerfTask(id="opt-wt", kind="optimize", goal="verify worktree HEAD staging")
+    wt = wf.integrator.open(task.id)
+    (wt / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 3\n", encoding="utf-8"
+    )
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-s", "-m", "wip kernel edit in task worktree")
+    wt_head = _git(wt, "rev-parse", "HEAD")
+    assert wt_head != base_sha
+
+    req_path = ws / "tasks" / task.id / "dev_jobs" / "probe" / "run_request.json"
+    req_path.parent.mkdir(parents=True, exist_ok=True)
+    req_path.write_text(
+        json.dumps({"phase": "dev_job", "command": "python3 probe.py", "gpus": 1}),
+        encoding="utf-8",
+    )
+
+    # 1. Normal submit forwards worktree HEAD (not base_sha) and succeeds with empty slurm_job_id.
+    out_ok = wf._submit_optimizer_dev_job(
+        task,
+        worktree=wt,
+        session_id="sess-1",
+        payload={"decision": "SUBMIT_JOB", "request_path": str(req_path)},
+        summary="submit probe",
+    )
+    assert out_ok.decision == "WAITING_JOB"
+    assert len(seen_requests) == 1
+    assert seen_requests[0].commit_sha == wt_head
+    assert seen_requests[0].repo_path == str(wt)
+
+    # 2. Executor dispatch failure (even DecisionValidationError/ValueError) -> blocked_reason='environment'.
+    mode["fail_dispatch"] = True
+    out_env = wf._submit_optimizer_dev_job(
+        task,
+        worktree=wt,
+        session_id="sess-1",
+        payload={"decision": "SUBMIT_JOB", "request_path": str(req_path)},
+        summary="submit probe",
+    )
+    assert out_env.decision == "BLOCKED"
+    assert out_env.blocked_reason == "environment"
+    assert "Executor dev_job dispatch failed" in out_env.summary
+
+    # 3. Genuine Optimizer run_request.json error -> blocked_reason='invalid_run_request'.
+    bad_req = ws / "tasks" / task.id / "dev_jobs" / "bad" / "run_request.json"
+    bad_req.parent.mkdir(parents=True, exist_ok=True)
+    bad_req.write_text(
+        json.dumps({"phase": "dev_job", "command": "echo hi", "site_id": "site-a"}),
+        encoding="utf-8",
+    )
+    out_bad = wf._submit_optimizer_dev_job(
+        task,
+        worktree=wt,
+        session_id="sess-1",
+        payload={"decision": "SUBMIT_JOB", "request_path": str(bad_req)},
+        summary="submit bad",
+    )
+    assert out_bad.decision == "BLOCKED"
+    assert out_bad.blocked_reason == "invalid_run_request"
+
+
+def test_executor_dispatch_empty_slurm_id_and_invalid_decision_handle_adoption(
+    tmp_path: Path,
+) -> None:
+    """Executor dispatch accepts empty slurm_job_id and adopts fresh executor_job.json on bad decision."""
+    from agent_flow.workflows.perf_optimize_v2.execution.executor_bridge import (
+        ExecutorDispatchError,
+        RunRequest,
+    )
+    from agent_flow.workflows.perf_optimize_v2.execution.tcb import build_run_spec
+
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_exec_recover"
+    spool = tmp_path / "spool_exec_recover"
+    for sub in ("pending", "running", "done", "logs"):
+        (spool / sub).mkdir(parents=True)
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    scenario = {"mode": "warm_empty_sji"}
+
+    def _exec_agent(_meta: dict[str, Any], prompt: str) -> str:
+        dec_match = _DECISION_PATH_RE.search(prompt)
+        assert dec_match is not None
+        dec_path = Path(dec_match.group(1))
+        dec_path.parent.mkdir(parents=True, exist_ok=True)
+        out_dir = ws / "tasks" / "opt-x" / "dev_jobs" / scenario["mode"] / "out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ej_path = out_dir / "executor_job.json"
+        watch = spool / "done" / f"dev-{scenario['mode']}-abc123.rc"
+
+        if scenario["mode"] == "warm_empty_sji":
+            ej_path.write_text(
+                json.dumps(
+                    {
+                        "request_id": "req-warm-01",
+                        "job_id": "dev-warm_empty_sji-abc123",
+                        "watch_path": str(watch),
+                        "out_dir": str(out_dir),
+                        "site_id": "site-a",
+                        "slurm_job_id": "",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "JOB_SUBMITTED",
+                        "summary": "Reused warm watcher",
+                        "job_id": "dev-warm_empty_sji-abc123",
+                        "watch_path": str(watch),
+                        "site_id": "site-a",
+                        "slurm_job_id": "",
+                    }
+                ),
+                encoding="utf-8",
+            )
+        elif scenario["mode"] == "bad_decision_with_fresh_handle":
+            ej_path.write_text(
+                json.dumps(
+                    {
+                        "request_id": "req-adopt-02",
+                        "job_id": "dev-bad_decision_with_fresh_handle-abc123",
+                        "watch_path": str(watch),
+                        "out_dir": str(out_dir),
+                        "site_id": "site-a",
+                        "slurm_job_id": "",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "JOB_SUBMITTED",
+                        "summary": "Submitted but wrote invalid extra key",
+                        "job_id": "dev-bad_decision_with_fresh_handle-abc123",
+                        "watch_path": str(watch),
+                        "unexpected_key": "boom",
+                    }
+                ),
+                encoding="utf-8",
+            )
+        else:
+            dec_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "decision": "JOB_SUBMITTED",
+                        "summary": "Bad decision and no handle",
+                        "job_id": "dev-missing",
+                    }
+                ),
+                encoding="utf-8",
+            )
+        return "done"
+
+    wf = PerfOptimizeV2Workflow(spec, ws, backend=FakeDevinBackend(_exec_agent))
+    wf.preflight()
+
+    def _make_req(req_id: str, mode_name: str) -> RunRequest:
+        out_dir = ws / "tasks" / "opt-x" / "dev_jobs" / mode_name / "out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return RunRequest(
+            request_id=req_id,
+            task_id="opt-x",
+            phase="dev_job",
+            commit_sha="deadbeef",
+            repo_path=str(repo),
+            deployment="agg",
+            gpus=1,
+            out_dir=str(out_dir),
+            run_spec=build_run_spec(
+                run_id=req_id,
+                task_id="opt-x",
+                expected_commit_sha="deadbeef",
+                expected_config_sha256="0" * 64,
+                scenario_sha1="1" * 40,
+                exec_recipe_id="distilled_single_node_spool",
+                exec_recipe_sha1="2" * 40,
+                expected_gpus=1,
+            ),
+            executor_job_path=str(out_dir / "executor_job.json"),
+            command="echo ok",
+        )
+
+    # 1. Warm watcher empty slurm_job_id passes validation directly.
+    scenario["mode"] = "warm_empty_sji"
+    h1 = wf._dispatch_run_request_via_executor(_make_req("req-warm-01", "warm_empty_sji"))
+    assert h1.job_id == "dev-warm_empty_sji-abc123"
+    assert h1.slurm_job_id == ""
+
+    # 2. Invalid Executor decision YAML still adopts fresh executor_job.json instead of abandoning job.
+    scenario["mode"] = "bad_decision_with_fresh_handle"
+    h2 = wf._dispatch_run_request_via_executor(
+        _make_req("req-adopt-02", "bad_decision_with_fresh_handle")
+    )
+    assert h2.job_id == "dev-bad_decision_with_fresh_handle-abc123"
+
+    # 3. Invalid Executor decision YAML without handle raises ExecutorDispatchError (not ValueError).
+    scenario["mode"] = "bad_decision_no_handle"
+    with pytest.raises(ExecutorDispatchError):
+        wf._dispatch_run_request_via_executor(_make_req("req-fail-03", "bad_decision_no_handle"))

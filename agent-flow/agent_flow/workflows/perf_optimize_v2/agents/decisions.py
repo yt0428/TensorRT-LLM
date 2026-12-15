@@ -591,22 +591,25 @@ def validate_decision_payload(role: str, payload: Any) -> dict[str, Any]:
         "watch_path",
         "out_dir",
         "spool",
-        "token",
         "exec_recipe_id",
-        "exec_recipe_sha1",
     ):
         if str_key in payload and payload[str_key] is not None:
             sv = payload[str_key]
             if not isinstance(sv, str) or not sv.strip():
                 errors.append(f"'{role}.{decision_name}.{str_key}' must be a non-empty string")
 
+    for opt_empty_str_key in ("token", "exec_recipe_sha1"):
+        if opt_empty_str_key in payload and payload[opt_empty_str_key] is not None:
+            if not isinstance(payload[opt_empty_str_key], str):
+                errors.append(f"'{role}.{decision_name}.{opt_empty_str_key}' must be a string")
+
     if "slurm_job_id" in payload and payload["slurm_job_id"] is not None:
         sji = payload["slurm_job_id"]
         if isinstance(sji, bool) or not (
-            (isinstance(sji, str) and sji.strip()) or (isinstance(sji, int) and sji > 0)
+            isinstance(sji, str) or (isinstance(sji, int) and sji > 0)
         ):
             errors.append(
-                f"'{role}.{decision_name}.slurm_job_id' must be a non-empty string or positive integer"
+                f"'{role}.{decision_name}.slurm_job_id' must be a string or positive integer"
             )
 
     if "bad_nodes" in payload and payload["bad_nodes"] is not None:
