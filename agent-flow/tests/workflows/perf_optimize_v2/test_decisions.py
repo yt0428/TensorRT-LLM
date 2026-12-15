@@ -435,3 +435,48 @@ def test_optimizer_submit_job_and_executor_rebound_jobs_decisions() -> None:
         "spool": "/mnt/peer/spools/main",
         "out_dir": "/ws/tasks/opt-1/dev_jobs/test/out",
     }
+
+
+def test_executor_job_submitted_accepts_empty_slurm_job_id_for_warm_watcher_reuse() -> None:
+    """Reusing a warm watcher may produce empty slurm_job_id/token/exec_recipe_sha1."""
+    warm = validate_decision_payload(
+        "executor",
+        {
+            "decision": "JOB_SUBMITTED",
+            "summary": "Reused active warm 1N watcher",
+            "job_id": "dev-task-a1b2c3",
+            "watch_path": "/mnt/site/spools/main/done/dev-task-a1b2c3.rc",
+            "site_id": "site-a",
+            "slurm_job_id": "",
+            "token": "",
+            "exec_recipe_sha1": "",
+        },
+    )
+    assert warm["slurm_job_id"] == ""
+    assert warm["token"] == ""
+    assert warm["exec_recipe_sha1"] == ""
+
+    warm_ws = validate_decision_payload(
+        "executor",
+        {
+            "decision": "JOB_SUBMITTED",
+            "summary": "Whitespace slurm_job_id normalizes to empty string",
+            "job_id": "dev-task-d4e5f6",
+            "watch_path": "/mnt/site/spools/main/done/dev-task-d4e5f6.rc",
+            "slurm_job_id": "   ",
+        },
+    )
+    assert warm_ws["slurm_job_id"] == ""
+
+    for bad_sji in (0, -7, True, ["123"]):
+        with pytest.raises(DecisionValidationError, match="slurm_job_id"):
+            validate_decision_payload(
+                "executor",
+                {
+                    "decision": "JOB_SUBMITTED",
+                    "summary": "bad slurm id",
+                    "job_id": "dev-1",
+                    "watch_path": "/tmp/dev-1.rc",
+                    "slurm_job_id": bad_sji,
+                },
+            )

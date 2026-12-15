@@ -1749,6 +1749,27 @@ def test_dev_job_run_request_validation_and_agent_driven_submit(tmp_path: Path) 
     assert rebound["watch_path"] == str(new_watch)
     assert rebound["site_id"] == "site-c"
 
+    # 5. Errors raised inside dispatch_fn (even ValueError/FileNotFoundError) wrap as
+    # ExecutorDispatchError (not InvalidRunRequestError / ValueError).
+    from agent_flow.workflows.perf_optimize_v2.execution.executor_bridge import (
+        ExecutorDispatchError,
+        InvalidRunRequestError,
+    )
+
+    with pytest.raises(InvalidRunRequestError):
+        agent_exec.submit_dev_job(task, wrong_phase, repo_path=wt)
+
+    def _failing_dispatch(_req: RunRequest) -> ExecutorJobHandle:
+        raise ValueError("simulated executor decision validation error")
+
+    failing_exec = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=_failing_dispatch,
+    )
+    with pytest.raises(ExecutorDispatchError, match="simulated executor decision validation error"):
+        failing_exec.submit_dev_job(task, req_path, repo_path=wt, commit_sha="deadbeef1234")
+
 
 def test_probe_job_progress_pending_running_done_and_activity_mtime(tmp_path: Path) -> None:
     """AgentDrivenExecutor.probe_job_progress tracks pending/running states and latest log/output mtime."""
