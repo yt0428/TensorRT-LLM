@@ -387,4 +387,82 @@ TEST_F(DiskIoPoolTest, BackgroundWriteScopePromotionBypassesDelayAndCountsRequir
     EXPECT_EQ(stats.backgroundWriteBytes, 0U);
 }
 
+TEST_F(DiskIoPoolTest, BackgroundWriteBudgetAndPromoteCompactionPreservesRemainingWrites)
+{
+    constexpr size_t kExpectedBudget = size_t{16} << 30;
+    EXPECT_EQ(kv::backgroundDiskWriteBudget(), kExpectedBudget);
+
+    constexpr size_t kNumPagesPerBatch = 16;
+    constexpr size_t kTotalPages = 3 * kNumPagesPerBatch;
+    TempDiskFile file(kTotalPages * kPageBytes, /*requestDirectIo=*/false);
+    ASSERT_GE(file.fd(), 0);
+    auto writeBuf = makeAlignedBuffer(kTotalPages * kPageBytes);
+    auto readBuf = makeAlignedBuffer(kTotalPages * kPageBytes);
+    for (size_t i = 0; i < kTotalPages; ++i)
+    {
+        fillPattern(writeBuf.get() + i * kPageBytes, kPageBytes, static_cast<uint8_t>(11 + i * 13));
+    }
+
+    auto makeTasks = [&](size_t startPage, size_t count)
+    {
+        std::vector<kv::Task<kv::DiskAddress, kv::MemAddress>> tasks;
+        tasks.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            size_t const p = startPage + i;
+            tasks.push_back(kv::Task<kv::DiskAddress, kv::MemAddress>{
+                kv::DiskAddress{file.fd(), static_cast<ssize_t>(p * kPageBytes)},
+                reinterpret_cast<kv::MemAddress>(writeBuf.get() + p * kPageBytes)});
+        }
+        return tasks;
+    };
+
+    kv::delayBackgroundDiskWritesForTesting(10.0);
+    std::shared_ptr<kv::DiskIoTicket> t0;
+    std::shared_ptr<kv::DiskIoTicket> t1;
+    std::shared_ptr<kv::DiskIoTicket> t2;
+    std::shared_ptr<kv::BackgroundDiskWrites const> middleWrites;
+    {
+        kv::BackgroundDiskWriteScope s0;
+        t0 = kv::copyHostToDiskUnfenced(makeTasks(0, kNumPagesPerBatch), static_cast<ssize_t>(kPageBytes));
+    }
+    {
+        kv::BackgroundDiskWriteScope s1;
+        t1 = kv::copyHostToDiskUnfenced(
+            makeTasks(kNumPagesPerBatch, kNumPagesPerBatch), static_cast<ssize_t>(kPageBytes));
+        middleWrites = s1.takeWrites();
+    }
+    {
+        kv::BackgroundDiskWriteScope s2;
+        t2 = kv::copyHostToDiskUnfenced(
+            makeTasks(2 * kNumPagesPerBatch, kNumPagesPerBatch), static_cast<ssize_t>(kPageBytes));
+    }
+    ASSERT_NE(middleWrites, nullptr);
+    EXPECT_EQ(kv::backgroundDiskWriteBudget(), kExpectedBudget - kTotalPages * kPageBytes);
+
+    // Promote only the middle transfer: it completes promptly as required while t0 and t2 stay intact in mBackground.
+    kv::promoteBackgroundDiskWrites(*middleWrites);
+    ASSERT_EQ(t1->wait(), kv::DiskReadStatus::kOk);
+    EXPECT_EQ(t0->query(), kv::DiskReadStatus::kPending);
+    EXPECT_EQ(t2->query(), kv::DiskReadStatus::kPending);
+
+    kv::delayBackgroundDiskWritesForTesting(0.0);
+    ASSERT_EQ(t0->wait(), kv::DiskReadStatus::kOk);
+    ASSERT_EQ(t2->wait(), kv::DiskReadStatus::kOk);
+    EXPECT_EQ(kv::backgroundDiskWriteBudget(), kExpectedBudget);
+
+    for (size_t i = 0; i < kTotalPages; ++i)
+    {
+        ASSERT_EQ(kv::diskReadAll(file.fd(), static_cast<ssize_t>(i * kPageBytes), readBuf.get() + i * kPageBytes,
+                      static_cast<ssize_t>(kPageBytes)),
+            0);
+    }
+    EXPECT_EQ(std::memcmp(writeBuf.get(), readBuf.get(), kTotalPages * kPageBytes), 0);
+
+    auto const stats = kv::getAndResetDiskIoPoolStats();
+    EXPECT_EQ(stats.writeBytes, kTotalPages * kPageBytes);
+    EXPECT_EQ(stats.requiredWriteBytes, kNumPagesPerBatch * kPageBytes);
+    EXPECT_EQ(stats.backgroundWriteBytes, 2 * kNumPagesPerBatch * kPageBytes);
+}
+
 } // namespace

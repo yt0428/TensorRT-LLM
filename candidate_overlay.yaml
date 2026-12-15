@@ -11,4 +11,4 @@ serving_config_patch:
 env:
   CUDA_LAUNCH_BLOCKING: "0"
 
-build_required: false
+build_required: true

@@ -495,9 +495,9 @@ constexpr ssize_t kDiskIoChunkBytes = ssize_t{4} << 20;
 // Background (write-through) bytes issued but not yet written are capped, so write-through cannot build up a backlog.
 // An eviction can take back the slot of a copy whose write is still running; it then waits for that write instead of
 // writing the page again, and promotes the write's remaining pieces to required writes
-// (promoteBackgroundDiskWrites). The cap also bounds how much is ahead of a promoted piece: 1 GiB is well under a
-// second of NVMe write bandwidth.
-constexpr size_t kMaxBackgroundDiskWriteBytes = size_t{1} << 30;
+// (promoteBackgroundDiskWrites). The cap also bounds how much is ahead of a promoted piece: 16 GiB absorbs
+// bursty write-through waves without saturating NVMe write queues.
+constexpr size_t kMaxBackgroundDiskWriteBytes = size_t{16} << 30;
 
 // Pieces are served reads first, then required writes, then background writes. A piece that has waited longer than
 // its limit is served ahead of that order (at most every other piece while reads wait), so a steady stream of reads
@@ -1034,26 +1034,31 @@ public:
                 return;
             }
             transfer->promoted.store(true, std::memory_order_release);
-            // At most kMaxBackgroundDiskWriteBytes / kDiskIoChunkBytes (256) pieces are queued here, so a scan is
-            // cheap.
-            for (auto it = mBackground.begin(); it != mBackground.end();)
+            // Compact mBackground in a single O(N) pass to preserve FIFO order without repeated deque middle erases.
+            auto writeIt = mBackground.begin();
+            bool oom = false;
+            for (auto it = mBackground.begin(); it != mBackground.end(); ++it)
             {
-                if (it->transfer != transfer)
+                if (!oom && it->transfer == transfer)
                 {
-                    ++it;
-                    continue;
+                    try
+                    {
+                        mWrites.push_back(std::move(*it));
+                        moved = true;
+                        continue;
+                    }
+                    catch (std::exception const&)
+                    {
+                        oom = true; // out of memory: the remaining pieces stay background writes, which still run
+                    }
                 }
-                try
+                if (writeIt != it)
                 {
-                    mWrites.push_back(std::move(*it));
+                    *writeIt = std::move(*it);
                 }
-                catch (std::exception const&)
-                {
-                    break; // out of memory: the remaining pieces stay background writes, which still run
-                }
-                it = mBackground.erase(it);
-                moved = true;
+                ++writeIt;
             }
+            mBackground.erase(writeIt, mBackground.end());
         }
         // Workers may be asleep while the queued background pieces may not start yet, so wake them for the promoted
         // ones.
