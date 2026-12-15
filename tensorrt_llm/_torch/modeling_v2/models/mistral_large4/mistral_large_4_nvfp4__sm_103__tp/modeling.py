@@ -294,7 +294,7 @@ _ML4_MOE_ENGINE_MAX_TOKENS = 8
 _ML4_MOE_ENGINE_MAX_TOKENS_TP4 = 4
 _ML4_MOE_TP4_INTER = 1536
 _ML4_MOE_TP16_INTER = 384
-_ML4_MOE_AR_PUSH_ROWS_TP16 = frozenset({2, 3, 4, 7})
+_ML4_MOE_AR_PUSH_ROWS_TP16 = frozenset({2, 3, 4, 7, 8})
 # Maximum decode tokens for fused wq+ssmax+rope epilogue (mma_n=8 bucket) and wo 128b AR-push.
 _ML4_WQ_SSMAX_MAX_TOKENS = 8
 _ML4_WO_AR_PUSH_MIN_TOKENS_TP16 = 4
@@ -2731,7 +2731,7 @@ class LowMDecodeTarget:
             if (
                 core.tp_size in (4, 8, 16)
                 and lamport is not None
-                and getattr(lamport, "fused_skip_publish", None) is not None
+                and getattr(lamport, "fused_skip_publish_moe", None) is not None
             )
             else None
         )
@@ -2809,6 +2809,7 @@ class LowMDecodeTarget:
                     torch.empty_like(mlp),
                     core._lamport,
                     skip_publish=(ar_push is not None),
+                    read_self_from_peer=(ar_push is not None),
                 )
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)

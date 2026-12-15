@@ -378,6 +378,7 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         *,
         residual_out: torch.Tensor | None = None,
         skip_publish: bool = False,
+        read_self_from_peer: bool = False,
     ) -> torch.Tensor:
         rows = int(partial.shape[0])
         twoshot_cutoff = _twoshot_above(workspace)
@@ -388,11 +389,18 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
                 raise ValueError(f"skip_publish is one-shot only ({rows} rows > {twoshot_cutoff})")
             if workspace.fused_skip_publish is None:
                 raise ValueError("the workspace was built without skip_publish support")
-            compiled = (
-                workspace.fused_skip_publish_mid
-                if rows >= MID_ROWS_MIN and workspace.fused_skip_publish_mid is not None
-                else workspace.fused_skip_publish
-            )
+            if read_self_from_peer and rows < MID_ROWS_MIN:
+                if workspace.fused_skip_publish_moe is None:
+                    raise ValueError(
+                        "the workspace was built without fused_skip_publish_moe support"
+                    )
+                compiled = workspace.fused_skip_publish_moe
+            else:
+                compiled = (
+                    workspace.fused_skip_publish_mid
+                    if rows >= MID_ROWS_MIN and workspace.fused_skip_publish_mid is not None
+                    else workspace.fused_skip_publish
+                )
         elif rows > twoshot_cutoff:
             compiled = workspace.fused_twoshot
         elif rows >= MID_ROWS_MIN and workspace.fused_mid is not None:
@@ -431,6 +439,7 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
         *,
         residual_out: torch.Tensor | None = None,
         skip_publish: bool = False,
+        read_self_from_peer: bool = False,
     ) -> None:
         rows = int(partial.shape[0])
         check_rows(rows, workspace)
@@ -448,6 +457,10 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
             assert workspace.fused_skip_publish is not None, (
                 "the workspace was built without skip_publish support"
             )
+            if read_self_from_peer and rows < MID_ROWS_MIN:
+                assert workspace.fused_skip_publish_moe is not None, (
+                    "the workspace was built without fused_skip_publish_moe support"
+                )
 
 
 class CuteDslAllreduceAddRmsnormNvfp4(OpWrapper):

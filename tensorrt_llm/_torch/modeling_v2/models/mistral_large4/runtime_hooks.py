@@ -34,6 +34,8 @@ lifecycle boundaries (``py_executor.py``: ``after_warmup``, ``before_overlap_loo
 from __future__ import annotations
 
 import ctypes
+import gc
+import math
 import os
 import sys
 import threading
@@ -122,7 +124,7 @@ _LOG = "ML4 runtime"
 # Python thread switch interval while serving (interpreter default is 5000 us).
 GIL_SWITCH_US = 200.0
 # Iterations between scans that move newly spawned threads off the executor CPU.
-PIN_REFRESH_ITERS = 512
+PIN_REFRESH_ITERS = 16384
 
 _LOCAL_RANK_ENV_VARS = (
     "OMPI_COMM_WORLD_LOCAL_RANK",
@@ -416,16 +418,34 @@ class Ml4ExecutorEvents:
         pin_refresh_iters: int = PIN_REFRESH_ITERS,
         gil_switch_us: float = GIL_SWITCH_US,
         local_rank: Optional[int] = None,
+        freeze_gc: bool = True,
+        disable_gc: bool = True,
     ) -> None:
         self.pin_refresh_iters = max(1, int(pin_refresh_iters))
         self.gil_switch_us = float(gil_switch_us)
         self.local_rank = local_rank
+        self.freeze_gc = bool(freeze_gc)
+        self.disable_gc = bool(disable_gc)
         self.pin: Optional[ExecutorThreadPin] = None
         self._initial_affinity: Optional[set[int]] = None
         self._prev_switch_interval: Optional[float] = None
+        self._gc_frozen: bool = False
+        self._gc_prev_enabled: Optional[bool] = None
 
     def after_warmup(self) -> None:
-        return
+        if self._gc_frozen or self._gc_prev_enabled is not None:
+            return
+        if self.freeze_gc:
+            gc.collect()
+            gc.freeze()
+            self._gc_frozen = True
+        if self.disable_gc:
+            self._gc_prev_enabled = gc.isenabled()
+            if self._gc_prev_enabled:
+                gc.disable()
+        logger.info(
+            f"{_LOG}: after_warmup gc frozen={self._gc_frozen} disabled={not gc.isenabled()}"
+        )
 
     def before_overlap_loop(self) -> None:
         if self._initial_affinity is None:
@@ -447,6 +467,13 @@ class Ml4ExecutorEvents:
             self.pin.maybe_refresh(iteration)
 
     def at_shutdown(self) -> None:
+        if self._gc_frozen:
+            gc.unfreeze()
+            self._gc_frozen = False
+        if self._gc_prev_enabled is not None:
+            if self._gc_prev_enabled:
+                gc.enable()
+            self._gc_prev_enabled = None
         if self.pin is not None:
             self.pin.restore()
             self.pin = None
@@ -821,7 +848,8 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
             return base
 
         token_range_cls = KvCacheRetentionConfig.TokenRangeRetentionConfig
-        keep_prio = self.RETENTION_KEEP_PRIORITY
+        min_offload_prio = int(getattr(self, "_ml4_cold_tier_offload_min_priority", 0))
+        keep_prio = min(100, max(self.RETENTION_KEEP_PRIORITY, min_offload_prio))
         drop_prio = self.RETENTION_DROP_PRIORITY
         prompt_len = int(getattr(req, "prompt_len", 0) or 0)
         conv_id = self._conversation_id_for_request(req)
@@ -1024,6 +1052,7 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
         self._ml4_bt_stage_events: list[Optional[torch.cuda.Event]] = []
         self._ml4_bt_stage_idx: int = 0
         self._ml4_bt_stage_cap: int = 0
+        self._ml4_ix_row_event: Optional[torch.cuda.Event] = None
 
     def _get_bt_row_stage(self, n_ints: int, device: torch.device) -> tuple[int, torch.Tensor]:
         if n_ints > self._ml4_bt_stage_cap or not self._ml4_bt_stage_ring:
@@ -1066,6 +1095,9 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
             or self._has_mixed_precision_staging()
             or self.mixed_precision_high_block_table is not None
             or self.kv_cache_params.use_full_generation_page_table
+            or getattr(self, "use_expanded_buffers_for_mtp", False)
+            or getattr(self, "expand_for_dsl", False)
+            or getattr(self, "draft_indexer_k_cache_block_offsets", None) is not None
             or self.request_ids is None
             or len(self.request_ids) != self.num_seqs
         ):
@@ -1130,6 +1162,14 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
         cache_mgr = self.kv_cache_manager
         if snap is None or cache_mgr is None or self.num_contexts != 0:
             return False
+        if self.block_table.is_cuda and torch.cuda.is_current_stream_capturing():
+            return False
+        if (
+            getattr(self, "use_expanded_buffers_for_mtp", False)
+            or getattr(self, "expand_for_dsl", False)
+            or getattr(self, "draft_indexer_k_cache_block_offsets", None) is not None
+        ):
+            return False
         b = len(kv_lens)
         if b != len(snap.request_ids) or b != self.num_seqs:
             return False
@@ -1139,7 +1179,11 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
             return False
         cur_req_ids = tuple(self.request_ids)
         churned_slots = [s for s in range(b) if cur_req_ids[s] != snap.request_ids[s]]
-        if churned_slots and (len(churned_slots) >= b or len(churned_slots) > max(2, b // 2)):
+        if (
+            churned_slots
+            and b > 1
+            and (len(churned_slots) >= b or len(churned_slots) > max(2, b // 2))
+        ):
             return False
         num_extra = self.kv_cache_params.num_extra_kv_tokens
         max_kv_len = max(kv_lens) if b > 0 else 0
@@ -1311,19 +1355,26 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
                 bt_src = maybe_pin_memory(bt_src)
             step_inputs.copy_(self.block_table[s, bt_lo:bt_hi], bt_src)
 
+        if churn_rows and self.indexer_k_cache_block_offsets.is_cuda:
+            ix_ev = getattr(self, "_ml4_ix_row_event", None)
+            if ix_ev is not None and not ix_ev.query():
+                ix_ev.synchronize()
         for s, cur_row in churn_rows:
             clamped_all = np.clip(cur_row, 0, max_blk_id).astype(np.int32, copy=False)
-            page_vals = (clamped_all * page_scale).astype(np.int32, copy=False)
+            page_vals = (
+                clamped_all
+                if page_scale == 1
+                else (clamped_all * page_scale).astype(np.int32, copy=False)
+            )
             host_row = self.host_indexer_k_cache_block_offsets[s, :n_cols]
             host_row.copy_(torch.from_numpy(page_vals))
             self.indexer_k_cache_block_offsets[s, :n_cols].copy_(host_row, non_blocking=True)
-            cols = np.arange(bt_width, dtype=np.int32)
-            bt_vals = np.where(cols < cur_nb[s], clamped_all[:bt_width], -1).astype(
-                np.int32, copy=False
-            )
+            nb_s = cur_nb[s]
             if self.block_table.is_cuda:
                 stage_slot, stage = self._get_bt_row_stage(bt_width, self.block_table.device)
-                stage[:bt_width].copy_(torch.from_numpy(bt_vals))
+                stage[:nb_s].copy_(torch.from_numpy(clamped_all[:nb_s]))
+                if nb_s < bt_width:
+                    stage[nb_s:bt_width].fill_(-1)
                 self.block_table[s, :bt_width].copy_(stage[:bt_width], non_blocking=True)
                 ev = self._ml4_bt_stage_events[stage_slot]
                 if ev is None:
@@ -1331,12 +1382,20 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
                     self._ml4_bt_stage_events[stage_slot] = ev
                 ev.record(torch.cuda.current_stream(self.block_table.device))
             else:
-                self.block_table[s, :bt_width].copy_(torch.from_numpy(bt_vals))
+                self.block_table[s, :nb_s].copy_(torch.from_numpy(clamped_all[:nb_s]))
+                if nb_s < bt_width:
+                    self.block_table[s, nb_s:bt_width].fill_(-1)
             snap.raw_blocks[s, :] = cur_row
+        if churn_rows and self.indexer_k_cache_block_offsets.is_cuda:
+            ix_ev = getattr(self, "_ml4_ix_row_event", None)
+            if ix_ev is None:
+                ix_ev = torch.cuda.Event()
+                self._ml4_ix_row_event = ix_ev
+            ix_ev.record(torch.cuda.current_stream(self.indexer_k_cache_block_offsets.device))
 
         snap.request_ids = cur_req_ids
         snap.num_blocks = cur_nb
-        snap.max_blocks = bt_width
+        snap.max_blocks = new_max_nb
         return True
 
 
@@ -1404,9 +1463,10 @@ class Ml4HbmAwareAdmissionPlanner:
     def rank_plan_cap(self) -> Optional[int]:
         if self.rank_hbm_tokens is None or self.rank_hbm_tokens <= 0:
             return None
-        util = min(float(self.max_util_for_resume), self.MAX_PLAN_CAP_UTIL)
-        if util <= 0.0:
+        raw_util = float(self.max_util_for_resume)
+        if not math.isfinite(raw_util) or raw_util <= 0.0:
             return None
+        util = min(raw_util, self.MAX_PLAN_CAP_UTIL)
         return max(1, int(self.rank_hbm_tokens * util))
 
     def window(self, max_new_requests: int, free_slots: int) -> int:
@@ -1555,6 +1615,7 @@ def _build_runtime_hooks(
     steady_decode = graph_worker
     events = Ml4ExecutorEvents(
         local_rank=local_rank if isinstance(local_rank, int) else None,
+        disable_gc=not enable_attention_dp,
     )
     admission_planner: Optional[Ml4HbmAwareAdmissionPlanner] = None
     if enable_attention_dp and graph_worker:

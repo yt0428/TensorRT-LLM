@@ -51,8 +51,9 @@ _NEG_ZERO_BF16 = -32768
 # fused ops releases a PDL-launched dependent at the kernel's entry, so it can overlap the
 # allreduce's NVLink wait.
 _PDL_POLICY = "output_safe"
-_FUSED_PDL_POLICY = "entry"
-_FUSED_QUANT_PDL_POLICY = "entry"
+_FUSED_PDL_POLICY = "post_signal_advance"
+_FUSED_QUANT_PDL_POLICY = "post_signal_advance"
+_FUSED_MOE_SKIP_PDL_POLICY = "output_safe"
 _FUSED_OPTIONS = dict(
     all_to_all_cluster_reduction=True,
     last_cta_signal_advance=True,
@@ -216,6 +217,8 @@ class LamportWorkspace:
     fused_add2: object = None
     #: The one-shot fused kernel whose caller already pushed into the Lamport multicast slot.
     fused_skip_publish: object = None
+    #: The one-shot fused kernel for MoE AR-push callers that skip local out.store (`elide_self_rank=False`).
+    fused_skip_publish_moe: object = None
     #: The one-shot fused+NVFP4-quant kernel whose caller already pushed into Lamport multicast.
     fused_quant_skip_publish: object = None
     #: The two-shot fused+NVFP4-quant kernel, or None when not built.
@@ -322,9 +325,13 @@ def build_workspace(
         "ctas_per_row": _MID_CTAS_PER_ROW,
         "threads_per_block": _MID_THREADS_PER_BLOCK,
     }
-    skip_publish_opts = {
+    wo_skip_publish_opts = {
         **_FUSED_OPTIONS,
         "elide_self_rank": bool(sm103_parallel and world >= 16),
+    }
+    moe_skip_publish_opts = {
+        **_FUSED_OPTIONS,
+        "elide_self_rank": False,
     }
     pure = _ar.compile_pure_for_rank(
         rank,
@@ -385,6 +392,7 @@ def build_workspace(
             **common,
         )
     fused_skip_publish = None
+    fused_skip_publish_moe = None
     fused_quant_skip_publish = None
     if skip_publish and use_mc:
         fused_skip_publish = _ar.compile_fused_for_rank(
@@ -399,7 +407,22 @@ def build_workspace(
             skip_publish=True,
             **low_fused_geom,
             **parallel_poll_kw,
-            **skip_publish_opts,
+            **wo_skip_publish_opts,
+            **common,
+        )
+        fused_skip_publish_moe = _ar.compile_fused_for_rank(
+            rank,
+            world,
+            dev.index,
+            hidden,
+            eps=eps,
+            pdl_release_policy=_FUSED_MOE_SKIP_PDL_POLICY,
+            prefetch_fused_inputs=True,
+            multicast_publish=True,
+            skip_publish=True,
+            **low_fused_geom,
+            **parallel_poll_kw,
+            **moe_skip_publish_opts,
             **common,
         )
         fused_quant_skip_publish = _ar.compile_fused_out_quant_for_rank(
@@ -414,7 +437,7 @@ def build_workspace(
             skip_publish=True,
             **low_quant_geom,
             **parallel_poll_kw,
-            **skip_publish_opts,
+            **wo_skip_publish_opts,
             **common,
         )
     fused_mid = None
@@ -480,7 +503,7 @@ def build_workspace(
                 skip_publish=True,
                 **mid_fused_geom,
                 **parallel_poll_kw,
-                **skip_publish_opts,
+                **wo_skip_publish_opts,
                 **common,
             )
             fused_quant_skip_publish_mid = _ar.compile_fused_out_quant_for_rank(
@@ -495,7 +518,7 @@ def build_workspace(
                 skip_publish=True,
                 **mid_quant_geom,
                 **parallel_poll_kw,
-                **skip_publish_opts,
+                **wo_skip_publish_opts,
                 **common,
             )
     fused_twoshot = _ar.compile_fused_twoshot_for_rank(
@@ -538,6 +561,7 @@ def build_workspace(
         fused_twoshot=fused_twoshot,
         fused_add2=fused_add2,
         fused_skip_publish=fused_skip_publish,
+        fused_skip_publish_moe=fused_skip_publish_moe,
         fused_quant_skip_publish=fused_quant_skip_publish,
         fused_twoshot_quant=fused_twoshot_quant,
         fused_mid=fused_mid,

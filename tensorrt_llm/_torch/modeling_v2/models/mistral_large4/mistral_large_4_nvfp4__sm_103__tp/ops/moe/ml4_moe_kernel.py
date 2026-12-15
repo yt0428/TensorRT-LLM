@@ -106,6 +106,7 @@ _TP4_EARLY0_BY_M = (1, 0, 0, 0, 1, 1, 1, 0)
 _TP4_LATE_TRIGGER_BY_M = (1, 1, 1, 1, 0, 0, 0, 0)
 _TP4_LG_REPL_BY_M = (16, 16, 16, 16, 32, 32, 32, 16)
 _TP4_B2_POLL_NS_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
+_TP4_SH_OFFLOAD_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 
 _TP8_NSH_BY_M = (24, 24, 24, 24, 24, 24, 24, 12)
 _TP8_B2IMG_BY_M = (0, 0, 1, 1, 0, 0, 0, 1)
@@ -117,8 +118,9 @@ _TP8_EARLY0_BY_M = (0, 1, 1, 1, 1, 1, 1, 1)
 _TP8_LATE_TRIGGER_BY_M = (0, 1, 1, 1, 0, 1, 0, 0)
 _TP8_LG_REPL_BY_M = (32, 16, 16, 16, 32, 32, 32, 32)
 _TP8_B2_POLL_NS_BY_M = (0, 0, 0, 0, 0, 50, 0, 0)
+_TP8_SH_OFFLOAD_BY_M = (0, 0, 0, 1, 0, 0, 0, 0)
 
-_TP16_NSH_BY_M = (24, 24, 24, 12, 12, 24, 12, 12)
+_TP16_NSH_BY_M = (24, 24, 24, 24, 12, 24, 12, 12)
 _TP16_B2IMG_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 _TP16_AR_PRE_BY_M = (1, 1, 1, 1, 1, 1, 1, 1)
 _TP16_STAGES_BY_M = (5, 0, 6, 0, 5, 5, 5, 6)
@@ -128,6 +130,7 @@ _TP16_EARLY0_BY_M = (1, 1, 1, 1, 1, 1, 1, 0)
 _TP16_LATE_TRIGGER_BY_M = (0, 1, 1, 1, 1, 1, 0, 1)
 _TP16_LG_REPL_BY_M = (32, 32, 16, 32, 32, 32, 32, 16)
 _TP16_B2_POLL_NS_BY_M = (0, 25, 0, 0, 0, 0, 0, 0)
+_TP16_SH_OFFLOAD_BY_M = (0, 0, 0, 1, 0, 0, 0, 1)
 
 _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
     1536: {
@@ -141,6 +144,7 @@ _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
         "late_trigger": _TP4_LATE_TRIGGER_BY_M,
         "lg_repl": _TP4_LG_REPL_BY_M,
         "b2_poll_ns": _TP4_B2_POLL_NS_BY_M,
+        "sh_fc2_offload": _TP4_SH_OFFLOAD_BY_M,
     },
     768: {
         "nsh": _TP8_NSH_BY_M,
@@ -153,6 +157,7 @@ _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
         "late_trigger": _TP8_LATE_TRIGGER_BY_M,
         "lg_repl": _TP8_LG_REPL_BY_M,
         "b2_poll_ns": _TP8_B2_POLL_NS_BY_M,
+        "sh_fc2_offload": _TP8_SH_OFFLOAD_BY_M,
     },
     384: {
         "nsh": _TP16_NSH_BY_M,
@@ -165,6 +170,7 @@ _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
         "late_trigger": _TP16_LATE_TRIGGER_BY_M,
         "lg_repl": _TP16_LG_REPL_BY_M,
         "b2_poll_ns": _TP16_B2_POLL_NS_BY_M,
+        "sh_fc2_offload": _TP16_SH_OFFLOAD_BY_M,
     },
 }
 
@@ -390,17 +396,22 @@ def make_phase_plan_host(
     m_max: int,
     *,
     i_tp: int = 1536,
+    nb2_routed: Optional[int] = None,
     lag: int = _LAG,
     tail_w: float = 1.0,
     early0: bool = True,
     fine: bool = True,
     heavy_fc2_only: bool = False,
+    cum_balance: bool = True,
 ) -> tuple[list[list[list[int]]], int]:
     """Pure-Python host phase planner for SM103 ML4 MoE (uniform ``locality_mode='none'``)."""
     if i_tp not in SUPPORTED_INTER:
         raise ValueError(f"unsupported i_tp={i_tp}; expected one of {SUPPORTED_INTER}")
     gcap = TOP_K * m_max
-    nb2 = HIDDEN // 32
+    max_nb2 = HIDDEN // 32
+    nb2 = max_nb2 if nb2_routed is None else int(nb2_routed)
+    if not (0 < nb2 <= max_nb2):
+        raise ValueError(f"unsupported nb2_routed={nb2}; expected in (0, {max_nb2}]")
     u1_full = 2 * i_tp // 32
     unit_bytes = 32 * (HIDDEN // 2 + HIDDEN // 16)
     row2_bytes = i_tp // 2 + i_tp // 16
@@ -417,26 +428,56 @@ def make_phase_plan_host(
         ng = (g + 3) // 4
         for c in range(num_ctas):
             plan[g][c][m_max] = b0s[c] | (nbs[c] << 16)
+        cum_fc1 = [0] * num_ctas
+        tot_fc2 = [nbs[c] * g * blk_bytes for c in range(num_ctas)]
         for p in range(ng):
             n_p = min(4, g - 4 * p)
             total = n_p * u1_full * _S1
-            fc2 = [0] * num_ctas
-            for c in range(num_ctas):
-                if p >= lag:
-                    fc2[c] += nbs[c] * min(4, g - 4 * (p - lag)) * blk_bytes
-                if p == ng - 1 and not (early0 and p == 0 and m_max >= 2):
-                    for q in range(max(0, ng - lag), ng):
-                        fc2[c] += int(tail_w * nbs[c] * min(4, g - 4 * q) * blk_bytes)
-                if no_fc1[c]:
-                    fc2[c] += big_w
-            items = _plan_fc1_group(
-                fc2, total, stages=_S1, item_bytes=item_bytes, fine=fine, no_fc1=no_fc1
-            )
-            i0 = 0
-            for c in range(num_ctas):
-                if items[c]:
-                    plan[g][c][p] = i0 | ((i0 + items[c]) << 16)
-                i0 += items[c]
+            keep_early0 = early0 and p == 0 and m_max >= 2
+            if not cum_balance or keep_early0:
+                fc2 = [0] * num_ctas
+                for c in range(num_ctas):
+                    if p >= lag:
+                        fc2[c] += nbs[c] * min(4, g - 4 * (p - lag)) * blk_bytes
+                    if p == ng - 1 and not keep_early0:
+                        for q in range(max(0, ng - lag), ng):
+                            fc2[c] += int(tail_w * nbs[c] * min(4, g - 4 * q) * blk_bytes)
+                    if no_fc1[c]:
+                        fc2[c] += big_w
+                items = _plan_fc1_group(
+                    fc2, total, stages=_S1, item_bytes=item_bytes, fine=fine, no_fc1=no_fc1
+                )
+                i0 = 0
+                for c in range(num_ctas):
+                    cnt = items[c]
+                    if cnt:
+                        plan[g][c][p] = i0 | ((i0 + cnt) << 16)
+                        cum_fc1[c] += cnt * item_bytes
+                    i0 += cnt
+            else:
+                load = [
+                    (big_w if no_fc1[c] else 0) + cum_fc1[c] + (tot_fc2[c] * (p + 1)) // ng
+                    for c in range(num_ctas)
+                ]
+                order = sorted(range(num_ctas), key=lambda c: (no_fc1[c], load[c], c))
+                eff_ord = [load[c] for c in order]
+                no_fc1_ord = [no_fc1[c] for c in order]
+                items_ord = _plan_fc1_group(
+                    eff_ord, total, stages=_S1, item_bytes=item_bytes, fine=fine, no_fc1=no_fc1_ord
+                )
+                ranges = []
+                i0 = 0
+                for cnt in items_ord:
+                    ranges.append((i0, i0 + cnt, cnt))
+                    i0 += cnt
+                ranges.sort(key=lambda r: -r[2])
+                ctas_by_load = sorted(
+                    range(num_ctas), key=lambda c: (no_fc1[c], cum_fc1[c] + tot_fc2[c], c)
+                )
+                for (a, b, cnt), c in zip(ranges, ctas_by_load):
+                    if cnt:
+                        plan[g][c][p] = a | (b << 16)
+                        cum_fc1[c] += cnt * item_bytes
             if i0 != total:
                 raise RuntimeError(f"phase plan mismatch: {i0} != {total}")
     return plan, max(nbs)
@@ -447,22 +488,26 @@ def make_phase_plan(
     m_max: int,
     *,
     i_tp: int = 1536,
+    nb2_routed: Optional[int] = None,
     lag: int = _LAG,
     tail_w: float = 1.0,
     early0: bool = True,
     fine: bool = True,
     heavy_fc2_only: bool = False,
+    cum_balance: bool = True,
 ) -> tuple[torch.Tensor, int]:
     """Torch-tensor wrapper over :func:`make_phase_plan_host`."""
     plan_list, nb_cap = make_phase_plan_host(
         num_ctas,
         m_max,
         i_tp=i_tp,
+        nb2_routed=nb2_routed,
         lag=lag,
         tail_w=tail_w,
         early0=early0,
         fine=fine,
         heavy_fc2_only=heavy_fc2_only,
+        cum_balance=cum_balance,
     )
     return torch.tensor(plan_list, dtype=torch.int32), nb_cap
 
@@ -775,16 +820,26 @@ class Ml4MoeState:
         m_idx = num_tokens - 1
         heavy_fc2 = bool(ovr.pop("heavy_fc2_only", tbl["heavy_fc2_only"][m_idx]))
         early0 = bool(ovr.pop("early0", tbl["early0"][m_idx]))
+        cum_balance = bool(ovr.pop("cum_balance", 1))
+        sh_fc2_offload = (
+            bool(ovr.pop("sh_fc2_offload", tbl["sh_fc2_offload"][m_idx]))
+            and self.shared
+            and self.nsh > 0
+            and self.nsh < max_routed
+        )
+        nb2_routed = max_routed - self.nsh if sh_fc2_offload else max_routed
 
         plan, nb_cap = make_phase_plan(
             self.num_ctas,
             num_tokens,
             i_tp=inter,
+            nb2_routed=nb2_routed,
             lag=_LAG,
             tail_w=0.0 if num_tokens == 1 else 1.0,
             early0=early0,
             fine=True,
             heavy_fc2_only=heavy_fc2,
+            cum_balance=cum_balance,
         )
 
         self.config: dict[str, int] = {
@@ -801,6 +856,7 @@ class Ml4MoeState:
             "shared": int(self.shared),
             "nsh": self.nsh,
             "sh_i": self.shared_inter,
+            "sh_fc2_offload": int(sh_fc2_offload),
             "b2img": int(tbl["b2img"][m_idx]),
             "ar_pre": int(tbl["ar_pre"][m_idx]),
             "late_trigger": int(tbl["late_trigger"][m_idx]),
@@ -832,6 +888,7 @@ class Ml4MoeState:
         self.hbuf32 = torch.zeros(hb_words, dtype=torch.int32, **kw)
         self.epochs = torch.zeros(self.num_ctas + mod.NSH, dtype=torch.int32, **kw)
         self.route_dbg = torch.zeros(num_tokens, 8, dtype=torch.int32, **kw)
+        self.route_meta = torch.zeros(2 * 512, dtype=torch.int32, **kw)
         self.tdbg = torch.zeros(self.num_ctas + mod.NSH, 64, dtype=torch.int64, **kw)
         self.lgbuf = torch.zeros(mod.LG_REPL * mod.LG_STRIDE, dtype=torch.int64, **kw)
         self._dummy = torch.zeros(4, dtype=torch.int32, **kw)
@@ -1024,6 +1081,7 @@ class Ml4MoeState:
             self.cnt,
             self.lmap,
             self.loc_state,
+            self.route_meta,
         )
 
     def _ensure_compiled(self, args: tuple, cute) -> None:
@@ -1058,6 +1116,7 @@ class Ml4MoeState:
             16,
             16,
             4,
+            16,
             16,
         )
         sig = [_view(t, a) for t, a in zip(args, aligns)]

@@ -967,3 +967,162 @@ def test_steady_dsa_metadata_partial_churn_and_prompt_lens(monkeypatch) -> None:
     # Replacing all 4 requests must reject partial churn and return False.
     md.request_ids = [200, 201, 202, 203]
     assert md._try_prepare_steady_dsa([128, 128, 128, 128]) is False
+
+
+def test_steady_dsa_metadata_b1_single_slot_churn_and_shrink(monkeypatch) -> None:
+    """`MistralLarge4SteadyDSAMetadata` fast-paths b=1 request swaps, shrinks max_blocks, and honors safety guards."""
+    import numpy as np
+
+    from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+
+    md = object.__new__(rh.MistralLarge4SteadyDSAMetadata)
+    n_cols = 32
+    host_kv = torch.full((1, 4, 1, n_cols), -1, dtype=torch.int32)
+    host_kv[0, 0, 0, :5] = torch.tensor([10, 11, 12, 13, 14], dtype=torch.int32)
+    host_kv[0, 1, 0, :2] = torch.tensor([40, 41], dtype=torch.int32)
+    slot_map = {100: 0, 104: 1}
+
+    class _FakeMapper:
+        def get_copy_index(self, req_ids, _num_ctx, _beam):
+            return torch.tensor([slot_map[r] for r in req_ids], dtype=torch.int32)
+
+    class _FakeCacheMgr:
+        host_kv_cache_block_offsets = host_kv
+        index_mapper = _FakeMapper()
+        tokens_per_block = 64
+        max_seq_len = 2048
+        num_blocks = 128
+        indexer_k_cache_page_scale = 2
+
+        def copy_batch_block_offsets(self, *_args, **_kw):
+            return None
+
+    raw_init = np.stack([host_kv.numpy()[0, slot_map[100], 0, :]], axis=0).copy()
+    md.__dict__.update(
+        _ml4_steady_dsa_snapshot=rh._SteadyDsaSnapshot(
+            request_ids=(100,),
+            raw_blocks=raw_init,
+            num_blocks=[5],
+            max_blocks=5,
+            tokens_per_step=4,
+        ),
+        _ml4_bt_stage_ring=[],
+        _ml4_bt_stage_events=[],
+        _ml4_bt_stage_idx=0,
+        _ml4_bt_stage_cap=0,
+        kv_cache_manager=_FakeCacheMgr(),
+        draft_kv_cache_manager=None,
+        _num_contexts=0,
+        _seq_lens=torch.ones(1, dtype=torch.int32),
+        request_ids=[104],
+        kv_cache_params=SimpleNamespace(num_extra_kv_tokens=0),
+        enable_indexer_skip=False,
+        num_sparse_topk=2048,
+        enable_context_mla_with_cached_kv=False,
+        kv_lens=torch.zeros(1, dtype=torch.int32),
+        kv_lens_cuda=torch.zeros(1, dtype=torch.int32),
+        prompt_lens_cpu=torch.zeros(1, dtype=torch.int32),
+        prompt_lens_cuda=torch.zeros(1, dtype=torch.int32),
+        host_total_kv_lens=torch.zeros(2, dtype=torch.int64),
+        host_request_types=torch.zeros(1, dtype=torch.int32),
+        kv_cache_block_offsets=torch.zeros((1, 1, 2, n_cols), dtype=torch.int32),
+        host_indexer_k_cache_block_offsets=torch.zeros((1, n_cols), dtype=torch.int32),
+        indexer_k_cache_block_offsets=torch.zeros((1, n_cols), dtype=torch.int32),
+        block_table=torch.full((1, n_cols), -1, dtype=torch.int32),
+        _steady_block_table_keys=(None, None),
+    )
+    md.block_table[0, :5] = torch.tensor([10, 11, 12, 13, 14], dtype=torch.int32)
+
+    monkeypatch.setattr(AttentionMetadata, "prepare", lambda _self: None)
+    monkeypatch.setattr(md, "_invalidate_mla_scheduler_buffers", lambda: None)
+    monkeypatch.setattr(md, "_invalidate_pool_view_cache", lambda: None)
+    monkeypatch.setattr(md, "_bind_runtime_views", lambda **_kw: None)
+    monkeypatch.setattr(rh, "get_model_extra_attrs", lambda: object())
+    monkeypatch.setattr(rh.h2d_cache, "forget", lambda _t: None)
+    monkeypatch.setattr(rh.step_inputs, "is_open", lambda: False)
+    monkeypatch.setattr(rh.step_inputs, "copy_", lambda dst, src: dst.copy_(src))
+    monkeypatch.setattr(rh, "maybe_pin_memory", lambda t: t)
+    monkeypatch.setattr(
+        md,
+        "prepare",
+        lambda: (_ for _ in ()).throw(AssertionError("should not fall back to full prepare()")),
+    )
+
+    # b=1 shrink swap: 100 (5 blocks) -> 104 (2 blocks) writes -1 across [2:5] and shrinks max_blocks 5 -> 2.
+    md.prepare_steady_decode_step([128], prompt_lens=[120])
+    assert md._ml4_steady_dsa_snapshot.request_ids == (104,)
+    assert md._ml4_steady_dsa_snapshot.max_blocks == 2
+    assert md.prompt_lens_cpu.tolist() == [120]
+    assert md.indexer_k_cache_block_offsets[0, :2].tolist() == [80, 82]
+    assert md.block_table[0, :5].tolist() == [40, 41, -1, -1, -1]
+
+    # b=1 growth swap: 104 (2 blocks) -> 100 (5 blocks) restores all 5 blocks and grows max_blocks 2 -> 5.
+    md.request_ids = [100]
+    md.prepare_steady_decode_step([320], prompt_lens=[300])
+    assert md._ml4_steady_dsa_snapshot.request_ids == (100,)
+    assert md._ml4_steady_dsa_snapshot.max_blocks == 5
+    assert md.block_table[0, :5].tolist() == [10, 11, 12, 13, 14]
+    assert md.indexer_k_cache_block_offsets[0, :5].tolist() == [20, 22, 24, 26, 28]
+
+    # Safety guards: expanded buffers / DSL expansion / draft indexer table must reject steady fast path.
+    md.expand_for_dsl = True
+    assert md._try_prepare_steady_dsa([320]) is False
+    md.expand_for_dsl = False
+    md.use_expanded_buffers_for_mtp = True
+    assert md._try_prepare_steady_dsa([320]) is False
+    md.use_expanded_buffers_for_mtp = False
+    md.draft_indexer_k_cache_block_offsets = torch.zeros((1, n_cols), dtype=torch.int32)
+    assert md._try_prepare_steady_dsa([320]) is False
+    md.draft_indexer_k_cache_block_offsets = None
+
+
+def test_ml4_executor_events_gc_lifecycle_and_retention_priority_clamp() -> None:
+    """`Ml4ExecutorEvents` freezes/disables GC on TP/TEP (not DEP), restores cleanly, and NB-4 elevates keep_prio."""
+    import gc
+
+    assert rh.PIN_REFRESH_ITERS == 16384
+    tp_hooks = rh.build_tp_runtime_hooks(SimpleNamespace(local_rank=0))
+    dep_hooks = rh.build_dep_runtime_hooks(SimpleNamespace(local_rank=0, enable_attention_dp=True))
+    assert tp_hooks.executor_events.disable_gc is True
+    assert dep_hooks.executor_events.disable_gc is False
+
+    was_enabled = gc.isenabled()
+    gc.enable()
+    events = rh.Ml4ExecutorEvents(freeze_gc=True, disable_gc=True)
+    try:
+        events.after_warmup()
+        assert gc.isenabled() is False
+        # Idempotent second call keeps previous enabled state intact for restore.
+        events.after_warmup()
+        assert gc.isenabled() is False
+        events.at_shutdown()
+        assert gc.isenabled() is True
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+    # NB-4: keep_prio tracks cold_tier_offload_min_priority up to 100.
+    mgr = object.__new__(rh.MistralLarge4PerfCacheManager)
+    mgr.enable_block_reuse = True
+    mgr.is_draft = False
+    mgr.is_estimating_kv_cache = False
+    mgr._ml4_seen_conv_ids = {}
+    req = SimpleNamespace(
+        is_dummy=False,
+        prompt_len=32768,
+        py_conversation_params=SimpleNamespace(conversation_id="conv-nb4"),
+        py_retention_config=None,
+    )
+    mgr._ml4_cold_tier_offload_min_priority = 90
+    cfg90 = mgr._retention_config_for_request(req)
+    assert cfg90 is not None
+    assert cfg90.decode_retention_priority == 90
+    assert cfg90.token_range_retention_configs[0].priority == 90
+
+    mgr._ml4_cold_tier_offload_min_priority = 120
+    cfg100 = mgr._retention_config_for_request(req)
+    assert cfg100 is not None
+    assert cfg100.decode_retention_priority == 100
+    assert cfg100.token_range_retention_configs[0].priority == 100

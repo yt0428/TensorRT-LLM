@@ -122,6 +122,14 @@ def test_rank_plan_cap_calibration() -> None:
     planner.configure_rank_capacity(3_819_168, 0.950)
     assert planner.rank_plan_cap == int(3_819_168 * 0.950)
 
+    # Non-finite or non-positive max_util_for_resume must return None instead of crashing int(...).
+    planner.configure_rank_capacity(100_000, float("nan"))
+    assert planner.rank_plan_cap is None
+    planner.configure_rank_capacity(100_000, float("inf"))
+    assert planner.rank_plan_cap is None
+    planner.configure_rank_capacity(100_000, float("-inf"))
+    assert planner.rank_plan_cap is None
+
     planner.reset_rank_capacity()
     assert planner.rank_plan_cap is None
 

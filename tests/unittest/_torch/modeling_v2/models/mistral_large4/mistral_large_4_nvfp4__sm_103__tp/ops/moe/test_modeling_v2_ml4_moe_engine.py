@@ -57,8 +57,36 @@ def test_sm103_moe_phase_plan_scales_and_ar_desc() -> None:
     assert default_shared_ctas(768, 4) == 24
     assert default_shared_ctas(768, 5) == 24
     assert default_shared_ctas(768, 8) == 12
-    assert default_shared_ctas(384, 4) == 12
+    assert default_shared_ctas(384, 4) == 24
     assert default_shared_ctas(384, 8) == 12
+
+    # Cumulative-load CTA-perm planner and shared-CTA 1-blk FC2 offload invariants.
+    for i_tp, m_max, nsh in ((384, 4, 24), (384, 8, 12), (768, 4, 24)):
+        r_ctas = 152 - nsh
+        nb2_routed = HIDDEN // 32 - nsh
+        plan, nb_cap = make_phase_plan_host(
+            r_ctas, m_max, i_tp=i_tp, nb2_routed=nb2_routed, cum_balance=True
+        )
+        assert nb_cap == 2
+        covered = []
+        for c in range(r_ctas):
+            w = plan[4 * m_max][c][m_max]
+            b0, nb = w & 0xFFFF, w >> 16
+            covered.extend(range(b0, b0 + nb))
+        assert covered == list(range(nb2_routed))
+        u1_full = 2 * i_tp // 32
+        for g in (4, 4 * m_max):
+            ng = (g + 3) // 4
+            for p in range(ng):
+                n_p = min(4, g - 4 * p)
+                total = n_p * u1_full * 6
+                items_cov = []
+                for c in range(r_ctas):
+                    w = plan[g][c][p]
+                    a, b = w & 0xFFFF, w >> 16
+                    if b > a:
+                        items_cov.extend(range(a, b))
+                assert sorted(items_cov) == list(range(total))
 
     # Lossless FP8_PB_WO -> R128c4 and packed MN-major int32 -> R128c4 round-trips.
     gen = torch.Generator().manual_seed(2026)
