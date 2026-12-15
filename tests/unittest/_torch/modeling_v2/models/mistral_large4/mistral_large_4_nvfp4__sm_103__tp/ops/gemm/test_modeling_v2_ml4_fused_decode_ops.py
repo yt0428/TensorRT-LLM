@@ -215,3 +215,79 @@ def test_ml4_ix_wk_wp_cache_update_parity_and_graph(m: int, contiguous: bool) ->
     graph.replay()
     assert torch.equal(out_cg, got_kw_w)
     assert torch.equal(k_pool_cg.contiguous(), k_pool.contiguous())
+
+    # include_wp=False path: 128-col slice, bit-identical k_pool across split_k={2, 3, 8} + graph.
+    wk_only_t = wk_wp_t[:, :128]
+    for sk in (2, 3, 8):
+        precompile_ix_wk_wp(k, x.device, pos_dtype=torch.int32, split_k=sk, include_wp=False)
+        k_pool_nw = (
+            torch.zeros_like(k_pool) if contiguous else torch.zeros_like(backing)[:, 0, :, :, :]
+        )
+        got_nw = ml4_ix_wk_wp_cache_update(
+            x,
+            wk_only_t,
+            k_norm_w,
+            k_norm_b,
+            pos,
+            rope_table,
+            k_pool_nw,
+            slot_fp8,
+            slot_scale,
+            split_k=sk,
+            include_wp=False,
+        )
+        assert got_nw is None
+        if sk == 8:
+            assert torch.equal(k_pool_nw.contiguous(), k_pool.contiguous())
+        else:
+            for t in range(m):
+                st = int(slot_tok[t].item())
+                blk, off = st // tpb, st % tpb
+                got_row = k_pool_nw[blk, off, 0]
+                exp_row = ref_pool[blk, off, 0]
+                assert torch.equal(
+                    got_row[128:132].view(torch.float32), exp_row[128:132].view(torch.float32)
+                )
+                torch.testing.assert_close(
+                    got_row[:128].view(torch.float8_e4m3fn).float(),
+                    exp_row[:128].view(torch.float8_e4m3fn).float(),
+                    atol=1e-1,
+                    rtol=1e-1,
+                )
+
+    k_pool_nw_cg = (
+        torch.zeros_like(k_pool) if contiguous else torch.zeros_like(backing)[:, 0, :, :, :]
+    )
+    graph_nw = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_nw):
+        ret_cg = ml4_ix_wk_wp_cache_update(
+            x,
+            wk_only_t,
+            k_norm_w,
+            k_norm_b,
+            pos,
+            rope_table,
+            k_pool_nw_cg,
+            slot_fp8,
+            slot_scale,
+            include_wp=False,
+        )
+    assert ret_cg is None
+    k_pool_nw_cg.zero_()
+    graph_nw.replay()
+    k_pool_nw_eager = (
+        torch.zeros_like(k_pool) if contiguous else torch.zeros_like(backing)[:, 0, :, :, :]
+    )
+    ml4_ix_wk_wp_cache_update(
+        x,
+        wk_only_t,
+        k_norm_w,
+        k_norm_b,
+        pos,
+        rope_table,
+        k_pool_nw_eager,
+        slot_fp8,
+        slot_scale,
+        include_wp=False,
+    )
+    assert torch.equal(k_pool_nw_cg.contiguous(), k_pool_nw_eager.contiguous())

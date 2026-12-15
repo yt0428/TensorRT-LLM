@@ -16,7 +16,9 @@ for the final normalization + cache-update epilogue on Mistral Large 4 decode (`
    quantization + ``latent_pool`` scatter across 8 warps.
 2. ``Ml4IxWkWpCacheUpdateKernel``:
    Fuses ``low_m_cublas_mm(x, ix.wk_wp)`` + ``cute_dsl_indexer_k_cache_update(...)`` into 1
-   launch (``grid = 80``, ``cluster = (8, 1, 1)``). Tiles 8..9 write ``out_kw_w[M, 32]`` directly
+   launch (``grid = 80``, ``cluster = (8, 1, 1)`` when ``include_wp=True``; or ``grid = 16``,
+   ``cluster = (2, 1, 1)`` when ``include_wp=False`` for 1-wave overlap alongside 128-CTA
+   ``ml4_ix_q_fused``). When ``include_wp=True``, tiles 8..9 write ``out_kw_w[M, 32]`` directly
    after cluster DSMEM reduction with zero global atomics; tiles 0..7 synchronize via 1 L2 atomic
    so the last arriving CTA executes LayerNorm + RoPE + UE8M0 FP8 scatter across 4 warps.
 """
@@ -63,7 +65,7 @@ MLA_SCALE_FLOOR = 1.0e-4
 IX_K_NORM_EPS = 1.0e-6
 IX_MIN_AMAX = 1.0e-12
 IX_INV_FP8_MAX = 1.0 / 448.0
-VALID_CLUSTER_SPLITS = (1, 2, 4, 8)
+VALID_CLUSTER_SPLITS = (1, 2, 3, 4, 8)
 
 
 @dsl_user_op
@@ -1013,6 +1015,7 @@ class Ml4IxWkWpCacheUpdateKernel:
         cache_contiguous: bool,
         pos_i64: bool,
         use_pdl: bool,
+        include_wp: bool = True,
     ):
         assert split_k in VALID_CLUSTER_SPLITS
         assert k_in % (split_k * NUM_WARPS * K_STEP) == 0
@@ -1021,6 +1024,7 @@ class Ml4IxWkWpCacheUpdateKernel:
         self.cache_contiguous = cache_contiguous
         self.pos_i64 = pos_i64
         self.use_pdl = use_pdl
+        self.include_wp = include_wp
 
     @cute.kernel
     def kernel(
@@ -1051,6 +1055,7 @@ class Ml4IxWkWpCacheUpdateKernel:
         split_k: cutlass.Constexpr[int] = self.split_k
         cache_contiguous: cutlass.Constexpr[bool] = self.cache_contiguous
         pos_i64: cutlass.Constexpr[bool] = self.pos_i64
+        include_wp: cutlass.Constexpr[bool] = self.include_wp
         mb_elems: cutlass.Constexpr[int] = (split_k - 1) * MAX_TOKENS * N_TILE if split_k > 1 else 4
 
         tidx, _, _ = cute.arch.thread_idx()
@@ -1116,7 +1121,7 @@ class Ml4IxWkWpCacheUpdateKernel:
                         mb,
                     )
         else:
-            if n_tile >= cutlass.Int32(8):
+            if cutlass.const_expr(include_wp) and (n_tile >= cutlass.Int32(8)):
                 # Tiles 8..9 (kw_w, 32 cols): write out_kw_w directly with zero global atomics.
                 if tidx < cutlass.Int32(32):
                     v0, v1, v2, v3 = _ld_shared_v4_f32(
@@ -1472,7 +1477,8 @@ class Ml4IxWkWpCacheUpdateKernel:
         bar_ptr: cutlass.Int64,
         stream: cuda_driver.CUstream,
     ) -> None:
-        grid_x = (160 // N_TILE) * self.split_k
+        n_tiles = 10 if self.include_wp else 8
+        grid_x = n_tiles * self.split_k
         self.kernel(
             x_ptr,
             w_ptr,

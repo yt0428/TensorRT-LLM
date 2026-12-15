@@ -28,7 +28,7 @@ __all__ = [
 ]
 
 BF16_FUSED_MAX_TOKENS = 8
-_VALID_SPLIT_K = (1, 2, 4, 8)
+_VALID_SPLIT_K = (1, 2, 3, 4, 8)
 _BAR_WORDS = 32  # 128-byte cache-line padded barrier counter
 _INITIAL_STREAM_SLOTS = 4
 
@@ -45,8 +45,9 @@ def _default_wkv_split_k(k_in: int) -> int:
     return 1
 
 
-def _default_ix_split_k(k_in: int) -> int:
-    for sk in (8, 4, 2, 1):
+def _default_ix_split_k(k_in: int, include_wp: bool = True) -> int:
+    candidates = (8, 4, 2, 1) if include_wp else (2, 1)
+    for sk in candidates:
         if k_in % (sk * 256) == 0:
             return sk
     return 1
@@ -192,6 +193,7 @@ def _compile_ix_kw(
     cache_contiguous: bool,
     pos_i64: bool,
     use_pdl: bool,
+    include_wp: bool = True,
 ):
     import cuda.bindings.driver as cuda_driver
     import cutlass
@@ -200,7 +202,7 @@ def _compile_ix_kw(
     from ...kernels.gemm import _ml4_bf16_fused_gemv_dsl as dsl
 
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (dev_idx, k_in, split_k, cache_contiguous, pos_i64, use_pdl)
+    key = (dev_idx, k_in, split_k, cache_contiguous, pos_i64, use_pdl, include_wp)
     fn = _IX_KW_COMPILED.get(key)
     if fn is not None:
         return fn
@@ -219,6 +221,7 @@ def _compile_ix_kw(
                     cache_contiguous=cache_contiguous,
                     pos_i64=pos_i64,
                     use_pdl=use_pdl,
+                    include_wp=include_wp,
                 )
                 fn = _IX_KW_COMPILED[key] = cute.compile(
                     kernel_obj,
@@ -274,15 +277,20 @@ def precompile_ix_wk_wp(
     pos_dtype: torch.dtype = torch.int32,
     split_k: Optional[int] = None,
     use_pdl: Optional[bool] = None,
+    include_wp: bool = True,
 ) -> None:
     """Precompile contiguous & strided ``Ml4IxWkWpCacheUpdateKernel`` variants and workspace pool."""
     if use_pdl is None:
         use_pdl = get_env_enable_pdl()
     _pool_for(device)
     pos_i64 = pos_dtype == torch.int64
-    resolved_sk = int(split_k) if split_k is not None else _default_ix_split_k(k_in)
+    resolved_sk = (
+        int(split_k) if split_k is not None else _default_ix_split_k(k_in, include_wp=include_wp)
+    )
     for cache_contiguous in (True, False):
-        _compile_ix_kw(device, k_in, resolved_sk, cache_contiguous, pos_i64, bool(use_pdl))
+        _compile_ix_kw(
+            device, k_in, resolved_sk, cache_contiguous, pos_i64, bool(use_pdl), bool(include_wp)
+        )
 
 
 class Ml4WkvARmsnormRopeAppend(OpWrapper):
@@ -448,12 +456,20 @@ class Ml4IxWkWpCacheUpdate(OpWrapper):
         out_kw_w: Optional[torch.Tensor] = None,
         split_k: Optional[int] = None,
         use_pdl: Optional[bool] = None,
-    ) -> torch.Tensor:
+        include_wp: bool = True,
+    ) -> Optional[torch.Tensor]:
         import cuda.bindings.driver as cuda_driver
 
         m, k = x.shape
         w_rowmajor = wk_wp_t.t()
-        resolved_sk = int(split_k) if split_k is not None else _default_ix_split_k(k)
+        resolved_sk = (
+            int(split_k) if split_k is not None else _default_ix_split_k(k, include_wp=include_wp)
+        )
+        valid_w_shape = (
+            tuple(w_rowmajor.shape) == (160, k)
+            if include_wp
+            else tuple(w_rowmajor.shape) in ((128, k), (160, k))
+        )
         if (
             m <= 0
             or m > BF16_FUSED_MAX_TOKENS
@@ -465,7 +481,7 @@ class Ml4IxWkWpCacheUpdate(OpWrapper):
             or w_rowmajor.dtype != torch.bfloat16
             or not w_rowmajor.is_contiguous()
             or w_rowmajor.data_ptr() % 16 != 0
-            or tuple(w_rowmajor.shape) != (160, k)
+            or not valid_w_shape
             or k_norm_w.dtype != torch.float32
             or not k_norm_w.is_contiguous()
             or tuple(k_norm_w.shape) != (128,)
@@ -486,16 +502,23 @@ class Ml4IxWkWpCacheUpdate(OpWrapper):
             raise ValueError(
                 f"ml4_ix_wk_wp_cache_update: invalid operands "
                 f"(x={tuple(x.shape)}, w={tuple(w_rowmajor.shape)}, "
-                f"k_pool={tuple(k_pool.shape)}, split_k={resolved_sk})"
+                f"k_pool={tuple(k_pool.shape)}, split_k={resolved_sk}, include_wp={include_wp})"
             )
-        if out_kw_w is None:
-            out_kw_w = torch.empty((m, 32), dtype=torch.bfloat16, device=x.device)
+        if include_wp:
+            if out_kw_w is None:
+                out_kw_w = torch.empty((m, 32), dtype=torch.bfloat16, device=x.device)
+            kw_w_ptr = int(out_kw_w.data_ptr())
+        else:
+            out_kw_w = None
+            kw_w_ptr = 0
         cache_contiguous = bool(k_pool.is_contiguous())
         pos_i64 = positions.dtype == torch.int64
         if use_pdl is None:
             use_pdl = get_env_enable_pdl()
 
-        fn = _compile_ix_kw(x.device, k, resolved_sk, cache_contiguous, pos_i64, bool(use_pdl))
+        fn = _compile_ix_kw(
+            x.device, k, resolved_sk, cache_contiguous, pos_i64, bool(use_pdl), bool(include_wp)
+        )
         red, bar = _pool_for(x.device).ix_slot()
         stream = cuda_driver.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
         fn(
@@ -510,7 +533,7 @@ class Ml4IxWkWpCacheUpdate(OpWrapper):
             int(k_pool.data_ptr()),
             int(slot_mapping_fp8.data_ptr()),
             int(slot_mapping_scale.data_ptr()),
-            int(out_kw_w.data_ptr()),
+            kw_w_ptr,
             int(k_pool.shape[1]),
             int(k_pool.shape[2]),
             int(k_pool.shape[3]),
@@ -535,8 +558,10 @@ class Ml4IxWkWpCacheUpdate(OpWrapper):
         k_pool: torch.Tensor,
         slot_mapping_fp8: torch.Tensor,
         slot_mapping_scale: torch.Tensor,
+        *,
+        include_wp: bool = True,
         **kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
         del kwargs
         from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_indexer_k_cache_update import (  # noqa: E501
             build as build_ix_k_cache,
@@ -565,7 +590,7 @@ class Ml4IxWkWpCacheUpdate(OpWrapper):
             compiled=compiled,
             validate=False,
         )
-        return kw[:, 128:].contiguous(), ref_pool
+        return (kw[:, 128:].contiguous() if include_wp else None), ref_pool
 
 
 ml4_wkv_a_rmsnorm_rope_append = Ml4WkvARmsnormRopeAppend()

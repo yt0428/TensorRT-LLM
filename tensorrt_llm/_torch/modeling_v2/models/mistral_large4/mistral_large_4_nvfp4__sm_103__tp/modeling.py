@@ -250,6 +250,7 @@ from .ops.gemm.ml4_ix_q_fused import DEFAULT_MAX_TOKENS as _ML4_IXQ_DEFAULT_MAX_
 from .ops.gemm.ml4_ix_q_fused import TRITON_LN_MIN_TOKENS as _ML4_IXQ_TRITON_MIN_TOKENS
 from .ops.gemm.ml4_ix_q_fused import ml4_ix_q_fused
 from .ops.gemm.ml4_ix_q_fused import precompile as precompile_ml4_ix_q_fused
+from .ops.gemm.ml4_ix_q_fused import serves as _ml4_ix_q_fused_serves
 from .ops.gemm.ml4_mx_gemv import MAX_TOKENS as _ML4_GEMV_MAX_TOKENS
 from .ops.gemm.ml4_mx_gemv import MMA_WIDTHS as _ML4_GEMV_MMA_WIDTHS
 from .ops.gemm.ml4_mx_gemv import Q_ABSORB_MAX_TOKENS as _ML4_Q_ABSORB_GEMV_MAX_TOKENS
@@ -307,6 +308,7 @@ _CTX_SMALL_DECODE_MAX_ROWS = 1024
 # Minimum context query rows and total indexer logit work (tc * n_k) for model-side TP query-split.
 _IX_QSPLIT_MIN_ROWS = 64
 _IX_QSPLIT_MIN_WORK = 60_000_000
+_UNSET = object()
 
 
 def _ctx_workspace_rows(md) -> int:
@@ -473,7 +475,9 @@ def _precompile_target_gemv(
         precompile_q_absorb(L0.wq, L0.wq_s_r128c4, True, pos_dtype=torch.int32)
         precompile_q_absorb(L0.wq, L0.wq_s_r128c4, False, pos_dtype=torch.int32)
     if ix_layer is not None and core.hidden % 2048 == 0:
-        precompile_ix_wk_wp(core.hidden, L0.wq.device, pos_dtype=torch.int32)
+        precompile_ix_wk_wp(core.hidden, L0.wq.device, pos_dtype=torch.int32, include_wp=False)
+        if getattr(ix_layer.indexer, "wp", None) is None:
+            precompile_ix_wk_wp(core.hidden, L0.wq.device, pos_dtype=torch.int32, include_wp=True)
     if use_q_absorb and core.max_num_tokens > 0:
         qa_rows = [1] + ([17] if core.max_num_tokens > 16 else [])
         dummy_rope = torch.zeros((1, core.rope_dim), dtype=torch.float32, device=L0.wq.device)
@@ -1934,22 +1938,26 @@ class DecodeTarget:
             step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
         )  # fmt: skip
 
-    def _indexer_keys(self, step, x, pos, L):
-        """Project and scatter this step's indexer keys, returning `kw_w` `[rows, 32]`."""
+    def _indexer_keys(
+        self, step, x, pos, L, *, include_wp: bool = True, split_k: int | None = None
+    ):
+        """Project and scatter this step's indexer keys, returning `kw_w` `[rows, 32]` or None."""
         core = self.core
         ix = L.indexer
         table = core._rope.indexer if ix.rope else core._rope.identity
         k_pool = step["ix_pools"][L.index]
         if (
-            x.shape[0] <= _ML4_BF16_FUSED_MAX_TOKENS
+            x.is_cuda
+            and x.shape[0] <= _ML4_BF16_FUSED_MAX_TOKENS
             and pos.dtype == torch.int32
             and core.idx_dim == 128
             and core.rope_dim == 64
             and core.hidden % 2048 == 0
         ):
+            wk = ix.wk_wp if include_wp else ix.wk_wp[:, : core.idx_dim]
             return ml4_ix_wk_wp_cache_update(
                 x,
-                ix.wk_wp,
+                wk,
                 ix.k_norm_w,
                 ix.k_norm_b,
                 pos,
@@ -1957,6 +1965,8 @@ class DecodeTarget:
                 k_pool,
                 step["slot_mapping_fp8"],
                 step["slot_mapping_scale"],
+                split_k=split_k,
+                include_wp=include_wp,
             )
         kw = cublas_mm(x, ix.wk_wp)
         cute_dsl_indexer_k_cache_update(
@@ -1977,13 +1987,14 @@ class DecodeTarget:
         skip_gen: bool,
         iss=None,
         *,
-        kw=None,
+        kw=_UNSET,
         keys_ready=None,
+        latent_fork=None,
     ):
         """Append this step's keys to the layer's key pool; unless the engine skipped the
         indexer (every sequence within index_topk), score every sequence's paged keys and
         select `index_topk` positions per row into `topk_buf`."""
-        if kw is None:
+        if kw is _UNSET:
             kw = self._indexer_keys(step, x, pos, L)
         if skip_gen:
             return
@@ -2027,6 +2038,8 @@ class DecodeTarget:
                 iss["schedule"],
                 iss["capacity"],
             )
+            if latent_fork is not None:
+                latent_fork.record()
             cute_hist_topk(
                 logits,
                 kv_lens,
@@ -2045,6 +2058,8 @@ class DecodeTarget:
             step["scheduler_metadata_buffer"],
             core._max_ctx_len,
         )
+        if latent_fork is not None:
+            latent_fork.record()
         dsa_indexer_topk_decode(
             logits, kv_lens, topk_buf, next_n,
             step["radix_aux_indices"], step["radix_aux_logits"],
@@ -2177,24 +2192,49 @@ class DecodeTarget:
         fq = s.fused_q
         side = self._latent_stream
         capturing = torch.cuda.is_current_stream_capturing()
-        kw, keys_ready = None, None
+        has_inline_wp = (
+            L.indexer is not None
+            and x.is_cuda
+            and _ml4_ix_q_fused_serves(rows)
+            and getattr(L.indexer, "wp", None) is not None
+        )
+        defer_latent_to_topk = (
+            L.indexer is not None
+            and not skip_gen
+            and capturing
+            and has_inline_wp
+            and rows <= _ML4_BF16_FUSED_MAX_TOKENS
+        )
+        kw, keys_ready = _UNSET, None
         if L.indexer is not None:
+            include_wp = not (skip_gen or (has_inline_wp and pos.dtype == torch.int32))
             if capturing:
                 self._keys_fork.record()
                 with torch.cuda.stream(side):
                     self._keys_fork.wait()
-                    kw = self._indexer_keys(step, x, pos, L)
+                    kw = self._indexer_keys(step, x, pos, L, include_wp=include_wp)
                     self._keys_ready.record()
                 keys_ready = None if skip_gen else self._keys_ready
             else:
-                kw = self._indexer_keys(step, x, pos, L)
+                kw = self._indexer_keys(step, x, pos, L, include_wp=include_wp)
 
         latent_on_main = L.owner and L.indexer is None and capturing
         rope_table = core._rope.indexer if L.rope else None
 
         def select():
             if L.indexer is not None and not skip_gen:
-                self._indexer(step, x, pos, L, topk_buf, False, iss, kw=kw, keys_ready=keys_ready)
+                self._indexer(
+                    step,
+                    x,
+                    pos,
+                    L,
+                    topk_buf,
+                    False,
+                    iss,
+                    kw=kw,
+                    keys_ready=keys_ready,
+                    latent_fork=self._latent_fork if defer_latent_to_topk else None,
+                )
             if latent_on_main:
                 self._append_latent(step, x, pos, req_idx, L, s.nope_lat)
 
@@ -2216,7 +2256,7 @@ class DecodeTarget:
             and (L.rope or rows > _ML4_WQ_SSMAX_MAX_TOKENS or pos.dtype != torch.int32)
         )
 
-        def query():
+        def query_q():
             if use_single_q_absorb:
                 ml4_mx_gemv_q_absorb(
                     x,
@@ -2277,15 +2317,34 @@ class DecodeTarget:
                     torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
                     torch.transpose(fq[..., : core.kv_lora], 0, 1),
                 )  # fmt: skip
-            if L.owner and not latent_on_main:
-                self._append_latent(step, x, pos, req_idx, L, s.nope_lat)
 
-        if (L.indexer is not None and not skip_gen) or latent_on_main:
-            _run_parallel_in_capture(select, query, self._latent_fork, self._latent_join, side)
+        if defer_latent_to_topk:
+            select()
+            with torch.cuda.stream(side):
+                self._latent_fork.wait()
+                query_q()
+                self._latent_join.record()
+            if L.owner:
+                with torch.cuda.stream(self._shared_stream):
+                    self._latent_fork.wait()
+                    self._append_latent(step, x, pos, req_idx, L, s.nope_lat)
+                    self._shared_join.record()
+            self._latent_join.wait()
+            if L.owner:
+                self._shared_join.wait()
         else:
-            query()
-            if L.indexer is not None and capturing:
-                self._keys_ready.wait()
+
+            def query():
+                query_q()
+                if L.owner and not latent_on_main:
+                    self._append_latent(step, x, pos, req_idx, L, s.nope_lat)
+
+            if (L.indexer is not None and not skip_gen) or latent_on_main:
+                _run_parallel_in_capture(select, query, self._latent_fork, self._latent_join, side)
+            else:
+                query()
+                if L.indexer is not None and capturing:
+                    self._keys_ready.wait()
         cute_dsl_ds_mla_sparse_decode_vup(
             s.fused_q,
             step["latent_kv"],
