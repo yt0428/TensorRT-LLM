@@ -306,6 +306,7 @@ if SH_FC2_OFFLOAD:
         SH_SFA2_COL,
         SH_TMEM,
     )
+    assert M_MAX * TOP_K <= 32 and G_CAP <= 32, (M_MAX, TOP_K, G_CAP)
 
 
 # =============================================================================
@@ -1269,7 +1270,7 @@ def _latch_ar_smem(arp: cutlass.Array, s_ard: cutlass.Array, s_ar_slot: cutlass.
                 fb_e + cutlass.Int64(4),
                 fb_e,
             )
-            s_ar_slot.store(_ld_volatile_s32(s_addr_e), idx=0)
+            s_ar_slot.store(_ld_acquire_u32(s_addr_e), idx=0)
 
 
 @cute.jit
@@ -2023,22 +2024,36 @@ def _shared_cta(
                         route_meta.subview(rm_base + cutlass.Int32(RM_TAG)).data_ptr().toint()
                     )
             cute.arch.sync_warp()
-            g_n0 = route_meta.load(idx=rm_base + cutlass.Int32(RM_GN))
+            g_n0 = _ld_relaxed_u32(
+                route_meta.subview(rm_base + cutlass.Int32(RM_GN)).data_ptr().toint()
+            )
             if lane == cutlass.Int32(0):
                 s_el.store(g_n0, idx=G_CAP)
             if lane < g_n0:
-                s_el.store(route_meta.load(idx=rm_base + cutlass.Int32(RM_EL) + lane), idx=lane)
+                s_el.store(
+                    _ld_relaxed_u32(
+                        route_meta.subview(rm_base + cutlass.Int32(RM_EL) + lane).data_ptr().toint()
+                    ),
+                    idx=lane,
+                )
             if lane < cutlass.Int32(M_MAX * TOP_K):
                 s_w.store(
-                    route_meta.load(idx=rm_base + cutlass.Int32(RM_W) + lane).bitcast(
-                        cutlass.Float32
-                    ),
+                    _ld_relaxed_u32(
+                        route_meta.subview(rm_base + cutlass.Int32(RM_W) + lane).data_ptr().toint()
+                    ).bitcast(cutlass.Float32),
                     idx=lane,
                 )
             for z in cutlass.range_constexpr((G_CAP * M_MAX + 31) // 32):
                 qi = lane + cutlass.Int32(32 * z)
                 if qi < g_n0 * cutlass.Int32(M_MAX):
-                    s_kpos.store(route_meta.load(idx=rm_base + cutlass.Int32(RM_KPOS) + qi), idx=qi)
+                    s_kpos.store(
+                        _ld_relaxed_u32(
+                            route_meta.subview(rm_base + cutlass.Int32(RM_KPOS) + qi)
+                            .data_ptr()
+                            .toint()
+                        ),
+                        idx=qi,
+                    )
         prims.fence_mbarrier_init()
         cute.arch.sync_warp()
         prims.barrier_cta_sync(0)
@@ -2453,14 +2468,14 @@ def _shared_cta(
                     if et == cutlass.Int32(0):
                         cute.arch.griddepcontrol_launch_dependents()
                 ard_now = (
-                    s_ard.load(idx=0),
-                    s_ard.load(idx=1),
-                    s_ard.load(idx=2),
-                    s_ard.load(idx=3),
-                    s_ard.load(idx=4),
-                    s_ard.load(idx=5),
+                    cutlass.Int64(s_ard.load(idx=0)),
+                    cutlass.Int64(s_ard.load(idx=1)),
+                    cutlass.Int64(s_ard.load(idx=2)),
+                    cutlass.Int64(s_ard.load(idx=3)),
+                    cutlass.Int64(s_ard.load(idx=4)),
+                    cutlass.Int64(s_ard.load(idx=5)),
                 )
-                slot_cached = s_ar_slot.load(idx=0)
+                slot_cached = cutlass.Int32(s_ar_slot.load(idx=0))
                 is_mode0 = ard_now[4] == cutlass.Int64(0)
                 for bt in cutlass.range_constexpr((M_MAX + 3) // 4):
                     t = qd + cutlass.Int32(bt * 4)
@@ -3251,22 +3266,34 @@ def ml4_moe_kernel(
                     if bx == cutlass.Int32(0):
                         rm_base = (ep & cutlass.Int32(1)) * cutlass.Int32(RM_STRIDE)
                         if lane == cutlass.Int32(0):
-                            route_meta.store(gcnt, idx=rm_base + cutlass.Int32(RM_GN))
+                            _st_relaxed_u32(
+                                route_meta.subview(rm_base + cutlass.Int32(RM_GN))
+                                .data_ptr()
+                                .toint(),
+                                gcnt,
+                            )
                         if lane < gcnt:
-                            route_meta.store(
-                                s_el.load(idx=lane), idx=rm_base + cutlass.Int32(RM_EL) + lane
+                            _st_relaxed_u32(
+                                route_meta.subview(rm_base + cutlass.Int32(RM_EL) + lane)
+                                .data_ptr()
+                                .toint(),
+                                cutlass.Int32(s_el.load(idx=lane)),
                             )
                         if lane < cutlass.Int32(M_MAX * TOP_K):
-                            route_meta.store(
-                                s_w.load(idx=lane).bitcast(cutlass.Int32),
-                                idx=rm_base + cutlass.Int32(RM_W) + lane,
+                            _st_relaxed_u32(
+                                route_meta.subview(rm_base + cutlass.Int32(RM_W) + lane)
+                                .data_ptr()
+                                .toint(),
+                                cutlass.Float32(s_w.load(idx=lane)).bitcast(cutlass.Int32),
                             )
                         for z in cutlass.range_constexpr((G_CAP * M_MAX + 31) // 32):
                             qi = lane + cutlass.Int32(32 * z)
                             if qi < gcnt * cutlass.Int32(M_MAX):
-                                route_meta.store(
-                                    s_kpos.load(idx=qi),
-                                    idx=rm_base + cutlass.Int32(RM_KPOS) + qi,
+                                _st_relaxed_u32(
+                                    route_meta.subview(rm_base + cutlass.Int32(RM_KPOS) + qi)
+                                    .data_ptr()
+                                    .toint(),
+                                    cutlass.Int32(s_kpos.load(idx=qi)),
                                 )
                         cute.arch.sync_warp()
                         if lane == cutlass.Int32(0):
@@ -4225,14 +4252,14 @@ def ml4_moe_kernel(
                         if tidx == cutlass.Int32(0):
                             cute.arch.griddepcontrol_launch_dependents()
                     ard_now = (
-                        s_ard.load(idx=0),
-                        s_ard.load(idx=1),
-                        s_ard.load(idx=2),
-                        s_ard.load(idx=3),
-                        s_ard.load(idx=4),
-                        s_ard.load(idx=5),
+                        cutlass.Int64(s_ard.load(idx=0)),
+                        cutlass.Int64(s_ard.load(idx=1)),
+                        cutlass.Int64(s_ard.load(idx=2)),
+                        cutlass.Int64(s_ard.load(idx=3)),
+                        cutlass.Int64(s_ard.load(idx=4)),
+                        cutlass.Int64(s_ard.load(idx=5)),
                     )
-                    slot_cached = s_ar_slot.load(idx=0)
+                    slot_cached = cutlass.Int32(s_ar_slot.load(idx=0))
                     is_mode0 = ard_now[4] == cutlass.Int64(0)
                     for bt in cutlass.range_constexpr((NB2_CAP * M_MAX + 3) // 4):
                         pair = warp + cutlass.Int32(bt * 4)

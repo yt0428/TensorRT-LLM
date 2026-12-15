@@ -290,8 +290,8 @@ def _advance_signal_if_last_cta(
             sem="release",
             scope="gpu",
         )
-        if cutlass.const_expr(release_pdl):
-            cute.arch.griddepcontrol_launch_dependents()
+    if cutlass.const_expr(release_pdl):
+        cute.arch.griddepcontrol_launch_dependents()
 
 
 @cute.jit
