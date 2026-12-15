@@ -443,6 +443,7 @@ def test_decisions_table_renders_prompts_and_validates_payloads() -> None:
     assert set(DECISIONS) == set(ROLES)
     assert DECISIONS_BY_ROLE["optimizer"] == (
         "CANDIDATE_READY",
+        "SUBMIT_JOB",
         "WAITING_JOB",
         "SPLIT_NEEDED",
         "HYPOTHESIS_FALSIFIED",
