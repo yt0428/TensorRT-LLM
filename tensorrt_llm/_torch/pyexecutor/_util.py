@@ -5878,6 +5878,9 @@ def create_py_executor_resources(
                 if scheduler_config is not None else None),
             exact_context_demotion=runtime_hooks_of(
                 model_engine.model).exact_context_demotion,
+            context_kv_cost_budget=(runtime_hooks_of(
+                model_engine.model).context_kv_cost_budget
+                                    if is_disagg else None),
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):

@@ -1560,6 +1560,12 @@ def _build_runtime_hooks(
     if enable_attention_dp and graph_worker:
         admission_planner = Ml4HbmAwareAdmissionPlanner()
         _DEP_HBM_PLANNERS.add(admission_planner)
+    tp_size = getattr(mapping, "tp_size", 0)
+    kv_cost_budget: Optional[tuple[float, float]] = (
+        (24100.0, 208618.0)
+        if enable_attention_dp and not graph_worker and isinstance(tp_size, int) and tp_size >= 8
+        else None
+    )
     return RuntimeHooks(
         kv_cache_manager_cls=MistralLarge4PerfCacheManager,
         attention_backend_cls=MistralLarge4SteadyDSABackend if steady_decode else None,
@@ -1578,6 +1584,7 @@ def _build_runtime_hooks(
         iteration_timing_one_event=True,
         perf_metrics_timing_side_stream=True,
         kv_balanced_admission_planner=admission_planner,
+        context_kv_cost_budget=kv_cost_budget,
     )
 
 

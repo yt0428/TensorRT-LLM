@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import enum
+import math
 import os
 import sys
 from collections import Counter
@@ -82,11 +83,16 @@ class BudgetTracker:
         max_num_tokens: Optional[int],
         max_num_requests: int,
         peft_cache_manager=None,
+        kv_cost_cap: Optional[float] = None,
     ):
         self.max_num_tokens = max_num_tokens
         self.max_num_requests = max_num_requests
         self.num_tokens = 0
         self.num_requests = 0
+        self.kv_cost_cap = kv_cost_cap
+        self.kv_cost_used = 0.0
+        self.kv_cost_held = 0.0
+        self.ctx_requests_committed = 0
 
         # PEFT accounting
         self._peft_cache_manager = peft_cache_manager
@@ -126,11 +132,41 @@ class BudgetTracker:
         """Set tokens and request slots aside for requests scheduled later in the iteration."""
         self.num_tokens += num_tokens
         self.num_requests += num_requests
+        if self.kv_cost_cap is not None and self.max_num_tokens:
+            self.kv_cost_held += self.kv_cost_cap * (num_tokens / self.max_num_tokens)
 
     def release(self, num_tokens: int, num_requests: int) -> None:
         """Return what ``hold`` set aside."""
         self.num_tokens -= num_tokens
         self.num_requests -= num_requests
+        if self.kv_cost_cap is not None and self.max_num_tokens:
+            self.kv_cost_held = max(
+                0.0, self.kv_cost_held - self.kv_cost_cap * (num_tokens / self.max_num_tokens)
+            )
+
+    @property
+    def remaining_kv_cost(self) -> Optional[float]:
+        if self.kv_cost_cap is None:
+            return None
+        return self.kv_cost_cap - self.kv_cost_used - self.kv_cost_held
+
+    def max_kv_cost_tokens(
+        self, c_cur: int, c_ref: float, min_floor: int = 0, reserved_tokens: int = 0
+    ) -> int:
+        rem = self.remaining_kv_cost
+        if rem is None:
+            return min_floor
+        if reserved_tokens > 0 and self.kv_cost_cap is not None and self.max_num_tokens:
+            rem -= self.kv_cost_cap * (reserved_tokens / self.max_num_tokens)
+        if rem <= 0.0:
+            return min_floor
+        lin = 1.0 + c_cur / c_ref
+        return max(min_floor, int(2.0 * rem / (lin + math.sqrt(lin * lin + 2.0 * rem / c_ref))))
+
+    def commit_kv_cost(self, tokens: int, c_cur: int, c_ref: float) -> None:
+        self.ctx_requests_committed += 1
+        if self.kv_cost_cap is not None and tokens > 0:
+            self.kv_cost_used += tokens * (1.0 + (c_cur + 0.5 * tokens) / c_ref)
 
     def commit_peft(self, req: LlmRequest, peft_pages: int) -> None:
         """Record only PEFT consumption without affecting token/request budgets.
@@ -229,6 +265,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         context_demote_uncached_tokens: Optional[int] = None,
         context_demote_max_iters: Optional[int] = None,
         exact_context_demotion: bool = False,
+        context_kv_cost_budget: Optional[tuple[float, float]] = None,
     ) -> None:
         """``recover_lost_kv_per_rank`` False is for ranks that schedule in lock step (TP without attention DP, CP,
         PP): a failed remote cache level then raises RemoteMemError out of ``schedule_request`` instead of re-matching,
@@ -324,6 +361,20 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.chunking_enabled = True
             self.chunking_policy = ctx_chunk_config[0]
             self.chunk_unit_size = ctx_chunk_config[1]
+        self._ctx_kv_cost_cap: Optional[float] = None
+        self._ctx_kv_cost_c_ref = 0.0
+        if (
+            self.chunking_enabled
+            and context_kv_cost_budget is not None
+            and context_kv_cost_budget[0] > 0
+            and context_kv_cost_budget[1] > 0
+        ):
+            self._ctx_kv_cost_cap = float(context_kv_cost_budget[0])
+            self._ctx_kv_cost_c_ref = float(context_kv_cost_budget[1])
+            logger.info(
+                f"KVCacheV2Scheduler: context_kv_cost_budget="
+                f"({self._ctx_kv_cost_cap}, {self._ctx_kv_cost_c_ref})"
+            )
 
         # State value caches for fast comparison.
         # Default range [CONTEXT_INIT, GENERATION_TO_COMPLETE) matches C++
@@ -751,6 +802,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.max_num_tokens,
             self.max_num_requests,
             self.peft_cache_manager,
+            kv_cost_cap=self._ctx_kv_cost_cap,
         )
 
         # Use indexed iteration (while + req_it_end) so that MAX_UTIL
@@ -1204,6 +1256,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                     if len(scheduled_ctx) == 1:
                         scheduled_remote_mode = remote_mode
                     budget.commit(req, tokens, peft_pages)
+                    if self._ctx_kv_cost_cap is not None:
+                        budget.commit_kv_cost(
+                            req.context_chunk_size,
+                            req.context_current_position,
+                            self._ctx_kv_cost_c_ref,
+                        )
                     # Register the block only once the request has cleared its
                     # budget and is committed. Registering earlier, inside the check
                     # above, would let a request that then fails to schedule defer
@@ -1924,13 +1982,23 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     def _has_context_chunk_budget(self, budget: BudgetTracker) -> bool:
         remaining = budget.remaining_tokens
-        return remaining is None or (
+        if remaining is not None and not (
             remaining > 0
             and (
                 self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
                 or remaining >= self.chunk_unit_size
             )
-        )
+        ):
+            return False
+        rem_kv = budget.remaining_kv_cost
+        if (
+            rem_kv is not None
+            and self.chunking_policy != ContextChunkingPolicy.FORCE_CHUNK
+            and budget.ctx_requests_committed > 0
+            and rem_kv < self.chunk_unit_size
+        ):
+            return False
+        return True
 
     def _first_chunk_waits_for_budget(self, req: LlmRequest, budget: BudgetTracker) -> bool:
         """Whether a first chunk should wait for the next iteration's budget.
@@ -2056,6 +2124,27 @@ class KVCacheV2Scheduler(RequestScheduler):
                 )
         if remaining_budget is not None:
             remaining_budget -= replay_tokens
+            if remaining_budget <= 0:
+                return ScheduleAction.SKIP, 0, False
+        if (
+            budget.kv_cost_cap is not None
+            and not force_chunk
+            and self._pregrown_context_tokens(req) == 0
+        ):
+            reserved_tokens = (
+                max(0, budget.remaining_tokens - token_cap)
+                if token_cap is not None and budget.remaining_tokens is not None
+                else 0
+            )
+            cost_cap = budget.max_kv_cost_tokens(
+                req.context_current_position,
+                self._ctx_kv_cost_c_ref,
+                min_floor=1024 if budget.ctx_requests_committed == 0 else 0,
+                reserved_tokens=reserved_tokens,
+            )
+            remaining_budget = (
+                cost_cap if remaining_budget is None else min(remaining_budget, cost_cap)
+            )
             if remaining_budget <= 0:
                 return ScheduleAction.SKIP, 0, False
         if force_chunk:
