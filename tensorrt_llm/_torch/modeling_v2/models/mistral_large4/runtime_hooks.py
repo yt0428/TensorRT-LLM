@@ -234,12 +234,64 @@ def pin_executor_cpu(
     return cores[gpu_index % len(cores)]
 
 
+def _ordered_non_zero_cores(available: set[int], numa_cpus: Optional[set[int]]) -> list[int]:
+    """Return physical core representatives (skipping CPU 0's core) within the scoped cpuset."""
+    scoped = (available & numa_cpus) if numa_cpus else set()
+    cpus = sorted(scoped if scoped else available)
+    cores: list[int] = []
+    seen: set[int] = set()
+    for cpu in cpus:
+        if cpu in seen:
+            continue
+        siblings = smt_siblings(cpu)
+        seen |= siblings
+        if 0 not in siblings:
+            cores.append(cpu)
+    return cores
+
+
+def _local_gpu_count() -> int:
+    try:
+        if torch.cuda.is_available():
+            count = int(torch.cuda.device_count())
+            if count > 0:
+                return count
+    except RuntimeError:
+        pass
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible:
+        entries = [entry.strip() for entry in visible.split(",") if entry.strip()]
+        if entries:
+            return len(entries)
+    return 1
+
+
+def _reserved_executor_cpus(
+    available: set[int],
+    numa_cpus: Optional[set[int]],
+    own_cpu: int,
+    *,
+    local_gpu_count: Optional[int] = None,
+) -> set[int]:
+    """Reserve this rank's executor core and all peer local executor cores (with SMT siblings)."""
+    own_group = smt_siblings(own_cpu)
+    cores = _ordered_non_zero_cores(available, numa_cpus)
+    count = _local_gpu_count() if local_gpu_count is None else max(1, int(local_gpu_count))
+    reserved = set(own_group)
+    for peer_cpu in cores[: min(count, len(cores))]:
+        reserved |= smt_siblings(peer_cpu)
+    if not (available - reserved):
+        return own_group
+    return reserved
+
+
 class ExecutorThreadPin:
-    """Reserves one NUMA-local physical CPU core exclusively for the executor loop thread.
+    """Reserves NUMA-local physical CPU cores exclusively for local executor loop threads.
 
     The calling thread's affinity is set to ``{cpu}``. Every other thread in the
-    process has ``cpu`` and its SMT siblings removed from its affinity mask when
-    that leaves at least one allowed CPU.
+    process has ``reserved_cpus`` (this core and peer local executor cores with
+    their SMT siblings) removed from its affinity mask when that leaves at least
+    one allowed CPU.
     """
 
     def __init__(
@@ -248,11 +300,17 @@ class ExecutorThreadPin:
         refresh_iters: int = PIN_REFRESH_ITERS,
         *,
         numa_node: Optional[int] = None,
+        reserved_cpus: Optional[set[int]] = None,
     ) -> None:
         self.cpu = cpu
         self.numa_node = numa_node
         self.tid = threading.get_native_id()
-        self._reserved_cpus = smt_siblings(cpu)
+        self._own_reserved_cpus = smt_siblings(cpu)
+        self._reserved_cpus = (
+            set(reserved_cpus) | self._own_reserved_cpus
+            if reserved_cpus is not None
+            else set(self._own_reserved_cpus)
+        )
         self.refresh_iters = max(1, int(refresh_iters))
         self._known: set[int] = set()
 
@@ -275,15 +333,22 @@ class ExecutorThreadPin:
                     f"{_LOG}: available CPUs do not intersect GPU NUMA node {resolved_numa}; "
                     f"falling back to unrestricted affinity mask"
                 )
+            scoped_numa = node_cpus if node_cpus is not None else set()
             cpu = pin_executor_cpu(
                 available,
                 gpu_index=gpu_index,
                 fallback_local_rank=fallback_local_rank,
-                numa_cpus=node_cpus if node_cpus is not None else set(),
+                numa_cpus=scoped_numa,
             )
             if cpu is None:
                 return None
-            pin = cls(cpu, refresh_iters=refresh_iters, numa_node=resolved_numa)
+            reserved = _reserved_executor_cpus(available, scoped_numa, cpu)
+            pin = cls(
+                cpu,
+                refresh_iters=refresh_iters,
+                numa_node=resolved_numa,
+                reserved_cpus=reserved,
+            )
             os.sched_setaffinity(0, {cpu})
             pin.refresh()
         except (OSError, ValueError) as error:
@@ -297,7 +362,7 @@ class ExecutorThreadPin:
         return pin
 
     def refresh(self) -> int:
-        """Move newly observed process threads off the reserved core; return count moved."""
+        """Move newly observed process threads off reserved executor cores; return count moved."""
         moved = 0
         try:
             tids = [int(t) for t in os.listdir("/proc/self/task")]
@@ -309,6 +374,8 @@ class ExecutorThreadPin:
             try:
                 current = os.sched_getaffinity(tid)
                 remaining = current - self._reserved_cpus
+                if not remaining:
+                    remaining = current - self._own_reserved_cpus
                 if remaining and remaining != current:
                     os.sched_setaffinity(tid, remaining)
                     moved += 1

@@ -47,6 +47,7 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     AttentionLayerConfig,
     BufferConfig,
+    DataRole,
     LayerId,
     PageIndexMode,
 )
@@ -353,6 +354,15 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
             f"max_input_tokens={self._ml4_max_input_tokens}, "
             f"sharers {self.kv_sharer_layers} read their GPU source's latent"
         )
+
+    def get_disagg_pool_view_partition(
+        self, layer_id: LayerId, role: DataRole
+    ) -> tuple[str, int] | None:
+        """Keep all head-independent INDEX_KEY layers in a single contiguous transfer view."""
+        partition = super().get_disagg_pool_view_partition(layer_id, role)
+        if role == Role.INDEX_KEY and partition is not None:
+            return partition[0], 0
+        return partition
 
     def _sparse_offload_stats_unit_bytes(self) -> int:
         return TOKEN_BYTES
