@@ -800,6 +800,7 @@ class PerfGraphOrchestrator:
         self.waiting_job_stall_cooldown_s = max(0.0, float(waiting_job_stall_cooldown_s))
         self._waiting_job_seen_at: dict[str, tuple[str, float]] = {}
         self._waiting_job_stall_checked: dict[str, tuple[str, float]] = {}
+        self._waiting_job_next_probe_at: dict[str, tuple[str, float]] = {}
         self._last_free_gpus: int | None = None
 
         self._graph_lock = threading.RLock()
@@ -1073,6 +1074,7 @@ class PerfGraphOrchestrator:
                 task.waiting_since = utc_now()
                 self._waiting_job_seen_at[tid] = (new_job_id, time.time())
                 self._waiting_job_stall_checked.pop(tid, None)
+                self._waiting_job_next_probe_at.pop(tid, None)
                 graph_dirty = True
                 self._log(
                     f"[executor] rebound waiting_job for {tid}: {old_job_id} -> {new_job_id} "
@@ -1106,6 +1108,7 @@ class PerfGraphOrchestrator:
                 task.waiting_since = ""
                 self._waiting_job_seen_at.pop(tid, None)
                 self._waiting_job_stall_checked.pop(tid, None)
+                self._waiting_job_next_probe_at.pop(tid, None)
                 self._resumed.add(tid)
                 graph_dirty = True
                 events_dirty = True
@@ -1547,6 +1550,7 @@ class PerfGraphOrchestrator:
             task.waiting_since = ""
             self._waiting_job_seen_at.pop(task.id, None)
             self._waiting_job_stall_checked.pop(task.id, None)
+            self._waiting_job_next_probe_at.pop(task.id, None)
             self._resumed.add(task.id)
             woken.append(task.id)
             self._log(
@@ -1753,6 +1757,7 @@ class PerfGraphOrchestrator:
                     task.waiting_since = utc_now()
                     self._waiting_job_seen_at[task.id] = (job_id, time.time())
                     self._waiting_job_stall_checked.pop(task.id, None)
+                    self._waiting_job_next_probe_at.pop(task.id, None)
                 task.fork_from = (
                     outcome.fork_from or str(outcome.payload.get("fork_from") or "").strip()
                 )
@@ -2198,6 +2203,9 @@ class PerfGraphOrchestrator:
         for tid in list(self._waiting_job_stall_checked):
             if active_waiting.get(tid) != self._waiting_job_stall_checked[tid][0]:
                 self._waiting_job_stall_checked.pop(tid, None)
+        for tid in list(self._waiting_job_next_probe_at):
+            if active_waiting.get(tid) != self._waiting_job_next_probe_at[tid][0]:
+                self._waiting_job_next_probe_at.pop(tid, None)
 
         if not active_waiting:
             return
@@ -2220,6 +2228,9 @@ class PerfGraphOrchestrator:
                 and (now_mono - prev_check[1]) < self.waiting_job_stall_cooldown_s
             ):
                 continue
+            next_probe = self._waiting_job_next_probe_at.get(task.id)
+            if next_probe is not None and next_probe[0] == job_id and now_mono < next_probe[1]:
+                continue
             if self._has_queued_stall_incident(task.id, job_id):
                 continue
 
@@ -2232,6 +2243,11 @@ class PerfGraphOrchestrator:
                 else None
             )
             if idle_for_s is not None and idle_for_s < self.waiting_job_stall_s:
+                remaining_s = max(0.0, self.waiting_job_stall_s - idle_for_s)
+                self._waiting_job_next_probe_at[task.id] = (
+                    job_id,
+                    now_mono + min(remaining_s, 300.0),
+                )
                 continue
 
             state = str(probe.get("state") or "unknown").strip()
