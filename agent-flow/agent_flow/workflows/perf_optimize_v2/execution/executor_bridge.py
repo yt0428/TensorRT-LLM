@@ -747,6 +747,28 @@ def _sha_prefix_match(expected: str, observed: str) -> bool:
     return obs.startswith(exp) or exp.startswith(obs)
 
 
+_KNOWN_OUTPUT_SUBDIRS: tuple[str, ...] = (
+    "candidate",
+    "control",
+    "bench",
+    "l1",
+    "l2",
+    "profile",
+    "sweep",
+)
+_CONTROL_ARTIFACT_NAMES: frozenset[str] = frozenset(
+    {
+        RUN_REQUEST_FILENAME,
+        EXECUTOR_JOB_FILENAME,
+        CANONICAL_CONFIG_FILENAME,
+        BASELINE_CONFIG_FILENAME,
+        DISAGG_SPEC_FILENAME,
+        "provenance.json",
+        CONTROL_PROVENANCE_FILENAME,
+    }
+)
+
+
 def inspect_collected_outputs(
     out_dir: str | Path,
     *,
@@ -769,9 +791,22 @@ def inspect_collected_outputs(
     control_prov_paths: list[Path] = []
 
     if root.is_dir():
-        for path in sorted(root.rglob("*")):
-            if not path.is_file():
+        discovered_files: set[Path] = set()
+        for path in root.rglob("*"):
+            if path.is_file():
+                discovered_files.add(path)
+        # Direct-stat standard output subdirs so stale FUSE/SSHFS readdir(root) caches
+        # cannot hide newly created directories (e.g. candidate/ or l1/).
+        for subdir_name in _KNOWN_OUTPUT_SUBDIRS:
+            sub = root / subdir_name
+            try:
+                if sub.is_dir():
+                    for path in sub.rglob("*"):
+                        if path.is_file():
+                            discovered_files.add(path)
+            except OSError:
                 continue
+        for path in sorted(discovered_files):
             rel = str(path.relative_to(root))
             if rel.startswith(".stage/"):
                 continue
@@ -1020,6 +1055,8 @@ class AgentDrivenExecutor:
         capacity_gpus: int | None = None,
         baseline_recipe_sha1: str = "",
         exclude_nodes_fn: Callable[[str], Sequence[str]] | None = None,
+        output_settle_timeout_s: float = 25.0,
+        output_settle_poll_s: float = 2.0,
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.ops_memory = ops_memory
@@ -1050,6 +1087,8 @@ class AgentDrivenExecutor:
         self.baseline_recipe_sha1 = str(baseline_recipe_sha1 or "").strip().lower()
         self._baseline_recipe_by_id: dict[str, str] = {}
         self.exclude_nodes_fn = exclude_nodes_fn
+        self.output_settle_timeout_s = max(0.0, float(output_settle_timeout_s))
+        self.output_settle_poll_s = max(0.01, float(output_settle_poll_s))
         self._lock = threading.RLock()
         self._jobs: dict[str, dict[str, Any]] = {}
 
@@ -2028,7 +2067,9 @@ class AgentDrivenExecutor:
             done=False, rc=None, reason="pending", detail="", watch_path=watch_path, out_dir=out_dir
         )
 
-    def _collect_run(self, meta: Mapping[str, Any], *, rc: int | None = None) -> dict[str, Any]:
+    def _collect_run(
+        self, meta: Mapping[str, Any], *, rc: int | None = None, default_phase: str = ""
+    ) -> dict[str, Any]:
         job_id = str(meta.get("job_id") or "").strip()
         site_id = str(meta.get("site_id") or "").strip()
         out_raw = str(meta.get("out_dir") or meta.get("local_out_dir") or "").strip()
@@ -2041,7 +2082,10 @@ class AgentDrivenExecutor:
                     break
             except OSError:
                 continue
-        if remote_out_raw:
+
+        def _sync_remote_out() -> None:
+            if not remote_out_raw:
+                return
             for remote_cand in self._candidate_local_paths(remote_out_raw, site_id=site_id):
                 try:
                     if remote_cand.is_dir() and remote_cand.resolve() != local_out.resolve():
@@ -2049,6 +2093,8 @@ class AgentDrivenExecutor:
                         break
                 except OSError:
                     continue
+
+        _sync_remote_out()
         watch_raw = str(meta.get("watch_path") or "").strip()
         if not watch_raw and job_id and meta.get("spool"):
             watch_raw = str(Path(str(meta["spool"])) / "done" / f"{job_id}.rc")
@@ -2113,14 +2159,72 @@ class AgentDrivenExecutor:
             or (loaded_request.baseline_commit_sha if loaded_request is not None else "")
             or ""
         ).strip()
-        inspected = inspect_collected_outputs(
-            local_out,
-            run_spec=run_spec,
-            baseline_recipe_sha1=eff_baseline_recipe_sha1,
-            expected_baseline_commit_sha=expected_baseline_sha,
-            exclude_paths=[local_watch, local_watch.with_suffix(".json")] if watch_raw else (),
-            watch_path=local_watch if watch_raw else None,
+        phase = (
+            str(
+                meta.get("phase")
+                or (loaded_request.phase if loaded_request is not None else "")
+                or default_phase
+            )
+            .strip()
+            .lower()
         )
+        is_paired_ab = (
+            phase == "ab_sanity"
+            or bool(expected_baseline_sha)
+            or bool(meta.get("paired_ab_rounds"))
+            or (loaded_request is not None and loaded_request.paired_ab_rounds > 0)
+        )
+        exclude_paths = [local_watch, local_watch.with_suffix(".json")] if watch_raw else ()
+
+        def _inspect_once() -> dict[str, Any]:
+            return inspect_collected_outputs(
+                local_out,
+                run_spec=run_spec,
+                baseline_recipe_sha1=eff_baseline_recipe_sha1,
+                expected_baseline_commit_sha=expected_baseline_sha,
+                exclude_paths=exclude_paths,
+                watch_path=local_watch if watch_raw else None,
+            )
+
+        def _missing_expected_outputs(insp: Mapping[str, Any]) -> str:
+            if is_paired_ab or insp["control_output_paths"]:
+                if not insp["candidate_output_paths"]:
+                    return "paired A/B run exited rc=0 without candidate benchmark outputs"
+                if is_paired_ab and not insp["control_output_paths"]:
+                    return "paired A/B run exited rc=0 without control benchmark outputs"
+            elif phase in ("bench", "ab_sanity", "sweep", "milestone"):
+                if not insp["raw_result_paths"]:
+                    return f"{phase} run exited rc=0 without benchmark output files"
+            return ""
+
+        def _needs_settle(insp: Mapping[str, Any]) -> bool:
+            if not (done and eff_rc == 0):
+                return False
+            if _missing_expected_outputs(insp):
+                return True
+            if run_spec is not None and insp["provenance"] is None:
+                return True
+            if phase == "profile" and not insp["raw_result_paths"]:
+                has_non_control = any(
+                    Path(rel).name.lower() not in _CONTROL_ARTIFACT_NAMES
+                    for rel in insp["artifacts"]
+                )
+                if not has_non_control:
+                    return True
+            return False
+
+        inspected = _inspect_once()
+        if _needs_settle(inspected) and self.output_settle_timeout_s > 0.0:
+            deadline = time.monotonic() + self.output_settle_timeout_s
+            step_s = self.output_settle_poll_s
+            while _needs_settle(inspected) and time.monotonic() < deadline:
+                sleep_for = min(step_s, max(0.0, deadline - time.monotonic()))
+                if sleep_for > 0.0:
+                    time.sleep(sleep_for)
+                step_s = min(step_s * 1.5, 5.0)
+                _sync_remote_out()
+                inspected = _inspect_once()
+
         artifacts = dict(inspected["artifacts"])
         artifacts.setdefault("job_id", job_id)
         artifacts.setdefault("out_dir", str(local_out))
@@ -2153,9 +2257,14 @@ class AgentDrivenExecutor:
                 if detail
                 else "; ".join(violations)
             )
+        missing_output_reason = (
+            _missing_expected_outputs(inspected) if (done and eff_rc == 0) else ""
+        )
+        if missing_output_reason:
+            detail = f"{detail}; {missing_output_reason}" if detail else missing_output_reason
 
         result: dict[str, Any] = {
-            "ok": done and eff_rc == 0 and provenance_ok is True,
+            "ok": done and eff_rc == 0 and provenance_ok is True and not missing_output_reason,
             "rc": eff_rc,
             "provenance_ok": provenance_ok,
             "recipe_drifted": bool(inspected["recipe_drifted"]),
@@ -2201,25 +2310,25 @@ class AgentDrivenExecutor:
         self, meta: Mapping[str, Any], *, rc: int | None = None
     ) -> dict[str, Any]:
         """Verify provenance and inspect collected outputs for a candidate benchmark."""
-        return self._collect_run(meta, rc=rc)
+        return self._collect_run(meta, rc=rc, default_phase="bench")
 
     def collect_sweep_plan(
         self, meta: Mapping[str, Any], *, rc: int | None = None
     ) -> dict[str, Any]:
         """Verify provenance and inspect collected outputs for a frontier sweep plan."""
-        return self._collect_run(meta, rc=rc)
+        return self._collect_run(meta, rc=rc, default_phase="sweep")
 
     def collect_profile_capture(
         self, meta: Mapping[str, Any], *, rc: int | None = None
     ) -> dict[str, Any]:
         """Verify provenance and inspect collected outputs for a profile capture."""
-        return self._collect_run(meta, rc=rc)
+        return self._collect_run(meta, rc=rc, default_phase="profile")
 
     def collect_milestone_reconcile(
         self, meta: Mapping[str, Any], *, rc: int | None = None
     ) -> dict[str, Any]:
         """Verify provenance and inspect collected outputs for an L2 milestone reconcile."""
-        return self._collect_run(meta, rc=rc)
+        return self._collect_run(meta, rc=rc, default_phase="milestone")
 
 
 __all__ = [

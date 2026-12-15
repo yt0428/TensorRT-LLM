@@ -4937,6 +4937,14 @@ class PerfOptimizeV2Workflow:
                 ]
         if not cand_samples:
             if not provenance_failed:
+                self.log(
+                    f"[check-runner] no candidate benchmark samples parsed for "
+                    f"{target_task_id}@{tip_sha[:8]} (rc={raw_res.get('rc')}, "
+                    f"ok={raw_res.get('ok')}, provenance_ok={raw_res.get('provenance_ok')}, "
+                    f"raw_result_paths={len(raw_res.get('raw_result_paths') or ())}, "
+                    f"control_output_paths={len(raw_res.get('control_output_paths') or ())}); "
+                    "skipping BenchReceipt issuance"
+                )
                 return None, False
             failed_requests = max(
                 cand_failed + ctrl_failed, int(raw_res.get("failed_requests", 0) or 0)
@@ -5446,11 +5454,22 @@ class PerfOptimizeV2Workflow:
                 and isinstance(raw_res.get("y_value"), (int, float))
             )
         )
-        if (job_rc == 124) or (
-            raw_res.get("ok") is False
-            and not has_any_bench_output
-            and raw_res.get("provenance_ok") is not False
-        ):
+        stage = str(ctx.get("stage") or "single_arm")
+        has_control_outputs = bool(
+            raw_res.get("control_output_paths")
+            or raw_res.get("control_output_path")
+            or raw_res.get("baseline_output_path")
+        )
+        missing_paired_control = (
+            stage == "paired_ab"
+            and bool(ctx.get("paired_ab_with_control"))
+            and not has_control_outputs
+            and raw_res.get("ok") is False
+        )
+
+        def _blocked_missing_bench_outputs(
+            reason_prefix: str,
+        ) -> tuple[WorkerOutcome, None, dict[str, Any]]:
             self._clear_async_job(task.id)
             rec_job_id = str(async_rec.get("job_id") or raw_res.get("job_id") or "").strip()
             detail = str(
@@ -5465,35 +5484,39 @@ class PerfOptimizeV2Workflow:
                 meta=async_rec.get("meta") if isinstance(async_rec.get("meta"), Mapping) else None,
             )
             self.log(
-                f"[check-runner] transient bench failure/timeout for {target_id} "
-                f"(job={rec_job_id}, rc={job_rc}, blame={attribution.blame}): {detail}; "
-                "returning BLOCKED(environment)"
+                f"[check-runner] transient bench failure/missing outputs for {target_id} "
+                f"(job={rec_job_id}, rc={job_rc}, ok={raw_res.get('ok')}, "
+                f"cand_out={has_any_bench_output}, ctrl_out={has_control_outputs}, "
+                f"blame={attribution.blame}): {detail}; returning BLOCKED(environment)"
             )
             return (
                 WorkerOutcome(
                     decision="BLOCKED",
                     blocked_reason="environment",
-                    summary=(
-                        f"async bench job {rec_job_id or target_id} did not produce benchmark "
-                        f"outputs (rc={job_rc}): {detail}"
-                    ),
+                    summary=f"async bench job {rec_job_id or target_id} {reason_prefix} (rc={job_rc}): {detail}",
                     payload={**dict(raw_res), "failure_attribution": attribution.to_dict()},
                 ),
                 None,
                 ctx,
             )
 
+        if (
+            (job_rc == 124)
+            or (not has_any_bench_output and raw_res.get("provenance_ok") is not False)
+            or (missing_paired_control and raw_res.get("provenance_ok") is not False)
+        ):
+            reason_prefix = (
+                "did not produce paired A/B control arm outputs"
+                if (has_any_bench_output and missing_paired_control)
+                else "did not produce benchmark outputs"
+            )
+            return _blocked_missing_bench_outputs(reason_prefix)
+
         assert self.integrator is not None
         tree = self.integrator.tree(target_id)
         branch = str(ctx.get("branch") or self.integrator.branch(target_id))
         bench_commit_sha = str(ctx.get("commit_sha") or _git_stdout(tree, "rev-parse", branch))
-        stage = str(ctx.get("stage") or "single_arm")
         submit_fn = pair[0] if pair is not None else None
-        has_control_outputs = bool(
-            raw_res.get("control_output_paths")
-            or raw_res.get("control_output_path")
-            or raw_res.get("baseline_output_path")
-        )
         legacy_single_arm_ab = (
             stage == "paired_ab"
             and not bool(ctx.get("paired_ab_with_control"))
@@ -5537,6 +5560,13 @@ class PerfOptimizeV2Workflow:
                 summary_prefix=f"submitted async paired-AB bench job for {target_id}",
             )
             return waiting, None, ctx
+
+        if (
+            receipt is None
+            and self.preflight_result is not None
+            and self._receipt_hmac_key is not None
+        ):
+            return _blocked_missing_bench_outputs("produced no parseable benchmark samples")
 
         self._clear_async_job(task.id)
         return None, receipt, ctx

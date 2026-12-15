@@ -6893,3 +6893,190 @@ def test_executor_dispatch_empty_slurm_id_and_invalid_decision_handle_adoption(
     scenario["mode"] = "bad_decision_no_handle"
     with pytest.raises(ExecutorDispatchError):
         wf._dispatch_run_request_via_executor(_make_req("req-fail-03", "bad_decision_no_handle"))
+
+
+def test_collect_async_bench_missing_outputs_returns_blocked_instead_of_missing_receipt(
+    tmp_path: Path,
+) -> None:
+    """Missing/unparsable rc=0 bench outputs return BLOCKED(environment), never silent receipt=None."""
+    from types import SimpleNamespace
+
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_empty_rc0"
+    spool = tmp_path / "spool"
+    (spool / "done").mkdir(parents=True)
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=spool)
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    ctrl_json = tmp_path / "control.json"
+    ctrl_json.write_text(
+        json.dumps(
+            {
+                "output_token_throughput_per_user": {"avg": 103.1},
+                "output_token_throughput": {"avg": 113907.4},
+                "request_count": {"avg": 100},
+                "error_request_count": {"avg": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    corrupt_json = tmp_path / "corrupt.json"
+    corrupt_json.write_text("{not-valid-json", encoding="utf-8")
+
+    mode = {"case": "empty_ok_true"}
+
+    def _collect(meta: Mapping[str, Any], *, rc: int | None = None) -> dict[str, Any]:
+        if mode["case"] == "empty_ok_true":
+            # Exact SSHFS dcache race signature: rc=0, ok=True, provenance_ok=True, control present,
+            # candidate/raw_result_paths empty!
+            return {
+                "ok": True,
+                "rc": 0,
+                "provenance_ok": True,
+                "control_output_paths": [str(ctrl_json)],
+                "raw_result_paths": [],
+                "job_id": str(meta.get("job_id") or ""),
+                "detail": "job completed with rc=0",
+            }
+        return {
+            "ok": True,
+            "rc": 0,
+            "provenance_ok": True,
+            "raw_result_paths": [str(corrupt_json)],
+            "job_id": str(meta.get("job_id") or ""),
+            "detail": "job completed with rc=0",
+        }
+
+    logs: list[str] = []
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        backend=FakeDevinBackend(lambda _r, _p: "ok"),
+        spool_executor=SimpleNamespace(
+            submit_bench_candidate=lambda **_kw: {"job_id": "j-ab", "spool": str(spool)},
+            collect_bench_candidate=_collect,
+        ),
+        log=logs.append,
+        enable_challenger=False,
+    )
+    wf.preflight()
+    assert wf.integrator is not None
+    wt = wf.integrator.open("opt-sshfs")
+    (wt / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x * 9\n", encoding="utf-8"
+    )
+    _git(wt, "add", "models/fast_op.py")
+    _git(wt, "commit", "-s", "-m", "candidate")
+    tip_sha = _git(wt, "rev-parse", "HEAD")
+
+    task = PerfTask(id="opt-sshfs", kind="optimize", goal="test sshfs race", gpus=4)
+    (spool / "done" / "ab-race-1.rc").write_text("0\n", encoding="utf-8")
+
+    # Case A: rc=0, ok=True, provenance_ok=True, empty candidate outputs -> BLOCKED(environment).
+    wf._suspend_async_job(
+        task,
+        phase="verify_and_land",
+        meta={"job_id": "ab-race-1", "spool": str(spool)},
+        raw_submit={"job_id": "ab-race-1", "spool": str(spool)},
+        context={
+            "target_task_id": "opt-sshfs",
+            "branch": wf.integrator.branch("opt-sshfs"),
+            "commit_sha": tip_sha,
+            "stage": "paired_ab",
+            "paired_ab_with_control": True,
+        },
+        summary_prefix="paired ab",
+    )
+    saved = wf._read_async_job(task.id)
+    assert saved is not None
+    out_a, rcpt_a, _ = wf._collect_async_bench_candidate(task, saved, job_rc=0, poll_verified=True)
+    assert out_a is not None
+    assert out_a.decision == "BLOCKED"
+    assert out_a.blocked_reason == "environment"
+    assert rcpt_a is None
+    assert any("transient bench failure/missing outputs" in ln for ln in logs)
+
+    # Case B: unparsable harness output -> BLOCKED(environment) instead of silent receipt=None.
+    mode["case"] = "corrupt_json"
+    wf._suspend_async_job(
+        task,
+        phase="verify_and_land",
+        meta={"job_id": "ab-race-1", "spool": str(spool)},
+        raw_submit={"job_id": "ab-race-1", "spool": str(spool)},
+        context={
+            "target_task_id": "opt-sshfs",
+            "branch": wf.integrator.branch("opt-sshfs"),
+            "commit_sha": tip_sha,
+            "stage": "single_arm",
+        },
+        summary_prefix="single arm",
+    )
+    saved_b = wf._read_async_job(task.id)
+    assert saved_b is not None
+    out_b, rcpt_b, _ = wf._collect_async_bench_candidate(
+        task, saved_b, job_rc=0, poll_verified=True
+    )
+    assert out_b is not None
+    assert out_b.decision == "BLOCKED"
+    assert out_b.blocked_reason == "environment"
+    assert "no parseable benchmark samples" in out_b.summary
+    assert rcpt_b is None
+
+    # Direct call to _build_and_sign_bench_receipt with empty samples logs a clear warning.
+    logs.clear()
+    rcpt_c, needs_ab = wf._build_and_sign_bench_receipt(
+        task,
+        "opt-sshfs",
+        tip_sha,
+        {"ok": True, "rc": 0, "provenance_ok": True, "raw_result_paths": []},
+    )
+    assert rcpt_c is None and needs_ab is False
+    assert any("no candidate benchmark samples parsed" in ln for ln in logs)
+
+
+def test_orchestrator_throttles_probe_job_progress_on_healthy_waiting_job(tmp_path: Path) -> None:
+    """Healthy waiting_job does not hammer probe_job_progress on every poll tick."""
+    from agent_flow.workflows.perf_optimize_v2.run.graph import PerfGraph, PerfTask
+    from agent_flow.workflows.perf_optimize_v2.run.orchestrator import (
+        CallbackPerfServices,
+        PerfGraphOrchestrator,
+        PlannerAnswer,
+        WorkerOutcome,
+    )
+
+    ws = tmp_path / "ws_probe_throttle"
+    ws.mkdir()
+    probe_calls: list[str] = []
+
+    def _probe(task: PerfTask, job_id: str, spool: str) -> dict[str, Any]:
+        probe_calls.append(job_id)
+        return {"state": "running", "idle_for_s": 5.0}
+
+    services = CallbackPerfServices(
+        plan_fn=lambda _ev: PlannerAnswer(decision="DONE", summary="done"),
+        run_task_fn=lambda _t, _r=None: WorkerOutcome(decision="DONE", summary="ok"),
+        probe_job_progress_fn=_probe,
+    )
+    orch = PerfGraphOrchestrator(
+        services,
+        ws,
+        on_executor_incident=lambda _inc: {"decision": "OPS_ACTION_APPLIED"},
+        waiting_job_stall_s=60.0,
+        waiting_job_stall_cooldown_s=300.0,
+    )
+    orch.graph = PerfGraph(
+        tasks=[
+            PerfTask(
+                id="opt-healthy",
+                kind="optimize",
+                goal="long healthy bench",
+                status="waiting_job",
+                waiting_job_id="ab-healthy-1",
+                waiting_spool=str(tmp_path / "spool"),
+                waiting_since="2020-01-01T00:00:00Z",
+            )
+        ]
+    )
+    for _ in range(5):
+        orch._check_waiting_job_stalls()
+    assert probe_calls == ["ab-healthy-1"]

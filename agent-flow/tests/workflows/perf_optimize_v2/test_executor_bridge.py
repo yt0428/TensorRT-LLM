@@ -1850,3 +1850,200 @@ def test_probe_job_progress_pending_running_done_and_activity_mtime(tmp_path: Pa
     snap3 = agent_exec.probe_job_progress(task, job_id, str(spool))
     assert snap3["state"] == "running"
     assert snap3["idle_for_s"] is not None and float(snap3["idle_for_s"]) >= 290.0
+
+
+def test_inspect_collected_outputs_direct_stats_known_subdirs_bypassing_stale_rglob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct-stat of standard subdirs recovers candidate/ and l1/ even when root rglob is stale."""
+    out_dir = tmp_path / "ab_out"
+    ctrl_json = _write_aiperf_summary(
+        out_dir / "control" / "profile_export_aiperf.json", x_value=103.1, y_value=113907.4
+    )
+    cand_json = _write_aiperf_summary(
+        out_dir / "candidate" / "profile_export_aiperf.json", x_value=106.5, y_value=109217.9
+    )
+    l1_json = out_dir / "l1" / "l1_logits_check.json"
+    l1_json.parent.mkdir(parents=True, exist_ok=True)
+    l1_json.write_text(json.dumps({"ok": True}), encoding="utf-8")
+    (out_dir / "provenance.json").write_text(
+        json.dumps({"ok": True, "commit_sha": COMMIT_A}), encoding="utf-8"
+    )
+    (out_dir / "control_provenance.json").write_text(
+        json.dumps({"ok": True, "commit_sha": COMMIT_B}), encoding="utf-8"
+    )
+
+    real_rglob = Path.rglob
+
+    def _stale_root_rglob(self: Path, pattern: str):
+        # Simulate stale SSHFS readdir(out/) that only returns control/ + control_provenance.json
+        # and misses newly created candidate/ and l1/ directories.
+        if self == out_dir:
+            return iter([ctrl_json, out_dir / "control_provenance.json"])
+        return real_rglob(self, pattern)
+
+    monkeypatch.setattr(Path, "rglob", _stale_root_rglob)
+
+    inspected = inspect_collected_outputs(out_dir, expected_baseline_commit_sha=COMMIT_B)
+    assert inspected["provenance_ok"] is True
+    assert inspected["control_output_paths"] == [str(ctrl_json)]
+    assert inspected["candidate_output_paths"] == [str(cand_json)]
+    assert inspected["raw_result_paths"] == [str(cand_json)]
+    assert inspected["logits_result_path"] == str(l1_json)
+
+
+def test_collect_run_settles_delayed_outputs_and_marks_empty_rc0_not_ok(tmp_path: Path) -> None:
+    """_collect_run retries while FUSE/SSHFS outputs settle and never returns ok=True on empty rc=0."""
+    import threading
+
+    ws = tmp_path / "ws_settle"
+    ops = OpsMemoryStore(ws / "ops_memory")
+    spool = tmp_path / "spool"
+    (spool / "done").mkdir(parents=True)
+
+    def _dispatch(req: RunRequest) -> ExecutorJobHandle:
+        jid = req.request_id
+        return ExecutorJobHandle(
+            job_id=jid,
+            watch_path=str(spool / "done" / f"{jid}.rc"),
+            out_dir=req.out_dir,
+            site_id="site_a",
+            exec_recipe_id=req.run_spec.exec_recipe_id if req.run_spec else "",
+            exec_recipe_sha1=req.run_spec.exec_recipe_sha1 if req.run_spec else "",
+        )
+
+    exec_bridge = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=_dispatch,
+        output_settle_timeout_s=1.0,
+        output_settle_poll_s=0.02,
+    )
+
+    # 1. Delayed paired A/B candidate arm appears during settle window -> collected cleanly with ok=True.
+    ab_out = ws / "tasks" / "opt-settle" / "bench" / "paired_ab"
+    meta = exec_bridge.submit_bench_candidate(
+        PerfTask(id="opt-settle", kind="verify_and_land", goal="settle"),
+        commit_sha=COMMIT_A,
+        baseline_commit_sha=COMMIT_B,
+        paired_ab=True,
+        runner_dir=ws / "runner",
+        out_dir=ab_out,
+        gpus=8,
+    )
+    req = RunRequest.read_json(Path(meta["request_path"]))
+    assert req.run_spec is not None
+    ctrl_json = _write_aiperf_summary(
+        ab_out / "control" / "profile_export_aiperf.json", x_value=103.1, y_value=113907.4
+    )
+    (ab_out / "control_provenance.json").write_text(
+        json.dumps({"ok": True, "commit_sha": COMMIT_B}), encoding="utf-8"
+    )
+    (ab_out / "provenance.json").write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "commit_sha": COMMIT_A,
+                "config_sha256": req.run_spec.expected_config_sha256,
+                "nonce": req.run_spec.nonce,
+                "exec_recipe_sha1": req.run_spec.exec_recipe_sha1,
+                "actual_gpus": 8,
+                "env": dict(req.run_spec.locked_env),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (spool / "done" / f"{meta['job_id']}.rc").write_text("0\n", encoding="utf-8")
+
+    cand_target = ab_out / "candidate" / "profile_export_aiperf.json"
+
+    def _delayed_write() -> None:
+        time.sleep(0.08)
+        _write_aiperf_summary(cand_target, x_value=106.5, y_value=115000.0)
+
+    writer = threading.Thread(target=_delayed_write, daemon=True)
+    writer.start()
+    collected = exec_bridge.collect_bench_candidate(meta, rc=0)
+    writer.join(timeout=2.0)
+
+    assert collected["ok"] is True
+    assert collected["provenance_ok"] is True
+    assert collected["control_output_paths"] == [str(ctrl_json)]
+    assert collected["candidate_output_paths"] == [str(cand_target)]
+    assert collected["raw_result_paths"] == [str(cand_target)]
+
+    # 2. Permanently missing candidate arm on paired A/B rc=0 -> ok=False (provenance_ok stays True).
+    fast_exec = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=_dispatch,
+        output_settle_timeout_s=0.05,
+        output_settle_poll_s=0.02,
+    )
+    ab_out_miss = ws / "tasks" / "opt-miss" / "bench" / "paired_ab"
+    meta_miss = fast_exec.submit_bench_candidate(
+        PerfTask(id="opt-miss", kind="verify_and_land", goal="miss"),
+        commit_sha=COMMIT_A,
+        baseline_commit_sha=COMMIT_B,
+        paired_ab=True,
+        runner_dir=ws / "runner",
+        out_dir=ab_out_miss,
+        gpus=8,
+    )
+    req_miss = RunRequest.read_json(Path(meta_miss["request_path"]))
+    assert req_miss.run_spec is not None
+    _write_aiperf_summary(
+        ab_out_miss / "control" / "profile_export_aiperf.json", x_value=103.1, y_value=113907.4
+    )
+    (ab_out_miss / "control_provenance.json").write_text(
+        json.dumps({"ok": True, "commit_sha": COMMIT_B}), encoding="utf-8"
+    )
+    (ab_out_miss / "provenance.json").write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "commit_sha": COMMIT_A,
+                "config_sha256": req_miss.run_spec.expected_config_sha256,
+                "nonce": req_miss.run_spec.nonce,
+                "exec_recipe_sha1": req_miss.run_spec.exec_recipe_sha1,
+                "actual_gpus": 8,
+                "env": dict(req_miss.run_spec.locked_env),
+            }
+        ),
+        encoding="utf-8",
+    )
+    collected_miss = fast_exec.collect_bench_candidate(meta_miss, rc=0)
+    assert collected_miss["ok"] is False
+    assert collected_miss["provenance_ok"] is True
+    assert collected_miss["raw_result_paths"] == []
+    assert "without candidate benchmark outputs" in collected_miss["detail"]
+
+    # 3. Single-arm bench rc=0 with zero output files -> ok=False.
+    bench_out_empty = ws / "tasks" / "opt-empty" / "bench"
+    meta_empty = fast_exec.submit_bench_candidate(
+        PerfTask(id="opt-empty", kind="verify_and_land", goal="empty"),
+        commit_sha=COMMIT_A,
+        runner_dir=ws / "runner",
+        out_dir=bench_out_empty,
+        gpus=4,
+    )
+    req_empty = RunRequest.read_json(Path(meta_empty["request_path"]))
+    assert req_empty.run_spec is not None
+    (bench_out_empty / "provenance.json").write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "commit_sha": COMMIT_A,
+                "config_sha256": req_empty.run_spec.expected_config_sha256,
+                "nonce": req_empty.run_spec.nonce,
+                "exec_recipe_sha1": req_empty.run_spec.exec_recipe_sha1,
+                "actual_gpus": 4,
+                "env": dict(req_empty.run_spec.locked_env),
+            }
+        ),
+        encoding="utf-8",
+    )
+    collected_empty = fast_exec.collect_bench_candidate(meta_empty, rc=0)
+    assert collected_empty["ok"] is False
+    assert collected_empty["provenance_ok"] is True
+    assert "without benchmark output files" in collected_empty["detail"]
