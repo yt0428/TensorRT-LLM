@@ -2280,48 +2280,39 @@ def _shared_cta(
                     n_here = cutlass.select_(n_here > cutlass.Int32(4), cutlass.Int32(4), n_here)
                     nrec = n_here * cutlass.Int32(M_MAX * UNITS_ROW)
                     rec0 = g * cutlass.Int32(4 * M_MAX * UNITS_ROW)
-                    done = cutlass.Int32(0)
-                    got = [[cutlass.Int32(0) for _ in range(3)] for _ in range(NZ_SH)]
-                    t0h = cutlass.Int64(0)
-                    while done == cutlass.Int32(0):
-                        t0h = _hang_tick(t0h)
-                        ok = cutlass.Boolean(True)
-                        for z in cutlass.range_constexpr(NZ_SH):
-                            qi = lane + cutlass.Int32(64 * z) + cutlass.Int32(32) * xi
-                            if qi < nrec:
+                    for z in cutlass.range_constexpr(NZ_SH):
+                        qi = lane + cutlass.Int32(64 * z) + cutlass.Int32(32) * xi
+                        if qi < nrec:
+                            rec_off = (rec0 + qi) * cutlass.Int32(4) + (
+                                hb_off if HB_REPL > 1 else 0
+                            )
+                            v4 = prims.load_ext(
+                                hbuf32.subview(rec_off),
+                                dtype=cutlass.Int32,
+                                count=4,
+                                order="relaxed",
+                                scope="gpu",
+                            )
+                            w0 = cutlass.Int32(v4[0])
+                            w1 = cutlass.Int32(v4[1])
+                            w2 = cutlass.Int32(v4[2])
+                            t0h = cutlass.Int64(0)
+                            while (
+                                ((w0 ^ tagv) | (w1 ^ tagv) | (w2 ^ tagv)) & cutlass.Int32(-16777216)
+                            ) != cutlass.Int32(0):
+                                t0h = _hang_tick(t0h)
+                                if cutlass.const_expr(B2_POLL_NS > 0):
+                                    _nanosleep(B2_POLL_NS)
                                 v4 = prims.load_ext(
-                                    hbuf32.subview(
-                                        (rec0 + qi) * cutlass.Int32(4)
-                                        + (hb_off if HB_REPL > 1 else 0)
-                                    ),
+                                    hbuf32.subview(rec_off),
                                     dtype=cutlass.Int32,
                                     count=4,
                                     order="relaxed",
                                     scope="gpu",
                                 )
-                                for wq in cutlass.range_constexpr(3):
-                                    got[z][wq] = cutlass.Int32(v4[wq])
-                                ok = ok & (
-                                    (
-                                        (
-                                            (got[z][0] ^ tagv)
-                                            | (got[z][1] ^ tagv)
-                                            | (got[z][2] ^ tagv)
-                                        )
-                                        & cutlass.Int32(-16777216)
-                                    )
-                                    == cutlass.Int32(0)
-                                )
-                        if prims.vote_sync(0xFFFFFFFF, ok, prims.VoteSync.BALLOT) == cutlass.Int32(
-                            -1
-                        ):
-                            done = cutlass.Int32(1)
-                        else:
-                            _nanosleep(B2_POLL_NS)
-                    for z in cutlass.range_constexpr(NZ_SH):
-                        qi = lane + cutlass.Int32(64 * z) + cutlass.Int32(32) * xi
-                        if qi < nrec:
-                            w0, w1, w2 = got[z][0], got[z][1], got[z][2]
+                                w0 = cutlass.Int32(v4[0])
+                                w1 = cutlass.Int32(v4[1])
+                                w2 = cutlass.Int32(v4[2])
                             rr = qi // cutlass.Int32(UNITS_ROW)
                             c = qi - rr * cutlass.Int32(UNITS_ROW)
                             t2 = c >> cutlass.Int32(4)

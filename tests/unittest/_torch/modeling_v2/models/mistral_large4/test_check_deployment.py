@@ -1083,8 +1083,8 @@ def test_ml4_executor_events_gc_lifecycle_and_retention_priority_clamp() -> None
     assert rh.PIN_REFRESH_ITERS == 16384
     tp_hooks = rh.build_tp_runtime_hooks(SimpleNamespace(local_rank=0))
     dep_hooks = rh.build_dep_runtime_hooks(SimpleNamespace(local_rank=0, enable_attention_dp=True))
-    assert tp_hooks.executor_events.disable_gc is True
-    assert dep_hooks.executor_events.disable_gc is False
+    assert tp_hooks.executor_events._disable_gc is True
+    assert dep_hooks.executor_events._disable_gc is False
 
     was_enabled = gc.isenabled()
     gc.enable()
@@ -1114,6 +1114,7 @@ def test_ml4_executor_events_gc_lifecycle_and_retention_priority_clamp() -> None
         prompt_len=32768,
         py_conversation_params=SimpleNamespace(conversation_id="conv-nb4"),
         py_retention_config=None,
+        kv_cache_retention_config=None,
     )
     mgr._ml4_cold_tier_offload_min_priority = 90
     cfg90 = mgr._retention_config_for_request(req)

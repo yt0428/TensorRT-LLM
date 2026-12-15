@@ -118,7 +118,7 @@ _TP8_EARLY0_BY_M = (0, 1, 1, 1, 1, 1, 1, 1)
 _TP8_LATE_TRIGGER_BY_M = (0, 1, 1, 1, 0, 1, 0, 0)
 _TP8_LG_REPL_BY_M = (32, 16, 16, 16, 32, 32, 32, 32)
 _TP8_B2_POLL_NS_BY_M = (0, 0, 0, 0, 0, 50, 0, 0)
-_TP8_SH_OFFLOAD_BY_M = (0, 0, 0, 1, 0, 0, 0, 0)
+_TP8_SH_OFFLOAD_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 
 _TP16_NSH_BY_M = (24, 24, 24, 24, 12, 24, 12, 12)
 _TP16_B2IMG_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
@@ -130,7 +130,7 @@ _TP16_EARLY0_BY_M = (1, 1, 1, 1, 1, 1, 1, 0)
 _TP16_LATE_TRIGGER_BY_M = (0, 1, 1, 1, 1, 1, 0, 1)
 _TP16_LG_REPL_BY_M = (32, 32, 16, 32, 32, 32, 32, 16)
 _TP16_B2_POLL_NS_BY_M = (0, 25, 0, 0, 0, 0, 0, 0)
-_TP16_SH_OFFLOAD_BY_M = (0, 0, 0, 1, 0, 0, 0, 1)
+_TP16_SH_OFFLOAD_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 
 _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
     1536: {
@@ -434,42 +434,29 @@ def make_phase_plan_host(
             n_p = min(4, g - 4 * p)
             total = n_p * u1_full * _S1
             keep_early0 = early0 and p == 0 and m_max >= 2
+            fc2 = [0] * num_ctas
+            for c in range(num_ctas):
+                if p >= lag:
+                    fc2[c] += nbs[c] * min(4, g - 4 * (p - lag)) * blk_bytes
+                if p == ng - 1 and not keep_early0:
+                    for q in range(max(0, ng - lag), ng):
+                        fc2[c] += int(tail_w * nbs[c] * min(4, g - 4 * q) * blk_bytes)
+                if no_fc1[c]:
+                    fc2[c] += big_w
+            items = _plan_fc1_group(
+                fc2, total, stages=_S1, item_bytes=item_bytes, fine=fine, no_fc1=no_fc1
+            )
+            ranges = []
+            i0 = 0
+            for cnt in items:
+                ranges.append((i0, i0 + cnt, cnt))
+                i0 += cnt
             if not cum_balance or keep_early0:
-                fc2 = [0] * num_ctas
-                for c in range(num_ctas):
-                    if p >= lag:
-                        fc2[c] += nbs[c] * min(4, g - 4 * (p - lag)) * blk_bytes
-                    if p == ng - 1 and not keep_early0:
-                        for q in range(max(0, ng - lag), ng):
-                            fc2[c] += int(tail_w * nbs[c] * min(4, g - 4 * q) * blk_bytes)
-                    if no_fc1[c]:
-                        fc2[c] += big_w
-                items = _plan_fc1_group(
-                    fc2, total, stages=_S1, item_bytes=item_bytes, fine=fine, no_fc1=no_fc1
-                )
-                i0 = 0
-                for c in range(num_ctas):
-                    cnt = items[c]
+                for c, (a, b, cnt) in enumerate(ranges):
                     if cnt:
-                        plan[g][c][p] = i0 | ((i0 + cnt) << 16)
+                        plan[g][c][p] = a | (b << 16)
                         cum_fc1[c] += cnt * item_bytes
-                    i0 += cnt
             else:
-                load = [
-                    (big_w if no_fc1[c] else 0) + cum_fc1[c] + (tot_fc2[c] * (p + 1)) // ng
-                    for c in range(num_ctas)
-                ]
-                order = sorted(range(num_ctas), key=lambda c: (no_fc1[c], load[c], c))
-                eff_ord = [load[c] for c in order]
-                no_fc1_ord = [no_fc1[c] for c in order]
-                items_ord = _plan_fc1_group(
-                    eff_ord, total, stages=_S1, item_bytes=item_bytes, fine=fine, no_fc1=no_fc1_ord
-                )
-                ranges = []
-                i0 = 0
-                for cnt in items_ord:
-                    ranges.append((i0, i0 + cnt, cnt))
-                    i0 += cnt
                 ranges.sort(key=lambda r: -r[2])
                 ctas_by_load = sorted(
                     range(num_ctas), key=lambda c: (no_fc1[c], cum_fc1[c] + tot_fc2[c], c)

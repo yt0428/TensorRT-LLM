@@ -425,7 +425,7 @@ class Ml4ExecutorEvents:
         self.gil_switch_us = float(gil_switch_us)
         self.local_rank = local_rank
         self.freeze_gc = bool(freeze_gc)
-        self.disable_gc = bool(disable_gc)
+        self._disable_gc = bool(disable_gc)
         self.pin: Optional[ExecutorThreadPin] = None
         self._initial_affinity: Optional[set[int]] = None
         self._prev_switch_interval: Optional[float] = None
@@ -439,7 +439,7 @@ class Ml4ExecutorEvents:
             gc.collect()
             gc.freeze()
             self._gc_frozen = True
-        if self.disable_gc:
+        if self._disable_gc:
             self._gc_prev_enabled = gc.isenabled()
             if self._gc_prev_enabled:
                 gc.disable()
