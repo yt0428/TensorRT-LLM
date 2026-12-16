@@ -1349,7 +1349,13 @@ def build_passkey_prompt(length_tokens: int, passkey: str, nonce: str) -> str:
     )
 
 def query_completion(
-    base_url: str, model: str, prompt: str, max_tokens: int, timeout_s: float
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    timeout_s: float,
+    *,
+    min_tokens: int | None = None,
 ) -> tuple[str, float, int | None]:
     url = base_url.rstrip("/") + "/v1/completions"
     body = {
@@ -1359,8 +1365,17 @@ def query_completion(
         "temperature": 0.0,
         "echo": False,
     }
+    if min_tokens is not None and int(min_tokens) > 0:
+        body["min_tokens"] = int(min_tokens)
     t0 = time.monotonic()
-    payload = post_json(url, body, timeout_s)
+    try:
+        payload = post_json(url, body, timeout_s)
+    except urllib.error.HTTPError as exc:
+        if "min_tokens" in body and exc.code in (400, 422):
+            body.pop("min_tokens", None)
+            payload = post_json(url, body, timeout_s)
+        else:
+            raise
     dt = round(time.monotonic() - t0, 3)
     choices = payload.get("choices") or []
     text = ""
@@ -1508,6 +1523,7 @@ def main() -> int:
     parser.add_argument("--extra-suites", default="")
     parser.add_argument("--passkey-lengths", default="32768,131072")
     parser.add_argument("--natural-al-min", default="")
+    parser.add_argument("--natural-al-min-disagg", default="")
     parser.add_argument("--num-concurrent", type=int, default=32)
     parser.add_argument("--deployment", default="")
     parser.add_argument("--server-out-dir", default="")
@@ -1571,6 +1587,8 @@ def main() -> int:
     passkey_hot_cache_hit_observed = False
     natural_al_clean = None
     natural_al_gsm8k = gsm8k_spec["natural_al"]
+    natural_al_min_applied = None
+    natural_al_waived = False
 
     primary_ok = primary_proc.returncode == 0
     min_gsm8k = int(os.environ.get("L2_MIN_GSM8K_SAMPLES", "1319") or "1319")
@@ -1599,6 +1617,7 @@ def main() -> int:
     else:
         custom_lm_suites = set(KNOWN_LM_EVAL_SUITES) | set(parse_csv(os.environ.get("L2_LM_EVAL_EXTRA_SUITES", "")))
         al_min = float(args.natural_al_min) if str(args.natural_al_min).strip() else None
+        raw_disagg_al = str(args.natural_al_min_disagg or "").strip()
         passkey_lengths = parse_lengths(args.passkey_lengths)
 
         for suite in suites_declared:
@@ -1610,8 +1629,14 @@ def main() -> int:
                 errors: list[str] = []
                 def _run_al_one(idx_prompt):
                     idx, text = idx_prompt
-                    p = f"[L2ALNonce:{nonce_prefix}-{idx}] {text}"
-                    out_txt, _dt, _cached = query_completion(args.base_url, args.model, p, 128, 120.0)
+                    p = (
+                        f"[L2ALNonce:{nonce_prefix}-{idx}]\\n"
+                        f"Question: {text}\\n"
+                        "Answer: Let's solve this step by step.\\n"
+                    )
+                    out_txt, _dt, _cached = query_completion(
+                        args.base_url, args.model, p, 128, 120.0, min_tokens=16
+                    )
                     if not out_txt.strip():
                         raise RuntimeError(f"empty completion on probe {idx}")
                     return len(out_txt)
@@ -1624,34 +1649,73 @@ def main() -> int:
                             errors.append(f"{type(exc).__name__}: {exc}")
                 clean_spec = poller.snapshot_and_reset_spec()
                 natural_al_clean = clean_spec["natural_al"]
+                eff_deployment = str(runtime_info.get("deployment") or args.deployment or "agg").strip().lower()
+                eff_al_min = al_min
+                al_waived = False
+                al_status = "enforced"
+                if eff_deployment == "disagg" and raw_disagg_al:
+                    low_d = raw_disagg_al.lower()
+                    if low_d in ("skip", "waive", "waived", "none", "off", "0", "0.0"):
+                        eff_al_min = None
+                        al_waived = True
+                        al_status = "waived_known_upstream_disagg_draft_kv_bug"
+                    else:
+                        parsed_d = float(raw_disagg_al)
+                        if parsed_d <= 0.0:
+                            eff_al_min = None
+                            al_waived = True
+                            al_status = "waived_known_upstream_disagg_draft_kv_bug"
+                        else:
+                            eff_al_min = parsed_d
+                            al_status = "disagg_threshold"
+                natural_al_min_applied = eff_al_min
+                natural_al_waived = al_waived
                 # Compare GSM8K AL against reference min_al when available
                 # (aligned with references/acceptance_length.yaml), while also
                 # ensuring unique-prefix clean probes show non-collapsed speculation.
                 eff_al = natural_al_gsm8k if natural_al_gsm8k is not None else natural_al_clean
-                al_ok = (not errors) and (not runtime_info["forced_al_server_detected"]) and (eff_al is not None)
+                al_ok = (not errors) and (not runtime_info["forced_al_server_detected"])
+                if not al_waived:
+                    al_ok = al_ok and (eff_al is not None)
                 reason = ""
                 if errors:
                     reason = "; ".join(errors[:4])
+                elif runtime_info["forced_al_server_detected"]:
+                    reason = "forced acceptance length env contamination detected on server"
+                elif al_waived:
+                    reason = (
+                        f"WAIVED ({al_status}): natural_al={eff_al} "
+                        f"(gsm8k={natural_al_gsm8k}, clean={natural_al_clean})"
+                    )
                 elif eff_al is None:
                     reason = "no specDecodingStats observed on /metrics (cannot verify Natural AL)"
-                elif al_min is not None and eff_al < al_min:
+                elif eff_al_min is not None and eff_al < eff_al_min:
                     al_ok = False
                     reason = (
-                        f"natural_al={eff_al:.4f} < min={al_min:g} "
-                        f"(gsm8k={natural_al_gsm8k}, clean={natural_al_clean})"
+                        f"natural_al={eff_al:.4f} < min={eff_al_min:g} "
+                        f"(deployment={eff_deployment}, gsm8k={natural_al_gsm8k}, clean={natural_al_clean})"
                     )
                 elif natural_al_clean is not None and natural_al_clean <= 1.05:
                     al_ok = False
                     reason = f"clean natural_al collapsed ({natural_al_clean:.4f} <= 1.05)"
                 else:
-                    reason = f"PASS: natural_al={eff_al:.4f} (gsm8k={natural_al_gsm8k}, clean={natural_al_clean})"
+                    min_desc = f", min={eff_al_min:g}" if eff_al_min is not None else ""
+                    reason = (
+                        f"PASS: natural_al={eff_al:.4f} "
+                        f"(deployment={eff_deployment}{min_desc}, gsm8k={natural_al_gsm8k}, clean={natural_al_clean})"
+                    )
                 al_report = {
                     "suite": suite,
                     "passed": al_ok,
+                    "deployment": eff_deployment,
+                    "status": al_status,
+                    "waived": al_waived,
                     "natural_al": eff_al,
                     "natural_al_clean": natural_al_clean,
                     "natural_al_gsm8k": natural_al_gsm8k,
-                    "min_required": al_min,
+                    "min_required": eff_al_min,
+                    "min_required_agg": al_min,
+                    "min_required_disagg": raw_disagg_al or None,
                     "clean_spec_iters": clean_spec["spec_iters"],
                     "gsm8k_spec_iters": gsm8k_spec["spec_iters"],
                     "metrics_urls_polled": sorted(poller.polled_urls),
@@ -1857,6 +1921,8 @@ def main() -> int:
         "natural_al": eff_natural_al,
         "natural_al_clean": natural_al_clean,
         "natural_al_gsm8k": natural_al_gsm8k,
+        "natural_al_min_applied": natural_al_min_applied,
+        "natural_al_waived": natural_al_waived,
         "gsm8k_num_samples": primary_info["n_samples"] if args.benchmark == "gsm8k" else None,
         "suites_declared": suites_declared,
         "suites_executed": suites_executed,
@@ -1895,6 +1961,7 @@ class RunnerTemplateContext:
     l2_extra: tuple[str, ...] = ()
     l2_passkey_lengths: tuple[int, ...] = (32768, 131072)
     l2_natural_al_min: float | None = None
+    l2_natural_al_min_disagg: float | str | None = None
     autotuner_cache_dir: str = ""
     triton_cache_dir: str = ""
     flashinfer_cache_dir: str = ""
@@ -1972,6 +2039,13 @@ def build_runner_context(
     )
     raw_l2_al = l2_mile.get("natural_al_min")
     l2_natural_al_min = float(raw_l2_al) if raw_l2_al is not None else None
+    raw_l2_al_disagg = l2_mile.get("natural_al_min_disagg")
+    if isinstance(raw_l2_al_disagg, str):
+        l2_natural_al_min_disagg: float | str | None = raw_l2_al_disagg.strip().lower() or None
+    elif raw_l2_al_disagg is not None:
+        l2_natural_al_min_disagg = float(raw_l2_al_disagg)
+    else:
+        l2_natural_al_min_disagg = None
 
     gpus_per_node = int(env_cfg.get("gpus_per_node") or dev_cfg.get("gpus_per_node") or 1)
 
@@ -1995,6 +2069,7 @@ def build_runner_context(
         l2_extra=l2_extra,
         l2_passkey_lengths=l2_passkey_lengths,
         l2_natural_al_min=l2_natural_al_min,
+        l2_natural_al_min_disagg=l2_natural_al_min_disagg,
         autotuner_cache_dir=str(env_cfg.get("autotuner_cache_dir") or ""),
         triton_cache_dir=str(env_cfg.get("triton_cache_dir") or ""),
         flashinfer_cache_dir=str(env_cfg.get("flashinfer_cache_dir") or ""),
@@ -2623,6 +2698,12 @@ def render_run_accuracy_sh(ctx: RunnerTemplateContext) -> str:
     l1_pk_csv = ",".join(str(x) for x in ctx.l1_passkey_lengths)
     l2_pk_csv = ",".join(str(x) for x in ctx.l2_passkey_lengths)
     l2_al_min_str = "" if ctx.l2_natural_al_min is None else f"{ctx.l2_natural_al_min:g}"
+    if ctx.l2_natural_al_min_disagg is None:
+        l2_al_min_disagg_str = ""
+    elif isinstance(ctx.l2_natural_al_min_disagg, str):
+        l2_al_min_disagg_str = ctx.l2_natural_al_min_disagg.strip()
+    else:
+        l2_al_min_disagg_str = f"{ctx.l2_natural_al_min_disagg:g}"
     inline_l1_py = _inline_l1_accuracy_script()
     inline_l2_py = _inline_l2_suite_runner_script()
 
@@ -2656,6 +2737,7 @@ L2_DATASET_PATH={shlex.quote(ctx.l2_dataset_path)}
 L2_EXTRA_SUITES="${{L2_EXTRA_SUITES:-{extra_suites}}}"
 L2_PASSKEY_LENGTHS="${{L2_PASSKEY_LENGTHS:-{l2_pk_csv}}}"
 L2_NATURAL_AL_MIN="${{L2_NATURAL_AL_MIN:-{l2_al_min_str}}}"
+L2_NATURAL_AL_MIN_DISAGG="${{L2_NATURAL_AL_MIN_DISAGG:-{l2_al_min_disagg_str}}}"
 ACCURACY_DEPLOYMENT="${{ACCURACY_DEPLOYMENT:-${{L2_DEPLOYMENT:-}}}}"
 SERVER_OUT_DIR="${{SERVER_OUT_DIR:-}}"
 CONFIG_DIR="${{CONFIG_DIR:-}}"
@@ -2684,6 +2766,7 @@ while [[ $# -gt 0 ]]; do
     --dataset-path) L2_DATASET_PATH="$2"; shift 2 ;;
     --extra-suites) L2_EXTRA_SUITES="$2"; shift 2 ;;
     --natural-al-min) L2_NATURAL_AL_MIN="$2"; shift 2 ;;
+    --natural-al-min-disagg) L2_NATURAL_AL_MIN_DISAGG="$2"; shift 2 ;;
     --deployment) ACCURACY_DEPLOYMENT="$2"; shift 2 ;;
     --server-out-dir|--server-log-dir) SERVER_OUT_DIR="$2"; shift 2 ;;
     --config-dir) CONFIG_DIR="$2"; shift 2 ;;
@@ -2768,6 +2851,7 @@ PERFOPT_L1_PY
         --extra-suites "$L2_EXTRA_SUITES"
         --passkey-lengths "$L2_PASSKEY_LENGTHS"
         --natural-al-min "$L2_NATURAL_AL_MIN"
+        --natural-al-min-disagg "$L2_NATURAL_AL_MIN_DISAGG"
         --num-concurrent "${{LM_EVAL_NUM_CONCURRENT:-32}}"
         --deployment "$ACCURACY_DEPLOYMENT"
         --server-out-dir "$SERVER_OUT_DIR"

@@ -1504,3 +1504,36 @@ def test_noise_gate_tradeoff_fields_defaults_overrides_and_validation() -> None:
     assert spec_bad is None
     assert any("tradeoff_net_pct" in e for e in errs_bad)
     assert any("max_tradeoff_regress_pct" in e for e in errs_bad)
+
+
+def test_l2_milestone_natural_al_min_disagg_validation_and_scenario_sha1_stability() -> None:
+    """L2AccuracySpec supports natural_al_min_disagg (float>=0 / skip / waive) without changing scenario_sha1."""
+    base_raw = _base_task_dict()
+    base_spec, base_errs = validate_task_dict(base_raw, check_external_files=False)
+    assert base_errs == [] and base_spec is not None
+
+    for valid_val, expected in ((2.4, 2.4), (0, 0.0), ("skip", "skip"), ("WAIVE", "waive")):
+        raw = _base_task_dict()
+        raw["gates"] = {
+            "accuracy": {
+                "l2_milestone": {
+                    "benchmark": "gsm8k",
+                    "natural_al_min": 3.0,
+                    "natural_al_min_disagg": valid_val,
+                }
+            }
+        }
+        spec, errs = validate_task_dict(raw, check_external_files=False)
+        assert errs == [], f"unexpected errors for {valid_val!r}: {errs}"
+        assert spec is not None
+        assert spec.gates.accuracy.l2_milestone.natural_al_min == 3.0
+        assert spec.gates.accuracy.l2_milestone.natural_al_min_disagg == expected
+        assert spec.gates.accuracy.l2_milestone.to_dict()["natural_al_min_disagg"] == expected
+        assert spec.scenario.scenario_sha1 == base_spec.scenario.scenario_sha1
+
+    for bad_val in (-0.5, "ignore", True):
+        raw_bad = _base_task_dict()
+        raw_bad["gates"] = {"accuracy": {"l2_milestone": {"natural_al_min_disagg": bad_val}}}
+        spec_bad, errs_bad = validate_task_dict(raw_bad, check_external_files=False)
+        assert spec_bad is None
+        assert any("natural_al_min_disagg" in e for e in errs_bad)

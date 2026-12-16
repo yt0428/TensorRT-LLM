@@ -2209,3 +2209,193 @@ def test_l2_inspect_server_runtime_disk_tier_distinction(tmp_path: Path) -> None
     assert r3["disk_io_observed"] is True
     assert r3["disk_written_gib"] == 1.25
     assert r3["disk_read_gib"] == 0.5
+
+
+def test_l2_natural_al_disagg_threshold_waiver_and_al_probes_continuation(tmp_path: Path) -> None:
+    """Disagg natural_al honors disagg threshold/waiver; Agg stays strict; AL probes use continuation+min_tokens."""
+    task, site = _sample_task_and_site(tmp_path)
+    task["gates"]["accuracy"]["l2_milestone"].update(
+        {
+            "benchmark": "gsm8k",
+            "extra": ["natural_al"],
+            "natural_al_min": 3.0,
+            "natural_al_min_disagg": 2.4,
+        }
+    )
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+    acc_script = runner_dir / "run_accuracy.sh"
+    assert subprocess.run(["bash", "-n", str(acc_script)], check=False).returncode == 0
+
+    stub_dir = tmp_path / "stub_py"
+    stub_dir.mkdir()
+    (stub_dir / "lm_eval.py").write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "task = args[args.index('--tasks') + 1]\n"
+        "out_path = Path(args[args.index('--output_path') + 1])\n"
+        "out_path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "payload = {'results': {task: {'exact_match,strict-match': 0.92}}, "
+        "'n-samples': {task: {'effective': 1319}}}\n"
+        "out_path.write_text(json.dumps(payload), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    state: dict[str, Any] = {
+        "accepted_tokens": 177,  # AL = (177 + 100) / 100 = 2.77
+        "reject_min_tokens": False,
+        "requests": [],
+    }
+
+    class _MockALServer(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/metrics":
+                body = json.dumps(
+                    [
+                        {
+                            "iter": 10,
+                            "numActiveRequests": 4,
+                            "specDecodingStats": {
+                                "numDraftTokens": 300,
+                                "numAcceptedTokens": int(state["accepted_tokens"]),
+                                "numRequestsWithDraftTokens": 100,
+                            },
+                        }
+                    ]
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            state["requests"].append(body)
+            if state["reject_min_tokens"] and "min_tokens" in body:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error": "min_tokens unsupported"}')
+                return
+            prompt = str(body.get("prompt") or "")
+            # Simulate raw /v1/completions EOS on bare '?' without continuation suffix.
+            if prompt.rstrip().endswith("?") and "Answer:" not in prompt:
+                txt = ""
+            else:
+                txt = "Step 1: 144 - 7 * 12 = 60 muffins remain."
+            raw = json.dumps({"choices": [{"text": txt}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockALServer)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_env = {
+            k: v for k, v in os.environ.items() if k != "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"
+        }
+        base_env.update({"PYTHON_BIN": sys.executable, "PYTHONPATH": str(stub_dir)})
+
+        def _run_l2(label: str, *, deployment: str, extra_env: dict[str, str] | None = None):
+            out = tmp_path / f"l2_{label}"
+            env = {**base_env, **(extra_env or {})}
+            res = subprocess.run(
+                [
+                    str(acc_script),
+                    "--mode",
+                    "l2",
+                    "--base-url",
+                    f"http://127.0.0.1:{port}",
+                    "--out-dir",
+                    str(out),
+                    "--deployment",
+                    deployment,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            al_rep = json.loads((out / "l2_extra_natural_al.json").read_text("utf-8"))
+            cov = json.loads((out / "runtime_coverage.json").read_text("utf-8"))
+            return res, al_rep, cov
+
+        # 1. Disagg at AL=2.77 passes against natural_al_min_disagg=2.4 and uses continuation + min_tokens=16.
+        state["accepted_tokens"] = 177
+        state["requests"].clear()
+        r_dis_ok, rep_dis_ok, cov_dis_ok = _run_l2("disagg_ok", deployment="disagg")
+        assert r_dis_ok.returncode == 0, f"stdout={r_dis_ok.stdout}\nstderr={r_dis_ok.stderr}"
+        assert rep_dis_ok["passed"] is True
+        assert rep_dis_ok["deployment"] == "disagg"
+        assert rep_dis_ok["status"] == "disagg_threshold"
+        assert rep_dis_ok["waived"] is False
+        assert rep_dis_ok["min_required"] == 2.4
+        assert rep_dis_ok["min_required_agg"] == 3.0
+        assert abs(rep_dis_ok["natural_al"] - 2.77) < 1e-3
+        assert cov_dis_ok["natural_al_min_applied"] == 2.4
+        assert cov_dis_ok["natural_al_waived"] is False
+        assert len(state["requests"]) == 16
+        assert all(req.get("min_tokens") == 16 for req in state["requests"])
+        assert all(
+            "\nAnswer: Let's solve this step by step.\n" in str(req.get("prompt", ""))
+            for req in state["requests"]
+        )
+        assert any("144 muffins" in str(req.get("prompt", "")) for req in state["requests"])
+
+        # 2. Agg at AL=2.77 MUST FAIL against strict natural_al_min=3.0.
+        r_agg_fail, rep_agg_fail, _ = _run_l2("agg_fail", deployment="agg")
+        assert r_agg_fail.returncode != 0
+        assert rep_agg_fail["passed"] is False
+        assert rep_agg_fail["deployment"] == "agg"
+        assert rep_agg_fail["min_required"] == 3.0
+
+        # 3. Agg at AL=3.18 PASSES against natural_al_min=3.0.
+        state["accepted_tokens"] = 218
+        r_agg_ok, rep_agg_ok, _ = _run_l2("agg_ok", deployment="agg")
+        assert r_agg_ok.returncode == 0, r_agg_ok.stderr
+        assert rep_agg_ok["passed"] is True
+        assert rep_agg_ok["min_required"] == 3.0
+        assert abs(rep_agg_ok["natural_al"] - 3.18) < 1e-3
+
+        # 4. Disagg below natural_al_min_disagg (AL=2.10 < 2.4) FAILS.
+        state["accepted_tokens"] = 110
+        r_dis_low, rep_dis_low, _ = _run_l2("disagg_low", deployment="disagg")
+        assert r_dis_low.returncode != 0
+        assert rep_dis_low["passed"] is False
+        assert rep_dis_low["min_required"] == 2.4
+
+        # 5. Disagg with L2_NATURAL_AL_MIN_DISAGG=waive passes while preserving real telemetry.
+        r_dis_waive, rep_dis_waive, cov_dis_waive = _run_l2(
+            "disagg_waive",
+            deployment="disagg",
+            extra_env={"L2_NATURAL_AL_MIN_DISAGG": "waive"},
+        )
+        assert r_dis_waive.returncode == 0, r_dis_waive.stderr
+        assert rep_dis_waive["passed"] is True
+        assert rep_dis_waive["waived"] is True
+        assert rep_dis_waive["status"] == "waived_known_upstream_disagg_draft_kv_bug"
+        assert abs(rep_dis_waive["natural_al"] - 2.10) < 1e-3
+        assert cov_dis_waive["natural_al_waived"] is True
+        assert abs(cov_dis_waive["natural_al"] - 2.10) < 1e-3
+
+        # 6. Fallback when server rejects min_tokens with HTTP 400 still succeeds via continuation suffix.
+        state["accepted_tokens"] = 177
+        state["reject_min_tokens"] = True
+        r_fb, rep_fb, _ = _run_l2("min_tokens_fallback", deployment="disagg")
+        assert r_fb.returncode == 0, r_fb.stderr
+        assert rep_fb["passed"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
