@@ -106,6 +106,7 @@ _TP4_EARLY0_BY_M = (1, 0, 0, 0, 1, 1, 1, 0)
 _TP4_LATE_TRIGGER_BY_M = (1, 1, 1, 1, 0, 0, 0, 0)
 _TP4_LG_REPL_BY_M = (16, 16, 16, 16, 32, 32, 32, 16)
 _TP4_B2_POLL_NS_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
+_TP4_CUM_BALANCE_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 
 _TP8_NSH_BY_M = (24, 24, 24, 24, 24, 24, 24, 12)
 _TP8_B2IMG_BY_M = (0, 0, 1, 1, 0, 0, 0, 1)
@@ -117,10 +118,11 @@ _TP8_EARLY0_BY_M = (0, 1, 1, 1, 1, 1, 1, 1)
 _TP8_LATE_TRIGGER_BY_M = (0, 1, 1, 1, 0, 1, 0, 0)
 _TP8_LG_REPL_BY_M = (32, 16, 16, 16, 32, 32, 32, 32)
 _TP8_B2_POLL_NS_BY_M = (0, 0, 0, 0, 0, 50, 0, 0)
+_TP8_CUM_BALANCE_BY_M = (0, 0, 0, 0, 0, 0, 0, 1)
 
 _TP16_NSH_BY_M = (24, 24, 24, 24, 12, 24, 12, 12)
 _TP16_B2IMG_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
-_TP16_AR_PRE_BY_M = (1, 1, 1, 1, 1, 1, 1, 1)
+_TP16_AR_PRE_BY_M = (1, 1, 1, 1, 1, 1, 1, 0)
 _TP16_STAGES_BY_M = (5, 0, 6, 0, 5, 5, 5, 6)
 _TP16_HB_REPL_BY_M = (32, 32, 8, 8, 8, 1, 1, 1)
 _TP16_HEAVY_FC2_ONLY_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
@@ -128,6 +130,7 @@ _TP16_EARLY0_BY_M = (1, 1, 1, 1, 1, 1, 1, 0)
 _TP16_LATE_TRIGGER_BY_M = (0, 1, 1, 1, 1, 1, 0, 1)
 _TP16_LG_REPL_BY_M = (32, 32, 16, 32, 32, 32, 32, 16)
 _TP16_B2_POLL_NS_BY_M = (0, 25, 0, 0, 0, 0, 0, 0)
+_TP16_CUM_BALANCE_BY_M = (1, 1, 0, 0, 1, 0, 1, 1)
 
 _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
     1536: {
@@ -141,6 +144,7 @@ _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
         "late_trigger": _TP4_LATE_TRIGGER_BY_M,
         "lg_repl": _TP4_LG_REPL_BY_M,
         "b2_poll_ns": _TP4_B2_POLL_NS_BY_M,
+        "cum_balance": _TP4_CUM_BALANCE_BY_M,
     },
     768: {
         "nsh": _TP8_NSH_BY_M,
@@ -153,6 +157,7 @@ _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
         "late_trigger": _TP8_LATE_TRIGGER_BY_M,
         "lg_repl": _TP8_LG_REPL_BY_M,
         "b2_poll_ns": _TP8_B2_POLL_NS_BY_M,
+        "cum_balance": _TP8_CUM_BALANCE_BY_M,
     },
     384: {
         "nsh": _TP16_NSH_BY_M,
@@ -165,6 +170,7 @@ _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
         "late_trigger": _TP16_LATE_TRIGGER_BY_M,
         "lg_repl": _TP16_LG_REPL_BY_M,
         "b2_poll_ns": _TP16_B2_POLL_NS_BY_M,
+        "cum_balance": _TP16_CUM_BALANCE_BY_M,
     },
 }
 
@@ -795,7 +801,7 @@ class Ml4MoeState:
         m_idx = num_tokens - 1
         heavy_fc2 = bool(ovr.pop("heavy_fc2_only", tbl["heavy_fc2_only"][m_idx]))
         early0 = bool(ovr.pop("early0", tbl["early0"][m_idx]))
-        cum_balance = bool(ovr.pop("cum_balance", 1))
+        cum_balance = bool(ovr.pop("cum_balance", tbl["cum_balance"][m_idx]))
 
         plan, nb_cap = make_phase_plan(
             self.num_ctas,
