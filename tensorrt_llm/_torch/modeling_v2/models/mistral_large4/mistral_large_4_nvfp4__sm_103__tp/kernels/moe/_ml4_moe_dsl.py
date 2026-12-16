@@ -2060,7 +2060,7 @@ def ml4_moe_kernel(
         cutlass.Int32, (G_CAP + 1) * (NG_CAP + 1), space=cutlass.AddressSpace.smem, alignment=16
     )
     s_esc = cutlass.Array(cutlass.Float32, 4 * G_CAP, space=cutlass.AddressSpace.smem, alignment=16)
-    s_ard = cutlass.Array(cutlass.Int64, 6, space=cutlass.AddressSpace.smem, alignment=16)
+    s_ard = cutlass.Array(cutlass.Int64, 6, space=cutlass.AddressSpace.smem, alignment=8)
     s_ar_slot = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem, alignment=4)
     if cutlass.const_expr(SHARED):
         sh_bar = cutlass.Array(cutlass.Int64, 32, space=cutlass.AddressSpace.smem, alignment=8)
