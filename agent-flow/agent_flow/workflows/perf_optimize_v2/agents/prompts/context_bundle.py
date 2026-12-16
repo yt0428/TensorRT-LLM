@@ -472,6 +472,7 @@ def build_planner_prompt(
     max_attempts: int = MAX_ATTEMPTS,
     max_parallel: int | None = None,
     free_gpus: int | None = None,
+    milestone_coverage_floor: Mapping[str, Any] | None = None,
 ) -> str:
     """Assemble a complete Planner turn prompt with pinned operator messages and live state."""
     ws = Path(workspace).resolve()
@@ -548,6 +549,27 @@ def build_planner_prompt(
 
     # 6. Attribution ledger.yaml summary & provisional debt count.
     ledger_md = format_ledger_summary(ledger, e2e_reconcile_owed=turn.e2e_reconcile_owed)
+    if isinstance(milestone_coverage_floor, Mapping) and any(
+        milestone_coverage_floor.get(k)
+        for k in ("require_agg", "require_disagg", "require_disk_tier")
+    ):
+        dims = [
+            name
+            for name, key in (
+                ("Agg", "require_agg"),
+                ("Disagg", "require_disagg"),
+                ("Disk Tier", "require_disk_tier"),
+            )
+            if milestone_coverage_floor.get(key)
+        ]
+        floor_reasons = [
+            str(r) for r in (milestone_coverage_floor.get("reasons") or ()) if str(r).strip()
+        ]
+        ledger_md += (
+            "\n\n**Required L2 Milestone Coverage Floor (minimal representative set)**: "
+            + ", ".join(dims)
+            + (f" ({'; '.join(floor_reasons[:4])})" if floor_reasons else "")
+        )
     sections.append(
         f"## Attribution Ledger & Provisional Debt (`blackboard/ledger.yaml`)\n\n{ledger_md}"
     )

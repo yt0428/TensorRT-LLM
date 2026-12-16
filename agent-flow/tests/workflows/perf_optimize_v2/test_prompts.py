@@ -937,3 +937,44 @@ def test_gate_h2_optimizer_and_challenger_prompts_and_autonomy_passthrough(tmp_p
     )
     assert "- Autonomy mode: `unattended`" in turn_prompt
     assert "- Human gate context: `Gate H2`" in turn_prompt
+
+
+def test_planner_and_challenger_prompts_for_l2_milestone_coverage_floor(tmp_path: Path) -> None:
+    """Cut 2 & 4: Planner receives coarse coverage floor & config guidance; Challenger reviews semantics."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ws = tmp_path / "ws"
+    spec = _make_task_spec(repo)
+
+    prompts = build_system_prompts(spec, ws, autonomy="unattended")
+    assert "serving_config" in prompts["planner"]
+    assert "disagg_spec" in prompts["planner"]
+    assert "minimal set" in prompts["planner"]
+    assert "runtime_coverage" in prompts["challenger"]
+    assert "INCONCLUSIVE" in prompts["challenger"]
+
+    turn = PlannerTurn(
+        events=[],
+        graph=PerfGraph(tasks=[]),
+        frontier=FrontierState(),
+        resources={"free_gpus": 16},
+        e2e_reconcile_owed=2,
+        max_parallel=4,
+        free_gpus=16,
+    )
+    planner_turn = build_planner_prompt(
+        turn,
+        workspace=ws,
+        decision_path=ws / "dec.yaml",
+        proposed_graph_path=ws / "graph.yaml",
+        milestone_coverage_floor={
+            "require_agg": True,
+            "require_disagg": True,
+            "require_disk_tier": True,
+            "required_legs": ["agg", "disagg", "disk_tier"],
+            "reasons": ["provisional batch touches shared core and active frontier has Disagg"],
+        },
+    )
+    assert "Required L2 Milestone Coverage Floor" in planner_turn
+    assert "Agg" in planner_turn and "Disagg" in planner_turn and "Disk Tier" in planner_turn
+    assert "minimal representative set" in planner_turn

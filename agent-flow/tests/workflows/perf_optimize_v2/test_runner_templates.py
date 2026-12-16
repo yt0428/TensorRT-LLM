@@ -743,20 +743,25 @@ def test_runner_scripts_zero_agent_flow_import_dspark_fallback_and_l2_guards(
         k: v for k, v in isolated_env.items() if k != "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"
     }
     l2_out = tmp_path / "l2_clean"
-    r_l2_ok = subprocess.run(
+    r_l2_fail_closed = subprocess.run(
         [str(runner_dir / "run_accuracy.sh"), "--mode", "l2", "--out-dir", str(l2_out)],
         env=l2_clean_env,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert r_l2_ok.returncode == 0, r_l2_ok.stderr
+    # Fail-closed Cut 3: declared extra suite ('passkey') cannot be silently skipped;
+    # lm_eval still runs only on primary benchmark ('gsm8k'), never passing 'passkey' to lm_eval.
+    assert r_l2_fail_closed.returncode != 0
     lm_args = json.loads(lm_tasks_dump.read_text(encoding="utf-8"))
     tasks_val = lm_args[lm_args.index("--tasks") + 1]
     assert tasks_val == "gsm8k"
     assert "passkey" not in tasks_val
-    skipped = json.loads((l2_out / "l2_extra_suites_skipped.json").read_text(encoding="utf-8"))
-    assert skipped["skipped_extra_suites"] == ["passkey"]
+    assert not (l2_out / "l2_extra_suites_skipped.json").exists()
+    summary = json.loads((l2_out / "l2_extra_suites_summary.json").read_text(encoding="utf-8"))
+    assert summary["passed"] is False
+    assert "passkey" in summary["suites_failed"]
+    assert (l2_out / "runtime_coverage.json").is_file()
 
 
 def test_launch_server_mpirun_extra_args_optional_env(tmp_path: Path) -> None:
@@ -1570,6 +1575,7 @@ def test_run_bench_keepalive_timeout_and_run_accuracy_num_concurrent(tmp_path: P
     task, site = _sample_task_and_site(tmp_path)
     task["scenario"]["harness"] = "aiperf_agentx"
     task["scenario"]["harness_config"] = {"duration_s": 60}
+    task["gates"]["accuracy"]["l2_milestone"]["extra"] = []
     runner_dir = tmp_path / "runner"
     generate_runner_dir(runner_dir, task, site)
 
@@ -1824,3 +1830,382 @@ def test_runner_scripts_reuse_common_runtime_local_triton_no_forced_ep1_and_benc
     )
     assert res_b.returncode == 0, res_b.stderr
     assert marker.read_text(encoding="utf-8").strip() == "venv_aiperf"
+
+
+def test_l1_upgraded_multistep_decode_passkey_and_fail_fast(tmp_path: Path) -> None:
+    """Cut 1: L1 probes multi-step decode logits/greedy + cold/hot passkey and fails fast on mismatch."""
+    task, site = _sample_task_and_site(tmp_path)
+    task["gates"]["accuracy"]["l1_fast"].update(
+        {
+            "max_tokens": 8,
+            "passkey_enabled": True,
+            "passkey_lengths": [256],
+            "passkey_cold_hot": True,
+            "greedy_exact_match_min": 0.99,
+            "max_prompts": 2,
+        }
+    )
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+    acc_script = runner_dir / "run_accuracy.sh"
+    assert subprocess.run(["bash", "-n", str(acc_script)], check=False).returncode == 0
+
+    state = {"corrupt_passkey": False, "seen_prompts": []}
+
+    class _MockOpenAI(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            prompt = str(body.get("prompt") or "")
+            state["seen_prompts"].append(prompt)
+            import re
+
+            m = re.search(r"pass key is (\d+)", prompt)
+            if m:
+                ans = "000000" if state["corrupt_passkey"] else m.group(1)
+                resp = {
+                    "choices": [
+                        {
+                            "text": f" {ans}",
+                            "logprobs": {
+                                "tokens": [f" {ans}"],
+                                "top_logprobs": [{f" {ans}": -0.01}],
+                            },
+                        }
+                    ]
+                }
+            else:
+                n_toks = min(int(body.get("max_tokens", 1)), 4)
+                toks = [f"t{i}" for i in range(n_toks)]
+                resp = {
+                    "choices": [
+                        {
+                            "text": " ".join(toks),
+                            "logprobs": {
+                                "tokens": toks,
+                                "top_logprobs": [{t: -0.02, "alt": -4.0} for t in toks],
+                            },
+                        }
+                    ]
+                }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenAI)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = {**os.environ, "PYTHON_BIN": sys.executable}
+        ctrl_json = tmp_path / "l1_control.json"
+        r_rec = subprocess.run(
+            [
+                str(acc_script),
+                "--mode",
+                "l1",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--out-dir",
+                str(tmp_path / "l1_rec"),
+                "--record-control",
+                str(ctrl_json),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_rec.returncode == 0, r_rec.stderr
+        assert ctrl_json.is_file()
+        ctrl_data = json.loads(ctrl_json.read_text("utf-8"))
+        assert ctrl_data["max_tokens"] == 8
+
+        # Clean candidate vs recorded control passes with greedy_exact_match=1.0 and cold/hot passkey.
+        r_ok = subprocess.run(
+            [
+                str(acc_script),
+                "--mode",
+                "l1",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--out-dir",
+                str(tmp_path / "l1_ok"),
+                "--control",
+                str(ctrl_json),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_ok.returncode == 0, r_ok.stderr
+        ok_res = json.loads((tmp_path / "l1_ok" / "l1_logits_check.json").read_text("utf-8"))
+        assert ok_res["passed"] is True
+        assert ok_res["max_tokens"] == 8
+        assert ok_res["top1_match_rate"] == 1.0
+        assert ok_res["passkey"]["passed"] is True
+        assert ok_res["passkey"]["cold_hot"] is True
+        assert ok_res["passkey"]["probes"][0]["cold_passed"] is True
+        assert ok_res["passkey"]["probes"][0]["hot_passed"] is True
+
+        # Corrupted passkey fails fast with non-zero rc and passed=False.
+        state["corrupt_passkey"] = True
+        r_bad = subprocess.run(
+            [
+                str(acc_script),
+                "--mode",
+                "l1",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--out-dir",
+                str(tmp_path / "l1_bad"),
+                "--control",
+                str(ctrl_json),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_bad.returncode != 0
+        bad_res = json.loads((tmp_path / "l1_bad" / "l1_logits_check.json").read_text("utf-8"))
+        assert bad_res["passed"] is False
+        assert bad_res["passkey"]["passed"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_l2_fail_closed_full_suite_single_server_and_runtime_coverage(tmp_path: Path) -> None:
+    """Cut 3 & 4: L2 forbids --limit, runs full GSM8K+MMLU+NaturalAL+Passkey+Disagg, emits runtime_coverage."""
+    task, site = _sample_task_and_site(tmp_path)
+    task["gates"]["accuracy"]["l2_milestone"].update(
+        {
+            "benchmark": "gsm8k",
+            "extra": ["natural_al", "passkey_long_context_30k", "disagg_accuracy", "mmlu"],
+            "passkey_lengths": [256],
+            "natural_al_min": 1.2,
+        }
+    )
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+    acc_script = runner_dir / "run_accuracy.sh"
+
+    stub_dir = tmp_path / "stub_py"
+    stub_dir.mkdir()
+    tasks_seen_file = tmp_path / "lm_eval_tasks_seen.jsonl"
+    (stub_dir / "lm_eval.py").write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "task = args[args.index('--tasks') + 1]\n"
+        "out_path = Path(args[args.index('--output_path') + 1])\n"
+        "out_path.parent.mkdir(parents=True, exist_ok=True)\n"
+        f"with open({str(tasks_seen_file)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps({'task': task, 'args': args}) + '\\n')\n"
+        "payload = {'results': {task: {'exact_match,strict-match': 0.92}}}\n"
+        "out_path.write_text(json.dumps(payload), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    class _MockL2Server(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+            elif self.path == "/metrics":
+                body = json.dumps(
+                    [
+                        {
+                            "iter": 10,
+                            "numActiveRequests": 8,
+                            "specDecodingStats": {
+                                "numDraftTokens": 300,
+                                "numAcceptedTokens": 180,
+                                "numRequestsWithDraftTokens": 100,
+                            },
+                        }
+                    ]
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            prompt = str(body.get("prompt") or "")
+            import re
+
+            m = re.search(r"pass key is (\d+)", prompt)
+            txt = f" {m.group(1)}" if m else " deterministic output"
+            raw = json.dumps({"choices": [{"text": txt}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server_logs = tmp_path / "server_logs"
+    server_logs.mkdir()
+    (server_logs / "gen_0.log").write_text(
+        "Resolved ModelingV2 class DeepSeekV3ForCausalLM\n"
+        "NIXL cache transceiver initialized for disagg_server kv_transfer\n"
+        "KV cache manager v2 disk_cache tier enabled; disk_offload bytes=4096\n"
+        '{"iter": 10, "specDecodingStats": {"numDraftTokens": 300, "numAcceptedTokens": 240}}\n',
+        encoding="utf-8",
+    )
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockL2Server)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_env = {
+            k: v for k, v in os.environ.items() if k != "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"
+        }
+        base_env.update(
+            {
+                "PYTHON_BIN": sys.executable,
+                "PYTHONPATH": str(stub_dir),
+                "L2_DEPLOYMENT": "disagg",
+            }
+        )
+
+        # 1. --limit is hard-rejected (full 1,319 GSM8K must never be shrunk).
+        r_lim = subprocess.run(
+            [
+                str(acc_script),
+                "--mode",
+                "l2",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--out-dir",
+                str(tmp_path / "l2_limit"),
+                "--",
+                "--limit",
+                "100",
+            ],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_lim.returncode == 2
+        assert "--limit is forbidden" in r_lim.stderr
+
+        # 2. Full single-server run executes GSM8K + MMLU + Natural AL + Passkey + Disagg + runtime_coverage.
+        l2_out = tmp_path / "l2_full"
+        r_full = subprocess.run(
+            [
+                str(acc_script),
+                "--mode",
+                "l2",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--out-dir",
+                str(l2_out),
+                "--server-log-dir",
+                str(server_logs),
+            ],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_full.returncode == 0, f"stdout={r_full.stdout}\nstderr={r_full.stderr}"
+        assert not (l2_out / "l2_extra_suites_skipped.json").exists()
+        summary = json.loads((l2_out / "l2_extra_suites_summary.json").read_text("utf-8"))
+        assert summary["passed"] is True
+        assert set(summary["suites_executed"]) >= {
+            "natural_al",
+            "passkey_long_context_30k",
+            "disagg_accuracy",
+            "mmlu",
+        }
+        assert summary["suites_failed"] == []
+
+        cov = json.loads((l2_out / "runtime_coverage.json").read_text("utf-8"))
+        assert "DeepSeekV3ForCausalLM" in cov["modeling_v2_classes"]
+        assert cov["deployment"] == "disagg"
+        assert cov["disagg_kv_transfer_observed"] is True
+        assert cov["disk_io_observed"] is True
+        assert cov["natural_al"] is not None and cov["natural_al"] >= 1.2
+
+        seen_tasks = [
+            json.loads(line)["task"]
+            for line in tasks_seen_file.read_text("utf-8").splitlines()
+            if line.strip()
+        ]
+        assert "gsm8k" in seen_tasks
+        assert "mmlu" in seen_tasks
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_l2_inspect_server_runtime_disk_tier_distinction(tmp_path: Path) -> None:
+    """disk_cache_path=None must not false-positive; 0 GiB vs >0 GiB I/O is truthfully distinguished."""
+    from agent_flow.workflows.perf_optimize_v2.execution.runner_templates import (
+        _inline_l2_suite_runner_script,
+    )
+
+    ns: dict[str, Any] = {}
+    exec(_inline_l2_suite_runner_script(), ns)
+    inspect_fn = ns["inspect_server_runtime"]
+
+    # Case 1: Agg server with disk_cache_path=None must NOT mark disk tier configured or observed.
+    d1 = tmp_path / "agg_nodisk"
+    d1.mkdir()
+    (d1 / "merged.yaml").write_text("kv_cache_config:\n  disk_cache_path: null\n", encoding="utf-8")
+    (d1 / "server.log").write_text(
+        "Resolved ModelingV2 class DeepSeekV3ForCausalLM\n"
+        "KVCacheConfig(disk_cache_path=None, enable_block_reuse=True)\n",
+        encoding="utf-8",
+    )
+    r1 = inspect_fn(d1, d1, "agg")
+    assert r1["disk_tier_configured"] is False
+    assert r1["disk_io_observed"] is False
+
+    # Case 2: Disk tier configured with 0.00 GiB written/read -> configured=True, io_observed=False.
+    d2 = tmp_path / "disk_zero_io"
+    d2.mkdir()
+    (d2 / "gen_0.log").write_text(
+        "KV cache manager v2 disk cache quota set to 512 GiB\n"
+        "KV cache manager v2 disk tier, last 10s: wrote 0.00 GiB, read 0.00 GiB\n",
+        encoding="utf-8",
+    )
+    r2 = inspect_fn(d2, d2, "disagg")
+    assert r2["disk_tier_configured"] is True
+    assert r2["disk_io_observed"] is False
+    assert r2["disk_written_gib"] == 0.0
+    assert r2["disk_read_gib"] == 0.0
+
+    # Case 3: Disk tier configured with nonzero written/read -> configured=True, io_observed=True.
+    d3 = tmp_path / "disk_real_io"
+    d3.mkdir()
+    (d3 / "gen_0.log").write_text(
+        "KV cache manager v2 disk cache quota set to 512 GiB\n"
+        "KV cache manager v2 disk tier, last 10s: wrote 1.25 GiB, read 0.50 GiB\n",
+        encoding="utf-8",
+    )
+    r3 = inspect_fn(d3, d3, "disagg")
+    assert r3["disk_tier_configured"] is True
+    assert r3["disk_io_observed"] is True
+    assert r3["disk_written_gib"] == 1.25
+    assert r3["disk_read_gib"] == 0.5

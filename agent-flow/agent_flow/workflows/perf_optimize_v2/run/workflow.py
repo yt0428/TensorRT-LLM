@@ -102,7 +102,10 @@ from ..gates import receipt as receipt_mod
 from ..gates.hygiene import run_static_hygiene_gate
 from ..gates.ledger_roi import (
     AttributionLedger,
+    MilestoneCoverageFloor,
+    compute_milestone_coverage_floor,
     evaluate_heavy_item_roi,
+    evaluate_milestone_runtime_coverage,
     reconcile_provisional_batch,
 )
 from ..gates.logits_check import evaluate_logits_check, load_logits_samples
@@ -3080,12 +3083,17 @@ class PerfOptimizeV2Workflow:
             self.task_spec,
             adapter_sha1=runner_manifest.adapter_sha1,
             base_commit=base_commit,
+            compatible_adapter_sha1s=runner_manifest.compatible_adapter_sha1s,
         )
         manifest_path = self.workspace / MANIFEST_FILENAME
         if manifest_path.is_file():
             existing = read_json(manifest_path)
             if existing is not None:
-                mismatches = verify_run_manifest(existing, manifest)
+                mismatches = verify_run_manifest(
+                    existing,
+                    manifest,
+                    compatible_adapter_sha1s=runner_manifest.compatible_adapter_sha1s,
+                )
                 if mismatches:
                     raise RuntimeError(
                         "run_manifest.json immutability check failed on restart:\n  - "
@@ -3142,6 +3150,7 @@ class PerfOptimizeV2Workflow:
             gate_fn = make_default_pre_integrate_gate(
                 expected_scenario_sha1=self.task_spec.scenario.scenario_sha1,
                 expected_adapter_sha1=runner_manifest.adapter_sha1,
+                compatible_adapter_sha1s=runner_manifest.compatible_adapter_sha1s,
                 receipt_locator=self._locate_bench_receipt,
                 code_policy=self.task_spec.search_space.code_policy,
                 max_test_per_op=self.task_spec.gates.hygiene.max_test_per_op,
@@ -3852,7 +3861,7 @@ class PerfOptimizeV2Workflow:
                 and _verify_receipt_digest_compat(loaded, hmac_key=self._receipt_hmac_key)
                 and loaded.commit_sha == tip_sha
                 and loaded.scenario_sha1 == self.task_spec.scenario.scenario_sha1
-                and loaded.adapter_sha1 == self.preflight_result.runner_manifest.adapter_sha1
+                and self.preflight_result.runner_manifest.accepts_adapter_sha1(loaded.adapter_sha1)
                 and (not loaded.gpu_used or loaded.provenance_ok)
             ):
                 return loaded
@@ -5328,6 +5337,13 @@ class PerfOptimizeV2Workflow:
         if logits_summary is not None:
             metrics_payload["logits_mean_kl"] = logits_summary.get("mean_kl")
             metrics_payload["logits_top1_match_rate"] = logits_summary.get("top1_match_rate")
+            if isinstance(logits_summary.get("max_tokens"), int):
+                metrics_payload["l1_max_tokens"] = int(logits_summary["max_tokens"])
+            pk_info = logits_summary.get("passkey")
+            if isinstance(pk_info, Mapping) and pk_info.get("enabled"):
+                metrics_payload["l1_passkey_passed"] = bool(pk_info.get("passed"))
+                if isinstance(pk_info.get("max_length_tokens"), int):
+                    metrics_payload["l1_passkey_max_length"] = int(pk_info["max_length_tokens"])
         for prov_key, prov_val in _extract_site_provenance(raw_res).items():
             metrics_payload.setdefault(prov_key, prov_val)
 
@@ -5619,6 +5635,43 @@ class PerfOptimizeV2Workflow:
                 ctx,
             )
 
+        # Cut 1 (L1 Fail-Fast): if pre-benchmark L1 probes explicitly failed and aborted
+        # before spending GPU time on the full benchmark, treat as a clean accuracy gate
+        # rejection rather than an infra/missing-output environment failure.
+        if not has_any_bench_output:
+            lrp_raw = raw_res.get("logits_result_path")
+            if isinstance(lrp_raw, (str, Path)) and str(lrp_raw).strip():
+                lrp_path = Path(lrp_raw)
+                if not lrp_path.is_absolute():
+                    lrp_path = self.workspace / lrp_path
+                if lrp_path.is_file():
+                    l1_payload = read_json(lrp_path)
+                    if isinstance(l1_payload, Mapping) and l1_payload.get("passed") is False:
+                        self._clear_async_job(task.id)
+                        l1_reason = str(
+                            l1_payload.get("reason") or "L1 accuracy probe failed"
+                        ).strip()
+                        self.log(
+                            f"[check-runner] L1 fail-fast rejected {target_id} before full benchmark: "
+                            f"{l1_reason}"
+                        )
+                        return (
+                            WorkerOutcome(
+                                decision="GATE_REJECTED",
+                                summary=(
+                                    f"L1 accuracy fail-fast rejected {target_id} before benchmark: "
+                                    f"{l1_reason}"
+                                ),
+                                payload={
+                                    **dict(raw_res),
+                                    "l1_fail_fast": True,
+                                    "logits_check": dict(l1_payload),
+                                },
+                            ),
+                            None,
+                            ctx,
+                        )
+
         if (
             (job_rc == 124)
             or (not has_any_bench_output and raw_res.get("provenance_ok") is not False)
@@ -5791,6 +5844,10 @@ class PerfOptimizeV2Workflow:
             "expected_adapter_sha1": self.preflight_result.runner_manifest.adapter_sha1,
             "require_tier2": False,
         }
+        if "compatible_adapter_sha1s" in verify_sig.parameters:
+            verify_kwargs["compatible_adapter_sha1s"] = (
+                self.preflight_result.runner_manifest.compatible_adapter_sha1s
+            )
         if "hmac_key" in verify_sig.parameters:
             verify_kwargs["hmac_key"] = self._receipt_hmac_key
             if "require_hmac" in verify_sig.parameters:
@@ -6263,16 +6320,27 @@ class PerfOptimizeV2Workflow:
         proposed_dir.mkdir(parents=True, exist_ok=True)
         proposed_graph_path = proposed_dir / f"graph-{self._planner_seq:03d}.yaml"
 
+        planner_ledger = self.blackboard.load_ledger()
+        planner_floor = (
+            self._compute_milestone_coverage_floor(
+                AttributionLedger.from_dict(planner_ledger)
+                if isinstance(planner_ledger, Mapping)
+                else AttributionLedger()
+            ).to_dict()
+            if turn.e2e_reconcile_owed > 0
+            else None
+        )
         raw_prompt = build_planner_prompt(
             turn,
             workspace=self.workspace,
             decision_path=decision_path,
             proposed_graph_path=proposed_graph_path,
-            ledger=self.blackboard.load_ledger(),
+            ledger=planner_ledger,
             falsified=self.blackboard.load_falsified(),
             host_facts_path=self.workspace / HOST_FACTS_FILENAME,
             blackboard_index_path=self.blackboard.index_path,
             max_attempts=self.max_attempts,
+            milestone_coverage_floor=planner_floor,
         )
         eff_planner_res = int(getattr(turn, "planner_reserved", 1))
         eff_exec_res = int(getattr(turn, "executor_reserved", 0))
@@ -7531,6 +7599,201 @@ class PerfOptimizeV2Workflow:
             landed=True,
         )
 
+    def _compute_milestone_coverage_floor(
+        self, ledger: AttributionLedger
+    ) -> MilestoneCoverageFloor:
+        """Compute Cut 4(a) coarse Agg/Disagg/Disk floor from owed provisional items + frontier."""
+        owed = ledger.owed_items()
+        if not owed:
+            return MilestoneCoverageFloor()
+        receipts_by_item: dict[str, dict[str, Any]] = {}
+        rcpt_dir = self.workspace / RECEIPTS_DIRNAME
+        if rcpt_dir.is_dir():
+            for item in owed:
+                candidates = [
+                    rcpt_dir / f"{item.item_id}.json",
+                    rcpt_dir / f"{item.receipt_id}.json",
+                ]
+                for path in candidates:
+                    if path.is_file():
+                        data = read_json(path)
+                        if isinstance(data, Mapping):
+                            receipts_by_item[item.item_id] = dict(data)
+                            break
+        frontier_deps: list[str] = []
+        try:
+            frontier = self.blackboard.load_frontier()
+            for pt in frontier.points:
+                dep = str(getattr(pt, "deployment", "") or "").strip().lower()
+                if not dep:
+                    topo = str(getattr(pt, "topology", "") or "").lower()
+                    dep = "disagg" if "disagg" in topo else "agg"
+                if dep and dep not in frontier_deps:
+                    frontier_deps.append(dep)
+        except Exception:
+            pass
+        return compute_milestone_coverage_floor(
+            owed,
+            receipts_by_item=receipts_by_item,
+            frontier_deployments=frontier_deps,
+        )
+
+    def _resolve_milestone_target_kwargs(
+        self,
+        task: PerfTask,
+        *,
+        out_dir: Path,
+        repo_path: Path,
+    ) -> dict[str, Any]:
+        """Resolve first-class Planner evaluation target fields for ``milestone_reconcile``."""
+        task_eval = _extract_task_eval_spec(task)
+        ms_deployment, ms_disagg_spec = _extract_deployment_and_disagg_spec(task_eval)
+        ms_gpus: int | None = None
+        if ms_disagg_spec is not None:
+            ms_gpus = _extract_disagg_spec_gpus(
+                ms_disagg_spec, resolve_config_gpus=self._config_ref_gpus
+            )
+        if ms_gpus is None:
+            ms_gpus = _extract_gpus_from_mapping(
+                task_eval, resolve_config_gpus=self._config_ref_gpus
+            )
+        if ms_gpus is None:
+            ms_gpus = _extract_task_gpus(task)
+
+        ms_base_config_path: Path | None = None
+        ms_serving_config: dict[str, Any] | None = None
+        if ms_disagg_spec is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(
+                out_dir / "disagg_spec.yaml",
+                yaml.safe_dump(ms_disagg_spec, sort_keys=False, allow_unicode=True),
+            )
+        elif ms_deployment != "disagg":
+            raw_cfg: Any = None
+            for cfg_key in ("base_config_path", "serving_config", "base_config", "seed_config"):
+                val = task_eval.get(cfg_key)
+                if (isinstance(val, Mapping) and val) or (
+                    isinstance(val, (str, Path)) and str(val).strip()
+                ):
+                    raw_cfg = val
+                    break
+            if raw_cfg is not None:
+                ms_base_config_path, _, _ = self._materialize_serving_config_value(
+                    raw_cfg,
+                    out_dir=out_dir,
+                    tree=repo_path,
+                )
+                if isinstance(raw_cfg, Mapping):
+                    ms_serving_config = copy.deepcopy(dict(raw_cfg))
+
+        kwargs: dict[str, Any] = {}
+        if ms_deployment:
+            kwargs["deployment"] = ms_deployment
+        if ms_disagg_spec is not None:
+            kwargs["disagg_spec"] = copy.deepcopy(dict(ms_disagg_spec))
+        if ms_base_config_path is not None:
+            kwargs["base_config_path"] = ms_base_config_path
+        if ms_serving_config is not None:
+            kwargs["serving_config"] = ms_serving_config
+        if ms_gpus is not None:
+            kwargs["gpus"] = ms_gpus
+        for field_name in ("point_id", "topology", "regime"):
+            val = str(task_eval.get(field_name) or "").strip()
+            if val:
+                kwargs[field_name] = val
+        return kwargs
+
+    def _read_milestone_runtime_artifacts(
+        self,
+        raw_map: Mapping[str, Any],
+        *,
+        search_dirs: Sequence[Path],
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
+        """Locate ``l2_extra_suites_summary.json``, ``runtime_coverage.json``, and forbidden skipped marker."""
+        extra_summary: dict[str, Any] | None = None
+        runtime_cov: dict[str, Any] | None = None
+        skipped_found = False
+
+        if isinstance(raw_map.get("runtime_coverage"), Mapping):
+            runtime_cov = dict(raw_map["runtime_coverage"])
+        if isinstance(raw_map.get("l2_extra_summary"), Mapping):
+            extra_summary = dict(raw_map["l2_extra_summary"])
+
+        def _load_candidate(raw_path: Any) -> dict[str, Any] | None:
+            if not isinstance(raw_path, (str, Path)) or not str(raw_path).strip():
+                return None
+            p = Path(raw_path)
+            if not p.is_absolute():
+                p = self.workspace / p
+            if p.is_file():
+                loaded = read_json(p)
+                if isinstance(loaded, Mapping):
+                    return dict(loaded)
+            return None
+
+        if extra_summary is None:
+            extra_summary = _load_candidate(raw_map.get("l2_extra_summary_path"))
+        if runtime_cov is None:
+            runtime_cov = _load_candidate(raw_map.get("runtime_coverage_path"))
+
+        raw_arts = raw_map.get("artifacts")
+        art_paths: list[Path] = []
+        if isinstance(raw_arts, Mapping):
+            for v in raw_arts.values():
+                if isinstance(v, (str, Path)) and str(v).strip():
+                    art_paths.append(Path(v))
+        for sd in search_dirs:
+            if sd.is_dir():
+                for fname in (
+                    "l2_extra_suites_summary.json",
+                    "runtime_coverage.json",
+                    "l2_extra_suites_skipped.json",
+                ):
+                    for found in sd.rglob(fname):
+                        if found.is_file():
+                            art_paths.append(found)
+        for p in art_paths:
+            if not p.is_file():
+                continue
+            nl = p.name.lower()
+            if nl == "l2_extra_suites_skipped.json":
+                skipped_found = True
+            elif nl == "l2_extra_suites_summary.json" and extra_summary is None:
+                loaded = read_json(p)
+                if isinstance(loaded, Mapping):
+                    extra_summary = dict(loaded)
+            elif nl == "runtime_coverage.json" and runtime_cov is None:
+                loaded = read_json(p)
+                if isinstance(loaded, Mapping):
+                    runtime_cov = dict(loaded)
+
+        return extra_summary, runtime_cov, skipped_found
+
+    def _provisional_batch_diff_stat(
+        self, ledger: AttributionLedger, *, target_commits: Sequence[str]
+    ) -> tuple[str, list[str]]:
+        """Collect ``git diff --stat`` and changed file list across provisional batch commits."""
+        repo_path = Path(self.task_spec.identity.trtllm_repo_path)
+        commits = [str(c).strip() for c in target_commits if str(c).strip()]
+        if not commits:
+            commits = [item.commit_sha for item in ledger.owed_items() if item.commit_sha]
+        if not commits:
+            return "", []
+        stat_chunks: list[str] = []
+        changed_files: list[str] = []
+        seen_files: set[str] = set()
+        for sha in commits[:16]:
+            st = _git_stdout(repo_path, "show", "--stat", "--format=%h %s", sha)
+            if st:
+                stat_chunks.append(st)
+            names = _git_stdout(repo_path, "diff-tree", "--no-commit-id", "--name-only", "-r", sha)
+            for ln in names.splitlines():
+                fn = ln.strip()
+                if fn and fn not in seen_files:
+                    seen_files.add(fn)
+                    changed_files.append(fn)
+        return "\n\n".join(stat_chunks), changed_files
+
     def _materialize_milestone_receipt_from_raw(
         self,
         task: PerfTask,
@@ -7538,6 +7801,7 @@ class PerfOptimizeV2Workflow:
         *,
         job_rc: int | None = None,
         meta: Mapping[str, Any] | None = None,
+        expected_target: Mapping[str, Any] | None = None,
     ) -> WorkerOutcome | None:
         assert self.preflight_result is not None
         if isinstance(raw, WorkerOutcome) and raw.decision not in ("DONE", ""):
@@ -7560,13 +7824,32 @@ class PerfOptimizeV2Workflow:
             out_ms = self.workspace / MILESTONES_DIRNAME / f"{task.id}.json"
             write_receipt_json(out_ms, signed_ms)
         elif "bench_passed" in raw_map or "accuracy_passed" in raw_map or "ok" in raw_map:
+            ms_dir = self.workspace / MILESTONES_DIRNAME / task.id
             ms_arts = _extract_artifact_paths(
                 raw_map.get("artifact_paths") or raw_map.get("artifacts")
             )
             accuracy_scores = _extract_l2_accuracy_scores(
                 raw_map,
-                search_dirs=(self.workspace / MILESTONES_DIRNAME / task.id,),
+                search_dirs=(ms_dir,),
             )
+            extra_summary, runtime_cov, skipped_found = self._read_milestone_runtime_artifacts(
+                raw_map,
+                search_dirs=(ms_dir,),
+            )
+            if isinstance(extra_summary, Mapping):
+                p_score = extra_summary.get("primary_score")
+                p_bench = str(extra_summary.get("primary_benchmark") or "gsm8k")
+                if isinstance(p_score, (int, float)) and p_bench not in accuracy_scores:
+                    accuracy_scores[p_bench] = float(p_score)
+                suite_reps = extra_summary.get("suite_reports")
+                if isinstance(suite_reps, Mapping):
+                    for sname, srep in suite_reps.items():
+                        if isinstance(srep, Mapping):
+                            if isinstance(srep.get("natural_al"), (int, float)):
+                                accuracy_scores["natural_al"] = float(srep["natural_al"])
+                            elif isinstance(srep.get("score"), (int, float)):
+                                accuracy_scores[str(sname)] = float(srep["score"])
+
             raw_rc = raw_map.get("rc")
             rc_val: int | None = job_rc
             if raw_rc is not None and not isinstance(raw_rc, bool):
@@ -7575,7 +7858,8 @@ class PerfOptimizeV2Workflow:
                 except (TypeError, ValueError):
                     rc_val = job_rc
             job_failed = (raw_map.get("ok") is False) or (rc_val is not None and rc_val != 0)
-            if job_failed and not accuracy_scores:
+            has_structured_l2_outcome = bool(accuracy_scores) or isinstance(extra_summary, Mapping)
+            if job_failed and not has_structured_l2_outcome:
                 attribution = self._attribute_and_maybe_dispatch_infra_failure(
                     task=task,
                     default_stage="accuracy",
@@ -7623,6 +7907,68 @@ class PerfOptimizeV2Workflow:
                 accuracy_passed = (
                     ok_default if threshold_ok is None else (ok_default and threshold_ok)
                 )
+
+            # Fail-Closed Cut 3: abolish silent L2_EXTRA_SUITES skipping.
+            extra_fail_reasons: list[str] = []
+            if skipped_found:
+                accuracy_passed = False
+                extra_fail_reasons.append(
+                    "legacy l2_extra_suites_skipped.json detected (fail-closed policy)"
+                )
+            if isinstance(extra_summary, Mapping):
+                if extra_summary.get("passed") is False or bool(extra_summary.get("suites_failed")):
+                    accuracy_passed = False
+                    failed_list = [str(s) for s in (extra_summary.get("suites_failed") or ())]
+                    extra_fail_reasons.append(
+                        f"L2 extra suites failed/unexecuted: {', '.join(failed_list) or 'summary.passed=False'}"
+                    )
+
+            exp_tgt = expected_target if isinstance(expected_target, Mapping) else {}
+            exp_dep = (
+                str(
+                    exp_tgt.get("deployment")
+                    or (meta.get("deployment") if isinstance(meta, Mapping) else "")
+                    or raw_map.get("deployment")
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
+            exp_disk = bool(exp_tgt.get("disk_tier_expected", False))
+            cov_verdict = str(raw_map.get("coverage_verdict") or "").strip()
+            cov_reasons: tuple[str, ...] = ()
+            if not cov_verdict and isinstance(runtime_cov, Mapping) and runtime_cov:
+                cov_verdict, cov_reasons = evaluate_milestone_runtime_coverage(
+                    runtime_cov,
+                    expected_deployment=exp_dep,
+                    expected_disk_tier=exp_disk,
+                )
+            if skipped_found and cov_verdict in ("", "PASS"):
+                cov_verdict = "FAIL"
+            if extra_fail_reasons and cov_verdict in ("", "PASS"):
+                cov_verdict = "FAIL"
+            if cov_verdict and cov_verdict.upper() != "PASS":
+                accuracy_passed = False
+
+            frontier_metrics = dict(raw_map.get("frontier_metrics") or {})
+            for key in ("deployment", "topology", "point_id", "regime"):
+                val = (
+                    raw_map.get(key)
+                    or (meta.get(key) if isinstance(meta, Mapping) else None)
+                    or exp_tgt.get(key)
+                )
+                if val is not None and str(val).strip():
+                    frontier_metrics.setdefault(key, str(val).strip())
+            gpus_val = (
+                raw_map.get("gpus")
+                or (meta.get("gpus") if isinstance(meta, Mapping) else None)
+                or exp_tgt.get("gpus")
+            )
+            if isinstance(gpus_val, int) and gpus_val > 0:
+                frontier_metrics.setdefault("gpus", gpus_val)
+            if cov_reasons or extra_fail_reasons:
+                frontier_metrics["coverage_reasons"] = list((*extra_fail_reasons, *cov_reasons))
+
             signed_ms = _sign_receipt_compat(
                 MilestoneReceipt(
                     milestone_id=str(raw_map.get("milestone_id") or task.id),
@@ -7638,8 +7984,10 @@ class PerfOptimizeV2Workflow:
                     fatal_errors=int(raw_map.get("fatal_errors", 0) or 0),
                     reconciled_commits=reconciled_commits,
                     accuracy_scores=accuracy_scores,
-                    frontier_metrics=dict(raw_map.get("frontier_metrics") or {}),
+                    frontier_metrics=frontier_metrics,
                     artifact_paths=tuple(ms_arts),
+                    runtime_coverage=dict(runtime_cov) if isinstance(runtime_cov, Mapping) else {},
+                    coverage_verdict=cov_verdict,
                 ),
                 hmac_key=self._receipt_hmac_key,
             )
@@ -7684,12 +8032,16 @@ class PerfOptimizeV2Workflow:
                     ),
                 )
             raw = _call_collect_method(collect_fn, async_rec.get("meta") or {}, rc=job_rc)
+            async_ctx = (
+                async_rec.get("context") if isinstance(async_rec.get("context"), Mapping) else None
+            )
             self._clear_async_job(task.id)
             early = self._materialize_milestone_receipt_from_raw(
                 task,
                 raw,
                 job_rc=job_rc,
                 meta=async_rec.get("meta") if isinstance(async_rec.get("meta"), Mapping) else None,
+                expected_target=async_ctx,
             )
             if early is not None:
                 return early
@@ -7701,12 +8053,39 @@ class PerfOptimizeV2Workflow:
             milestone_overlay = (
                 head_overlay if head_overlay.is_file() and not head_overlay.is_symlink() else None
             )
+            ms_out_dir = self.workspace / MILESTONES_DIRNAME / task.id
+            target_kwargs = self._resolve_milestone_target_kwargs(
+                task,
+                out_dir=ms_out_dir,
+                repo_path=repo_path,
+            )
+            target_ctx: dict[str, Any] = {
+                k: target_kwargs[k]
+                for k in ("deployment", "gpus", "point_id", "topology", "regime")
+                if k in target_kwargs
+            }
+            if target_kwargs.get("deployment") == "disagg" or target_kwargs.get("disagg_spec"):
+                spec_str = yaml.safe_dump(
+                    target_kwargs.get("disagg_spec") or {}, sort_keys=False
+                ).lower()
+                topo_str = str(target_kwargs.get("topology") or "").lower()
+                if any(
+                    tok in spec_str or tok in topo_str
+                    for tok in ("disk_cache", "disk_tier", "kvdisk", "storage_path")
+                ):
+                    target_ctx["disk_tier_expected"] = True
+
+            # Allow topology-scoped Agg legs when the campaign has a Disagg floor leg pending;
+            # standalone L2 invocations without this env fail closed on disagg_accuracy.
+            ms_extra_env: dict[str, str] = {}
+            if str(target_kwargs.get("deployment") or "agg").lower() != "disagg":
+                ms_extra_env["L2_ALLOW_TOPOLOGY_SCOPED_DISAGG"] = "1"
+
             async_pair = self._async_spool_pair(
                 "submit_milestone_reconcile", "collect_milestone_reconcile"
             )
             if async_pair is not None and not is_job_resume and not collected_async:
                 submit_fn, _ = async_pair
-                ms_out_dir = self.workspace / MILESTONES_DIRNAME / task.id
                 meta_raw = _invoke_flexible(
                     submit_fn,
                     task=task,
@@ -7718,6 +8097,8 @@ class PerfOptimizeV2Workflow:
                     runner_dir=self.workspace / RUNNER_DIRNAME,
                     overlay_path=milestone_overlay,
                     out_dir=ms_out_dir,
+                    **({"extra_env": ms_extra_env} if ms_extra_env else {}),
+                    **target_kwargs,
                 )
                 meta = _as_result_mapping(meta_raw)
                 return self._suspend_async_job(
@@ -7725,13 +8106,13 @@ class PerfOptimizeV2Workflow:
                     phase="milestone_reconcile",
                     meta=meta,
                     raw_submit=meta_raw,
+                    context=target_ctx,
                     summary_prefix=f"submitted async milestone_reconcile job for {task.id}",
                 )
 
             if self.spool_executor is not None and callable(
                 getattr(self.spool_executor, "run_milestone_reconcile", None)
             ):
-                ms_out_dir = self.workspace / MILESTONES_DIRNAME / task.id
                 raw = _invoke_flexible(
                     self.spool_executor.run_milestone_reconcile,
                     task=task,
@@ -7743,8 +8124,12 @@ class PerfOptimizeV2Workflow:
                     runner_dir=self.workspace / RUNNER_DIRNAME,
                     overlay_path=milestone_overlay,
                     out_dir=ms_out_dir,
+                    **({"extra_env": ms_extra_env} if ms_extra_env else {}),
+                    **target_kwargs,
                 )
-                early = self._materialize_milestone_receipt_from_raw(task, raw)
+                early = self._materialize_milestone_receipt_from_raw(
+                    task, raw, expected_target=target_ctx
+                )
                 if early is not None:
                     return early
                 ms_path = self._locate_milestone_receipt(task.id)
@@ -7787,7 +8172,7 @@ class PerfOptimizeV2Workflow:
                     f"!= {self.task_spec.scenario.scenario_sha1!r}"
                 ),
             )
-        if loaded.adapter_sha1 != self.preflight_result.runner_manifest.adapter_sha1:
+        if not self.preflight_result.runner_manifest.accepts_adapter_sha1(loaded.adapter_sha1):
             return WorkerOutcome(
                 decision="BLOCKED",
                 blocked_reason="prerequisite",
@@ -7797,7 +8182,15 @@ class PerfOptimizeV2Workflow:
                 ),
             )
 
-        # Fresh-eyes stateless Challenger adversarial audit before L2 milestone promotion.
+        with self._ledger_lock, self.blackboard.locked():
+            preview_ledger = AttributionLedger.load_or_empty(self.blackboard.ledger_path)
+            coverage_floor = self._compute_milestone_coverage_floor(preview_ledger)
+            diff_stat_text, batch_changed_files = self._provisional_batch_diff_stat(
+                preview_ledger,
+                target_commits=loaded.reconciled_commits,
+            )
+
+        # Fresh-eyes stateless Challenger semantic coverage & adversarial audit before promotion.
         if self.enable_challenger and loaded.all_checks_passed:
             receipt_summary = json.dumps(
                 {
@@ -7806,6 +8199,10 @@ class PerfOptimizeV2Workflow:
                     "bench_passed": loaded.bench_passed,
                     "accuracy_passed": loaded.accuracy_passed,
                     "accuracy_scores": loaded.accuracy_scores,
+                    "frontier_metrics": loaded.frontier_metrics,
+                    "runtime_coverage": loaded.runtime_coverage,
+                    "coverage_verdict": loaded.coverage_verdict,
+                    "coverage_floor": coverage_floor.to_dict(),
                     "reconciled_commits": list(loaded.reconciled_commits),
                 },
                 indent=2,
@@ -7813,7 +8210,9 @@ class PerfOptimizeV2Workflow:
             )
             ch_out = self.run_challenger_review(
                 target_id=task.id,
-                reason=f"L2 milestone adversarial audit for {task.id}",
+                reason=f"L2 milestone semantic coverage & adversarial audit for {task.id}",
+                diff_text=diff_stat_text,
+                changed_files=batch_changed_files,
                 receipt_summary=receipt_summary,
                 gate_trigger="L2 Milestone",
             )
@@ -7848,59 +8247,71 @@ class PerfOptimizeV2Workflow:
         roi_alerts: list[dict[str, Any]] = []
         with self._ledger_lock, self.blackboard.locked():
             ledger = AttributionLedger.load_or_empty(self.blackboard.ledger_path)
-            rec = reconcile_provisional_batch(ledger, loaded, passed=loaded.all_checks_passed)
+            coverage_floor = self._compute_milestone_coverage_floor(ledger)
+            rec = reconcile_provisional_batch(
+                ledger,
+                loaded,
+                passed=loaded.all_checks_passed,
+                coverage_floor=coverage_floor,
+            )
 
             if rec.passed:
-                # Evaluate heavy-item marginal ROI (notify / prune_suggest only; never auto-stops).
-                min_roi = self.task_spec.budget.min_marginal_roi_pct
-                low_roi_action = self.task_spec.budget.low_roi_action
-                raw_item_gains = loaded.frontier_metrics.get("item_marginal_gains")
-                item_gains = raw_item_gains if isinstance(raw_item_gains, Mapping) else {}
-                for item in ledger.items:
-                    raw_gain = (
-                        item.measured_marginal_gain_pct
-                        if item.measured_marginal_gain_pct is not None
-                        else item_gains.get(item.item_id, item.claimed_gain_pct)
-                    )
-                    if not isinstance(raw_gain, (int, float)) or isinstance(raw_gain, bool):
-                        continue
-                    roi_eval = evaluate_heavy_item_roi(
-                        item,
-                        remaining_marginal_gain_pct=float(raw_gain),
-                        min_marginal_roi_pct=min_roi,
-                        low_roi_action=low_roi_action,  # type: ignore[arg-type]
-                    )
-                    if roi_eval.requires_gate_h3:
-                        item.roi_status = roi_eval.verdict.lower()
-                        alert = roi_eval.to_dict()
-                        roi_alerts.append(alert)
-                        self._append_task_milestone(
-                            task.id,
-                            {
-                                "event": roi_eval.verdict,
-                                "action": low_roi_action,
-                                "item_id": item.item_id,
-                                "summary": roi_eval.reason,
-                                "wake_planner": True,
-                                "stop_campaign": False,
-                            },
+                partial_leg_only = bool(rec.remaining_owed_commits) and not bool(
+                    rec.promoted_commits
+                )
+                if not partial_leg_only:
+                    # Evaluate heavy-item marginal ROI (notify / prune_suggest only; never auto-stops).
+                    min_roi = self.task_spec.budget.min_marginal_roi_pct
+                    low_roi_action = self.task_spec.budget.low_roi_action
+                    raw_item_gains = loaded.frontier_metrics.get("item_marginal_gains")
+                    item_gains = raw_item_gains if isinstance(raw_item_gains, Mapping) else {}
+                    for item in ledger.items:
+                        raw_gain = (
+                            item.measured_marginal_gain_pct
+                            if item.measured_marginal_gain_pct is not None
+                            else item_gains.get(item.item_id, item.claimed_gain_pct)
                         )
+                        if not isinstance(raw_gain, (int, float)) or isinstance(raw_gain, bool):
+                            continue
+                        roi_eval = evaluate_heavy_item_roi(
+                            item,
+                            remaining_marginal_gain_pct=float(raw_gain),
+                            min_marginal_roi_pct=min_roi,
+                            low_roi_action=low_roi_action,  # type: ignore[arg-type]
+                        )
+                        if roi_eval.requires_gate_h3:
+                            item.roi_status = roi_eval.verdict.lower()
+                            alert = roi_eval.to_dict()
+                            roi_alerts.append(alert)
+                            self._append_task_milestone(
+                                task.id,
+                                {
+                                    "event": roi_eval.verdict,
+                                    "action": low_roi_action,
+                                    "item_id": item.item_id,
+                                    "summary": roi_eval.reason,
+                                    "wake_planner": True,
+                                    "stop_campaign": False,
+                                },
+                            )
 
                 self._save_ledger_with_audit(ledger)
                 promoted_set = set(rec.promoted_commits)
 
-                def _promote_frontier(frontier: Any) -> None:
-                    changed = False
-                    for pt in frontier.points:
-                        if pt.status == "provisional" and (
-                            not promoted_set or pt.commit_sha in promoted_set
-                        ):
-                            pt.status = "verified"
-                            changed = True
-                    if changed:
-                        frontier.recompute_pareto_front()
+                if not partial_leg_only:
 
-                self.blackboard.update_frontier(_promote_frontier, bump_version=True)
+                    def _promote_frontier(frontier: Any) -> None:
+                        changed = False
+                        for pt in frontier.points:
+                            if pt.status == "provisional" and (
+                                not promoted_set or pt.commit_sha in promoted_set
+                            ):
+                                pt.status = "verified"
+                                changed = True
+                        if changed:
+                            frontier.recompute_pareto_front()
+
+                    self.blackboard.update_frontier(_promote_frontier, bump_version=True)
             else:
                 self._save_ledger_with_audit(ledger)
 

@@ -7511,3 +7511,357 @@ def test_workflow_gate_h2_routing_unattended_and_supervised(tmp_path: Path) -> N
     )
     assert out_s_rev.decision == "REVISE"
     assert not (ws_s_rev / "approvals" / "pending").exists()
+
+
+def test_adapter_sha1_compat_across_preflight_and_historical_receipts(tmp_path: Path) -> None:
+    """Upgrading runner scripts with compatible_adapter_sha1s preserves run_manifest & historical receipts."""
+    from agent_flow.workflows.perf_optimize_v2.execution.runner_bootstrap import (
+        bootstrap_runner_manifest,
+    )
+
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_compat"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    wf1 = PerfOptimizeV2Workflow(spec, ws, enable_challenger=False)
+    pf1 = wf1.preflight()
+    old_adapter_sha1 = pf1.runner_manifest.adapter_sha1
+
+    # Sign a historical BenchReceipt and MilestoneReceipt under the original adapter_sha1.
+    tip_sha = _git(repo, "rev-parse", "HEAD")
+    hist_bench = sign_receipt(
+        BenchReceipt(
+            receipt_id="hist-1",
+            commit_sha=tip_sha,
+            scenario_sha1=spec.scenario.scenario_sha1,
+            adapter_sha1=old_adapter_sha1,
+            tier="tier2_authoritative",
+            evidence_kind="bench",
+            verdict="WIN",
+            gpu_used=True,
+            provenance_ok=True,
+            hygiene_ok=True,
+            metrics={"x_value": 100.0, "y_value": 5000.0},
+        ),
+        hmac_key=wf1._receipt_hmac_key,
+    )
+    write_receipt_json(ws / "receipts" / "hist-1.json", hist_bench)
+
+    # Perform an A/A-equivalent upgrade of run_accuracy.sh and freeze v2 with old_adapter_sha1 compatible.
+    acc_script = ws / "runner" / "run_accuracy.sh"
+    acc_script.write_text(
+        acc_script.read_text(encoding="utf-8") + "\n# upgraded accuracy adapter v2\n",
+        encoding="utf-8",
+    )
+    new_manifest = bootstrap_runner_manifest(
+        ws / "runner",
+        manifest_path=ws / "runner_manifest.json",
+        adapter_version=2,
+        compatible_adapter_sha1s=(old_adapter_sha1,),
+        notes="A/A-equivalent L1/L2 upgrade",
+    )
+    assert new_manifest.adapter_sha1 != old_adapter_sha1
+    assert new_manifest.accepts_adapter_sha1(old_adapter_sha1)
+
+    wf2 = PerfOptimizeV2Workflow(spec, ws, enable_challenger=False)
+    pf2 = wf2.preflight()
+    assert pf2.runner_manifest.adapter_sha1 == new_manifest.adapter_sha1
+    loaded_hist = wf2._existing_valid_bench_receipt("hist-1", repo, tip_sha)
+    assert loaded_hist is not None
+    assert loaded_hist.adapter_sha1 == old_adapter_sha1
+
+
+def test_l1_fail_fast_rejects_candidate_before_benchmark(tmp_path: Path) -> None:
+    """Cut 1: failing pre-benchmark L1 logits_check.json triggers GATE_REJECTED without env BLOCKED."""
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_l1_ff"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    l1_dir = ws / "tasks" / "opt-bad-l1" / "bench" / "l1"
+    l1_dir.mkdir(parents=True)
+    l1_json = l1_dir / "l1_logits_check.json"
+    l1_json.write_text(
+        json.dumps(
+            {
+                "passed": False,
+                "reason": "L1 passkey failed (cold_passed=False at 32k)",
+                "mean_kl": 0.01,
+                "top1_match_rate": 0.99,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeFailFastSpool:
+        def submit_bench_candidate(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {"job_id": "bench-l1-ff-1", "out_dir": str(l1_dir.parent)}
+
+        def collect_bench_candidate(
+            self, meta: Mapping[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            return {
+                "ok": False,
+                "rc": 1,
+                "provenance_ok": True,
+                "raw_result_paths": [],
+                "logits_result_path": str(l1_json),
+                "artifacts": {"l1/l1_logits_check.json": str(l1_json)},
+                "detail": "L1 fail-fast abort",
+            }
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        spool_executor=_FakeFailFastSpool(),
+        enable_challenger=False,
+    )
+    wf.preflight()
+    task = PerfTask(id="opt-bad-l1", kind="optimize", goal="Test L1 fail fast")
+    async_rec = {
+        "job_id": "bench-l1-ff-1",
+        "phase": "bench_candidate",
+        "meta": {"job_id": "bench-l1-ff-1", "out_dir": str(l1_dir.parent)},
+        "context": {"stage": "single_arm", "target_task_id": "opt-bad-l1"},
+    }
+    outcome, receipt, _ = wf._collect_async_bench_candidate(task, async_rec, job_rc=1)
+    assert outcome is not None
+    assert outcome.decision == "GATE_REJECTED"
+    assert outcome.payload.get("l1_fail_fast") is True
+    assert "L1 passkey failed" in outcome.summary
+    assert receipt is None
+
+
+def test_milestone_reconcile_passthrough_fail_closed_coverage_floor_and_challenger(
+    tmp_path: Path,
+) -> None:
+    """Cuts 2, 3 & 4: milestone_reconcile forwards Disagg config, enforces fail-closed & coverage floor."""
+    from agent_flow.workflows.perf_optimize_v2.gates.ledger_roi import LedgerItem
+    from agent_flow.workflows.perf_optimize_v2.gates.receipt import (
+        MilestoneReceipt,
+        read_receipt_json,
+    )
+
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_ms_cuts"
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    captured_submits: list[dict[str, Any]] = []
+    challenger_prompts: list[str] = []
+
+    class _FakeMilestoneSpool:
+        def submit_milestone_reconcile(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            captured_submits.append(dict(kwargs))
+            return {
+                "job_id": f"ms-{len(captured_submits)}",
+                "out_dir": str(kwargs["out_dir"]),
+                "deployment": kwargs.get("deployment", ""),
+                "gpus": kwargs.get("gpus"),
+                "topology": kwargs.get("topology", ""),
+            }
+
+        def collect_milestone_reconcile(
+            self, meta: Mapping[str, Any], *, rc: int | None = None
+        ) -> dict[str, Any]:
+            out_dir = Path(meta["out_dir"])
+            return {
+                "ok": (rc == 0),
+                "rc": 0 if rc is None else rc,
+                "provenance_ok": True,
+                "artifacts": {
+                    "l2/l2_extra_suites_summary.json": str(
+                        out_dir / "l2" / "l2_extra_suites_summary.json"
+                    ),
+                    "l2/runtime_coverage.json": str(out_dir / "l2" / "runtime_coverage.json"),
+                },
+                "l2_extra_summary_path": str(out_dir / "l2" / "l2_extra_suites_summary.json"),
+                "runtime_coverage_path": str(out_dir / "l2" / "runtime_coverage.json"),
+                "accuracy_scores": {"gsm8k": 0.92},
+                "deployment": meta.get("deployment", ""),
+                "gpus": meta.get("gpus"),
+                "topology": meta.get("topology", ""),
+            }
+
+    def _challenger_agent(meta: Any, prompt: str) -> str:
+        challenger_prompts.append(prompt)
+        dec_path = _extract_decision_path(prompt)
+        dec_path.write_text(
+            yaml.safe_dump({"decision": "OK", "summary": "L2 coverage verified."}),
+            encoding="utf-8",
+        )
+        return "reviewed"
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        spool_executor=_FakeMilestoneSpool(),
+        backend=FakeDevinBackend(_challenger_agent),
+        enable_challenger=True,
+    )
+    wf.preflight()
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Seed provisional ledger item (touches_shared_core) + active Disagg frontier -> requires Agg + Disagg.
+    ledger = AttributionLedger(
+        items=[
+            LedgerItem(
+                item_id="opt-shared-1",
+                commit_sha=head_sha,
+                title="Shared KVCM2 patch",
+                tier="tier2_authoritative",
+                land_status="provisional",
+                e2e_reconcile_owed=True,
+                touches_shared_core=True,
+            )
+        ]
+    )
+    wf.blackboard.save_ledger(ledger.to_dict())
+    wf.blackboard.update_frontier(
+        lambda fr: fr.points.extend(
+            [
+                OperatingPoint(
+                    id="agg_tp8",
+                    regime="ull_low_conc",
+                    deployment="agg",
+                    topology="agg_tp8",
+                    gpus=8,
+                    concurrency=4,
+                    config_hash="cfg_agg",
+                    commit_sha=head_sha,
+                    x_value=500.0,
+                    y_value=4500.0,
+                    status="provisional",
+                ),
+                OperatingPoint(
+                    id="disagg_1p1d",
+                    regime="mid_disagg_knee",
+                    deployment="disagg",
+                    topology="disagg_1p1d_dep4_dep4_kvdisk",
+                    gpus=8,
+                    concurrency=128,
+                    config_hash="cfg_disagg",
+                    commit_sha=head_sha,
+                    x_value=150.0,
+                    y_value=80000.0,
+                    status="provisional",
+                ),
+            ]
+        )
+    )
+
+    # 1. Submit Disagg milestone_reconcile and verify first-class config passthrough (Cut 2).
+    disagg_spec = {
+        "ctx_instances": 1,
+        "gen_instances": 1,
+        "ctx_config": {"tensor_parallel_size": 4},
+        "gen_config": {"tensor_parallel_size": 4},
+    }
+    task_disagg = PerfTask(
+        id="ms-disagg-1",
+        kind="milestone_reconcile",
+        goal="Reconcile Disagg DEP4->DEP4 + Disk",
+        deployment="disagg",
+        disagg_spec=disagg_spec,
+        gpus=8,
+        point_id="disagg_1p1d",
+        topology="disagg_1p1d_dep4_dep4_kvdisk",
+        regime="mid_disagg_knee",
+    )
+    sub_out = wf._run_milestone_reconcile(task_disagg)
+    assert sub_out.decision == "WAITING_JOB"
+    assert len(captured_submits) == 1
+    assert captured_submits[0]["deployment"] == "disagg"
+    assert captured_submits[0]["disagg_spec"] == disagg_spec
+    assert captured_submits[0]["gpus"] == 8
+    assert captured_submits[0]["topology"] == "disagg_1p1d_dep4_dep4_kvdisk"
+    assert captured_submits[0]["point_id"] == "disagg_1p1d"
+    assert captured_submits[0]["regime"] == "mid_disagg_knee"
+
+    # 2. Fail-closed check: legacy l2_extra_suites_skipped.json causes reconciliation failure (Cut 3).
+    l2_dir = ws / "milestones" / "ms-disagg-1" / "l2"
+    l2_dir.mkdir(parents=True)
+    (l2_dir / "l2_extra_suites_skipped.json").write_text('{"skipped_extra_suites": ["passkey"]}')
+    (l2_dir / "l2_extra_suites_summary.json").write_text(
+        json.dumps({"passed": True, "suites_executed": ["natural_al"], "suites_failed": []})
+    )
+    (l2_dir / "runtime_coverage.json").write_text(
+        json.dumps(
+            {
+                "deployment": "disagg",
+                "modeling_v2_class": "DeepSeekV3ForCausalLM",
+                "disagg_kv_transfer_observed": True,
+                "disk_tier_io_observed": True,
+            }
+        )
+    )
+    out_skipped = wf._run_milestone_reconcile(task_disagg, resume_context={"rc": 0})
+    assert out_skipped.decision == "BLOCKED"
+    assert out_skipped.blocked_reason == "reconcile_failed"
+    ms_rcpt_skipped = read_receipt_json(ws / "milestones" / "ms-disagg-1.json")
+    assert isinstance(ms_rcpt_skipped, MilestoneReceipt)
+    assert ms_rcpt_skipped.accuracy_passed is False
+    assert ms_rcpt_skipped.coverage_verdict == "FAIL"
+
+    # 3. Clean Disagg leg passes Challenger & records leg, but keeps frontier provisional until Agg leg passes!
+    (ws / "milestones" / "ms-disagg-1.json").unlink()
+    (l2_dir / "l2_extra_suites_skipped.json").unlink()
+    task_disagg2 = PerfTask(
+        id="ms-disagg-2",
+        kind="milestone_reconcile",
+        goal="Clean Disagg leg",
+        deployment="disagg",
+        disagg_spec=disagg_spec,
+        gpus=8,
+        topology="disagg_1p1d_dep4_dep4",
+    )
+    assert wf._run_milestone_reconcile(task_disagg2).decision == "WAITING_JOB"
+    l2_dir2 = ws / "milestones" / "ms-disagg-2" / "l2"
+    l2_dir2.mkdir(parents=True)
+    (l2_dir2 / "l2_extra_suites_summary.json").write_text(
+        json.dumps(
+            {"passed": True, "suites_executed": ["natural_al", "passkey"], "suites_failed": []}
+        )
+    )
+    (l2_dir2 / "runtime_coverage.json").write_text(
+        json.dumps(
+            {
+                "deployment": "disagg",
+                "modeling_v2_class": "DeepSeekV3ForCausalLM",
+                "disagg_kv_transfer_observed": True,
+            }
+        )
+    )
+    out_leg1 = wf._run_milestone_reconcile(task_disagg2, resume_context={"rc": 0})
+    assert out_leg1.decision == "DONE"
+    assert challenger_prompts and "runtime_coverage" in challenger_prompts[-1]
+    assert "coverage_floor" in challenger_prompts[-1]
+    # Still waiting for Agg leg -> ledger owed=1 and frontier points still provisional!
+    assert len(AttributionLedger.load_or_empty(wf.blackboard.ledger_path).owed_items()) == 1
+    assert all(pt.status == "provisional" for pt in wf.blackboard.load_frontier().points)
+
+    # 4. Now Agg leg passes -> coarse floor (Agg + Disagg) satisfied -> promotes ledger & frontier!
+    task_agg = PerfTask(
+        id="ms-agg-1",
+        kind="milestone_reconcile",
+        goal="Clean Agg leg",
+        deployment="agg",
+        gpus=8,
+        topology="agg_tp8",
+    )
+    assert wf._run_milestone_reconcile(task_agg).decision == "WAITING_JOB"
+    l2_dir3 = ws / "milestones" / "ms-agg-1" / "l2"
+    l2_dir3.mkdir(parents=True)
+    (l2_dir3 / "l2_extra_suites_summary.json").write_text(
+        json.dumps(
+            {"passed": True, "suites_executed": ["natural_al", "passkey"], "suites_failed": []}
+        )
+    )
+    (l2_dir3 / "runtime_coverage.json").write_text(
+        json.dumps({"deployment": "agg", "modeling_v2_class": "DeepSeekV3ForCausalLM"})
+    )
+    out_leg2 = wf._run_milestone_reconcile(task_agg, resume_context={"rc": 0})
+    assert out_leg2.decision == "DONE"
+    assert len(AttributionLedger.load_or_empty(wf.blackboard.ledger_path).owed_items()) == 0
+    assert all(pt.status == "verified" for pt in wf.blackboard.load_frontier().points)

@@ -787,6 +787,8 @@ def inspect_collected_outputs(
     untagged_prioritized: list[tuple[int, str]] = []
     logits_path: str | None = None
     l2_path: str | None = None
+    l2_extra_summary_path: str | None = None
+    runtime_coverage_path: str | None = None
     prov_paths: list[Path] = []
     control_prov_paths: list[Path] = []
 
@@ -825,6 +827,10 @@ def inspect_collected_outputs(
             elif name_l in ("l1_logits_check.json", "logits_result.json"):
                 if logits_path is None or name_l == "l1_logits_check.json":
                     logits_path = str(path)
+            elif name_l == "l2_extra_suites_summary.json":
+                l2_extra_summary_path = str(path)
+            elif name_l == "runtime_coverage.json":
+                runtime_coverage_path = str(path)
             elif _is_l2_accuracy_path(path):
                 if l2_path is None or name_l == "l2_accuracy_results.json":
                     l2_path = str(path)
@@ -969,6 +975,8 @@ def inspect_collected_outputs(
         "candidate_output_paths": candidate_output_paths,
         "logits_result_path": logits_path,
         "l2_accuracy_path": l2_path,
+        "l2_extra_summary_path": l2_extra_summary_path,
+        "runtime_coverage_path": runtime_coverage_path,
         "artifacts": artifacts,
         "provenance": prov_data or {},
         "control_provenance": control_prov_data or {},
@@ -1586,9 +1594,13 @@ class AgentDrivenExecutor:
         out_dir: Path | str,
         overlay_path: Path | str | None = None,
         base_config_path: Path | str | None = None,
+        serving_config: Mapping[str, Any] | None = None,
         deployment: str = "",
         disagg_spec: Mapping[str, Any] | None = None,
         gpus: int | None = None,
+        point_id: str | None = None,
+        topology: str | None = None,
+        regime: str | None = None,
         repo_path: Path | str | None = None,
         extra_env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -1601,9 +1613,13 @@ class AgentDrivenExecutor:
             out_dir=out_dir,
             overlay_path=overlay_path,
             base_config_path=base_config_path,
+            serving_config=serving_config,
             deployment=deployment,
             disagg_spec=disagg_spec,
             gpus=gpus,
+            point_id=point_id,
+            topology=topology,
+            regime=regime,
             repo_path=repo_path,
             run_l1_logits=False,
             unset_forced_al=True,
@@ -2290,6 +2306,8 @@ class AgentDrivenExecutor:
             "raw_result_paths": inspected["raw_result_paths"],
             "logits_result_path": inspected["logits_result_path"],
             "l2_accuracy_path": inspected["l2_accuracy_path"],
+            "l2_extra_summary_path": inspected["l2_extra_summary_path"],
+            "runtime_coverage_path": inspected["runtime_coverage_path"],
             "artifacts": artifacts,
             "detail": detail,
             "job_id": job_id,
