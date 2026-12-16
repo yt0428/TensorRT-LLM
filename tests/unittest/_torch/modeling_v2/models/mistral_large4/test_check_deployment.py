@@ -1075,6 +1075,84 @@ def test_steady_dsa_metadata_b1_single_slot_churn_and_shrink(monkeypatch) -> Non
     assert md._try_prepare_steady_dsa([320]) is False
     md.draft_indexer_k_cache_block_offsets = None
 
+    # `_ml4_ix_row_event` is synchronized before mutating `host_indexer_k_cache_block_offsets`
+    # in both `ix_patches` and `super().prepare()` fallback paths.
+    order: list[str] = []
+
+    class _FakeIxEvent:
+        def __init__(self, done: bool = False) -> None:
+            self.done = done
+            self.syncs = 0
+
+        def query(self) -> bool:
+            return self.done
+
+        def synchronize(self) -> None:
+            self.syncs += 1
+            order.append("sync")
+            self.done = True
+
+    class _HostRowSpy:
+        def __init__(self, buf: torch.Tensor, ev_ref: list[_FakeIxEvent]) -> None:
+            self._buf, self._ev = buf, ev_ref
+
+        def __getitem__(self, key):
+            view, ev = self._buf[key], self._ev[0]
+
+            def _copy(src: torch.Tensor) -> torch.Tensor:
+                assert ev.done is True
+                order.append("write_host")
+                return view.copy_(src)
+
+            return SimpleNamespace(_view=view, copy_=_copy)
+
+    class _FakeCudaIx:
+        is_cuda = True
+
+        def __getitem__(self, key):
+            return dev_ix[key]
+
+    ev1 = _FakeIxEvent(done=False)
+    ev_ref = [ev1]
+    dev_ix = torch.zeros((1, n_cols), dtype=torch.int32)
+    md._ml4_ix_row_event = ev1
+    md.host_indexer_k_cache_block_offsets = _HostRowSpy(
+        torch.zeros((1, n_cols), dtype=torch.int32), ev_ref
+    )
+    md.indexer_k_cache_block_offsets = _FakeCudaIx()
+    monkeypatch.setattr(
+        rh.step_inputs, "copy_", lambda dst, src: dst.copy_(getattr(src, "_view", src))
+    )
+    host_kv[0, 0, 0, 5] = 15
+    assert md._try_prepare_steady_dsa([384]) is True
+    assert order == ["sync", "write_host"] and ev1.syncs == 1 and dev_ix[0, 5].item() == 30
+
+    order.clear()
+    host_kv[0, 0, 0, 6] = 16
+    assert md._try_prepare_steady_dsa([448]) is True
+    assert order == ["write_host"] and ev1.syncs == 1
+
+    ev2 = _FakeIxEvent(done=False)
+    ev_ref[0] = md._ml4_ix_row_event = ev2
+    order.clear()
+    monkeypatch.delattr(md, "prepare")
+
+    def _fake_super_prepare(_self) -> None:
+        assert ev2.done is True
+        order.append("super_prepare")
+
+    monkeypatch.setattr(rh.DSAtrtllmAttentionMetadata, "prepare", _fake_super_prepare)
+    monkeypatch.setattr(md, "_can_snapshot_steady_dsa", lambda: False)
+    md.expand_for_dsl = True
+    md.prepare_steady_decode_step([448])
+    assert order == ["sync", "super_prepare"] and ev2.syncs == 1
+
+    ev3 = _FakeIxEvent(done=False)
+    md._ml4_ix_row_event = ev3
+    md.indexer_k_cache_block_offsets = dev_ix
+    md._wait_ix_row_event()
+    assert ev3.syncs == 0 and ev3.done is False
+
 
 def test_ml4_executor_events_gc_lifecycle_and_retention_priority_clamp() -> None:
     """`Ml4ExecutorEvents` freezes/disables GC on TP/TEP (not DEP), restores cleanly, and NB-4 elevates keep_prio."""

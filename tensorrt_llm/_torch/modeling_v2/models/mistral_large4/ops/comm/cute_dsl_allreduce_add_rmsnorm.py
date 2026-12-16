@@ -389,7 +389,12 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
                 raise ValueError(f"skip_publish is one-shot only ({rows} rows > {twoshot_cutoff})")
             if workspace.fused_skip_publish is None:
                 raise ValueError("the workspace was built without skip_publish support")
-            if read_self_from_peer and rows < MID_ROWS_MIN:
+            if read_self_from_peer:
+                if rows >= MID_ROWS_MIN:
+                    raise ValueError(
+                        f"read_self_from_peer with skip_publish requires rows < {MID_ROWS_MIN} "
+                        f"(got {rows})"
+                    )
                 if workspace.fused_skip_publish_moe is None:
                     raise ValueError(
                         "the workspace was built without fused_skip_publish_moe support"
@@ -457,7 +462,11 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
             assert workspace.fused_skip_publish is not None, (
                 "the workspace was built without skip_publish support"
             )
-            if read_self_from_peer and rows < MID_ROWS_MIN:
+            if read_self_from_peer:
+                assert rows < MID_ROWS_MIN, (
+                    f"read_self_from_peer with skip_publish requires rows < {MID_ROWS_MIN} "
+                    f"(got {rows})"
+                )
                 assert workspace.fused_skip_publish_moe is not None, (
                     "the workspace was built without fused_skip_publish_moe support"
                 )

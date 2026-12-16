@@ -355,3 +355,52 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
         ((3, 2, 3), torch.int32),
     ]
     assert tuple(ws_odd.flags.shape) == (3, 2, 3)
+
+
+def test_cute_dsl_allreduce_add_rmsnorm_rejects_read_self_from_peer_at_mid_rows(monkeypatch):
+    """`skip_publish=True, read_self_from_peer=True` must fail at `rows >= MID_ROWS_MIN`
+    instead of falling through to `elide_self_rank=True` `fused_skip_publish_mid`."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm import (
+        cute_dsl_allreduce_add_rmsnorm as ar_mod,
+    )
+
+    called: list[str] = []
+    ws = SimpleNamespace(
+        max_rows=64,
+        twoshot_above=384,
+        fused=lambda *a: called.append("fused"),
+        fused_mid=lambda *a: called.append("fused_mid"),
+        fused_twoshot=lambda *a: called.append("fused_twoshot"),
+        fused_skip_publish=lambda *a: called.append("fused_skip_publish"),
+        fused_skip_publish_moe=lambda *a: called.append("fused_skip_publish_moe"),
+        fused_skip_publish_mid=lambda *a: called.append("fused_skip_publish_mid"),
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(ar_mod, "tail", lambda _ws, fused=True: [])
+
+    op = ar_mod.cute_dsl_allreduce_add_rmsnorm
+    w = torch.empty(8, dtype=torch.bfloat16)
+
+    for bad_rows in (_lamport.MID_ROWS_MIN, _lamport.MID_ROWS_MIN + 4):
+        p = torch.empty((bad_rows, 8), dtype=torch.bfloat16)
+        r = torch.empty_like(p)
+        o = torch.empty_like(p)
+        with pytest.raises(AssertionError, match="read_self_from_peer"):
+            op.is_valid(p, r, w, o, ws, skip_publish=True, read_self_from_peer=True)
+        with pytest.raises(ValueError, match="read_self_from_peer"):
+            op(p, r, w, o, ws, skip_publish=True, read_self_from_peer=True)
+    assert called == []
+
+    # Below MID_ROWS_MIN, read_self_from_peer routes to fused_skip_publish_moe.
+    low_rows = _lamport.MID_ROWS_MIN - 1
+    p_low = torch.empty((low_rows, 8), dtype=torch.bfloat16)
+    op.is_valid(p_low, p_low, w, p_low, ws, skip_publish=True, read_self_from_peer=True)
+    op(p_low, p_low, w, p_low, ws, skip_publish=True, read_self_from_peer=True)
+    assert called == ["fused_skip_publish_moe"]
+
+    # At MID_ROWS_MIN without read_self_from_peer, skip_publish routes to fused_skip_publish_mid.
+    called.clear()
+    p_mid = torch.empty((_lamport.MID_ROWS_MIN, 8), dtype=torch.bfloat16)
+    op.is_valid(p_mid, p_mid, w, p_mid, ws, skip_publish=True, read_self_from_peer=False)
+    op(p_mid, p_mid, w, p_mid, ws, skip_publish=True, read_self_from_peer=False)
+    assert called == ["fused_skip_publish_mid"]

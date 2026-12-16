@@ -1117,8 +1117,16 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
             and not getattr(cache_mgr, "_use_per_layer_page_tables", False)
         )
 
+    def _wait_ix_row_event(self) -> None:
+        ix_buf = getattr(self, "indexer_k_cache_block_offsets", None)
+        if ix_buf is not None and ix_buf.is_cuda:
+            ix_ev = getattr(self, "_ml4_ix_row_event", None)
+            if ix_ev is not None and not ix_ev.query():
+                ix_ev.synchronize()
+
     def prepare(self) -> None:
         self._ml4_steady_dsa_snapshot = None
+        self._wait_ix_row_event()
         super().prepare()
         if not self._can_snapshot_steady_dsa():
             return
@@ -1338,6 +1346,8 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
 
         max_blk_id = int(cache_mgr.num_blocks) - 1
         page_scale = int(cache_mgr.indexer_k_cache_page_scale)
+        if ix_patches:
+            self._wait_ix_row_event()
         for s, lo, hi, cur_row in ix_patches:
             clamped = np.clip(cur_row[lo:hi], 0, max_blk_id).astype(np.int32, copy=False)
             page_vals = (clamped * page_scale).astype(np.int32, copy=False)
@@ -1355,10 +1365,8 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
                 bt_src = maybe_pin_memory(bt_src)
             step_inputs.copy_(self.block_table[s, bt_lo:bt_hi], bt_src)
 
-        if churn_rows and self.indexer_k_cache_block_offsets.is_cuda:
-            ix_ev = getattr(self, "_ml4_ix_row_event", None)
-            if ix_ev is not None and not ix_ev.query():
-                ix_ev.synchronize()
+        if churn_rows:
+            self._wait_ix_row_event()
         for s, cur_row in churn_rows:
             clamped_all = np.clip(cur_row, 0, max_blk_id).astype(np.int32, copy=False)
             page_vals = (
