@@ -7080,3 +7080,434 @@ def test_orchestrator_throttles_probe_job_progress_on_healthy_waiting_job(tmp_pa
     for _ in range(5):
         orch._check_waiting_job_stalls()
     assert probe_calls == ["ab-healthy-1"]
+
+
+def test_workflow_paired_ab_tradeoff_win_policy_passthrough_and_hard_redlines(
+    tmp_path: Path,
+) -> None:
+    """Workflow forwards gates.noise tradeoff policy to judge_paired_ab_3se while keeping redlines."""
+    repo = _make_signed_repo(tmp_path)
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    raw_task = yaml.safe_load(task_yaml.read_text(encoding="utf-8"))
+    raw_task["objective"] = {"mode": "full_pareto"}
+    raw_task["gates"] = {
+        "noise": {
+            "rule": "3se",
+            "min_rel_pct": 1.0,
+            "gray_zone_pct": 2.5,
+            "tradeoff_net_pct": 1.0,
+            "max_tradeoff_regress_pct": 2.5,
+        }
+    }
+    task_yaml.write_text(yaml.safe_dump(raw_task), encoding="utf-8")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    wf = PerfOptimizeV2Workflow(
+        spec, tmp_path / "ws_tradeoff", backend=FakeDevinBackend(lambda *_: "")
+    )
+    wf.preflight()
+    assert wf.integrator is not None
+    wt = wf.integrator.open("opt-tradeoff")
+    (wt / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x + 5\n", encoding="utf-8"
+    )
+    _git(wt, "add", "models/fast_op.py")
+    _git(wt, "commit", "-s", "-m", "tradeoff candidate")
+    tip_sha = _git(wt, "rev-parse", "HEAD")
+
+    ctrl_json = _write_agentx_json(tmp_path / "ctrl.json", x_value=100.0, y_value=100000.0)
+    cand_json = _write_agentx_json(tmp_path / "cand.json", x_value=98.59, y_value=105220.0)
+    task = PerfTask(
+        id="land-tradeoff", kind="verify_and_land", goal="land tradeoff", ref="opt-tradeoff"
+    )
+
+    # 1. Default guardrails (net>=1.0%, minor>=-2.5%) -> WIN with tradeoff reason.
+    rcpt, needs_ab = wf._build_and_sign_bench_receipt(
+        task,
+        "opt-tradeoff",
+        tip_sha,
+        {
+            "ok": True,
+            "rc": 0,
+            "provenance_ok": True,
+            "control_output_paths": [str(ctrl_json)],
+            "candidate_output_paths": [str(cand_json)],
+            "raw_result_paths": [str(cand_json)],
+            "logits_check_ok": True,
+            "point_id": "c928",
+            "regime": "max_tput",
+            "gpus": 32,
+            "concurrency": 928,
+        },
+    )
+    assert rcpt is not None and needs_ab is False
+    assert rcpt.verdict == "WIN"
+    assert "Paired A/B 2D Pareto tradeoff gain" in str(rcpt.metrics.get("stat_reason", ""))
+
+    # 2. Hard redline: logits_check_ok=False cannot be bypassed by tradeoff win.
+    rcpt_bad_l1, _ = wf._build_and_sign_bench_receipt(
+        task,
+        "opt-tradeoff",
+        tip_sha,
+        {
+            "ok": True,
+            "rc": 0,
+            "provenance_ok": True,
+            "control_output_paths": [str(ctrl_json)],
+            "candidate_output_paths": [str(cand_json)],
+            "raw_result_paths": [str(cand_json)],
+            "logits_check_ok": False,
+            "point_id": "c928",
+            "regime": "max_tput",
+            "gpus": 32,
+            "concurrency": 928,
+        },
+    )
+    assert rcpt_bad_l1 is not None
+    assert rcpt_bad_l1.logits_check_ok is False
+
+    # 3. Tighter task.yaml max_tradeoff_regress_pct=1.0 rejects x=-1.41% as NEUTRAL.
+    raw_task["gates"]["noise"]["max_tradeoff_regress_pct"] = 1.0
+    task_yaml.write_text(yaml.safe_dump(raw_task), encoding="utf-8")
+    spec_tight = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+    wf_tight = PerfOptimizeV2Workflow(
+        spec_tight, tmp_path / "ws_tradeoff_tight", backend=FakeDevinBackend(lambda *_: "")
+    )
+    wf_tight.preflight()
+    rcpt_tight, _ = wf_tight._build_and_sign_bench_receipt(
+        task,
+        "opt-tradeoff",
+        tip_sha,
+        {
+            "ok": True,
+            "rc": 0,
+            "provenance_ok": True,
+            "control_output_paths": [str(ctrl_json)],
+            "candidate_output_paths": [str(cand_json)],
+            "raw_result_paths": [str(cand_json)],
+            "logits_check_ok": True,
+            "point_id": "c928",
+            "regime": "max_tput",
+            "gpus": 32,
+            "concurrency": 928,
+        },
+    )
+    assert rcpt_tight is not None
+    assert rcpt_tight.verdict == "NEUTRAL"
+
+
+def test_workflow_partial_arm_and_missing_output_dispatches_executor_incident_with_dedupe(
+    tmp_path: Path,
+) -> None:
+    """AMBIGUOUS_NEED_AB partial-arm / missing-output failures wake Executor once with dedupe."""
+    repo = _make_signed_repo(tmp_path)
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    queued_incidents: list[dict[str, Any]] = []
+
+    class _OrchStub:
+        is_force_stopped = False
+
+        def queue_executor_incident(self, inc: Mapping[str, Any]) -> bool:
+            queued_incidents.append(dict(inc))
+            return True
+
+    next_collect: dict[str, Any] = {}
+
+    class _AsyncStub:
+        def submit_bench_candidate(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            del args, kwargs
+            return {"job_id": "j-stub"}
+
+        def collect_bench_candidate(self, _meta: Any, *, rc: int | None = None) -> dict[str, Any]:
+            del rc
+            return dict(next_collect)
+
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        tmp_path / "ws_partial_arm",
+        backend=FakeDevinBackend(lambda *_: ""),
+        spool_executor=_AsyncStub(),
+        ambiguous_incident_cooldown_s=300.0,
+    )
+    wf.preflight()
+    wf.orchestrator = _OrchStub()  # type: ignore[assignment]
+    assert wf.integrator is not None
+    wt = wf.integrator.open("opt-ab")
+    (wt / "models" / "fast_op.py").write_text(
+        "def run_op(x):\n    return x + 2\n", encoding="utf-8"
+    )
+    _git(wt, "add", "models/fast_op.py")
+    _git(wt, "commit", "-s", "-m", "candidate")
+
+    task = PerfTask(id="land-ab", kind="verify_and_land", goal="paired ab", ref="opt-ab")
+
+    # 1. ctrl_out=True, cand_out=False, rc=1, recipe_drifted=False, no candidate traceback -> dispatches once!
+    next_collect.clear()
+    next_collect.update(
+        {
+            "ok": False,
+            "rc": 1,
+            "provenance_ok": None,
+            "recipe_drifted": False,
+            "control_output_paths": [str(tmp_path / "ctrl.json")],
+            "candidate_output_paths": [],
+            "raw_result_paths": [],
+            "site_id": "site-a",
+            "job_id": "ab-job-1",
+            "detail": "candidate arm exited rc=1 without outputs",
+        }
+    )
+    wf._suspend_async_job(
+        task,
+        phase="verify_and_land",
+        meta={"job_id": "ab-job-1", "site_id": "site-a", "watch_path": "/spool/done/ab-job-1.rc"},
+        raw_submit={},
+        context={"target_task_id": "opt-ab", "stage": "paired_ab", "paired_ab_with_control": True},
+        summary_prefix="ab",
+    )
+    saved = wf._read_async_job(task.id)
+    assert saved is not None
+    out1, rcpt1, _ = wf._collect_async_bench_candidate(task, saved, job_rc=1, poll_verified=True)
+    assert out1 is not None and out1.decision == "BLOCKED" and rcpt1 is None
+    assert len(queued_incidents) == 1
+    assert queued_incidents[0]["kind"] == "PARTIAL_ARM_FAILURE"
+    assert queued_incidents[0]["blame"] == "AMBIGUOUS_NEED_AB"
+    assert queued_incidents[0]["job_id"] == "ab-job-1"
+    assert queued_incidents[0]["ctrl_out"] is True
+    assert queued_incidents[0]["cand_out"] is False
+
+    # 2. Same job_id or same task within cooldown is deduplicated (storm protection).
+    wf._suspend_async_job(
+        task,
+        phase="verify_and_land",
+        meta={"job_id": "ab-job-1", "site_id": "site-a", "watch_path": "/spool/done/ab-job-1.rc"},
+        raw_submit={},
+        context={"target_task_id": "opt-ab", "stage": "paired_ab", "paired_ab_with_control": True},
+        summary_prefix="ab",
+    )
+    saved_dup = wf._read_async_job(task.id)
+    assert saved_dup is not None
+    wf._collect_async_bench_candidate(task, saved_dup, job_rc=1, poll_verified=True)
+    assert len(queued_incidents) == 1
+
+    # 3. Different task with missing outputs (rc=1, no control, no cand) -> dispatches BENCH_MISSING_OUTPUTS.
+    task2 = PerfTask(id="land-miss", kind="verify_and_land", goal="bench miss", ref="opt-ab")
+    next_collect.clear()
+    next_collect.update(
+        {
+            "ok": False,
+            "rc": 1,
+            "provenance_ok": None,
+            "recipe_drifted": False,
+            "raw_result_paths": [],
+            "site_id": "site-a",
+            "job_id": "bench-empty-2",
+            "detail": "exited rc=1 silently",
+        }
+    )
+    wf._suspend_async_job(
+        task2,
+        phase="verify_and_land",
+        meta={"job_id": "bench-empty-2", "site_id": "site-a"},
+        raw_submit={},
+        context={"target_task_id": "opt-ab", "stage": "single_arm"},
+        summary_prefix="bench",
+    )
+    saved2 = wf._read_async_job(task2.id)
+    assert saved2 is not None
+    wf._collect_async_bench_candidate(task2, saved2, job_rc=1, poll_verified=True)
+    assert len(queued_incidents) == 2
+    assert queued_incidents[1]["kind"] == "BENCH_MISSING_OUTPUTS"
+
+    # 4. Candidate code traceback -> CANDIDATE_FAULT, must NOT dispatch Executor incident!
+    task3 = PerfTask(id="land-cand-bug", kind="verify_and_land", goal="cand bug", ref="opt-ab")
+    next_collect.clear()
+    next_collect.update(
+        {
+            "ok": False,
+            "rc": 1,
+            "provenance_ok": None,
+            "recipe_drifted": False,
+            "control_output_paths": [str(tmp_path / "ctrl.json")],
+            "raw_result_paths": [],
+            "site_id": "site-a",
+            "job_id": "ab-cand-tb-3",
+            "stderr_tail": (
+                "Traceback (most recent call last):\n"
+                '  File "/repo/models/fast_op.py", line 2, in run_op\n'
+                "TypeError: bad candidate argument\n"
+            ),
+        }
+    )
+    wf._suspend_async_job(
+        task3,
+        phase="verify_and_land",
+        meta={"job_id": "ab-cand-tb-3", "site_id": "site-a"},
+        raw_submit={},
+        context={"target_task_id": "opt-ab", "stage": "paired_ab", "paired_ab_with_control": True},
+        summary_prefix="ab",
+    )
+    saved3 = wf._read_async_job(task3.id)
+    assert saved3 is not None
+    out3, _, _ = wf._collect_async_bench_candidate(task3, saved3, job_rc=1, poll_verified=True)
+    assert out3 is not None
+    assert out3.payload["failure_attribution"]["blame"] == "CANDIDATE_FAULT"
+    assert len(queued_incidents) == 2
+
+
+def test_workflow_gate_h2_routing_unattended_and_supervised(tmp_path: Path) -> None:
+    """Verify Gate H2 Challenger routing under autonomy='unattended' (Plan B) and 'supervised' (Plan A)."""
+    repo = _make_signed_repo(tmp_path)
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    def _bench_win(*, task_id: str, commit_sha: str, paired_ab: bool = False) -> dict[str, Any]:
+        del commit_sha, paired_ab
+        out = _write_agentx_json(tmp_path / f"{task_id}_win.json", x_value=125.0, y_value=125000.0)
+        return {
+            "harness_output_path": str(out),
+            "point_id": "c64",
+            "regime": "mid",
+            "gpus": 8,
+            "concurrency": 64,
+            "logits_check_ok": True,
+        }
+
+    def _run_case(
+        *,
+        case_name: str,
+        autonomy: str,
+        challenger_payload: dict[str, Any],
+    ) -> tuple[Any, Path, list[str]]:
+        ws = tmp_path / f"ws_h2_{case_name}"
+        seen_prompts: list[str] = []
+
+        def _agent(meta: dict[str, Any], prompt: str) -> str:
+            assert meta["role"] == "challenger"
+            seen_prompts.append(prompt)
+            dec_path = _extract_decision_path(prompt)
+            dec_path.write_text(yaml.safe_dump(challenger_payload), encoding="utf-8")
+            return "reviewed"
+
+        wf = PerfOptimizeV2Workflow(
+            spec,
+            ws,
+            backend=FakeDevinBackend(_agent),
+            bench_candidate_fn=_bench_win,
+            autonomy_override=autonomy,  # type: ignore[arg-type]
+        )
+        wf.preflight()
+        wf.blackboard.upsert_point(
+            OperatingPoint(
+                id="c64",
+                regime="mid",
+                deployment="agg",
+                topology="tp8",
+                gpus=8,
+                concurrency=64,
+                config_hash="base",
+                status="baseline",
+                x_value=100.0,
+                y_value=100000.0,
+            )
+        )
+        assert wf.integrator is not None
+        wt = wf.integrator.open(f"opt-{case_name}")
+        (wt / "cpp" / "core.cu").write_text(f"// {case_name}\n", encoding="utf-8")
+        _git(wt, "add", "cpp/core.cu")
+        _git(wt, "commit", "-s", "-m", f"shared core {case_name}")
+        out = wf._run_verify_and_land(
+            PerfTask(
+                id=f"land-{case_name}",
+                kind="verify_and_land",
+                goal=f"land {case_name}",
+                ref=f"opt-{case_name}",
+            )
+        )
+        return out, ws, seen_prompts
+
+    # 1. unattended + REVISE -> passthrough REVISE, no pending ticket.
+    out_u_rev, ws_u_rev, prompts_u_rev = _run_case(
+        case_name="u_revise",
+        autonomy="unattended",
+        challenger_payload={
+            "decision": "REVISE",
+            "summary": "Add unit test for guarded shared-core path.",
+            "objections": ["Missing unit test covering fallback branch"],
+        },
+    )
+    assert out_u_rev.decision == "REVISE"
+    assert not (ws_u_rev / "approvals" / "pending").exists()
+    assert "- Autonomy mode: `unattended`" in prompts_u_rev[0]
+
+    # 2. unattended + ESCALATE_HUMAN -> auto-downgraded to REVISE with guidance, NO pending ticket.
+    out_u_esc, ws_u_esc, _ = _run_case(
+        case_name="u_escalate",
+        autonomy="unattended",
+        challenger_payload={
+            "decision": "ESCALATE_HUMAN",
+            "summary": "Broad shared-core touch needs narrower blast radius.",
+            "gate": "Gate H2",
+        },
+    )
+    assert out_u_esc.decision == "REVISE"
+    assert out_u_esc.payload.get("downgraded_from") == "ESCALATE_HUMAN"
+    assert "opt-in/guarded" in out_u_esc.summary
+    assert "opt-in/guarded" in out_u_esc.note
+    assert not (ws_u_esc / "approvals" / "pending").exists()
+
+    # 3. unattended + REJECT -> GATE_REJECTED, NO pending ticket.
+    out_u_rej, ws_u_rej, _ = _run_case(
+        case_name="u_reject",
+        autonomy="unattended",
+        challenger_payload={
+            "decision": "REJECT",
+            "summary": "Breaks public API for all models.",
+            "objections": ["Removed public constructor argument"],
+        },
+    )
+    assert out_u_rej.decision == "GATE_REJECTED"
+    assert not (ws_u_rej / "approvals" / "pending").exists()
+
+    # 4. supervised + ESCALATE_HUMAN -> WAITING_APPROVAL + pending ticket written.
+    out_s_esc, ws_s_esc, prompts_s_esc = _run_case(
+        case_name="s_escalate",
+        autonomy="supervised",
+        challenger_payload={
+            "decision": "ESCALATE_HUMAN",
+            "summary": "Clean shared core change awaiting maintainer approval.",
+            "gate": "Gate H2",
+        },
+    )
+    assert out_s_esc.decision == "WAITING_APPROVAL"
+    pending_files = list((ws_s_esc / "approvals" / "pending").glob("*.json"))
+    assert len(pending_files) == 1
+    assert "- Autonomy mode: `supervised`" in prompts_s_esc[0]
+
+    # 5. supervised + REJECT -> GATE_REJECTED, NO pending ticket written.
+    out_s_rej, ws_s_rej, _ = _run_case(
+        case_name="s_reject",
+        autonomy="supervised",
+        challenger_payload={
+            "decision": "REJECT",
+            "summary": "Unacceptable gate weakening.",
+            "objections": ["Weakens logits tolerance"],
+        },
+    )
+    assert out_s_rej.decision == "GATE_REJECTED"
+    assert not (ws_s_rej / "approvals" / "pending").exists()
+
+    # 6. supervised + REVISE -> REVISE, NO pending ticket written.
+    out_s_rev, ws_s_rev, _ = _run_case(
+        case_name="s_revise",
+        autonomy="supervised",
+        challenger_payload={
+            "decision": "REVISE",
+            "summary": "Please narrow scope to opt-in flag.",
+            "objections": ["Guard behavior behind opt-in flag"],
+        },
+    )
+    assert out_s_rev.decision == "REVISE"
+    assert not (ws_s_rev / "approvals" / "pending").exists()

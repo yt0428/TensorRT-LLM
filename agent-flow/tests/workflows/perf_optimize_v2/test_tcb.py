@@ -276,12 +276,14 @@ def test_classify_failure_attribution_infra_exit_codes(rc: int) -> None:
         "NVRM: Xid (PCI:0000:1b:00): 79, GPU has fallen off the bus",
         "NCCL WARN Call to connect returned Connection refused",
         "bash: line 4: trtllm-serve: command not found",
+        "cuDevicePrimaryCtxRetain failed: CUDA_ERROR_OUT_OF_MEMORY (CUDA error)",
+        "PRTE has lost communication with a remote daemon. Daemon exit status: 1",
     ],
 )
 def test_classify_failure_attribution_infra_stderr_signatures(stderr_snippet: str) -> None:
     """Every canonical infrastructure stderr signature routes to INFRA_FAULT."""
     verdict = classify_failure_attribution(
-        stage_reached="startup",
+        stage_reached="bench",
         rc=1,
         stderr_tail=stderr_snippet,
         candidate_diff_files=["tensorrt_llm/_torch/attention/flash.py"],

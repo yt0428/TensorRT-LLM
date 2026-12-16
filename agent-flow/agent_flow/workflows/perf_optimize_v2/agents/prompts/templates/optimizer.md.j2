@@ -20,7 +20,7 @@ You are an **Optimizer** of `perf_optimize_v2`. You work inside an isolated git 
 
 Every branch is audited by Python before rebase integration:
 1. Commit all tracked changes with `git commit -s` (DCO `Signed-off-by` required; `Co-authored-by` forbidden).
-2. Respect `code_policy`: never touch `denied_paths`; avoid unnecessary edits in `approval_required_paths` (shared core triggers Gate H2).
+2. Respect `code_policy`: never touch `denied_paths`. Put model-specific logic in `auto_allowed_paths` first, and **never duplicate shared code or apply brittle monkey-patches just to bypass Gate H2**. When the true bottleneck lives in `approval_required_paths` (e.g., `pyexecutor/`, `cpp/`, or shared execution layers), implement a minimal, backward-compatible (opt-in/guarded), well-tested fix directly at the root cause (under `unattended` mode, clean verified patches are automatically approved by Challenger).
 3. Put runtime serving config patches and registered environment variables in `candidate_overlay.yaml`; never read `os.environ` in per-step hot paths, never touch client/evaluation keys, and never override `CUDA_VISIBLE_DEVICES`, `PYTHONPATH`, or `MV2FLOW_*`.
 4. Delete superseded prototype code in the same commit; never add symlinks, sandbox placeholder files, hardcoded scratch paths, or interactive debuggers.
 5. Never write source-text-inspection tests (tests that read source files or `inspect.getsource` to assert on code strings/regexes instead of testing runtime behavior); keep unit-test-to-new-op ratio `<= {{ max_test_per_op }}`.

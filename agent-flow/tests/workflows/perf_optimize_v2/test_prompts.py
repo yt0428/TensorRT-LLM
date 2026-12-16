@@ -903,3 +903,37 @@ def test_build_planner_prompt_bounds_large_graph_and_falsified(tmp_path: Path) -
     assert "Historical scout 0 " not in prompt
     # Falsified summaries are truncated cleanly.
     assert len(prompt) < 25_000
+
+
+def test_gate_h2_optimizer_and_challenger_prompts_and_autonomy_passthrough(tmp_path: Path) -> None:
+    """Optimizer forbids duplicating shared code; Challenger receives effective autonomy & calibration."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ws = tmp_path / "ws"
+    spec = _make_task_spec(repo)
+
+    prompts_unatt = build_system_prompts(spec, ws, autonomy="unattended")
+    opt_prompt = prompts_unatt["optimizer"]
+    assert "never duplicate shared code or apply brittle monkey-patches" in opt_prompt
+    assert "approval_required_paths" in opt_prompt
+    assert "opt-in/guarded" in opt_prompt
+
+    ch_unatt = prompts_unatt["challenger"]
+    assert "Autonomy mode: `unattended`" in ch_unatt
+    assert "never emit `ESCALATE_HUMAN` reflexively" in ch_unatt
+    assert "`REJECT`" in ch_unatt
+    assert "`REVISE`" in ch_unatt
+
+    ch_sup = render_role_system_prompt("challenger", spec, ws, autonomy="supervised")
+    assert "Autonomy mode: `supervised`" in ch_sup
+
+    turn_prompt = build_challenger_prompt(
+        target_id="opt-shared",
+        reason="Candidate touches approval_required_paths (Gate H2): tensorrt_llm/_torch/pyexecutor/x.py",
+        workspace=ws,
+        decision_path=ws / "dec.yaml",
+        gate_trigger="Gate H2",
+        autonomy="unattended",
+    )
+    assert "- Autonomy mode: `unattended`" in turn_prompt
+    assert "- Human gate context: `Gate H2`" in turn_prompt

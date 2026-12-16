@@ -56,6 +56,8 @@ class NoisePolicy:
     max_regression_pct: float | None = None
     higher_is_better: bool = True
     metric_field: MetricField = "y_value"
+    tradeoff_net_pct: float = 1.0
+    max_tradeoff_regress_pct: float = 2.5
 
     def __post_init__(self) -> None:
         if self.min_rel_pct < 0:
@@ -66,6 +68,12 @@ class NoisePolicy:
             raise ValueError(f"se_multiplier must be > 0, got {self.se_multiplier}")
         if self.max_regression_pct is not None and self.max_regression_pct < 0:
             raise ValueError(f"max_regression_pct must be >= 0, got {self.max_regression_pct}")
+        if self.tradeoff_net_pct < 0:
+            raise ValueError(f"tradeoff_net_pct must be >= 0, got {self.tradeoff_net_pct}")
+        if self.max_tradeoff_regress_pct < 0:
+            raise ValueError(
+                f"max_tradeoff_regress_pct must be >= 0, got {self.max_tradeoff_regress_pct}"
+            )
 
 
 @dataclass(frozen=True)
@@ -468,6 +476,14 @@ def judge_paired_ab_3se(
         x_wins = x_delta >= thr_x and y_delta >= -loss_thr_y
         y_loses = y_delta <= -loss_thr_y and x_delta < thr_x
         x_loses = x_delta <= -loss_thr_x and y_delta < thr_y
+        max_axis_thr = max(thr_x, thr_y)
+        net_delta = x_delta + y_delta
+        net_thr = max(pol.tradeoff_net_pct, thr_x, thr_y)
+        tradeoff_wins = (
+            net_delta >= net_thr
+            and max(x_delta, y_delta) >= max_axis_thr
+            and min(x_delta, y_delta) >= -pol.max_tradeoff_regress_pct
+        )
 
         use_x_primary = False
         if y_wins or x_wins:
@@ -476,6 +492,16 @@ def judge_paired_ab_3se(
             reason = (
                 f"Paired A/B 2D Pareto gain (x={x_delta:+.2f}% [thr=+/-{thr_x:.2f}%, se={rse_x:.2f}%], "
                 f"y={y_delta:+.2f}% [thr=+/-{thr_y:.2f}%, se={rse_y:.2f}%])."
+            )
+        elif tradeoff_wins:
+            verdict = "WIN"
+            use_x_primary = x_delta >= y_delta
+            reason = (
+                f"Paired A/B 2D Pareto tradeoff gain "
+                f"(x={x_delta:+.2f}% [thr=+/-{thr_x:.2f}%, se={rse_x:.2f}%], "
+                f"y={y_delta:+.2f}% [thr=+/-{thr_y:.2f}%, se={rse_y:.2f}%], "
+                f"x+y={net_delta:+.2f}% [net_thr=+{net_thr:.2f}%, "
+                f"regress_floor=-{pol.max_tradeoff_regress_pct:.2f}%])."
             )
         elif y_loses or x_loses:
             verdict = "LOSS"

@@ -141,7 +141,14 @@ CODE_POLICY_KEYS: tuple[str, ...] = (
     "allow_co_authors",
 )
 GATES_KEYS: tuple[str, ...] = ("noise", "accuracy", "hygiene")
-NOISE_GATE_KEYS: tuple[str, ...] = ("rule", "min_rel_pct", "gray_zone_pct", "idle_settle_s")
+NOISE_GATE_KEYS: tuple[str, ...] = (
+    "rule",
+    "min_rel_pct",
+    "gray_zone_pct",
+    "idle_settle_s",
+    "tradeoff_net_pct",
+    "max_tradeoff_regress_pct",
+)
 ACCURACY_GATE_KEYS: tuple[str, ...] = ("l1_fast", "l2_milestone")
 L1_ACCURACY_KEYS: tuple[str, ...] = ("logits_kl_max", "top1_match_min", "enabled")
 L2_ACCURACY_KEYS: tuple[str, ...] = (
@@ -491,6 +498,8 @@ class NoiseGateSpec:
     min_rel_pct: float = 1.0
     gray_zone_pct: float = 2.5
     idle_settle_s: float = 30.0
+    tradeoff_net_pct: float = 1.0
+    max_tradeoff_regress_pct: float = 2.5
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -498,6 +507,8 @@ class NoiseGateSpec:
             "min_rel_pct": self.min_rel_pct,
             "gray_zone_pct": self.gray_zone_pct,
             "idle_settle_s": self.idle_settle_s,
+            "tradeoff_net_pct": self.tradeoff_net_pct,
+            "max_tradeoff_regress_pct": self.max_tradeoff_regress_pct,
         }
 
 
@@ -1246,11 +1257,21 @@ def _validate_gates(block: Any, errors: list[str]) -> GatesSpec:
         if not _is_number(settle) or float(settle) < 0:
             errors.append("'gates.noise.idle_settle_s' must be a number >= 0")
             settle = 30.0
+        tradeoff_net = raw_noise.get("tradeoff_net_pct", 1.0)
+        if not _is_number(tradeoff_net) or float(tradeoff_net) < 0:
+            errors.append("'gates.noise.tradeoff_net_pct' must be a number >= 0")
+            tradeoff_net = 1.0
+        max_tradeoff_regress = raw_noise.get("max_tradeoff_regress_pct", 2.5)
+        if not _is_number(max_tradeoff_regress) or float(max_tradeoff_regress) < 0:
+            errors.append("'gates.noise.max_tradeoff_regress_pct' must be a number >= 0")
+            max_tradeoff_regress = 2.5
         noise = NoiseGateSpec(
             rule=rule,
             min_rel_pct=float(min_rel),
             gray_zone_pct=float(gray),
             idle_settle_s=float(settle),
+            tradeoff_net_pct=float(tradeoff_net),
+            max_tradeoff_regress_pct=float(max_tradeoff_regress),
         )
 
     # Accuracy gate

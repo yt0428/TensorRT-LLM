@@ -2100,6 +2100,7 @@ class AgentDrivenExecutor:
             watch_raw = str(Path(str(meta["spool"])) / "done" / f"{job_id}.rc")
         watch_candidates = self._candidate_local_paths(watch_raw, site_id=site_id)
         local_watch = watch_candidates[0] if watch_candidates else Path("")
+        done_record: dict[str, Any] = {}
         if rc is None:
             polled: ExecutorPollResult | None = None
             for cand in watch_candidates:
@@ -2122,6 +2123,20 @@ class AgentDrivenExecutor:
             )
         else:
             done, eff_rc, detail = True, int(rc), f"job {job_id!r} completed with rc={int(rc)}"
+
+        if watch_candidates:
+            for cand in (local_watch, *watch_candidates):
+                if not str(cand):
+                    continue
+                sidecar = cand if cand.suffix.lower() == ".json" else cand.with_suffix(".json")
+                loaded_done = _read_json_safe(sidecar)
+                if isinstance(loaded_done, Mapping) and loaded_done:
+                    done_record = dict(loaded_done)
+                    local_watch = cand
+                    break
+            rec_detail = str(done_record.get("detail") or "").strip()
+            if rec_detail and rec_detail not in detail:
+                detail = f"{detail}: {rec_detail}" if detail else rec_detail
 
         raw_spec = meta.get("run_spec")
         run_spec: RunSpec | None = (
@@ -2231,8 +2246,11 @@ class AgentDrivenExecutor:
         if watch_raw:
             artifacts.setdefault("watch_path", watch_raw)
 
-        stderr_tail = ""
-        if eff_rc != 0:
+        stderr_tail = str(done_record.get("stderr_tail") or "").strip()
+        rec_log_path = str(done_record.get("log_path") or "").strip()
+        if rec_log_path:
+            artifacts.setdefault("log_path", rec_log_path)
+        if eff_rc != 0 and not stderr_tail:
             for log_name in ("stderr.log", "job.log", f"{job_id}.log"):
                 cand = local_out / log_name
                 if cand.is_file():

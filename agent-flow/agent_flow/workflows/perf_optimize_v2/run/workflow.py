@@ -1466,6 +1466,7 @@ class PerfOptimizeV2Workflow:
         executor_incident_timeout_s: float = DEFAULT_EXECUTOR_INCIDENT_TIMEOUT_S,
         waiting_job_stall_s: float = DEFAULT_WAITING_JOB_STALL_S,
         waiting_job_stall_cooldown_s: float = DEFAULT_WAITING_JOB_STALL_COOLDOWN_S,
+        ambiguous_incident_cooldown_s: float = 300.0,
         enable_auto_lease: bool = False,
         lease_tick_fn: Callable[[], Mapping[str, Any] | None] | None = None,
         lease_tick_interval_s: float = DEFAULT_LEASE_TICK_INTERVAL_S,
@@ -1510,6 +1511,7 @@ class PerfOptimizeV2Workflow:
         self.executor_incident_timeout_s = max(0.001, float(executor_incident_timeout_s))
         self.waiting_job_stall_s = float(waiting_job_stall_s)
         self.waiting_job_stall_cooldown_s = max(0.0, float(waiting_job_stall_cooldown_s))
+        self.ambiguous_incident_cooldown_s = max(0.0, float(ambiguous_incident_cooldown_s))
         self.enable_auto_lease = bool(enable_auto_lease)
         self._lease_tick_fn = lease_tick_fn
         self.lease_tick_interval_s = max(0.0, float(lease_tick_interval_s))
@@ -1599,6 +1601,9 @@ class PerfOptimizeV2Workflow:
         self._executor_seq: int = 0
         self._executor_turn_lock = threading.Lock()
         self._executor_exec_lock = threading.Lock()
+        self._incident_dedupe_lock = threading.Lock()
+        self._ambiguous_incident_seen_jobs: set[tuple[str, str, str]] = set()
+        self._ambiguous_incident_last_by_task: dict[tuple[str, str, str], float] = {}
         self._primer_futures: dict[str, Future[PrimerRecord | None]] = {}
         self._primer_pool: ThreadPoolExecutor | None = None
         self._stopped_event = threading.Event()
@@ -1708,6 +1713,34 @@ class PerfOptimizeV2Workflow:
                     pass
         return "\n".join(parts)
 
+    def _claim_ambiguous_incident_slot(
+        self,
+        *,
+        kind: str,
+        site_id: str,
+        task_id: str,
+        job_id: str,
+    ) -> bool:
+        """Deduplicate and rate-limit ambiguous diagnostic incidents to prevent Executor storms."""
+        now = time.monotonic()
+        with self._incident_dedupe_lock:
+            if job_id:
+                job_key = (kind, site_id, job_id)
+                if job_key in self._ambiguous_incident_seen_jobs:
+                    return False
+            task_key = (kind, site_id, task_id)
+            last_ts = self._ambiguous_incident_last_by_task.get(task_key)
+            if (
+                last_ts is not None
+                and self.ambiguous_incident_cooldown_s > 0.0
+                and (now - last_ts) < self.ambiguous_incident_cooldown_s
+            ):
+                return False
+            if job_id:
+                self._ambiguous_incident_seen_jobs.add((kind, site_id, job_id))
+            self._ambiguous_incident_last_by_task[task_key] = now
+            return True
+
     def _attribute_and_maybe_dispatch_infra_failure(
         self,
         *,
@@ -1717,6 +1750,9 @@ class PerfOptimizeV2Workflow:
         job_rc: int | None = None,
         target_task_id: str = "",
         meta: Mapping[str, Any] | None = None,
+        dispatch_ambiguous_incident: bool = False,
+        incident_kind: str = "",
+        incident_context: Mapping[str, Any] | None = None,
     ) -> FailureAttribution:
         raw_stage = (
             str(raw_res.get("stage_reached") or raw_res.get("stage") or default_stage)
@@ -1822,6 +1858,44 @@ class PerfOptimizeV2Workflow:
                     **({"log_path": log_path} if log_path else {}),
                 }
             )
+        elif attribution.blame == "AMBIGUOUS_NEED_AB" and dispatch_ambiguous_incident:
+            eff_kind = incident_kind.strip() or "BENCH_OUTPUT_FAILURE"
+            if self._claim_ambiguous_incident_slot(
+                kind=eff_kind,
+                site_id=site_id,
+                task_id=task.id,
+                job_id=job_id,
+            ):
+                ctx_extra = dict(incident_context) if isinstance(incident_context, Mapping) else {}
+                extra_summary = str(ctx_extra.pop("diagnostic_summary", "") or "").strip()
+                reason_text = (
+                    f"{attribution.reason}; {extra_summary}"
+                    if extra_summary
+                    else attribution.reason
+                )
+                dispatched = self._dispatch_executor_incident(
+                    {
+                        "kind": eff_kind,
+                        "blame": attribution.blame,
+                        "recommended_action": "dispatch_executor",
+                        "site_id": site_id,
+                        "task_id": task.id,
+                        "target_task_id": cand_id,
+                        "job_id": job_id,
+                        "stage_reached": eff_stage,
+                        "rc": eff_rc,
+                        "reason": reason_text,
+                        "stderr_tail": stderr_tail[:600],
+                        **({"log_path": log_path} if log_path else {}),
+                        **ctx_extra,
+                    }
+                )
+                if dispatched:
+                    self.log(
+                        f"[tcb] dispatched diagnostic executor incident ({eff_kind}) for "
+                        f"{task.id} (job={job_id or 'unknown'}, rc={eff_rc}, site={site_id}, "
+                        f"blame={attribution.blame})"
+                    )
         return attribution
 
     def _observe_lease_tick_result(self, payload: Mapping[str, Any] | None) -> None:
@@ -3035,6 +3109,7 @@ class PerfOptimizeV2Workflow:
             self.workspace,
             host_facts_path=host_facts_path,
             max_attempts=self.max_attempts,
+            autonomy=self.autonomy,
         )
 
         self._receipt_hmac_key = _load_or_create_receipt_key(self.workspace)
@@ -5029,6 +5104,8 @@ class PerfOptimizeV2Workflow:
         noise_policy = NoisePolicy(
             min_rel_pct=noise_cfg.min_rel_pct,
             gray_zone_pct=noise_cfg.gray_zone_pct,
+            tradeoff_net_pct=noise_cfg.tradeoff_net_pct,
+            max_tradeoff_regress_pct=noise_cfg.max_tradeoff_regress_pct,
         )
         used_paired_ab = False
         is_full_pareto = self.task_spec.objective.mode == "full_pareto"
@@ -5475,13 +5552,55 @@ class PerfOptimizeV2Workflow:
             detail = str(
                 raw_res.get("detail") or raw_res.get("error") or f"exit rc={job_rc}"
             ).strip()
+            raw_rc_val = job_rc if job_rc is not None else raw_res.get("rc")
+            nonzero_rc = (
+                isinstance(raw_rc_val, int) and not isinstance(raw_rc_val, bool) and raw_rc_val != 0
+            )
+            partial_arm_failure = (has_control_outputs and not has_any_bench_output) or (
+                has_any_bench_output and missing_paired_control
+            )
+            should_dispatch_ambiguous = partial_arm_failure or (
+                not has_any_bench_output and (nonzero_rc or raw_rc_val is None)
+            )
+            diag_kind = "PARTIAL_ARM_FAILURE" if partial_arm_failure else "BENCH_MISSING_OUTPUTS"
+            meta_map = (
+                dict(async_rec.get("meta")) if isinstance(async_rec.get("meta"), Mapping) else {}
+            )
+            if rec_job_id and not meta_map.get("job_id"):
+                meta_map["job_id"] = rec_job_id
+            out_dir_hint = str(
+                raw_res.get("out_dir")
+                or (
+                    raw_res.get("artifacts", {}).get("out_dir")
+                    if isinstance(raw_res.get("artifacts"), Mapping)
+                    else ""
+                )
+                or meta_map.get("out_dir")
+                or ""
+            ).strip()
+            watch_hint = str(
+                async_rec.get("watch_path") or meta_map.get("watch_path") or ""
+            ).strip()
             attribution = self._attribute_and_maybe_dispatch_infra_failure(
                 task=task,
                 default_stage="bench",
                 raw_res=raw_res,
                 job_rc=job_rc,
                 target_task_id=target_id,
-                meta=async_rec.get("meta") if isinstance(async_rec.get("meta"), Mapping) else None,
+                meta=meta_map if meta_map else None,
+                dispatch_ambiguous_incident=should_dispatch_ambiguous,
+                incident_kind=diag_kind,
+                incident_context={
+                    "diagnostic_summary": (
+                        f"{reason_prefix} (stage={stage}, cand_out={has_any_bench_output}, "
+                        f"ctrl_out={has_control_outputs}): {detail}"
+                    ),
+                    "bench_stage": stage,
+                    "cand_out": has_any_bench_output,
+                    "ctrl_out": has_control_outputs,
+                    **({"out_dir": out_dir_hint} if out_dir_hint else {}),
+                    **({"watch_path": watch_hint} if watch_hint else {}),
+                },
             )
             self.log(
                 f"[check-runner] transient bench failure/missing outputs for {target_id} "
@@ -6013,6 +6132,32 @@ class PerfOptimizeV2Workflow:
                         payload=payload,
                     )
 
+                if ch_out is not None and ch_out.decision == "REVISE":
+                    detail = f"{outcome.detail}; challenger=REVISE ({ch_out.summary})"
+                    return WorkerOutcome(
+                        decision="REVISE",
+                        summary=detail,
+                        note=detail,
+                        payload=payload,
+                    )
+                if ch_out is not None and ch_out.decision == "ESCALATE_HUMAN":
+                    guidance = (
+                        "auto-downgraded from ESCALATE_HUMAN in unattended mode: narrow the "
+                        "shared-core blast radius or add an opt-in/guarded condition with unit "
+                        "tests, then resubmit for Challenger review"
+                    )
+                    detail = (
+                        f"{outcome.detail}; challenger=ESCALATE_HUMAN ({ch_out.summary}); "
+                        f"{guidance}"
+                    )
+                    payload["downgraded_from"] = "ESCALATE_HUMAN"
+                    return WorkerOutcome(
+                        decision="REVISE",
+                        summary=detail,
+                        note=detail,
+                        payload=payload,
+                    )
+
                 detail = (
                     f"{outcome.detail}; challenger={ch_out.decision} ({ch_out.summary})"
                     if ch_out is not None
@@ -6030,6 +6175,14 @@ class PerfOptimizeV2Workflow:
                 detail = f"{outcome.detail}; challenger=REVISE ({ch_out.summary})"
                 return WorkerOutcome(
                     decision="REVISE",
+                    summary=detail,
+                    note=detail,
+                    payload=payload,
+                )
+            if ch_out is not None and ch_out.decision == "REJECT":
+                detail = f"{outcome.detail}; challenger=REJECT ({ch_out.summary})"
+                return WorkerOutcome(
+                    decision="GATE_REJECTED",
                     summary=detail,
                     note=detail,
                     payload=payload,
@@ -7250,6 +7403,7 @@ class PerfOptimizeV2Workflow:
             receipt_summary=receipt_summary,
             sibling_kernels=sibling_kernels,
             gate_trigger=gate_trigger,
+            autonomy=self.autonomy,
         )
         self.turn_executor.run(
             TurnRequest(
@@ -7667,6 +7821,15 @@ class PerfOptimizeV2Workflow:
                 return WorkerOutcome(
                     decision="REVISE",
                     summary=f"challenger blocked L2 milestone {task.id}: {ch_out.summary}",
+                    payload={
+                        "challenger": dict(ch_out.payload),
+                        "objections": list(ch_out.payload.get("objections") or ()),
+                    },
+                )
+            if ch_out.decision == "REJECT":
+                return WorkerOutcome(
+                    decision="GATE_REJECTED",
+                    summary=f"challenger rejected L2 milestone {task.id}: {ch_out.summary}",
                     payload={
                         "challenger": dict(ch_out.payload),
                         "objections": list(ch_out.payload.get("objections") or ()),
