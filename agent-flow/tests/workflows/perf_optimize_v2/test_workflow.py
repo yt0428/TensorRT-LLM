@@ -7865,3 +7865,179 @@ def test_milestone_reconcile_passthrough_fail_closed_coverage_floor_and_challeng
     assert out_leg2.decision == "DONE"
     assert len(AttributionLedger.load_or_empty(wf.blackboard.ledger_path).owed_items()) == 0
     assert all(pt.status == "verified" for pt in wf.blackboard.load_frontier().points)
+
+
+def test_apply_executor_ops_rebound_jobs_never_retains_stale_token(tmp_path: Path) -> None:
+    """_apply_executor_ops_actions must recover new token or clear old token across async_job/executor_job/rebind_fn."""
+    repo = _make_signed_repo(tmp_path)
+    ws = tmp_path / "ws_rebind_tok"
+    ws.mkdir()
+    site_yaml, task_yaml = _write_site_and_task(tmp_path, repo, spool_dir=tmp_path / "spool_a")
+    spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+
+    spool_a = tmp_path / "spool_a"
+    spool_b = tmp_path / "spool_b"
+    for sp in (spool_a, spool_b):
+        for sub in ("pending", "running", "done"):
+            (sp / sub).mkdir(parents=True, exist_ok=True)
+
+    ops = OpsMemoryStore(ws / "ops_memory")
+    agent_exec = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=lambda req: ExecutorJobHandle(
+            job_id="old-j1",
+            watch_path=str(spool_a / "done" / "old-j1.rc"),
+            token="old_tok_1111",
+        ),
+    )
+    wf = PerfOptimizeV2Workflow(
+        spec,
+        ws,
+        spool_executor=agent_exec,
+        backend=FakeDevinBackend(lambda *a, **k: ""),
+    )
+
+    # Case A: dispatch_run_request already wrote the new token into executor_job.json,
+    # while OPS_ACTION_APPLIED.rebound_jobs omitted `token`.
+    ej_a = ws / "tasks" / "opt-a" / "dev_jobs" / "out" / "executor_job.json"
+    ej_a.parent.mkdir(parents=True, exist_ok=True)
+    old_watch_a = spool_a / "done" / "old-a-1.rc"
+    new_watch_a = spool_b / "done" / "new-a-2.rc"
+    wf._write_async_job(
+        "opt-a",
+        phase="dev_job",
+        job_id="old-a-1",
+        spool=str(spool_a),
+        meta={
+            "job_id": "old-a-1",
+            "watch_path": str(old_watch_a),
+            "spool": str(spool_a),
+            "site_id": "site-a",
+            "token": "old_tok_a",
+            "executor_job_path": str(ej_a),
+        },
+    )
+    agent_exec.rebind_job(
+        "old-a-1",
+        {
+            "job_id": "old-a-1",
+            "watch_path": str(old_watch_a),
+            "spool": str(spool_a),
+            "site_id": "site-a",
+            "token": "old_tok_a",
+            "executor_job_path": str(ej_a),
+        },
+    )
+    # Failover wrote new job_id + fresh token into executor_job.json before OPS_ACTION_APPLIED.
+    ExecutorJobHandle(
+        job_id="new-a-2",
+        watch_path=str(new_watch_a),
+        site_id="site-b",
+        spool=str(spool_b),
+        token="fresh_tok_a2",
+    ).write_json(ej_a)
+
+    # Case B: no executor_job.json match and no spool sidecar -> must clear stale token to "".
+    ej_b = ws / "tasks" / "opt-b" / "dev_jobs" / "out" / "executor_job.json"
+    ej_b.parent.mkdir(parents=True, exist_ok=True)
+    old_watch_b = spool_a / "done" / "old-b-1.rc"
+    new_watch_b = spool_b / "done" / "new-b-2.rc"
+    wf._write_async_job(
+        "opt-b",
+        phase="dev_job",
+        job_id="old-b-1",
+        spool=str(spool_a),
+        meta={
+            "job_id": "old-b-1",
+            "watch_path": str(old_watch_b),
+            "spool": str(spool_a),
+            "site_id": "site-a",
+            "token": "old_tok_b",
+            "executor_job_path": str(ej_b),
+        },
+    )
+    agent_exec.rebind_job(
+        "old-b-1",
+        {
+            "job_id": "old-b-1",
+            "watch_path": str(old_watch_b),
+            "spool": str(spool_a),
+            "site_id": "site-a",
+            "token": "old_tok_b",
+            "executor_job_path": str(ej_b),
+        },
+    )
+
+    counts = wf._apply_executor_ops_actions(
+        {
+            "rebound_jobs": {
+                "opt-a": {
+                    "job_id": "new-a-2",
+                    "watch_path": str(new_watch_a),
+                    "site_id": "site-b",
+                    "spool": str(spool_b),
+                },
+                "opt-b": {
+                    "job_id": "new-b-2",
+                    "watch_path": str(new_watch_b),
+                    "site_id": "site-b",
+                    "spool": str(spool_b),
+                },
+            }
+        },
+        fallback_site="site-a",
+    )
+    assert counts["rebound_jobs"] == 2
+
+    # Case A recovered fresh_tok_a2 everywhere and accepts matching done receipt.
+    aj_a = wf._read_async_job("opt-a")
+    assert aj_a is not None and aj_a["meta"]["token"] == "fresh_tok_a2"
+    assert json.loads(ej_a.read_text(encoding="utf-8"))["token"] == "fresh_tok_a2"
+    new_watch_a.write_text("1\n", encoding="utf-8")
+    (spool_b / "done" / "new-a-2.json").write_text(
+        json.dumps({"name": "new-a-2", "rc": 1, "token": "fresh_tok_a2"}),
+        encoding="utf-8",
+    )
+    poll_a = agent_exec.poll_job(
+        PerfTask(id="opt-a", kind="optimize", goal="a", waiting_job_id="new-a-2"),
+        "new-a-2",
+        str(spool_b),
+    )
+    assert (poll_a.done, poll_a.rc) == (True, 1)
+
+    # Case B cleared stale token to "" everywhere and does NOT deadlock on stale_token.
+    aj_b = wf._read_async_job("opt-b")
+    assert aj_b is not None and aj_b["meta"]["token"] == ""
+    assert json.loads(ej_b.read_text(encoding="utf-8"))["token"] == ""
+    new_watch_b.write_text("0\n", encoding="utf-8")
+    (spool_b / "done" / "new-b-2.json").write_text(
+        json.dumps({"name": "new-b-2", "rc": 0, "token": "unrelated_new_tok_b2"}),
+        encoding="utf-8",
+    )
+    poll_b = agent_exec.poll_job(
+        PerfTask(id="opt-b", kind="optimize", goal="b", waiting_job_id="new-b-2"),
+        "new-b-2",
+        str(spool_b),
+    )
+    assert (poll_b.done, poll_b.rc) == (True, 0)
+
+    # Case C: same-job metadata update (job_id & watch_path unchanged) omitting token preserves existing token.
+    counts_same = wf._apply_executor_ops_actions(
+        {
+            "rebound_jobs": {
+                "opt-a": {
+                    "job_id": "new-a-2",
+                    "watch_path": str(new_watch_a),
+                    "site_id": "site-b",
+                    "spool": str(spool_b),
+                    "slurm_job_id": "999001",
+                }
+            }
+        },
+        fallback_site="site-a",
+    )
+    assert counts_same["rebound_jobs"] == 1
+    aj_a_after = wf._read_async_job("opt-a")
+    assert aj_a_after is not None and aj_a_after["meta"]["token"] == "fresh_tok_a2"
+    assert agent_exec._jobs["new-a-2"]["token"] == "fresh_tok_a2"
