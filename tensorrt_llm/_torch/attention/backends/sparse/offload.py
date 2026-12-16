@@ -1033,11 +1033,13 @@ class SparseOffloadCacheMixin:
                 self._sparse_batch.wait_published()
             request_id = req.py_request_id
             cache = self.kv_cache_map.get(request_id)
+            resumed = False
             if cache is not None and request_id not in self._retained_generation_allocations:
                 if not cache.is_active:
                     if not cache.resume(self._stream.cuda_stream):
                         return False
                     self._restore_page_index_bufs(request_id, cache)
+                    resumed = True
                 if cache.capacity > cache.history_length:
                     if self._sparse_max_input_tokens <= 1:
                         return True
@@ -1048,9 +1050,13 @@ class SparseOffloadCacheMixin:
                     grew = 0
                     if cache.capacity < target_capacity:
                         if not self._ensure_generation_beam_width(req, cache):
+                            if resumed:
+                                cache.suspend()
                             return False
                         pre_capacity = cache.capacity
                         if not cache.resize(target_capacity):
+                            if resumed:
+                                cache.suspend()
                             return False
                         self._fill_fresh_kv_pages(request_id)
                         self._log_window_crossing(
@@ -1063,10 +1069,14 @@ class SparseOffloadCacheMixin:
                     return True
             pre_capacity = cache.capacity if cache is not None else 0
             ok = super().try_allocate_generation(req)
-            if ok and cache is not None and self._sparse_max_input_tokens > 1:
+            if not ok:
+                if resumed and cache is not None and cache.is_active:
+                    cache.suspend()
+                return False
+            if cache is not None and self._sparse_max_input_tokens > 1:
                 grew = max(0, cache.capacity - pre_capacity)
                 self._sparse_step_growth_map().setdefault(request_id, []).append(grew)
-            return ok
+            return True
         return super().try_allocate_generation(req)
 
     def revert_allocate_generation(self, req: llm_request.LlmRequest) -> None:

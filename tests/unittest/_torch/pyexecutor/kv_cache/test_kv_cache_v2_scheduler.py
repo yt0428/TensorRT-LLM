@@ -6718,3 +6718,78 @@ class TestSparseOffloadOverlapGuards:
         seated.remove(13)
         assert executor._has_adp_dummy_kv_capacity(None) is True
 
+    def test_suspended_gen_alloc_failure_does_not_count_as_eviction_progress_and_trips_deadlock(
+        self,
+    ):
+        # Even if a manager fails after flipping is_active=True during resume, self-evicting an
+        # already-suspended request must NOT report eviction progress or reset _stalled_schedules.
+        def _leaky_fail_alloc(req):
+            mgr.kv_cache_map[req.py_request_id].is_active = True
+            return False
+
+        mgr = make_kv_cache_manager(try_allocate_generation_fn=_leaky_fail_alloc, can_evict=True)
+        reqs = [make_gen_request(1), make_gen_request(2)]
+        for r in reqs:
+            mgr.kv_cache_map[r.py_request_id] = Mock(is_active=False)
+        sched = make_scheduler(
+            mgr, max_batch_size=4, max_num_tokens=1024, enable_recompute_pause=False
+        )
+        sched._DEADLOCK_STALL_ITERS = 3
+
+        out1 = sched.schedule_request(reqs, set())
+        assert ids(out1.generation_requests) == []
+        assert ids(out1.paused_requests) == []
+        assert ids(out1.failed_requests) == []
+        assert sched._stalled_schedules == 1
+        assert mgr.kv_cache_map[1].is_active is False
+
+        out2 = sched.schedule_request(reqs, set())
+        assert ids(out2.failed_requests) == []
+        assert sched._stalled_schedules == 2
+
+        out3 = sched.schedule_request(reqs, set())
+        assert ids(out3.failed_requests) == [2]
+        assert sched._stalled_schedules == 0
+
+        # By contrast, an initially active request that self-evicts DOES report progress.
+        mgr_active = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda _r: False, can_evict=True
+        )
+        req_active = make_gen_request(10)
+        mgr_active.kv_cache_map[10] = Mock(is_active=True)
+        sched_active = make_scheduler(
+            mgr_active, max_batch_size=4, max_num_tokens=1024, enable_recompute_pause=False
+        )
+        out_active = sched_active.schedule_request([req_active], set())
+        assert ids(out_active.paused_requests) == [10]
+        assert sched_active._stalled_schedules == 0
+
+    def test_try_allocate_generation_resuspends_target_on_draft_failure(self):
+        mgr = make_kv_cache_manager(can_evict=True)
+        mgr.enable_joint_kv_cache_reuse = True
+        req = make_gen_request(7)
+        mgr.kv_cache_map[7] = Mock(is_active=False)
+
+        def _target_alloc(r):
+            mgr.kv_cache_map[r.py_request_id].is_active = True
+            return True
+
+        mgr.try_allocate_generation.side_effect = _target_alloc
+        draft_mgr = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda _r: False, can_evict=True
+        )
+        draft_mgr.kv_cache_map[7] = Mock(is_active=False)
+        sched = make_scheduler(
+            mgr,
+            max_batch_size=4,
+            max_num_tokens=1024,
+            draft_kv_cache_manager=draft_mgr,
+            enable_recompute_pause=False,
+        )
+
+        assert sched._try_allocate_generation(req) is False
+        mgr.revert_allocate_generation.assert_called_once_with(req)
+        mgr.suspend_request.assert_called_once_with(req)
+        assert mgr.kv_cache_map[7].is_active is False
+
+

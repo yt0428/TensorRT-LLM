@@ -2515,6 +2515,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         elif scheduled_beam_width != beam_width:
             return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
 
+        was_active_before_alloc = self.kv_cache_manager.is_request_active(req.py_request_id)
         self._lost_kv_error = None
         success = self._try_allocate_generation(req)
         if self._lost_kv_error is not None:
@@ -2599,7 +2600,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"(state={req.state.name}) to free GPU pages"
             )
             self._suspend_request(req)
-            evicted.append(req)
+            if was_active_before_alloc:
+                evicted.append(req)
 
         return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
 
@@ -2616,6 +2618,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         here, but its mirror still has to be admitted under this rollback: see
         ``_admit_unpaired_draft``.
         """
+        target_was_active = self.kv_cache_manager.is_request_active(req.py_request_id)
         try:
             if not self.kv_cache_manager.try_allocate_generation(req):
                 return False
@@ -2632,6 +2635,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             return True
 
         self.kv_cache_manager.revert_allocate_generation(req)
+        if not target_was_active:
+            self.kv_cache_manager.suspend_request(req)
         return False
 
     def _on_lost_kv_cache(

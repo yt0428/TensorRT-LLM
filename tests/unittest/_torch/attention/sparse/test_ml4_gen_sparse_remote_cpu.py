@@ -1566,3 +1566,100 @@ def test_sparse_offload_overlap_pending_flush_queries_and_inactive_cleanup() -> 
     assert h.kv_cache_map[1].capacity == 48
 
 
+@pytest.mark.cpu_only
+def test_try_allocate_generation_resuspends_on_resize_or_beam_failure() -> None:
+    """Failed try_allocate_generation on a suspended cache must re-suspend it atomically."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    class _FailCache:
+        def __init__(self, history: int, capacity: int, *, active: bool = False) -> None:
+            self.history_length = history
+            self.capacity = capacity
+            self.is_active = active
+            self.resume_calls = 0
+            self.suspend_calls = 0
+
+        def resume(self, stream: int) -> bool:
+            self.resume_calls += 1
+            self.is_active = True
+            return True
+
+        def suspend(self) -> None:
+            self.suspend_calls += 1
+            self.is_active = False
+
+        def resize(self, new_capacity: int) -> bool:
+            return False
+
+    class _BaseMgr(KVCacheManagerV2):
+        def __init__(self, cache: _FailCache, *, beam_ok: bool = True, retained: int | None = None):
+            self._stream = SimpleNamespace(cuda_stream=0)
+            self.kv_cache_map = {1: cache}
+            self._retained_generation_allocations = {} if retained is None else {1: retained}
+            self._allocated_draft_lens = {}
+            self._inflight_draft_lens = {}
+            self._has_cp_helix = False
+            self._beam_ok = beam_ok
+
+        def _restore_page_index_bufs(self, request_id: int, kv_cache: object) -> None:
+            return
+
+        def _ensure_generation_beam_width(self, req: object, kv_cache: object) -> bool:
+            return self._beam_ok
+
+        def _generation_draft_slots(self, req: object) -> int:
+            return 3
+
+    req = SimpleNamespace(py_request_id=1, is_dummy_request=False)
+
+    # 1. Base KVCacheManagerV2: normal resize failure re-suspends a resumed cache.
+    c1 = _FailCache(history=40, capacity=40, active=False)
+    m1 = _BaseMgr(c1)
+    assert m1.try_allocate_generation(req) is False
+    assert c1.resume_calls == 1 and c1.suspend_calls == 1 and c1.is_active is False
+
+    # 2. Base KVCacheManagerV2: beam-width failure re-suspends a resumed cache.
+    c2 = _FailCache(history=40, capacity=40, active=False)
+    m2 = _BaseMgr(c2, beam_ok=False)
+    assert m2.try_allocate_generation(req) is False
+    assert c2.resume_calls == 1 and c2.suspend_calls == 1 and c2.is_active is False
+
+    # 3. Base KVCacheManagerV2: retained allocation extra-slots resize failure re-suspends and restores retained.
+    c3 = _FailCache(history=40, capacity=42, active=False)
+    m3 = _BaseMgr(c3, retained=1)
+    assert m3.try_allocate_generation(req) is False
+    assert c3.resume_calls == 1 and c3.suspend_calls == 1 and c3.is_active is False
+    assert m3._retained_generation_allocations[1] == 1
+
+    # 4. Base KVCacheManagerV2: already-active cache stays active on resize failure.
+    c4 = _FailCache(history=40, capacity=40, active=True)
+    m4 = _BaseMgr(c4)
+    assert m4.try_allocate_generation(req) is False
+    assert c4.resume_calls == 0 and c4.suspend_calls == 0 and c4.is_active is True
+
+    # 5. SparseOffloadCacheMixin: capacity > history resize/beam failure AND capacity == history
+    #    super() fallthrough failure all re-suspend a resumed cache cleanly.
+    class _SparseMgr(SparseOffloadCacheMixin, _BaseMgr):
+        def __init__(self, cache: _FailCache, *, beam_ok: bool = True) -> None:
+            super().__init__(cache, beam_ok=beam_ok)
+            self._enable_kv_cache_offload = True
+            self._sparse_max_input_tokens = 10
+            self._sparse_batch = None
+
+    c5 = _FailCache(history=40, capacity=41, active=False)
+    m5 = _SparseMgr(c5, beam_ok=True)
+    assert m5.try_allocate_generation(req) is False
+    assert c5.resume_calls == 1 and c5.suspend_calls == 1 and c5.is_active is False
+
+    c6 = _FailCache(history=40, capacity=41, active=False)
+    m6 = _SparseMgr(c6, beam_ok=False)
+    assert m6.try_allocate_generation(req) is False
+    assert c6.resume_calls == 1 and c6.suspend_calls == 1 and c6.is_active is False
+
+    c7 = _FailCache(history=40, capacity=40, active=False)
+    m7 = _SparseMgr(c7, beam_ok=True)
+    assert m7.try_allocate_generation(req) is False
+    assert c7.resume_calls == 1 and c7.suspend_calls == 1 and c7.is_active is False
+
+
+

@@ -7064,12 +7064,16 @@ class KVCacheManagerV2(BaseResourceManager):
         if kv_cache is None:
             return False
 
+        resumed = False
         if not kv_cache.is_active:
             if not kv_cache.resume(self._stream.cuda_stream):
                 return False
             self._restore_page_index_bufs(req.py_request_id, kv_cache)
+            resumed = True
 
         if not self._ensure_generation_beam_width(req, kv_cache):
+            if resumed:
+                kv_cache.suspend()
             return False
 
         request_id = req.py_request_id
@@ -7082,6 +7086,8 @@ class KVCacheManagerV2(BaseResourceManager):
             if extra_slots > 0:
                 if not kv_cache.resize(kv_cache.capacity + extra_slots):
                     self._retained_generation_allocations[request_id] = retained
+                    if resumed:
+                        kv_cache.suspend()
                     return False
                 self._fill_fresh_kv_pages(request_id)
             self._allocated_draft_lens[request_id] = draft_slots
@@ -7095,6 +7101,8 @@ class KVCacheManagerV2(BaseResourceManager):
         pre_capacity = kv_cache.capacity
         new_capacity = pre_capacity + 1 + draft_slots
         if not kv_cache.resize(new_capacity):
+            if resumed:
+                kv_cache.suspend()
             return False
         self._fill_fresh_kv_pages(req.py_request_id)
         self._log_window_crossing(req, kv_cache, pre_capacity, new_capacity, "generation")
