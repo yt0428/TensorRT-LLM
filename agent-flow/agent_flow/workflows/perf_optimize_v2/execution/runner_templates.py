@@ -610,12 +610,17 @@ def collect_samples(
 
     return samples, use_greedy_only
 
-def check_structural_soundness(samples: list[dict]) -> list[str]:
+def check_structural_soundness(samples: list[dict], *, max_tokens: int = 32) -> list[str]:
     issues: list[str] = []
     for sample in samples:
         pid = str(sample.get("prompt_id") or "?")
         text = str(sample.get("text") or "")
-        if not text.strip():
+        toks = [str(t) for t in (sample.get("tokens") or []) if str(t) != ""]
+        if int(max_tokens) <= 1:
+            if not text and not toks:
+                issues.append(f"{pid}: empty output")
+                continue
+        elif not text.strip():
             issues.append(f"{pid}: empty output")
             continue
         for step_idx, step_map in enumerate(sample.get("top_logprobs") or []):
@@ -803,6 +808,7 @@ def evaluate(
     floor_lp: float,
     greedy_fallback: bool,
     control_compared: bool,
+    max_tokens: int = 32,
 ) -> dict:
     ctrl_map = {str(s["prompt_id"]): s for s in ctrl}
     cand_map = {str(s["prompt_id"]): s for s in cand}
@@ -816,7 +822,7 @@ def evaluate(
         "max_p99_kl": max_p99_kl,
         "min_top1_match_rate": min_top1,
     }
-    soundness_issues = check_structural_soundness(cand)
+    soundness_issues = check_structural_soundness(cand, max_tokens=max_tokens)
     if not has_lp:
         total, matches = 0, 0
         per_prompt = []
@@ -1054,6 +1060,7 @@ report = evaluate(
     floor_lp=args.floor_logprob,
     greedy_fallback=(fell_back or ctrl_fb),
     control_compared=control_compared,
+    max_tokens=int(args.max_tokens),
 )
 passkey_lengths = parse_lengths(args.passkey_lengths)
 passkey_report = run_passkey_probes(
