@@ -1221,26 +1221,6 @@ def _sfa_to_tmem(sSFA: cutlass.Array, stage, base_row, base_col):
 
 
 @cute.jit
-def _latch_ar_smem(arp: cutlass.Array, s_ard: cutlass.Array, s_ar_slot: cutlass.Array, warp, lane):
-    if (warp == cutlass.Int32(0)) & (lane == cutlass.Int32(0)):
-        ar_mode_e = cutlass.Int64(_ld_relaxed_u64(arp.subview(6).data_ptr().toint()))
-        s_ard.store(cutlass.Int64(_ld_relaxed_u64(arp.subview(1).data_ptr().toint())), idx=0)
-        s_ard.store(cutlass.Int64(_ld_relaxed_u64(arp.subview(3).data_ptr().toint())), idx=1)
-        s_ard.store(cutlass.Int64(_ld_relaxed_u64(arp.subview(4).data_ptr().toint())), idx=2)
-        s_ard.store(cutlass.Int64(_ld_relaxed_u64(arp.subview(5).data_ptr().toint())), idx=3)
-        s_ard.store(ar_mode_e, idx=4)
-        s_ard.store(cutlass.Int64(_ld_relaxed_u64(arp.subview(7).data_ptr().toint())), idx=5)
-        if ar_mode_e != cutlass.Int64(0):
-            fb_e = cutlass.Int64(_ld_relaxed_u64(arp.subview(2).data_ptr().toint()))
-            s_addr_e = cutlass.select_(
-                ar_mode_e == cutlass.Int64(1),
-                fb_e + cutlass.Int64(4),
-                fb_e,
-            )
-            s_ar_slot.store(_ld_acquire_u32(s_addr_e), idx=0)
-
-
-@cute.jit
 def _sf1_cp_array(
     lane, stage, sf_line, c, sSFA: cutlass.Array, s1w: cutlass.Array, ab_full: cutlass.Array
 ):
@@ -1438,21 +1418,12 @@ def _shared_cta(
                 )
 
     cute.arch.griddepcontrol_wait()
-    ar_on = arp.load(idx=0) != cutlass.Int64(0)
-    ar_off = arp.load(idx=0) == cutlass.Int64(0)
     if cutlass.const_expr(not LATE_TRIGGER):
-        if ar_off:
+        if arp.load(idx=0) == cutlass.Int64(0):
             if cutlass.const_expr(LOCALITY_MODE > 0):
                 if sid == cutlass.Int32(0):
                     _pdl_launch_dependents(loc_state, loc_slot, tidx)
             else:
-                cute.arch.griddepcontrol_launch_dependents()
-    if cutlass.const_expr(EARLY_AR):
-        if ar_on:
-            if cutlass.const_expr(LOCALITY_MODE > 0):
-                if sid == cutlass.Int32(0):
-                    _pdl_launch_dependents(loc_state, loc_slot, tidx)
-            elif tidx == cutlass.Int32(0):
                 cute.arch.griddepcontrol_launch_dependents()
     if tidx == 0:
         _stamp(tdbg, bx, 1)
@@ -1933,12 +1904,6 @@ def _shared_cta(
 
     cute.arch.sync_warp()
     prims.barrier_cta_sync(0)
-
-    if cutlass.const_expr(LOCALITY_MODE == 0):
-        if (ar_on & cutlass.Boolean(not EARLY_AR)) | (ar_off & cutlass.Boolean(LATE_TRIGGER)):
-            if tidx == cutlass.Int32(0):
-                cute.arch.griddepcontrol_launch_dependents()
-
     if warp == 1:
         prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         prims.tcgen05_dealloc(cutlass.inttoptr(tmem_raw, 6, cutlass.Float32), SH_TMEM)
@@ -2060,8 +2025,6 @@ def ml4_moe_kernel(
         cutlass.Int32, (G_CAP + 1) * (NG_CAP + 1), space=cutlass.AddressSpace.smem, alignment=16
     )
     s_esc = cutlass.Array(cutlass.Float32, 4 * G_CAP, space=cutlass.AddressSpace.smem, alignment=16)
-    s_ard = cutlass.Array(cutlass.Int64, 6, space=cutlass.AddressSpace.smem, alignment=8)
-    s_ar_slot = cutlass.Array(cutlass.Int32, 1, space=cutlass.AddressSpace.smem, alignment=4)
     if cutlass.const_expr(SHARED):
         sh_bar = cutlass.Array(cutlass.Int64, 32, space=cutlass.AddressSpace.smem, alignment=8)
 
@@ -2238,8 +2201,6 @@ def ml4_moe_kernel(
                         )
             ar_on = arp.load(idx=0) != cutlass.Int64(0)
             ar_off = arp.load(idx=0) == cutlass.Int64(0)
-            if ar_on:
-                _latch_ar_smem(arp, s_ard, s_ar_slot, warp, lane)
             if cutlass.const_expr(not LATE_TRIGGER):
                 if ar_off:
                     if cutlass.const_expr(LOCALITY_MODE > 0):
@@ -2255,7 +2216,7 @@ def ml4_moe_kernel(
                     if cutlass.const_expr(LOCALITY_MODE > 0):
                         if bx < cutlass.Int32(4):
                             _pdl_launch_dependents(loc_state, loc_slot, tidx)
-                    elif tidx == cutlass.Int32(0):
+                    else:
                         cute.arch.griddepcontrol_launch_dependents()
 
             ep = epochs.load(idx=bx)
@@ -3342,7 +3303,30 @@ def ml4_moe_kernel(
                 k1 = cutlass.Int32(0)
                 k2 = cutlass.Int32(0)
                 wys = [cutlass.Int32(0) for _ in range(NB2_CAP * M_MAX // 4 + 1)]
+                pars = [cutlass.Int32(0) for _ in range(NB2_CAP * M_MAX // 4 + 1)]
+                ard = (
+                    cutlass.Int64(0),
+                    cutlass.Int64(0),
+                    cutlass.Int64(0),
+                    cutlass.Int64(0),
+                    cutlass.Int64(0),
+                    cutlass.Int64(0),
+                )
                 for p in range(ng + cutlass.Int32(LAG)):
+                    if cutlass.const_expr(AR_PRE):
+                        if (p == ng + cutlass.Int32(LAG - 1)) & ar_on:
+                            ard = tuple(
+                                cutlass.Int64(_ld_relaxed_u64(arp.subview(i_).data_ptr().toint()))
+                                for i_ in (1, 3, 4, 5, 6, 7)
+                            )
+                            for bt in cutlass.range_constexpr((NB2_CAP * M_MAX + 3) // 4):
+                                f_pair = warp + cutlass.Int32(bt * 4)
+                                f_bb = f_pair // cutlass.Int32(M_MAX)
+                                f_t = f_pair - f_bb * cutlass.Int32(M_MAX)
+                                f_cl = cutlass.select_(
+                                    f_bb < nb, (blk0 + f_bb) * cutlass.Int32(R2), cutlass.Int32(0)
+                                )
+                                pars[bt] = _ar_slot_word(arp, ard[4], f_t, f_cl)
                     if cutlass.const_expr(SHARED):
                         if p == ng + cutlass.Int32(LAG - 1):
                             for bt in cutlass.range_constexpr((NB2_CAP * M_MAX + 3) // 4):
@@ -3605,7 +3589,6 @@ def ml4_moe_kernel(
                 cute.arch.barrier(barrier_id=EPI_BAR, number_of_threads=EPI_THREADS)
 
                 # Finalize: fma chain over top-4 in original top-k order + optional shared add + optional AR push.
-                acc_arr = [cutlass.Float32(0.0) for _ in range((NB2_CAP * M_MAX + 3) // 4)]
                 for bt in cutlass.range_constexpr((NB2_CAP * M_MAX + 3) // 4):
                     pair = warp + cutlass.Int32(bt * 4)
                     bb = pair // cutlass.Int32(M_MAX)
@@ -3642,53 +3625,31 @@ def ml4_moe_kernel(
                                 _bf16_round(acc_o),
                             )
                         if ar_on:
-                            acc_arr[bt] = _bf16_round(acc_o)
+                            if cutlass.const_expr(AR_PRE):
+                                _ar_push_pre(ard, pars[bt], _bf16_round(acc_o), lane, t, cl)
+                            else:
+                                ard_now = tuple(
+                                    cutlass.Int64(
+                                        _ld_relaxed_u64(arp.subview(i_).data_ptr().toint())
+                                    )
+                                    for i_ in (1, 3, 4, 5, 6, 7)
+                                )
+                                slot_now = _ar_slot_word(arp, ard_now[4], t, cl)
+                                _ar_push_pre(ard_now, slot_now, _bf16_round(acc_o), lane, t, cl)
                         else:
                             out.store(cutlass.BFloat16(acc_o), idx=ch)
-                if ar_on:
-                    cute.arch.sync_warp()
-                    cute.arch.barrier(barrier_id=EPI_BAR, number_of_threads=EPI_THREADS)
-                    if cutlass.const_expr(LOCALITY_MODE == 0 and not EARLY_AR):
-                        if tidx == cutlass.Int32(0):
-                            cute.arch.griddepcontrol_launch_dependents()
-                    ard_now = (
-                        cutlass.Int64(s_ard.load(idx=0)),
-                        cutlass.Int64(s_ard.load(idx=1)),
-                        cutlass.Int64(s_ard.load(idx=2)),
-                        cutlass.Int64(s_ard.load(idx=3)),
-                        cutlass.Int64(s_ard.load(idx=4)),
-                        cutlass.Int64(s_ard.load(idx=5)),
-                    )
-                    slot_cached = cutlass.Int32(s_ar_slot.load(idx=0))
-                    is_mode0 = ard_now[4] == cutlass.Int64(0)
-                    for bt in cutlass.range_constexpr((NB2_CAP * M_MAX + 3) // 4):
-                        pair = warp + cutlass.Int32(bt * 4)
-                        bb = pair // cutlass.Int32(M_MAX)
-                        t = pair - bb * cutlass.Int32(M_MAX)
-                        if bb < nb:
-                            cl = (
-                                (blk0 + bb) * cutlass.Int32(R2)
-                                + cutlass.Int32(4) * (lane & cutlass.Int32(7))
-                                + (lane >> cutlass.Int32(3))
-                            )
-                            slot_now = slot_cached
-                            if is_mode0:
-                                slot_now = _ar_slot_word(arp, ard_now[4], t, cl)
-                            _ar_push_pre(ard_now, slot_now, acc_arr[bt], lane, t, cl)
 
             if tidx == 0:
                 epochs.store(ep + cutlass.Int32(1), idx=bx)
             prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
             cute.arch.sync_warp()
             prims.barrier_cta_sync(0)
-            if cutlass.const_expr(LOCALITY_MODE > 0):
-                if ar_on | cutlass.Boolean(LATE_TRIGGER):
+            if ar_on | cutlass.Boolean(LATE_TRIGGER) | cutlass.Boolean(LOCALITY_MODE > 0):
+                if cutlass.const_expr(LOCALITY_MODE > 0):
                     if (bx & cutlass.Int32(15)) == cutlass.Int32(0):
                         _pdl_launch_dependents(loc_state, loc_slot, tidx)
-            else:
-                if ar_off & cutlass.Boolean(LATE_TRIGGER):
-                    if tidx == cutlass.Int32(0):
-                        cute.arch.griddepcontrol_launch_dependents()
+                else:
+                    cute.arch.griddepcontrol_launch_dependents()
             if warp == MMA_WARP:
                 prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                 prims.tcgen05_dealloc(

@@ -80,13 +80,12 @@ _NEGATIVE_ZERO_BF16_BITS = -32768
 _RMS_EPS = 1e-6
 _USES_READY_FLAGS = True
 _USES_DEVICE_SIGNAL_STATE = True
-_PDL_RELEASE_POLICIES = ("strict", "output_safe", "pre_norm", "entry", "post_signal_advance")
+_PDL_RELEASE_POLICIES = ("strict", "output_safe", "pre_norm", "entry")
 _FUSED_PDL_RELEASE_POLICIES = (
     "strict",
     "output_safe",
     "pre_norm",
     "entry",
-    "post_signal_advance",
 )
 _SIGNAL_COUNTER_INDEX = 0
 _SIGNAL_VALUE_INDEX = 1
@@ -128,12 +127,6 @@ def _validate_signal_advance_flags(
     use_pdl: bool,
     pdl_release_policy: str,
 ) -> None:
-    if use_pdl and pdl_release_policy == "post_signal_advance":
-        if not (use_device_signal_state and last_cta_signal_advance):
-            raise ValueError(
-                "pdl_release_policy='post_signal_advance' requires device signal state "
-                "and last-CTA signal advance"
-            )
     if not last_cta_signal_advance:
         return
     if not use_device_signal_state:
@@ -145,7 +138,7 @@ def _validate_signal_advance_flags(
     if use_pdl and pdl_release_policy == "strict":
         raise ValueError(
             "last-CTA signal advance does not implement the strict PDL "
-            "release epoch; use output_safe, pre_norm, entry, or post_signal_advance"
+            "release epoch; use output_safe, pre_norm, or entry"
         )
 
 
@@ -158,7 +151,7 @@ def _validate_fused_pdl_release_policy(policy: str) -> None:
     if policy not in _FUSED_PDL_RELEASE_POLICIES:
         raise ValueError(
             "fused RMSNorm pdl_release_policy must be 'strict', 'output_safe', "
-            f"'pre_norm', 'entry', or 'post_signal_advance', got {policy!r}"
+            f"'pre_norm', or 'entry', got {policy!r}"
         )
 
 
@@ -247,7 +240,6 @@ def _advance_signal_if_last_cta(
     ping_slot,
     active_vectors,
     grid_x,
-    release_pdl: cutlass.Constexpr[bool] = False,
 ):
     """Last-arrival Lamport state advance (replaces the bidx0 tail spin).
 
@@ -290,8 +282,6 @@ def _advance_signal_if_last_cta(
             sem="release",
             scope="gpu",
         )
-    if cutlass.const_expr(release_pdl):
-        cute.arch.griddepcontrol_launch_dependents()
 
 
 @cute.jit
@@ -1703,7 +1693,6 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
     PDL_RELEASE_STRICT: cutlass.Constexpr[bool],
     PDL_RELEASE_PRE_NORM: cutlass.Constexpr[bool],
     PDL_RELEASE_AT_ENTRY: cutlass.Constexpr[bool],
-    PDL_RELEASE_POST_SIGNAL_ADVANCE: cutlass.Constexpr[bool],
     LAST_CTA_SIGNAL_ADVANCE: cutlass.Constexpr[bool],
     ALL_TO_ALL_CLUSTER_REDUCTION: cutlass.Constexpr[bool],
     EARLY_INPUT_LOAD: cutlass.Constexpr[bool],
@@ -1715,7 +1704,6 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
     POLL_WAVE_SIZE: cutlass.Constexpr[int],
     FAST_CLEAR: cutlass.Constexpr[bool],
     SKIP_PUBLISH: cutlass.Constexpr[bool],
-    DEFER_PDL_WAIT: cutlass.Constexpr[bool],
     TAIL_FENCE_LAST_CTA_MIN_GRID_X: cutlass.Constexpr[int],
 ):
     tidx, _, _ = cute.arch.thread_idx()
@@ -1807,7 +1795,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
         cute.experimental.iket.range_push("ar_entry")
     if cutlass.const_expr(ALL_TO_ALL_CLUSTER_REDUCTION):
         prims.barrier_cluster_arrive_relaxed()
-    if cutlass.const_expr(USE_PDL and (not DEFER_PDL_WAIT)):
+    if cutlass.const_expr(USE_PDL):
         cute.arch.griddepcontrol_wait()
     # Issue local input/residual loads alongside the signal-state acquire load so
     # global round trips overlap instead of serializing before publication.
@@ -2149,12 +2137,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                 if IKET_PHASES:
                     cute.experimental.iket.range_pop()
                     cute.experimental.iket.range_push("ar_poll")
-                if (
-                    USE_DEVICE_SIGNAL_STATE
-                    and LAST_CTA_SIGNAL_ADVANCE
-                    and (not DEFER_PDL_WAIT)
-                    and j == 0
-                ):
+                if USE_DEVICE_SIGNAL_STATE and LAST_CTA_SIGNAL_ADVANCE and j == 0:
                     if tidx == 0:
                         active_vectors_i32 = (
                             cutlass.Int32(cute.size(input_tensor, mode=[0])) * cutlass.Int32(N)
@@ -2167,7 +2150,6 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                             ping_slot,
                             active_vectors_i32,
                             grid_x,
-                            release_pdl=USE_PDL and PDL_RELEASE_POST_SIGNAL_ADVANCE,
                         )
 
                 residual_vec = early_residual_vec
@@ -2323,12 +2305,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                     cute.experimental.iket.range_push("ar_poll")
                 # Counter atomic is issued after publication so its round trip
                 # overlaps NVLink propagation instead of delaying the publish.
-                if (
-                    USE_DEVICE_SIGNAL_STATE
-                    and LAST_CTA_SIGNAL_ADVANCE
-                    and (not DEFER_PDL_WAIT)
-                    and j == 0
-                ):
+                if USE_DEVICE_SIGNAL_STATE and LAST_CTA_SIGNAL_ADVANCE and j == 0:
                     if tidx == 0:
                         active_vectors_i32 = (
                             cutlass.Int32(cute.size(input_tensor, mode=[0])) * cutlass.Int32(N)
@@ -2341,7 +2318,6 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                             ping_slot,
                             active_vectors_i32,
                             grid_x,
-                            release_pdl=USE_PDL and PDL_RELEASE_POST_SIGNAL_ADVANCE,
                         )
 
                 residual_vec = cutlass.full((_BF16_VEC_SIZE,), 0.0, dtype=cutlass.BFloat16)
@@ -2726,33 +2702,11 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
             TAIL_FENCE_LAST_CTA_MIN_GRID_X,
         )
 
-    if cutlass.const_expr(USE_PDL and DEFER_PDL_WAIT):
-        cute.arch.griddepcontrol_wait()
-        if cutlass.const_expr(USE_DEVICE_SIGNAL_STATE and LAST_CTA_SIGNAL_ADVANCE):
-            prims.barrier_cta_sync(0)
-            if tidx == 0:
-                active_vectors_i32 = (
-                    cutlass.Int32(cute.size(input_tensor, mode=[0])) * cutlass.Int32(N)
-                ) // cutlass.Int32(_BF16_VEC_SIZE)
-                _advance_signal_if_last_cta(
-                    state_counter_ptr,
-                    state_signal_ptr,
-                    signal_state,
-                    signal_i32,
-                    ping_slot,
-                    active_vectors_i32,
-                    grid_x,
-                    release_pdl=False,
-                )
-
     # A successor can launch here, but its entry wait precedes its signal-state
     # load, so it cannot select a Lamport slot until this grid has published it.
     if cutlass.const_expr(USE_PDL):
         if cutlass.const_expr(
-            not PDL_RELEASE_STRICT
-            and not PDL_RELEASE_PRE_NORM
-            and not PDL_RELEASE_AT_ENTRY
-            and not PDL_RELEASE_POST_SIGNAL_ADVANCE
+            not PDL_RELEASE_STRICT and not PDL_RELEASE_PRE_NORM and not PDL_RELEASE_AT_ENTRY
         ):
             if tidx == 0:
                 cute.arch.griddepcontrol_launch_dependents()
@@ -2885,7 +2839,6 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
     PDL_RELEASE_STRICT: cutlass.Constexpr[bool],
     PDL_RELEASE_PRE_NORM: cutlass.Constexpr[bool],
     PDL_RELEASE_AT_ENTRY: cutlass.Constexpr[bool],
-    PDL_RELEASE_POST_SIGNAL_ADVANCE: cutlass.Constexpr[bool],
     LAST_CTA_SIGNAL_ADVANCE: cutlass.Constexpr[bool],
     ALL_TO_ALL_CLUSTER_REDUCTION: cutlass.Constexpr[bool],
     EARLY_INPUT_LOAD: cutlass.Constexpr[bool],
@@ -3323,7 +3276,6 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                             ping_slot,
                             active_vectors_i32,
                             grid_x,
-                            release_pdl=USE_PDL and PDL_RELEASE_POST_SIGNAL_ADVANCE,
                         )
                 residual_vec = early_residual_vec
                 weight_vec = early_weight_vec
@@ -3493,7 +3445,6 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
                             ping_slot,
                             active_vectors_i32,
                             grid_x,
-                            release_pdl=USE_PDL and PDL_RELEASE_POST_SIGNAL_ADVANCE,
                         )
 
                 acc = cutlass.full((_BF16_VEC_SIZE,), 0.0, dtype=cutlass.Float32)
@@ -3774,10 +3725,7 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row_ke
     # load, so it cannot select a Lamport slot until this grid has published it.
     if cutlass.const_expr(USE_PDL):
         if cutlass.const_expr(
-            not PDL_RELEASE_STRICT
-            and not PDL_RELEASE_PRE_NORM
-            and not PDL_RELEASE_AT_ENTRY
-            and not PDL_RELEASE_POST_SIGNAL_ADVANCE
+            not PDL_RELEASE_STRICT and not PDL_RELEASE_PRE_NORM and not PDL_RELEASE_AT_ENTRY
         ):
             if tidx == 0:
                 cute.arch.griddepcontrol_launch_dependents()
@@ -3935,7 +3883,6 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row(
     PDL_RELEASE_STRICT: cutlass.Constexpr[bool],
     PDL_RELEASE_PRE_NORM: cutlass.Constexpr[bool],
     PDL_RELEASE_AT_ENTRY: cutlass.Constexpr[bool],
-    PDL_RELEASE_POST_SIGNAL_ADVANCE: cutlass.Constexpr[bool],
     LAST_CTA_SIGNAL_ADVANCE: cutlass.Constexpr[bool],
     ALL_TO_ALL_CLUSTER_REDUCTION: cutlass.Constexpr[bool],
     EARLY_INPUT_LOAD: cutlass.Constexpr[bool],
@@ -3946,7 +3893,6 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row(
     POLL_WAVE_SIZE: cutlass.Constexpr[int],
     FAST_CLEAR: cutlass.Constexpr[bool],
     SKIP_PUBLISH: cutlass.Constexpr[bool],
-    DEFER_PDL_WAIT: cutlass.Constexpr[bool],
     TAIL_FENCE_LAST_CTA_MIN_GRID_X: cutlass.Constexpr[int],
 ) -> None:
     M = input_tensor.shape[0]
@@ -3984,7 +3930,6 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row(
         PDL_RELEASE_STRICT,
         PDL_RELEASE_PRE_NORM,
         PDL_RELEASE_AT_ENTRY,
-        PDL_RELEASE_POST_SIGNAL_ADVANCE,
         LAST_CTA_SIGNAL_ADVANCE,
         ALL_TO_ALL_CLUSTER_REDUCTION,
         EARLY_INPUT_LOAD,
@@ -3996,7 +3941,6 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row(
         POLL_WAVE_SIZE,
         FAST_CLEAR,
         SKIP_PUBLISH,
-        DEFER_PDL_WAIT,
         TAIL_FENCE_LAST_CTA_MIN_GRID_X,
     ).launch(
         grid=(M * CTAS_PER_ROW, 1, 1),
@@ -4042,7 +3986,6 @@ def _tp_allreduce_add2_residual_rms_norm_bf16_oneshot_lamport_split_row(
     PDL_RELEASE_STRICT: cutlass.Constexpr[bool],
     PDL_RELEASE_PRE_NORM: cutlass.Constexpr[bool],
     PDL_RELEASE_AT_ENTRY: cutlass.Constexpr[bool],
-    PDL_RELEASE_POST_SIGNAL_ADVANCE: cutlass.Constexpr[bool],
     LAST_CTA_SIGNAL_ADVANCE: cutlass.Constexpr[bool],
     ALL_TO_ALL_CLUSTER_REDUCTION: cutlass.Constexpr[bool],
     EARLY_INPUT_LOAD: cutlass.Constexpr[bool],
@@ -4053,7 +3996,6 @@ def _tp_allreduce_add2_residual_rms_norm_bf16_oneshot_lamport_split_row(
     POLL_WAVE_SIZE: cutlass.Constexpr[int],
     FAST_CLEAR: cutlass.Constexpr[bool],
     SKIP_PUBLISH: cutlass.Constexpr[bool],
-    DEFER_PDL_WAIT: cutlass.Constexpr[bool],
     TAIL_FENCE_LAST_CTA_MIN_GRID_X: cutlass.Constexpr[int],
 ) -> None:
     """The split-row fused launch whose partial is `input_tensor + input2_tensor`."""
@@ -4091,7 +4033,6 @@ def _tp_allreduce_add2_residual_rms_norm_bf16_oneshot_lamport_split_row(
         PDL_RELEASE_STRICT,
         PDL_RELEASE_PRE_NORM,
         PDL_RELEASE_AT_ENTRY,
-        PDL_RELEASE_POST_SIGNAL_ADVANCE,
         LAST_CTA_SIGNAL_ADVANCE,
         ALL_TO_ALL_CLUSTER_REDUCTION,
         EARLY_INPUT_LOAD,
@@ -4103,7 +4044,6 @@ def _tp_allreduce_add2_residual_rms_norm_bf16_oneshot_lamport_split_row(
         POLL_WAVE_SIZE,
         FAST_CLEAR,
         SKIP_PUBLISH,
-        DEFER_PDL_WAIT,
         TAIL_FENCE_LAST_CTA_MIN_GRID_X,
     ).launch(
         grid=(M * CTAS_PER_ROW, 1, 1),
@@ -4145,7 +4085,6 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row(
     PDL_RELEASE_STRICT: cutlass.Constexpr[bool],
     PDL_RELEASE_PRE_NORM: cutlass.Constexpr[bool],
     PDL_RELEASE_AT_ENTRY: cutlass.Constexpr[bool],
-    PDL_RELEASE_POST_SIGNAL_ADVANCE: cutlass.Constexpr[bool],
     LAST_CTA_SIGNAL_ADVANCE: cutlass.Constexpr[bool],
     ALL_TO_ALL_CLUSTER_REDUCTION: cutlass.Constexpr[bool],
     EARLY_INPUT_LOAD: cutlass.Constexpr[bool],
@@ -4189,7 +4128,6 @@ def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row(
         PDL_RELEASE_STRICT,
         PDL_RELEASE_PRE_NORM,
         PDL_RELEASE_AT_ENTRY,
-        PDL_RELEASE_POST_SIGNAL_ADVANCE,
         LAST_CTA_SIGNAL_ADVANCE,
         ALL_TO_ALL_CLUSTER_REDUCTION,
         EARLY_INPUT_LOAD,
@@ -5835,7 +5773,6 @@ def compile_fused_for_rank(
     parallel_poll_wave_size: int | None = None,
     fast_clear: bool | None = None,
     skip_publish: bool = False,
-    defer_pdl_wait: bool = False,
     tail_fence_last_cta_min_grid_x: int = _TAIL_FENCE_LAST_CTA_MIN_GRID_X,
 ):
     """`add_second_input` compiles the split-row launch that takes a second bf16 `[M, n]`
@@ -5912,23 +5849,6 @@ def compile_fused_for_rank(
     if skip_publish and (not split_rows or use_ready_flags or add_second_input):
         raise ValueError(
             "skip_publish requires split-row single-input fused launch with sentinel readiness"
-        )
-    if defer_pdl_wait and not (
-        split_rows
-        and use_pdl
-        and skip_publish
-        and (not elide_self_rank)
-        and (not add_second_input)
-        and parallel_poll_peers
-        and (not use_ready_flags)
-        and use_device_signal_state
-        and last_cta_signal_advance
-        and pdl_release_policy == "output_safe"
-    ):
-        raise ValueError(
-            "defer_pdl_wait requires split-row single-input skip_publish with use_pdl, "
-            "elide_self_rank=False, parallel_poll_peers, sentinel readiness, device signal "
-            "state, last_cta_signal_advance, and pdl_release_policy='output_safe'"
         )
     _validate_multicast_publish(multicast_publish, use_ready_flags, split_rows)
 
@@ -6049,7 +5969,6 @@ def compile_fused_for_rank(
         compile_args.append(pdl_release_policy == "strict")
         compile_args.append(pdl_release_policy == "pre_norm")
         compile_args.append(pdl_release_policy == "entry")
-        compile_args.append(pdl_release_policy == "post_signal_advance")
         compile_args.append(last_cta_signal_advance)
         compile_args.append(all_to_all_cluster_reduction)
         compile_args.append(early_input_load)
@@ -6060,7 +5979,6 @@ def compile_fused_for_rank(
         compile_args.append(parallel_poll_wave_size)
         compile_args.append(fast_clear)
         compile_args.append(skip_publish)
-        compile_args.append(defer_pdl_wait)
         compile_args.append(tail_fence_last_cta_min_grid_x)
 
     return cute.compile(
@@ -6267,7 +6185,6 @@ def compile_fused_out_quant_for_rank(
         pdl_release_policy == "strict",
         pdl_release_policy == "pre_norm",
         pdl_release_policy == "entry",
-        pdl_release_policy == "post_signal_advance",
         last_cta_signal_advance,
         all_to_all_cluster_reduction,
         early_input_load,

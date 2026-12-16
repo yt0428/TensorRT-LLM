@@ -191,7 +191,11 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
             if kw.get("add_second_input"):
                 key = f"{name}_add2"
             elif kw.get("skip_publish"):
-                if name == "fused" and kw.get("pdl_release_policy") == "output_safe":
+                if (
+                    name == "fused"
+                    and f"{name}_skip_publish" in recorded
+                    and kw.get("ctas_per_row") != _lamport._MID_CTAS_PER_ROW
+                ):
                     key = f"{name}_skip_publish_moe"
                 else:
                     key = f"{name}_skip_publish"
@@ -267,15 +271,8 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert recorded["fused_skip_publish"]["skip_publish"] is True
     assert recorded["fused_skip_publish"]["multicast_publish"] is True
     assert recorded["fused_skip_publish"]["elide_self_rank"] is False
-    assert recorded["fused_skip_publish"]["pdl_release_policy"] == "post_signal_advance"
-    assert ws_mc.fused_skip_publish_moe == "fused_skip_publish_moe"
-    assert recorded["fused_skip_publish_moe"]["skip_publish"] is True
-    assert recorded["fused_skip_publish_moe"]["multicast_publish"] is True
-    assert recorded["fused_skip_publish_moe"]["elide_self_rank"] is False
-    assert recorded["fused_skip_publish_moe"]["defer_pdl_wait"] is bool(
-        recorded["fused_skip_publish_moe"]["use_pdl"]
-    )
-    assert recorded["fused_skip_publish_moe"]["pdl_release_policy"] == "output_safe"
+    assert recorded["fused_skip_publish"]["pdl_release_policy"] == "entry"
+    assert ws_mc.fused_skip_publish_moe == ws_mc.fused_skip_publish
     assert ws_mc.fused_quant_skip_publish == "quant_skip_publish"
     assert recorded["quant_skip_publish"]["skip_publish"] is True
     assert recorded["quant_skip_publish"]["multicast_publish"] is True
@@ -329,18 +326,18 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
         assert recorded["quant_mid"]["ctas_per_row"] == 4
         assert recorded["quant_mid"]["threads_per_block"] == 256
         assert recorded["fused_skip_publish"]["elide_self_rank"] is expect_elide
-        assert recorded["fused_skip_publish"]["pdl_release_policy"] == "post_signal_advance"
-        assert ws_w.fused_skip_publish_moe == "fused_skip_publish_moe"
-        assert recorded["fused_skip_publish_moe"]["elide_self_rank"] is False
-        assert recorded["fused_skip_publish_moe"]["defer_pdl_wait"] is bool(
-            recorded["fused_skip_publish_moe"]["use_pdl"]
-        )
-        assert recorded["fused_skip_publish_moe"]["pdl_release_policy"] == "output_safe"
+        assert recorded["fused_skip_publish"]["pdl_release_policy"] == "entry"
+        if expect_elide:
+            assert ws_w.fused_skip_publish_moe == "fused_skip_publish_moe"
+            assert recorded["fused_skip_publish_moe"]["elide_self_rank"] is False
+            assert recorded["fused_skip_publish_moe"]["pdl_release_policy"] == "entry"
+        else:
+            assert ws_w.fused_skip_publish_moe == ws_w.fused_skip_publish
         assert recorded["fused_skip_publish_mid"]["elide_self_rank"] is expect_elide
-        assert recorded["fused_skip_publish_mid"]["pdl_release_policy"] == "post_signal_advance"
+        assert recorded["fused_skip_publish_mid"]["pdl_release_policy"] == "entry"
         assert recorded["quant_skip_publish_mid"]["elide_self_rank"] is expect_elide
-        assert recorded["fused"]["pdl_release_policy"] == "post_signal_advance"
-        assert recorded["fused_mid"]["pdl_release_policy"] == "post_signal_advance"
+        assert recorded["fused"]["pdl_release_policy"] == "entry"
+        assert recorded["fused_mid"]["pdl_release_policy"] == "entry"
 
     # Other capabilities explicitly disable parallel_poll_peers on fused compiles.
     cap[0] = (10, 0)

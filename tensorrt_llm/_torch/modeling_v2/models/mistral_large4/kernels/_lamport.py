@@ -51,9 +51,8 @@ _NEG_ZERO_BF16 = -32768
 # fused ops releases a PDL-launched dependent at the kernel's entry, so it can overlap the
 # allreduce's NVLink wait.
 _PDL_POLICY = "output_safe"
-_FUSED_PDL_POLICY = "post_signal_advance"
-_FUSED_QUANT_PDL_POLICY = "post_signal_advance"
-_FUSED_MOE_SKIP_PDL_POLICY = "output_safe"
+_FUSED_PDL_POLICY = "entry"
+_FUSED_QUANT_PDL_POLICY = "entry"
 _FUSED_OPTIONS = dict(
     all_to_all_cluster_reduction=True,
     last_cta_signal_advance=True,
@@ -332,7 +331,6 @@ def build_workspace(
     moe_skip_publish_opts = {
         **_FUSED_OPTIONS,
         "elide_self_rank": False,
-        "defer_pdl_wait": bool(use_pdl and sm103_parallel),
     }
     pure = _ar.compile_pure_for_rank(
         rank,
@@ -411,21 +409,24 @@ def build_workspace(
             **wo_skip_publish_opts,
             **common,
         )
-        fused_skip_publish_moe = _ar.compile_fused_for_rank(
-            rank,
-            world,
-            dev.index,
-            hidden,
-            eps=eps,
-            pdl_release_policy=_FUSED_MOE_SKIP_PDL_POLICY,
-            prefetch_fused_inputs=True,
-            multicast_publish=True,
-            skip_publish=True,
-            **low_fused_geom,
-            **parallel_poll_kw,
-            **moe_skip_publish_opts,
-            **common,
-        )
+        if wo_skip_publish_opts["elide_self_rank"]:
+            fused_skip_publish_moe = _ar.compile_fused_for_rank(
+                rank,
+                world,
+                dev.index,
+                hidden,
+                eps=eps,
+                pdl_release_policy=_FUSED_PDL_POLICY,
+                prefetch_fused_inputs=True,
+                multicast_publish=True,
+                skip_publish=True,
+                **low_fused_geom,
+                **parallel_poll_kw,
+                **moe_skip_publish_opts,
+                **common,
+            )
+        else:
+            fused_skip_publish_moe = fused_skip_publish
         fused_quant_skip_publish = _ar.compile_fused_out_quant_for_rank(
             rank,
             world,
