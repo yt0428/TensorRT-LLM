@@ -2047,3 +2047,66 @@ def test_collect_run_settles_delayed_outputs_and_marks_empty_rc0_not_ok(tmp_path
     assert collected_empty["ok"] is False
     assert collected_empty["provenance_ok"] is True
     assert "without benchmark output files" in collected_empty["detail"]
+
+
+def test_collect_run_reads_done_json_detail_and_stderr_tail_when_rc_is_passed(
+    tmp_path: Path,
+) -> None:
+    """_collect_run reads detail, stderr_tail, and log_path from done/<job>.json even with rc!=None."""
+    ws = tmp_path / "ws_done_json"
+    spool = tmp_path / "spool"
+    (spool / "done").mkdir(parents=True, exist_ok=True)
+    ops = OpsMemoryStore(ws / "ops_memory")
+    job_id = "ab-cand-oom-1"
+    watch_rc = spool / "done" / f"{job_id}.rc"
+    watch_json = spool / "done" / f"{job_id}.json"
+    watch_rc.write_text("1\n", encoding="utf-8")
+    watch_json.write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "rc": 1,
+                "reason": "error",
+                "detail": "paired_ab failed in candidate_r0 (rc=1, node4=worker-04): cuDevicePrimaryCtxRetain failed",
+                "stderr_tail": (
+                    "[ctx_0.log] cuDevicePrimaryCtxRetain: CUDA_ERROR_OUT_OF_MEMORY\n"
+                    "[node4.log] Daemon exit status: 1"
+                ),
+                "log_path": str(spool / "logs" / f"{job_id}_node4.log"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _dispatch(req: RunRequest) -> dict[str, Any]:
+        return {
+            "job_id": job_id,
+            "site_id": "site-a",
+            "watch_path": str(watch_rc),
+            "spool": str(spool),
+            "out_dir": req.out_dir,
+        }
+
+    agent_exec = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=_dispatch,
+        output_settle_timeout_s=0.0,
+    )
+    out_dir = ws / "tasks" / "opt-oom" / "bench" / "paired_ab"
+    meta = agent_exec.submit_bench_candidate(
+        PerfTask(id="opt-oom", kind="verify_and_land", goal="paired ab oom"),
+        commit_sha=COMMIT_A,
+        baseline_commit_sha=COMMIT_B,
+        paired_ab=True,
+        runner_dir=ws / "runner",
+        out_dir=out_dir,
+        gpus=32,
+    )
+    collected = agent_exec.collect_bench_candidate(meta, rc=1)
+    assert collected["ok"] is False
+    assert collected["rc"] == 1
+    assert "cuDevicePrimaryCtxRetain failed" in collected["detail"]
+    assert "CUDA_ERROR_OUT_OF_MEMORY" in collected["stderr_tail"]
+    assert "Daemon exit status: 1" in collected["stderr_tail"]
+    assert collected["log_path"] == str(spool / "logs" / f"{job_id}_node4.log")

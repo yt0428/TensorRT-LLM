@@ -456,7 +456,7 @@ def test_decisions_table_renders_prompts_and_validates_payloads() -> None:
         "REGIME_SHIFTED",
         "BLOCKED",
     )
-    assert DECISIONS_BY_ROLE["challenger"] == ("OK", "REVISE", "ESCALATE_HUMAN")
+    assert DECISIONS_BY_ROLE["challenger"] == ("OK", "REVISE", "REJECT", "ESCALATE_HUMAN")
     assert DECISIONS_BY_ROLE["planner"] == ("GRAPH_UPDATED", "ESCALATE", "DONE")
 
     ending = render_ending_section("optimizer")
@@ -1471,3 +1471,36 @@ def test_site_schema_executor_role_and_cli_ten_slot_defaults(
     assert captured[0]["enable_executor"] is False
     assert captured[0]["enable_worktree_gc"] is False
     assert "executor" not in captured[0]["roles"]  # type: ignore[operator]
+
+
+def test_noise_gate_tradeoff_fields_defaults_overrides_and_validation() -> None:
+    """NoiseGateSpec accepts optional tradeoff_net_pct and max_tradeoff_regress_pct with validation."""
+    raw = _base_task_dict()
+    spec_default, errs = validate_task_dict(raw)
+    assert errs == [] and spec_default is not None
+    assert spec_default.gates.noise.tradeoff_net_pct == 1.0
+    assert spec_default.gates.noise.max_tradeoff_regress_pct == 2.5
+
+    raw_override = _base_task_dict()
+    raw_override["gates"] = {
+        "noise": {
+            "rule": "3se",
+            "min_rel_pct": 1.0,
+            "gray_zone_pct": 2.5,
+            "tradeoff_net_pct": 1.5,
+            "max_tradeoff_regress_pct": 2.0,
+        }
+    }
+    spec_override, errs_ov = validate_task_dict(raw_override)
+    assert errs_ov == [] and spec_override is not None
+    assert spec_override.gates.noise.tradeoff_net_pct == 1.5
+    assert spec_override.gates.noise.max_tradeoff_regress_pct == 2.0
+    assert spec_override.gates.noise.to_dict()["tradeoff_net_pct"] == 1.5
+    assert spec_override.gates.noise.to_dict()["max_tradeoff_regress_pct"] == 2.0
+
+    raw_bad = _base_task_dict()
+    raw_bad["gates"] = {"noise": {"tradeoff_net_pct": -1.0, "max_tradeoff_regress_pct": -0.5}}
+    spec_bad, errs_bad = validate_task_dict(raw_bad)
+    assert spec_bad is None
+    assert any("tradeoff_net_pct" in e for e in errs_bad)
+    assert any("max_tradeoff_regress_pct" in e for e in errs_bad)

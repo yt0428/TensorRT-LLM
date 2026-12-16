@@ -1130,14 +1130,17 @@ def build_challenger_prompt(
     receipt_summary: str = "",
     sibling_kernels: Sequence[str] = (),
     gate_trigger: str = "",
+    autonomy: str = "",
 ) -> str:
     """Assemble a stateless fresh-eyes adversarial review prompt for ``challenger``."""
     ws = Path(workspace).resolve()
     bb = BlackboardStore(ws)
+    eff_autonomy = str(autonomy or "").strip()
     sections: list[str] = [
         f"# Adversarial Fresh-Eyes Review: `{target_id}`\n\n"
         f"- Review trigger: {reason}\n"
         + (f"- Human gate context: `{gate_trigger}`\n" if gate_trigger else "")
+        + (f"- Autonomy mode: `{eff_autonomy}`\n" if eff_autonomy else "")
         + (
             "- Changed files: " + ", ".join(f"`{p}`" for p in changed_files) + "\n"
             if changed_files

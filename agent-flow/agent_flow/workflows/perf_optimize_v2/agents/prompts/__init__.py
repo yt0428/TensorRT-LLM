@@ -101,6 +101,7 @@ def render_role_system_prompt(
     tags: Sequence[str] = (),
     host_facts_path: str | Path | None = None,
     max_attempts: int = MAX_ATTEMPTS,
+    autonomy: str | None = None,
 ) -> str:
     """Render the strict Jinja2 system prompt for one ``perf_optimize_v2`` role."""
     if role not in ROLES:
@@ -110,6 +111,7 @@ def render_role_system_prompt(
     facts = Path(host_facts_path) if host_facts_path is not None else ws / "host_facts.md"
     env_desc = _describe_environment_for_role(role, task_spec)
     bans = ", ".join(task_spec.search_space.bans) if task_spec.search_space.bans else "none"
+    eff_autonomy = str(autonomy or task_spec.autonomy).strip() or "unattended"
 
     common_ctx: dict[str, object] = {
         "role": role,
@@ -121,6 +123,7 @@ def render_role_system_prompt(
         "objective_summary": _summarize_objective(task_spec),
         "bans_summary": bans,
         "code_policy_summary": _summarize_code_policy(task_spec),
+        "autonomy": eff_autonomy,
     }
 
     if role == "planner":
@@ -152,6 +155,7 @@ def build_system_prompts(
     *,
     host_facts_path: str | Path | None = None,
     max_attempts: int = MAX_ATTEMPTS,
+    autonomy: str | None = None,
 ) -> dict[str, str]:
     """Render system prompts for all ``perf_optimize_v2`` roles."""
     return {
@@ -161,6 +165,7 @@ def build_system_prompts(
             workspace,
             host_facts_path=host_facts_path,
             max_attempts=max_attempts,
+            autonomy=autonomy,
         )
         for role in ROLES
     }

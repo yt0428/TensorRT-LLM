@@ -259,6 +259,18 @@ DECISIONS: dict[str, tuple[Decision, ...]] = {
             optional_keys=("required_followups", "sibling_audit", "note"),
         ),
         Decision(
+            name="REJECT",
+            when=(
+                "the change has an unacceptable defect or blast radius (broken public API, "
+                "unisolated global behavior change, unsupported lossy risk, or gate weakening) "
+                "and must be hard-rejected"
+            ),
+            then="promotion is rejected (`GATE_REJECTED`) and the planner is woken immediately (`urgent=True`)",
+            finishes=False,
+            urgent=True,
+            optional_keys=("objections", "evidence", "note"),
+        ),
+        Decision(
             name="ESCALATE_HUMAN",
             when=(
                 "the change requires a Human-on-the-Loop gate decision (Gate H2 shared-core blast "

@@ -358,3 +358,74 @@ def test_paired_ab_pareto_2d_accepts_x_interactivity_win_and_handles_tradeoff_or
     assert (
         judge_paired_ab_3se(noisy_ctrl, noisy_cand, policy=pol, pareto_2d=True).verdict == "NEUTRAL"
     )
+
+
+def test_paired_ab_pareto_2d_guarded_tradeoff_win() -> None:
+    """Guarded 2D Pareto Tradeoff-Win accepts clear net gains within minor-axis floor."""
+    pol = NoisePolicy(
+        min_rel_pct=1.0,
+        gray_zone_pct=2.5,
+        se_multiplier=3.0,
+        tradeoff_net_pct=1.0,
+        max_tradeoff_regress_pct=2.5,
+    )
+    ctrl = [BenchSample("p_disagg", "max_tput", x_value=100.0, y_value=100000.0)]
+
+    # 1. Throughput-heavy tradeoff (x=-1.41%, y=+5.22%, x+y=+3.81%) -> WIN via tradeoff gain.
+    cand_y_heavy = [BenchSample("p_disagg", "max_tput", x_value=98.59, y_value=105220.0)]
+    v_y = judge_paired_ab_3se(ctrl, cand_y_heavy, policy=pol, pareto_2d=True)
+    assert v_y.verdict == "WIN"
+    assert "Paired A/B 2D Pareto tradeoff gain" in v_y.reason
+    assert "x=-1.41%" in v_y.reason
+    assert "y=+5.22%" in v_y.reason
+    assert "x+y=+3.81%" in v_y.reason
+    assert v_y.rel_delta_pct == pytest.approx(5.22, abs=0.05)
+
+    # 2. Interactivity-heavy tradeoff (x=+3.66%, y=-1.03%, x+y=+2.63%) -> WIN via tradeoff gain.
+    cand_x_heavy = [BenchSample("p_disagg", "max_tput", x_value=103.66, y_value=98970.0)]
+    v_x = judge_paired_ab_3se(ctrl, cand_x_heavy, policy=pol, pareto_2d=True)
+    assert v_x.verdict == "WIN"
+    assert "Paired A/B 2D Pareto tradeoff gain" in v_x.reason
+    assert "x=+3.66%" in v_x.reason
+    assert "y=-1.03%" in v_x.reason
+    assert "x+y=+2.63%" in v_x.reason
+    assert v_x.rel_delta_pct == pytest.approx(3.66, abs=0.05)
+
+    # 3. Zero-net tradeoff (x=+1.90%, y=-1.92%, x+y=-0.02%) -> NEUTRAL.
+    cand_balanced = [BenchSample("p_disagg", "max_tput", x_value=101.90, y_value=98080.0)]
+    assert judge_paired_ab_3se(ctrl, cand_balanced, policy=pol, pareto_2d=True).verdict == "NEUTRAL"
+
+    # 4. Minor-axis collapse (x=-3.5%, y=+6.0%, x+y=+2.5%) -> NEUTRAL (blocked by -2.5% floor).
+    cand_collapse = [BenchSample("p_disagg", "max_tput", x_value=96.50, y_value=106000.0)]
+    assert judge_paired_ab_3se(ctrl, cand_collapse, policy=pol, pareto_2d=True).verdict == "NEUTRAL"
+
+    # 5. Dual micro-noise (x=+0.55%, y=+0.55%, x+y=+1.10%) -> NEUTRAL (blocked by max(x, y) >= thr).
+    cand_noise = [BenchSample("p_disagg", "max_tput", x_value=100.55, y_value=100550.0)]
+    assert judge_paired_ab_3se(ctrl, cand_noise, policy=pol, pareto_2d=True).verdict == "NEUTRAL"
+
+    # 6. Strict Pareto WIN still hits strict branch (not labeled tradeoff).
+    cand_strict = [BenchSample("p_disagg", "max_tput", x_value=100.2, y_value=103000.0)]
+    v_strict = judge_paired_ab_3se(ctrl, cand_strict, policy=pol, pareto_2d=True)
+    assert v_strict.verdict == "WIN"
+    assert "Paired A/B 2D Pareto gain" in v_strict.reason
+    assert "tradeoff" not in v_strict.reason
+
+    # 7. Hard redline: failed_requests / fatal_errors still FAIL_UNSTABLE even on huge tradeoff gain.
+    cand_unstable = [
+        BenchSample("p_disagg", "max_tput", x_value=99.0, y_value=110000.0, failed_requests=1)
+    ]
+    assert (
+        judge_paired_ab_3se(ctrl, cand_unstable, policy=pol, pareto_2d=True).verdict
+        == "FAIL_UNSTABLE"
+    )
+
+    # 8. Custom tighter guardrail rejects throughput-heavy tradeoff; negative values rejected by NoisePolicy.
+    tight_pol = NoisePolicy(tradeoff_net_pct=1.0, max_tradeoff_regress_pct=1.0)
+    assert (
+        judge_paired_ab_3se(ctrl, cand_y_heavy, policy=tight_pol, pareto_2d=True).verdict
+        == "NEUTRAL"
+    )
+    with pytest.raises(ValueError, match="tradeoff_net_pct"):
+        NoisePolicy(tradeoff_net_pct=-0.5)
+    with pytest.raises(ValueError, match="max_tradeoff_regress_pct"):
+        NoisePolicy(max_tradeoff_regress_pct=-1.0)

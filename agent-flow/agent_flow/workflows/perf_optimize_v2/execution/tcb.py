@@ -68,6 +68,8 @@ _INFRA_STDERR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Xid", re.compile(r"\bXid\b")),
     ("NCCL", re.compile(r"\bNCCL\b")),
     ("not found", re.compile(r"not found", re.IGNORECASE)),
+    ("cuDevicePrimaryCtxRetain", re.compile(r"cuDevicePrimaryCtxRetain")),
+    ("Daemon exit status", re.compile(r"Daemon exit status", re.IGNORECASE)),
 )
 
 _CANDIDATE_RUNTIME_ERROR_PATTERN = re.compile(

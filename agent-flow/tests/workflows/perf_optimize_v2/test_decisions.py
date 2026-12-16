@@ -480,3 +480,24 @@ def test_executor_job_submitted_accepts_empty_slurm_job_id_for_warm_watcher_reus
                     "slurm_job_id": bad_sji,
                 },
             )
+
+
+def test_challenger_reject_decision_validation() -> None:
+    """Challenger closed-set decisions include REJECT with optional objections/evidence."""
+    assert "REJECT" in DECISIONS_BY_ROLE["challenger"]
+    minimal = validate_decision_payload(
+        "challenger",
+        {"decision": "REJECT", "summary": "Breaks public API compatibility."},
+    )
+    assert minimal["decision"] == "REJECT"
+
+    detailed = validate_decision_payload(
+        "challenger",
+        {
+            "decision": "REJECT",
+            "summary": "Unisolated global behavior change with unsupported lossy risk.",
+            "objections": ["Mutates default attention precision for all models"],
+            "evidence": "diff lines 12-40",
+        },
+    )
+    assert detailed["objections"] == ["Mutates default attention precision for all models"]
