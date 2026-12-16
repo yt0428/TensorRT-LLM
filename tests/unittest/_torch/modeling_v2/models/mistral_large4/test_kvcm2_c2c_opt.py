@@ -262,7 +262,7 @@ def test_invariant_1_and_2_bit_exact_bypass_zero_disk_writes(tmp_path: Path) -> 
         try:
             assert reader.num_committed_tokens == len(prompt)
             assert reader.prefetch(CacheLevel(1))
-            assert reader.poll_disk_reads(True) == DiskReadStatus.kOk
+            assert reader.poll_disk_reads(True) == DiskReadStatus.OK
             assert reader.resume(_stream_handle(stream))
             stream.synchronize()
         finally:
@@ -608,7 +608,7 @@ def test_stop_gate_1_95pct_reuse_replay_d2h_drop_and_zero_extra_pwrite() -> None
                     try:
                         assert req.num_committed_tokens == len(prefix_toks)
                         assert req.prefetch(CacheLevel(1))
-                        assert req.poll_disk_reads(True) == DiskReadStatus.kOk
+                        assert req.poll_disk_reads(True) == DiskReadStatus.OK
                         assert req.resume(_stream_handle(stream))
                         assert req.resize(len(full_toks), len(full_toks))
                         stream.synchronize()
