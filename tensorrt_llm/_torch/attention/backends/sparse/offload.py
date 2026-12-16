@@ -716,6 +716,48 @@ class SparseOffloadCacheMixin:
             return False
         return bool(getattr(self, "_inflight_draft_lens", {}).get(request_id))
 
+    def has_pending_sparse_flush(self, request_id: int) -> bool:
+        """Whether ``request_id`` holds unflushed speculative KV in its sparse arena."""
+        return self._enable_kv_cache_offload and self._has_pending_sparse_flush(request_id)
+
+    def has_any_pending_sparse_flush(self) -> bool:
+        """Whether any active speculative request still awaits a sparse arena flush."""
+        if not self._enable_kv_cache_offload or self._sparse_max_input_tokens <= 1:
+            return False
+        inflight = getattr(self, "_inflight_draft_lens", None)
+        if not inflight:
+            return False
+        return any(self._has_pending_sparse_flush(rid) for rid in inflight)
+
+    def seated_pending_sparse_flush_ids(self) -> frozenset[int]:
+        """Seated sparse Batch members that must retain their row until their prior step flushes."""
+        if (
+            not self._enable_kv_cache_offload
+            or self._sparse_max_input_tokens <= 1
+            or not self._sparse_batch_members
+        ):
+            return frozenset()
+        return frozenset(
+            rid for rid in self._sparse_batch_members if self._has_pending_sparse_flush(rid)
+        )
+
+    def _pop_sparse_inflight_step(self, request_id: int) -> None:
+        """Consume the oldest in-flight speculative allocation record for ``request_id``."""
+        inflight = self._inflight_draft_lens.get(request_id)
+        if inflight:
+            inflight.pop(0)
+            if not inflight:
+                del self._inflight_draft_lens[request_id]
+                self._allocated_draft_lens.pop(request_id, None)
+        else:
+            self._allocated_draft_lens.pop(request_id, None)
+        growth_map = self._sparse_step_growth_map()
+        growth = growth_map.get(request_id)
+        if growth:
+            growth.pop(0)
+            if not growth:
+                del growth_map[request_id]
+
     def _prepare_sparse_batch(self, request_ids: list[int]) -> None:
         """Publish the scheduled caches before a forward.
 
@@ -882,9 +924,19 @@ class SparseOffloadCacheMixin:
         return growth
 
     def suspend_request(self, req: llm_request.LlmRequest) -> None:
-        self._release_sparse_batch([req.py_request_id])
+        request_id = req.py_request_id
+        if self.has_pending_sparse_flush(request_id):
+            logger.warning(
+                "Suspending sparse-offload request %s while %d speculative step(s) await flush; "
+                "clearing in-flight tracking to prevent capacity-bound drift",
+                request_id,
+                len(self._inflight_draft_lens.get(request_id, ())),
+            )
+            self._inflight_draft_lens.pop(request_id, None)
+            self._allocated_draft_lens.pop(request_id, None)
+        self._release_sparse_batch([request_id])
         self._order_sparse_history_update([req])
-        self._sparse_step_growth_map().pop(req.py_request_id, None)
+        self._sparse_step_growth_map().pop(request_id, None)
         super().suspend_request(req)
 
     def free_resources(self, request: llm_request.LlmRequest, pin_on_release: bool = False) -> None:
@@ -1159,6 +1211,7 @@ class SparseOffloadCacheMixin:
         for request_id, num_accepted in accepted_counts.items():
             cache = self.kv_cache_map.get(request_id)
             if cache is None or not cache.is_active:
+                self._pop_sparse_inflight_step(request_id)
                 continue
             if num_accepted < 0 or num_accepted > self._sparse_max_input_tokens:
                 raise ValueError(
@@ -1181,23 +1234,12 @@ class SparseOffloadCacheMixin:
             batch.flush_sparse_units(histories)
         for request_id, (_, new_hist) in flushed_ranges.items():
             cache = self.kv_cache_map[request_id]
-            inflight = self._inflight_draft_lens.get(request_id)
-            if inflight:
-                inflight.pop(0)
-                if not inflight:
-                    del self._inflight_draft_lens[request_id]
-            growth_map = self._sparse_step_growth_map()
-            growth = growth_map.get(request_id)
-            if growth:
-                growth.pop(0)
-                if not growth:
-                    del growth_map[request_id]
+            self._pop_sparse_inflight_step(request_id)
             remaining_inflight = self._inflight_draft_lens.get(request_id)
             if remaining_inflight:
                 remaining_tokens = sum(1 + d for d in remaining_inflight)
                 new_cap = min(cache.capacity, new_hist + remaining_tokens)
             else:
-                self._allocated_draft_lens.pop(request_id, None)
                 new_cap = new_hist
             if not cache.resize(new_cap, new_hist):
                 raise ValueError(
@@ -1222,6 +1264,7 @@ class SparseOffloadCacheMixin:
                     request_id = request.py_request_id
                     cache = self.kv_cache_map.get(request_id)
                     if cache is None or not cache.is_active:
+                        self._pop_sparse_inflight_step(request_id)
                         continue
                     # Number of verified tokens committed to KV history (base input token +
                     # accepted draft tokens; capped to reserved capacity).

@@ -6607,3 +6607,114 @@ class TestDisaggAdmitBeforeAlloc:
         base, gated = self._both(64, reqs)
         assert ids(base.out.generation_requests) == ids(gated.out.generation_requests) == [2, 4]
         assert gated.admitted == [0] and gated.allocated == [0, 1]
+
+
+class TestSparseOffloadOverlapGuards:
+    """Overlap scheduler guards protecting pending-flush sparse offload requests."""
+
+    @staticmethod
+    def _enable_sparse_offload(mgr, *, max_batch_size: int, pending_ids: set[int], seated_ids: set[int]):
+        mgr._enable_kv_cache_offload = True
+        mgr.max_batch_size = max_batch_size
+        mgr.has_pending_sparse_flush.side_effect = lambda rid: rid in pending_ids
+        mgr.has_any_pending_sparse_flush.side_effect = lambda: bool(pending_ids)
+        mgr.seated_pending_sparse_flush_ids.side_effect = lambda: frozenset(seated_ids)
+
+    def test_pending_sparse_flush_blocked_from_eviction_and_recompute_pause(self):
+        pending = {2, 3}
+        alloc_calls = []
+
+        def try_alloc(req):
+            alloc_calls.append(req.py_request_id)
+            if req.py_request_id == 1:
+                # Succeeds only once victim 4 (non-pending) is evicted.
+                return not mgr.kv_cache_map[4].is_active
+            return True
+
+        mgr = make_kv_cache_manager(try_allocate_generation_fn=try_alloc, can_evict=True)
+        self._enable_sparse_offload(mgr, max_batch_size=8, pending_ids=pending, seated_ids=pending)
+        reqs = [make_gen_request(i, num_draft_tokens=3) for i in (1, 2, 3, 4)]
+        sched = make_scheduler(mgr, max_batch_size=8, max_num_tokens=1024)
+
+        assert sched._is_evictable(reqs[1], set()) is False
+        assert sched._is_evictable(reqs[2], set()) is False
+        assert sched._is_evictable(reqs[3], set()) is True
+        assert sched._is_recompute_pause_candidate(reqs[1], set()) is False
+        assert sched._is_recompute_pause_candidate(reqs[3], set()) is True
+
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.paused_requests) == [4]
+        assert ids(out.generation_requests) == [1, 2, 3]
+        assert mgr.kv_cache_map[2].is_active is True
+        assert mgr.kv_cache_map[3].is_active is True
+        assert mgr.kv_cache_map[4].is_active is False
+
+    def test_pending_sparse_flush_blocked_from_self_eviction_and_stall_counter(self):
+        pending = {1, 2}
+        mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda _r: False, can_evict=True)
+        self._enable_sparse_offload(mgr, max_batch_size=4, pending_ids=pending, seated_ids=pending)
+        reqs = [make_gen_request(1, num_draft_tokens=3), make_gen_request(2, num_draft_tokens=3)]
+        sched = make_scheduler(mgr, max_batch_size=4, max_num_tokens=1024, enable_recompute_pause=False)
+
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == []
+        assert ids(out.paused_requests) == []
+        assert mgr.suspend_request.call_count == 0
+        assert mgr.kv_cache_map[1].is_active is True
+        assert mgr.kv_cache_map[2].is_active is True
+        assert sched._stalled_schedules == 0
+
+    def test_seated_pending_sparse_flush_caps_unseated_admissions_at_max_batch_size(self):
+        # All 4 rows seated pending flush; prioritized unseated Q=99 must wait 1 step
+        # while the 4 already-seated requests still fill the batch cleanly at B=4.
+        seated = {10, 11, 12, 13}
+        mgr = make_kv_cache_manager()
+        self._enable_sparse_offload(mgr, max_batch_size=4, pending_ids=seated, seated_ids=seated)
+        q = make_gen_request(99, num_draft_tokens=3)
+        q.is_generation_only_request = True
+        q.py_decoding_iter = 0
+        reqs = [q] + [make_gen_request(rid, num_draft_tokens=3) for rid in (10, 11, 12, 13)]
+        sched = make_scheduler(mgr, max_batch_size=4, max_num_tokens=1024)
+
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [10, 11, 12, 13]
+        assert len(seated | set(ids(out.generation_requests))) <= 4
+
+        # Even if seated req 13 is GENERATION_TO_COMPLETE (unschedulable), it still holds its
+        # sparse Batch row until flush, so unseated Q=99 must still wait 1 step.
+        reqs[-1].state_value = GEN_TO_COMPLETE
+        reqs[-1].is_generation_to_complete_state = True
+        out2 = sched.schedule_request(reqs, set())
+        assert ids(out2.generation_requests) == [10, 11, 12]
+        assert len(seated | set(ids(out2.generation_requests))) == 4
+
+        # With 3 seated pending-flush requests and 2 unseated candidates [98, 99],
+        # exactly 1 unseated candidate fits alongside the 3 seated rows (total 4 <= 4).
+        seated_3 = {10, 11, 12}
+        self._enable_sparse_offload(mgr, max_batch_size=4, pending_ids=seated_3, seated_ids=seated_3)
+        q1 = make_gen_request(98, num_draft_tokens=3)
+        q2 = make_gen_request(99, num_draft_tokens=3)
+        reqs3 = [q1, q2] + [make_gen_request(rid, num_draft_tokens=3) for rid in (10, 11, 12)]
+        out3 = sched.schedule_request(reqs3, set())
+        assert ids(out3.generation_requests) == [98, 10, 11, 12]
+        assert len(seated_3 | set(ids(out3.generation_requests))) == 4
+
+    def test_adp_dummy_capacity_respects_full_seated_pending_sparse_batch(self):
+        seated = {10, 11, 12, 13}
+        mgr = make_kv_cache_manager()
+        self._enable_sparse_offload(mgr, max_batch_size=4, pending_ids=seated, seated_ids=seated)
+        mgr.get_num_available_tokens.return_value = 4096
+        mgr.is_linear_attention = False
+        mgr.mapping = SimpleNamespace(has_cp_helix=lambda: False)
+
+        executor = object.__new__(PyExecutor)
+        executor.kv_cache_manager = mgr
+        executor.max_total_draft_tokens = 3
+        executor._adp_dummy_is_gen = True
+
+        # Full seated pending-flush batch (4/4): dummy must NOT be inserted (would be 5th row).
+        assert executor._has_adp_dummy_kv_capacity(None) is False
+        # Once 1 row frees (3/4): dummy capacity check succeeds normally.
+        seated.remove(13)
+        assert executor._has_adp_dummy_kv_capacity(None) is True
+

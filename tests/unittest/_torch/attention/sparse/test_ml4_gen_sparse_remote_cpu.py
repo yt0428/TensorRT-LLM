@@ -1402,3 +1402,167 @@ def test_ml4_cache_manager_overlap_max_input_tokens_and_arena_smem_budget() -> N
     assert cells_6 == cells_10 == 385
     assert cells_10 * 32 == 12_320
 
+
+@pytest.mark.cpu_only
+def test_sparse_offload_overlap_pending_flush_queries_and_inactive_cleanup() -> None:
+    """Verify pending-flush queries and belt-and-suspenders cleanup on suspend/inactive updates."""
+    draft_len = 3
+    verify_tokens = 1 + draft_len
+    max_input_tokens = 10
+
+    class _SimCache:
+        def __init__(self, history: int, capacity: int) -> None:
+            self.history_length = history
+            self.capacity = capacity
+            self.is_active = True
+            self.beam_width = 1
+            self.cuda_stream = 0
+            self.num_blocks = 1
+
+        def resize(self, capacity: int | None = None, history_length: int | None = None) -> bool:
+            new_cap = self.capacity if capacity is None else capacity
+            new_hist = self.history_length if history_length is None else history_length
+            if new_cap - new_hist > max_input_tokens:
+                raise RuntimeError(
+                    "Assertion failed: capacity - history_length exceeds what the sparse cache can hold in flight"
+                )
+            self.capacity = new_cap
+            self.history_length = new_hist
+            return True
+
+        def resume(self, stream: int) -> bool:
+            self.is_active = True
+            return True
+
+        def suspend(self) -> None:
+            self.is_active = False
+
+    class _SimBatch:
+        def __init__(self, max_batch_size: int) -> None:
+            self.max_batch_size = max_batch_size
+            self._rows: dict[int, int] = {}
+
+        def wait_published(self) -> None:
+            return
+
+        def add_kv_cache(self, cache: _SimCache) -> int:
+            if len(self._rows) >= self.max_batch_size:
+                raise RuntimeError("Batch is full; it was sized for max_batch_size rows")
+            used = set(self._rows.values())
+            row = next(r for r in range(self.max_batch_size) if r not in used)
+            self._rows[id(cache)] = row
+            return row
+
+        def remove_kv_cache(self, cache: _SimCache) -> None:
+            self._rows.pop(id(cache), None)
+
+        def flush_sparse_units(self, histories: list[int]) -> None:
+            return
+
+    class _Base:
+        def try_allocate_generation(self, req: object) -> bool:
+            rid = req.py_request_id
+            cache = self.kv_cache_map[rid]
+            if not cache.is_active:
+                cache.resume(0)
+            cache.resize(cache.capacity + verify_tokens)
+            self._allocated_draft_lens[rid] = draft_len
+            self._inflight_draft_lens.setdefault(rid, []).append(draft_len)
+            return True
+
+        def suspend_request(self, req: object) -> None:
+            cache = self.kv_cache_map.get(req.py_request_id)
+            if cache is not None and cache.is_active:
+                cache.suspend()
+
+        def _restore_page_index_bufs(self, request_id: int, cache: object) -> None:
+            return
+
+        def _set_page_index_bufs(self, request_id: int, cache: object) -> None:
+            return
+
+    class _Harness(SparseOffloadCacheMixin, _Base):
+        def __init__(self) -> None:
+            self._enable_kv_cache_offload = True
+            self._sparse_max_input_tokens = max_input_tokens
+            self._sparse_batch_prepared = False
+            self._sparse_offload_steps = 0
+            self._stream = SimpleNamespace(cuda_stream=0, device=torch.device("cpu"), wait_stream=lambda _s: None)
+            self.max_batch_size = 4
+            self.max_blocks_per_seq = 64
+            self.kv_cache_map = {
+                1: _SimCache(history=40, capacity=40),
+                2: _SimCache(history=60, capacity=60),
+            }
+            self._retained_generation_allocations: dict[int, int] = {}
+            self._allocated_draft_lens: dict[int, int] = {}
+            self._inflight_draft_lens: dict[int, list[int]] = {}
+            self._sparse_batch = _SimBatch(max_batch_size=4)
+            self._sparse_batch_members = {
+                1: SimpleNamespace(row=self._sparse_batch.add_kv_cache(self.kv_cache_map[1]), cache=self.kv_cache_map[1], blocks=1),
+                2: SimpleNamespace(row=self._sparse_batch.add_kv_cache(self.kv_cache_map[2]), cache=self.kv_cache_map[2], blocks=1),
+            }
+
+        def _generation_draft_slots(self, req: object) -> int:
+            return draft_len
+
+        def _ensure_generation_beam_width(self, req: object, cache: object) -> bool:
+            return True
+
+        def _fill_fresh_kv_pages(self, req_id: int) -> None:
+            return
+
+        def _log_window_crossing(self, *args: object) -> None:
+            return
+
+    h = _Harness()
+    req1 = SimpleNamespace(py_request_id=1, max_beam_num_tokens=43)
+    req2 = SimpleNamespace(py_request_id=2, max_beam_num_tokens=63)
+
+    assert not h.has_any_pending_sparse_flush()
+    assert h.seated_pending_sparse_flush_ids() == frozenset()
+
+    # Step N: allocate both requests -> both become pending flush & seated.
+    assert h.try_allocate_generation(req1) is True
+    assert h.try_allocate_generation(req2) is True
+    assert h.has_pending_sparse_flush(1) is True
+    assert h.has_pending_sparse_flush(2) is True
+    assert h.has_any_pending_sparse_flush() is True
+    assert h.seated_pending_sparse_flush_ids() == frozenset({1, 2})
+
+    # Belt-and-suspenders #1: if an external caller suspends req1 while pending flush,
+    # in-flight tracking is cleared so later resume + 2 overlap steps NEVER overflow max_input_tokens=10.
+    with patch("torch.cuda.is_current_stream_capturing", return_value=False), patch(
+        "torch.cuda.current_stream", return_value=h._stream
+    ):
+        h.suspend_request(req1)
+    assert h.kv_cache_map[1].is_active is False
+    assert 1 not in h._inflight_draft_lens
+    assert 1 not in h._allocated_draft_lens
+    assert h.has_pending_sparse_flush(1) is False
+    assert h.seated_pending_sparse_flush_ids() == frozenset({2})
+
+    # Belt-and-suspenders #2: even if cache became inactive without clearing _inflight_draft_lens,
+    # update_resources() pops its oldest in-flight entry before skipping the inactive cache.
+    h._inflight_draft_lens[1] = [draft_len]
+    h._sparse_step_growth_map()[1] = [verify_tokens]
+    batch_obj = SimpleNamespace(generation_requests=[req1, req2])
+    with patch("torch.cuda.is_current_stream_capturing", return_value=False), patch(
+        "torch.cuda.current_stream", return_value=h._stream
+    ):
+        h.update_resources(batch_obj)
+    assert 1 not in h._inflight_draft_lens
+    assert 1 not in h._sparse_step_growth_map()
+    assert 2 not in h._inflight_draft_lens
+    assert h.kv_cache_map[2].history_length == 62
+    assert h.kv_cache_map[2].capacity == 62
+
+    # Resume req1 and run two concurrent overlap steps: must stay within max_input_tokens=10.
+    assert h.try_allocate_generation(req1) is True
+    assert h._inflight_draft_lens[1] == [draft_len]
+    assert h.kv_cache_map[1].capacity == 44
+    assert h.try_allocate_generation(req1) is True
+    assert h._inflight_draft_lens[1] == [draft_len, draft_len]
+    assert h.kv_cache_map[1].capacity == 48
+
+

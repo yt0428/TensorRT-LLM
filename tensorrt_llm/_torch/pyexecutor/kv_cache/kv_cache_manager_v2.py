@@ -6958,6 +6958,18 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(request_id)
         return kv_cache is not None and kv_cache.is_active
 
+    def has_pending_sparse_flush(self, request_id: int) -> bool:
+        """Return True if *request_id* holds unflushed speculative KV in a sparse arena."""
+        return False
+
+    def has_any_pending_sparse_flush(self) -> bool:
+        """Return True if any active request awaits a sparse arena flush."""
+        return False
+
+    def seated_pending_sparse_flush_ids(self) -> frozenset[int]:
+        """Return seated sparse Batch request IDs that must keep their row until flushed."""
+        return frozenset()
+
     def _effective_draft_len(self, req: LlmRequest) -> int:
         """Draft token length to use for next-step KV capacity calculation.
 

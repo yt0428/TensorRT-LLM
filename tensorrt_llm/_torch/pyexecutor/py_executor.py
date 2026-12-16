@@ -12596,6 +12596,16 @@ class PyExecutor:
         succeeded. ``draft_reserve`` overrides the draft tokens reserved for
         the dummy; by default they follow the dummy role.
         """
+        if getattr(self.kv_cache_manager, "_enable_kv_cache_offload", False) is True:
+            seated_getter = getattr(
+                self.kv_cache_manager, "seated_pending_sparse_flush_ids", None)
+            if seated_getter is not None:
+                seated_pending = seated_getter()
+                max_batch = getattr(self.kv_cache_manager, "max_batch_size", None)
+                if (isinstance(seated_pending, (set, frozenset))
+                        and isinstance(max_batch, int)
+                        and len(seated_pending) >= max_batch):
+                    return False
         token_num = (token_nums[0] if token_nums is not None else 1 +
                      self.max_total_draft_tokens)
         mapping = getattr(self.kv_cache_manager, "mapping", None)

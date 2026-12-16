@@ -827,6 +827,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         # --- Phase 1: generation / disagg only ---
         # Membership costs two binding calls per request; the set is usually empty.
         has_inflight = len(inflight_request_ids) > 0
+        seated_pending_sparse = self._seated_pending_sparse_flush_ids()
+        raw_max_batch = getattr(self.kv_cache_manager, "max_batch_size", None)
+        sparse_batch_cap = (
+            min(self.max_num_requests, raw_max_batch)
+            if seated_pending_sparse and isinstance(raw_max_batch, int)
+            else self.max_num_requests
+        )
+        unseated_scheduled_sparse = 0
         while req_it < req_it_end:
             req = requests_list[req_it]
 
@@ -927,6 +935,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                     self._clear_request_runtime_state(req)
                     req_it += 1
                     continue
+                if (
+                    seated_pending_sparse
+                    and req.py_request_id not in seated_pending_sparse
+                    and len(seated_pending_sparse) + unseated_scheduled_sparse >= sparse_batch_cap
+                ):
+                    req_it += 1
+                    continue
                 peft_pages = budget.peft_pages_needed(req)
                 if peft_pages is None:
                     break
@@ -948,6 +963,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     req_it += 1
                     continue
                 scheduled_gen.append(req)
+                if seated_pending_sparse and req.py_request_id not in seated_pending_sparse:
+                    unseated_scheduled_sparse += 1
                 budget.commit(req, tokens, peft_pages)
 
             req_it += 1
@@ -2572,9 +2589,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"[V2Scheduler] Helix request {req.py_request_id} found no pages or victim; waiting"
             )
             self._clear_request_runtime_state(req)
-        elif self.kv_cache_manager.is_request_active(
-            req.py_request_id
-        ) and not self._has_pending_connector_load(req):
+        elif (
+            self.kv_cache_manager.is_request_active(req.py_request_id)
+            and not self._has_pending_connector_load(req)
+            and not self._has_pending_sparse_flush(req)
+        ):
             logger.debug(
                 f"[V2Scheduler] Self-evicting request {req.py_request_id} "
                 f"(state={req.state.name}) to free GPU pages"
@@ -2865,6 +2884,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if (
             any(self._has_pending_connector_load(r) for r in active_requests)
             or self.kv_cache_manager.has_pending_preemption()
+            or self._has_any_pending_sparse_flush()
         ):
             self._stalled_schedules = 0
             return
@@ -3035,6 +3055,27 @@ class KVCacheV2Scheduler(RequestScheduler):
         connector = self.kv_cache_manager.kv_connector_manager
         return connector is not None and connector.has_pending_load(req)
 
+    def _has_pending_sparse_flush(self, req: LlmRequest) -> bool:
+        if getattr(self.kv_cache_manager, "_enable_kv_cache_offload", False) is not True:
+            return False
+        checker = getattr(self.kv_cache_manager, "has_pending_sparse_flush", None)
+        return checker is not None and checker(req.py_request_id) is True
+
+    def _has_any_pending_sparse_flush(self) -> bool:
+        if getattr(self.kv_cache_manager, "_enable_kv_cache_offload", False) is not True:
+            return False
+        checker = getattr(self.kv_cache_manager, "has_any_pending_sparse_flush", None)
+        return checker is not None and checker() is True
+
+    def _seated_pending_sparse_flush_ids(self) -> frozenset[int]:
+        if getattr(self.kv_cache_manager, "_enable_kv_cache_offload", False) is not True:
+            return frozenset()
+        getter = getattr(self.kv_cache_manager, "seated_pending_sparse_flush_ids", None)
+        if getter is None:
+            return frozenset()
+        seated = getter()
+        return seated if isinstance(seated, (set, frozenset)) else frozenset()
+
     def _is_evictable(self, req: LlmRequest, inflight_request_ids: set[int]) -> bool:
         """A started request whose KV cache is still active on GPU.
 
@@ -3047,6 +3088,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             return False
         if self._has_pending_connector_load(req):
             return False
+        if self._has_pending_sparse_flush(req):
+            return False
         return self.kv_cache_manager.is_request_active(req.py_request_id)
 
     def _is_recompute_pause_candidate(
@@ -3055,6 +3098,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         if req.request_id in inflight_request_ids:
             return False
         if self._has_pending_connector_load(req):
+            return False
+        if self._has_pending_sparse_flush(req):
             return False
         # is_generation_in_progress_state also includes GENERATION_TO_COMPLETE,
         # which is outside the schedulable range and may still be finalizing.
