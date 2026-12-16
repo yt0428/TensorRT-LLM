@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -2396,6 +2397,220 @@ def test_l2_natural_al_disagg_threshold_waiver_and_al_probes_continuation(tmp_pa
         r_fb, rep_fb, _ = _run_l2("min_tokens_fallback", deployment="disagg")
         assert r_fb.returncode == 0, r_fb.stderr
         assert rep_fb["passed"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_l1_forced_acceptance_caps_max_tokens_and_skips_passkey(tmp_path: Path) -> None:
+    """Under forced acceptance, L1 caps max_tokens=1 and skips passkey; clean servers run full L1."""
+    task, site = _sample_task_and_site(tmp_path)
+    task["gates"]["accuracy"]["l1_fast"].update(
+        {
+            "max_tokens": 32,
+            "passkey_lengths": [256],
+            "passkey_cold_hot": True,
+        }
+    )
+    runner_dir = tmp_path / "runner"
+    generate_runner_dir(runner_dir, task, site)
+    script = runner_dir / "run_accuracy.sh"
+    syntax = subprocess.run(
+        ["bash", "-n", str(script)], capture_output=True, text=True, check=False
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    state: dict = {
+        "requests": [],
+        "passkey_session_headers": [],
+        "corrupt_token1": False,
+        "garble_multitoken": True,
+    }
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            prompt = str(body.get("prompt", ""))
+            max_toks = int(body.get("max_tokens", 1))
+            sess_hdr = self.headers.get("X-Dynamo-Parent-Session-ID")
+            state["requests"].append(
+                {"prompt": prompt, "max_tokens": max_toks, "session": sess_hdr}
+            )
+            m = re.search(r"The pass key is (\d+)\.", prompt)
+            if m:
+                state["passkey_session_headers"].append(sess_hdr)
+                if state["garble_multitoken"] and max_toks > 1:
+                    text = f" {m.group(1)[:3]}We need answer user. likely promptiddle"
+                else:
+                    text = f" {m.group(1)}."
+            else:
+                tok1 = " WRONG" if state["corrupt_token1"] else " Paris"
+                if state["garble_multitoken"] and max_toks > 1:
+                    text = tok1 + " garbled forced draft tokens"
+                else:
+                    text = tok1
+            resp = {
+                "id": "cmpl-l1-forced-al",
+                "choices": [{"text": text, "index": 0, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 32, "completion_tokens": max_toks},
+            }
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in (
+                "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS",
+                "L1_MAX_TOKENS",
+                "L1_PASSKEY_LENGTHS",
+            )
+        }
+        base_env["PYTHON_BIN"] = sys.executable
+
+        # 1. Forced-AL active: caps max_tokens=1, skips passkey probes, passes cleanly without draft garbling.
+        forced_env = {**base_env, "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS": "1.772"}
+        ctrl_json = tmp_path / "ctrl_forced.json"
+        out_forced_ctrl = tmp_path / "out_forced_ctrl"
+        r_rec = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--mode",
+                "l1",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--out-dir",
+                str(out_forced_ctrl),
+                "--suite",
+                "short",
+                "--record-control",
+                str(ctrl_json),
+            ],
+            env=forced_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_rec.returncode == 0, r_rec.stderr
+        ctrl_payload = json.loads(ctrl_json.read_text(encoding="utf-8"))
+        assert ctrl_payload["max_tokens"] == 1
+        assert ctrl_payload["forced_acceptance_active"] is True
+        assert ctrl_payload["forced_acceptance_env"] == "1.772"
+
+        state["requests"].clear()
+        state["passkey_session_headers"].clear()
+        out_forced = tmp_path / "out_forced"
+        r_forced = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--mode",
+                "l1",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--out-dir",
+                str(out_forced),
+                "--suite",
+                "short",
+                "--control",
+                str(ctrl_json),
+            ],
+            env=forced_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_forced.returncode == 0, r_forced.stderr + r_forced.stdout
+        rep_forced = json.loads((out_forced / "l1_logits_check.json").read_text(encoding="utf-8"))
+        assert rep_forced["passed"] is True
+        assert rep_forced["max_tokens"] == 1
+        assert rep_forced["forced_acceptance_active"] is True
+        assert rep_forced["forced_acceptance_env"] == "1.772"
+        assert rep_forced["passkey"]["enabled"] is False
+        assert rep_forced["passkey"]["passed"] is True
+        assert rep_forced["passkey"]["skipped_reason"] == "forced_acceptance_active"
+        assert "forced_acceptance_active" in rep_forced["reason"]
+        assert {req["max_tokens"] for req in state["requests"]} == {1}
+        assert state["passkey_session_headers"] == []
+
+        # 2. Forced-AL active still FAILS FAST if token-1 target prefill diverges vs control.
+        state["corrupt_token1"] = True
+        out_forced_bad = tmp_path / "out_forced_bad"
+        r_bad = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--mode",
+                "l1",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--out-dir",
+                str(out_forced_bad),
+                "--suite",
+                "short",
+                "--control",
+                str(ctrl_json),
+            ],
+            env=forced_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_bad.returncode != 0
+        rep_bad = json.loads((out_forced_bad / "l1_logits_check.json").read_text(encoding="utf-8"))
+        assert rep_bad["passed"] is False
+        assert rep_bad["top1_match_rate"] == 0.0
+
+        # 3. Clean server (forced-AL unset): full max_tokens=32 + cold/hot passkey with shared session affinity.
+        state["corrupt_token1"] = False
+        state["garble_multitoken"] = False
+        state["requests"].clear()
+        state["passkey_session_headers"].clear()
+        out_clean = tmp_path / "out_clean"
+        r_clean = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--mode",
+                "l1",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--out-dir",
+                str(out_clean),
+                "--suite",
+                "short",
+            ],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_clean.returncode == 0, r_clean.stderr + r_clean.stdout
+        rep_clean = json.loads((out_clean / "l1_logits_check.json").read_text(encoding="utf-8"))
+        assert rep_clean["passed"] is True
+        assert rep_clean["max_tokens"] == 32
+        assert rep_clean["forced_acceptance_active"] is False
+        assert rep_clean["forced_acceptance_env"] is None
+        assert rep_clean["passkey"]["enabled"] is True
+        assert rep_clean["passkey"]["passed"] is True
+        assert len(state["passkey_session_headers"]) == 2
+        assert state["passkey_session_headers"][0]
+        assert state["passkey_session_headers"][0] == state["passkey_session_headers"][1]
     finally:
         server.shutdown()
         server.server_close()
