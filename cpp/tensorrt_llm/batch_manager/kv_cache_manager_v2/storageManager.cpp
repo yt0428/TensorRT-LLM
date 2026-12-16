@@ -2514,7 +2514,11 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                     return false;
                 }
                 auto const& copy = *it->second;
-                return copy.ioTicket == nullptr || copy.ioTicket->query() == DiskReadStatus::kOk;
+                if (copy.ioTicket != nullptr)
+                {
+                    return copy.ioTicket->query() == DiskReadStatus::kOk;
+                }
+                return copy.slot.readyEvent.isClosed() || copy.slot.readyEvent.queryComplete();
             };
             for (LifeCycleId lifeCycle{0}; lifeCycle < fallenPages.size(); ++lifeCycle)
             {

@@ -445,10 +445,23 @@ def test_invariant_6_full_disk_held_pressure_reclaims_bypassed_pages(tmp_path: P
         disk_total = manager.get_storage_statistics(CacheLevel(2))[0].total
         assert host_total >= 1 and disk_total >= 2
 
-        # Fill Disk completely, then restore to GPU so every Disk slot is a retained copy.
+        # Fill Disk completely with prompt while leaving GPU free so held.resize() does not
+        # preemptively evict the retained Disk copies before the full-GPU HELD pressure eviction.
         prompt = [TokenId(5000 + i) for i in range(disk_total * _TOKENS_PER_BLOCK)]
         _commit_sequence(manager, prompt, seed_offset=11, stream=stream, slot_bytes=slot_bytes)
-        _push_tokens_to_disk(manager, prompt, stream, next_tok, slot_bytes=slot_bytes)
+        _evict_gpu_with_uncommitted_filler(manager, stream)
+        host_filler = [TokenId(next_tok[0] + i) for i in range(host_total * _TOKENS_PER_BLOCK)]
+        next_tok[0] += len(host_filler)
+        _commit_sequence(manager, host_filler, seed_offset=23, stream=stream, slot_bytes=slot_bytes)
+        _evict_gpu_with_uncommitted_filler(manager, stream)
+
+        probe = manager.create_kv_cache(input_tokens=prompt)
+        try:
+            counts, _ = _introspection.active_page_stats(probe)
+            assert counts[0] == 0 and counts[1] == 0 and counts[2] == disk_total
+        finally:
+            probe.close()
+
         reader = manager.create_kv_cache(input_tokens=prompt)
         try:
             assert reader.resume(_stream_handle(stream))
@@ -469,6 +482,7 @@ def test_invariant_6_full_disk_held_pressure_reclaims_bypassed_pages(tmp_path: P
             stream.synchronize()
             held.suspend()
 
+            assert _introspection.disk_copy_counters(manager)["retained"] == disk_total
             _evict_gpu_with_uncommitted_filler(manager, stream)
             assert _introspection.disk_copy_counters(manager)["retained"] == 0
 
