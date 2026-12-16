@@ -54,10 +54,18 @@ class RunnerManifest:
     scripts: dict[str, str] = field(default_factory=dict)
     created_at: str = field(default_factory=_utc_now_iso)
     notes: str = ""
+    compatible_adapter_sha1s: tuple[str, ...] = ()
+
+    def accepts_adapter_sha1(self, sha1: str) -> bool:
+        """Return whether ``sha1`` matches the active or an A/A-compatible historical adapter."""
+        cleaned = str(sha1 or "").strip()
+        if not cleaned:
+            return False
+        return cleaned == self.adapter_sha1 or cleaned in self.compatible_adapter_sha1s
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this manifest to a plain mapping."""
-        return {
+        out: dict[str, Any] = {
             "runner_dir": self.runner_dir,
             "adapter_sha1": self.adapter_sha1,
             "adapter_version": self.adapter_version,
@@ -65,10 +73,17 @@ class RunnerManifest:
             "created_at": self.created_at,
             "notes": self.notes,
         }
+        if self.compatible_adapter_sha1s:
+            out["compatible_adapter_sha1s"] = list(self.compatible_adapter_sha1s)
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RunnerManifest:
         """Deserialize a :class:`RunnerManifest` from a mapping."""
+        raw_compat = data.get("compatible_adapter_sha1s") or ()
+        compat = tuple(
+            dict.fromkeys(str(s).strip() for s in raw_compat if isinstance(s, str) and s.strip())
+        )
         return cls(
             runner_dir=str(data["runner_dir"]),
             adapter_sha1=str(data["adapter_sha1"]),
@@ -76,6 +91,7 @@ class RunnerManifest:
             scripts={str(k): str(v) for k, v in (data.get("scripts") or {}).items()},
             created_at=str(data.get("created_at", "")),
             notes=str(data.get("notes", "")),
+            compatible_adapter_sha1s=compat,
         )
 
     def save(self, path: str | Path) -> None:
@@ -217,18 +233,27 @@ def bootstrap_runner_manifest(
     manifest_path: str | Path | None = None,
     adapter_version: int = 1,
     notes: str = "",
+    compatible_adapter_sha1s: Sequence[str] = (),
     required_scripts: Sequence[str] = REQUIRED_RUNNER_SCRIPTS,
 ) -> RunnerManifest:
     """Validate ``runner_dir``, compute ``adapter_sha1``, and persist a :class:`RunnerManifest`."""
     root = Path(runner_dir)
     script_hashes = compute_script_sha1s(root, required_scripts=required_scripts)
     adapter_sha1 = compute_adapter_sha1(root, required_scripts=required_scripts)
+    compat = tuple(
+        dict.fromkeys(
+            str(s).strip()
+            for s in compatible_adapter_sha1s
+            if str(s).strip() and str(s).strip() != adapter_sha1
+        )
+    )
     manifest = RunnerManifest(
         runner_dir=str(root.resolve()),
         adapter_sha1=adapter_sha1,
         adapter_version=adapter_version,
         scripts=script_hashes,
         notes=notes,
+        compatible_adapter_sha1s=compat,
     )
     if manifest_path is not None:
         manifest.save(manifest_path)

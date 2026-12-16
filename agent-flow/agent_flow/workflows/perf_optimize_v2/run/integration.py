@@ -499,6 +499,7 @@ def make_default_pre_integrate_gate(
     *,
     expected_scenario_sha1: str,
     expected_adapter_sha1: str,
+    compatible_adapter_sha1s: Iterable[str] = (),
     receipt_locator: Callable[[str, Path], Path | None],
     code_policy: CodePolicySpec | None = None,
     require_tier2: bool = False,
@@ -529,6 +530,7 @@ def make_default_pre_integrate_gate(
     )
 
     site_env_tuple = tuple(str(k).strip() for k in site_env_vars if str(k).strip())
+    compat_adapters = tuple(str(s).strip() for s in compatible_adapter_sha1s if str(s).strip())
     registered_env = set(DEFAULT_DISTRIBUTED_ENV_VARS) | set(site_env_tuple)
     approved_set = {str(p).lstrip("./") for p in approved_paths}
     hygiene_sig = inspect.signature(run_static_hygiene_gate)
@@ -538,6 +540,7 @@ def make_default_pre_integrate_gate(
     supports_require_hmac = "require_hmac" in verify_sig.parameters
     supports_receipt_path = "receipt_path" in verify_sig.parameters
     supports_trusted_dir = "trusted_receipts_dir" in verify_sig.parameters
+    supports_compat_adapters = "compatible_adapter_sha1s" in verify_sig.parameters
 
     def _gate(task_id: str, tree: Path, head: str, branch: str) -> PreIntegrateGateResult:
         overlay_path = tree / overlay_filename
@@ -655,6 +658,8 @@ def make_default_pre_integrate_gate(
                 verify_kwargs["receipt_path"] = raw_rp
             if supports_trusted_dir:
                 verify_kwargs["trusted_receipts_dir"] = trusted_receipts_dir
+            if supports_compat_adapters and compat_adapters:
+                verify_kwargs["compatible_adapter_sha1s"] = compat_adapters
             ver = verify_receipt_for_integration(raw, **verify_kwargs)
         else:
             if require_hmac and hmac_key is None:

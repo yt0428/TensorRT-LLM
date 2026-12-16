@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Mapping, TypeVar
+from typing import Any, Literal, Mapping, Sequence, TypeVar
 
 import yaml
 
@@ -241,25 +241,33 @@ class MilestoneReceipt:
     accuracy_scores: dict[str, float] = field(default_factory=dict)
     frontier_metrics: dict[str, Any] = field(default_factory=dict)
     artifact_paths: tuple[str, ...] = ()
+    runtime_coverage: dict[str, Any] = field(default_factory=dict)
+    coverage_verdict: str = ""
     created_at: str = field(default_factory=_utc_now_iso)
     digest: str = ""
 
     @property
     def all_checks_passed(self) -> bool:
         """Whether every L2 check in this milestone passed with zero errors."""
+        cov_bad = self.coverage_verdict.strip().upper() in (
+            "INCONCLUSIVE",
+            "FAIL",
+            "INSUFFICIENT_COVERAGE",
+        )
         return (
             self.hygiene_ok
             and self.provenance_ok
             and self.bench_passed
             and self.accuracy_passed
             and self.challenger_passed
+            and not cov_bad
             and self.failed_requests == 0
             and self.fatal_errors == 0
         )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this milestone receipt to a plain dictionary."""
-        return {
+        out: dict[str, Any] = {
             "kind": "milestone_receipt",
             "milestone_id": self.milestone_id,
             "commit_sha": self.commit_sha,
@@ -279,6 +287,11 @@ class MilestoneReceipt:
             "created_at": self.created_at,
             "digest": self.digest,
         }
+        if self.runtime_coverage:
+            out["runtime_coverage"] = dict(self.runtime_coverage)
+        if self.coverage_verdict:
+            out["coverage_verdict"] = self.coverage_verdict
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> MilestoneReceipt:
@@ -301,6 +314,8 @@ class MilestoneReceipt:
             },
             frontier_metrics=dict(data.get("frontier_metrics") or {}),
             artifact_paths=tuple(str(p) for p in data.get("artifact_paths", ())),
+            runtime_coverage=dict(data.get("runtime_coverage") or {}),
+            coverage_verdict=str(data.get("coverage_verdict", "")),
             created_at=str(data.get("created_at", "")),
             digest=str(data.get("digest", "")),
         )
@@ -517,6 +532,7 @@ def verify_receipt_for_integration(
     expected_scenario_sha1: str,
     expected_adapter_sha1: str,
     *,
+    compatible_adapter_sha1s: Sequence[str] = (),
     require_tier2: bool = False,
     verify_digest: bool = True,
     hmac_key: bytes | None = None,
@@ -591,7 +607,10 @@ def verify_receipt_for_integration(
             f"vs expected={expected_scenario_sha1!r}."
         )
 
-    if not expected_adapter_sha1 or receipt.adapter_sha1 != expected_adapter_sha1:
+    allowed_adapters = {
+        str(s).strip() for s in (expected_adapter_sha1, *compatible_adapter_sha1s) if str(s).strip()
+    }
+    if not expected_adapter_sha1 or receipt.adapter_sha1 not in allowed_adapters:
         reasons.append(
             f"adapter_sha1 mismatch: receipt={receipt.adapter_sha1!r} "
             f"vs expected={expected_adapter_sha1!r}."

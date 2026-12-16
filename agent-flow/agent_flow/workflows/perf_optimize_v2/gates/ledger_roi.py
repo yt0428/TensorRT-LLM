@@ -39,6 +39,248 @@ def _write_text_atomic(path: Path, text: str) -> None:
         staging.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
+class MilestoneCoverageFloor:
+    """Coarse-grained minimum L2 coverage floor derived from owed provisional items.
+
+    Intentionally capped to 1-2 coarse boolean dimensions (Agg / Disagg / Disk Tier)
+    rather than a rigid file-regex-to-matrix table, so Planner keeps flexible minimal-set
+    planning while Python prevents obvious coverage omissions.
+    """
+
+    require_agg: bool = False
+    require_disagg: bool = False
+    require_disk_tier: bool = False
+    reasons: tuple[str, ...] = ()
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.require_agg or self.require_disagg or self.require_disk_tier)
+
+    @property
+    def required_legs(self) -> tuple[str, ...]:
+        legs: list[str] = []
+        if self.require_agg:
+            legs.append("agg")
+        if self.require_disagg:
+            legs.append("disagg")
+        if self.require_disk_tier:
+            legs.append("disk_tier")
+        return tuple(legs)
+
+    def missing_dimensions(
+        self,
+        *,
+        agg_covered: bool,
+        disagg_covered: bool,
+        disk_tier_covered: bool,
+    ) -> tuple[str, ...]:
+        missing: list[str] = []
+        if self.require_agg and not agg_covered:
+            missing.append("agg")
+        if self.require_disagg and not disagg_covered:
+            missing.append("disagg")
+        if self.require_disk_tier and not disk_tier_covered:
+            missing.append("disk_tier")
+        return tuple(missing)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "require_agg": self.require_agg,
+            "require_disagg": self.require_disagg,
+            "require_disk_tier": self.require_disk_tier,
+            "required_legs": list(self.required_legs),
+            "reasons": list(self.reasons),
+        }
+
+
+def _mapping_has_disk_tier(payload: Any) -> bool:
+    if isinstance(payload, Mapping):
+        for k, v in payload.items():
+            kl = str(k).lower()
+            if any(
+                tok in kl
+                for tok in (
+                    "disk_tier",
+                    "disk_cache",
+                    "kvdisk",
+                    "offload_to_disk",
+                    "secondary_offload",
+                )
+            ):
+                if v not in (None, False, 0, "", {}, []):
+                    return True
+            if kl in ("topology", "point_id", "regime", "title", "item_id", "notes"):
+                vl = str(v or "").lower()
+                if "kvdisk" in vl or "disk_tier" in vl or "disk-tier" in vl:
+                    return True
+            if isinstance(v, (Mapping, list, tuple)) and _mapping_has_disk_tier(v):
+                return True
+    elif isinstance(payload, (list, tuple)):
+        return any(_mapping_has_disk_tier(item) for item in payload)
+    return False
+
+
+def compute_milestone_coverage_floor(
+    owed_items: Sequence[LedgerItem],
+    *,
+    receipts_by_item: Mapping[str, Mapping[str, Any]] | None = None,
+    frontier_deployments: Sequence[str] = (),
+) -> MilestoneCoverageFloor:
+    """Derive coarse Agg/Disagg/Disk coverage floor from owed provisional items + frontier.
+
+    Rules (capped at 1-2 dimensions, never forcing obsolete non-frontier topologies):
+    - Any Agg-originating provisional item -> require at least 1 Agg leg;
+    - Any Disagg-originating provisional item OR (``touches_shared_core`` while active
+      frontier includes Disagg) -> require at least 1 Disagg leg;
+    - Any Disk-Tier-involved provisional item -> require at least 1 Disk Tier leg
+      (satisfiable inside the Disagg+Disk leg so a single compact run can cover both);
+    - Pure Agg batch with no shared-core+Disagg or Disk-Tier involvement -> only Agg.
+    """
+    if not owed_items:
+        return MilestoneCoverageFloor()
+
+    receipt_map = receipts_by_item or {}
+    frontier_deps = {str(d).strip().lower() for d in frontier_deployments if str(d).strip()}
+    frontier_has_disagg = "disagg" in frontier_deps
+    frontier_has_agg = ("agg" in frontier_deps) or (not frontier_deps)
+
+    req_agg = False
+    req_disagg = False
+    req_disk = False
+    reasons: list[str] = []
+
+    for item in owed_items:
+        rcpt = receipt_map.get(item.item_id) or receipt_map.get(item.commit_sha) or {}
+        metrics = rcpt.get("metrics") if isinstance(rcpt.get("metrics"), Mapping) else rcpt
+        dep = str(metrics.get("deployment") or "").strip().lower()
+        if not dep:
+            topo = str(metrics.get("topology") or item.title or item.item_id).lower()
+            dep = "disagg" if "disagg" in topo else "agg"
+
+        if dep == "disagg":
+            if not req_disagg:
+                reasons.append(f"disagg item {item.item_id} requires >=1 Disagg milestone leg")
+            req_disagg = True
+        else:
+            if not req_agg:
+                reasons.append(f"agg item {item.item_id} requires >=1 Agg milestone leg")
+            req_agg = True
+
+        if item.touches_shared_core:
+            if frontier_has_agg and not req_agg:
+                req_agg = True
+                reasons.append(
+                    f"shared-core item {item.item_id} with Agg frontier requires >=1 Agg leg"
+                )
+            if frontier_has_disagg and not req_disagg:
+                req_disagg = True
+                reasons.append(
+                    f"shared-core item {item.item_id} with Disagg frontier requires >=1 Disagg leg"
+                )
+
+        if _mapping_has_disk_tier(metrics) or _mapping_has_disk_tier(
+            {"title": item.title, "item_id": item.item_id, "notes": item.notes}
+        ):
+            if not req_disk:
+                reasons.append(
+                    f"disk-tier item {item.item_id} requires >=1 Disk Tier milestone leg"
+                )
+            req_disk = True
+
+    return MilestoneCoverageFloor(
+        require_agg=req_agg,
+        require_disagg=req_disagg,
+        require_disk_tier=req_disk,
+        reasons=tuple(reasons),
+    )
+
+
+def evaluate_milestone_runtime_coverage(
+    runtime_coverage: Mapping[str, Any] | None,
+    *,
+    expected_deployment: str = "",
+    min_gsm8k_samples: int = 1319,
+    expected_disk_tier: bool = False,
+) -> tuple[str, tuple[str, ...]]:
+    """Validate runtime coverage fingerprint collected from a milestone run.
+
+    Returns ``(coverage_verdict, reasons)`` where ``coverage_verdict`` is one of
+    ``""`` (no runtime coverage recorded), ``"PASS"``, ``"INCONCLUSIVE"``, or ``"FAIL"``.
+    """
+    if not isinstance(runtime_coverage, Mapping) or not runtime_coverage:
+        return "", ()
+
+    failures: list[str] = []
+    inconclusive: list[str] = []
+
+    if runtime_coverage.get("forced_al_unset") is False:
+        failures.append("forced acceptance length env was active during L2 milestone")
+
+    suites_failed = [
+        str(s) for s in (runtime_coverage.get("suites_failed") or ()) if str(s).strip()
+    ]
+    if suites_failed:
+        failures.append(f"declared L2 extra suites failed/unexecuted: {', '.join(suites_failed)}")
+
+    skipped_extra = [
+        str(s) for s in (runtime_coverage.get("skipped_extra_suites") or ()) if str(s).strip()
+    ]
+    if skipped_extra:
+        failures.append(
+            f"declared L2 extra suites skipped (fail-closed): {', '.join(skipped_extra)}"
+        )
+
+    gsm8k_n = runtime_coverage.get("gsm8k_num_samples")
+    if isinstance(gsm8k_n, (int, float)) and not isinstance(gsm8k_n, bool):
+        if int(gsm8k_n) < int(min_gsm8k_samples):
+            failures.append(
+                f"GSM8K sample count truncated ({int(gsm8k_n)} < {int(min_gsm8k_samples)})"
+            )
+
+    actual_dep = str(runtime_coverage.get("deployment") or "").strip().lower()
+    exp_dep = str(expected_deployment or "").strip().lower()
+    if exp_dep and actual_dep and exp_dep != actual_dep:
+        inconclusive.append(
+            f"target deployment mismatch: expected {exp_dep!r}, runtime observed {actual_dep!r}"
+        )
+    if (exp_dep == "disagg" or actual_dep == "disagg") and runtime_coverage.get(
+        "disagg_kv_transfer_observed"
+    ) is False:
+        inconclusive.append("Disagg milestone did not observe real CTX->GEN KV transfer markers")
+    disk_obs = (
+        runtime_coverage.get("disk_io_observed")
+        if "disk_io_observed" in runtime_coverage
+        else runtime_coverage.get("disk_tier_io_observed")
+    )
+    if (expected_disk_tier or runtime_coverage.get("disk_tier_configured") is True) and (
+        disk_obs is False
+    ):
+        inconclusive.append("Disk-tier milestone did not observe KVCM2 disk tier activation/I/O")
+
+    if failures:
+        return "FAIL", tuple(failures + inconclusive)
+    if inconclusive:
+        return "INCONCLUSIVE", tuple(inconclusive)
+    return "PASS", ()
+
+
+def _coverage_flags_from_record(rec: Mapping[str, Any]) -> tuple[bool, bool, bool]:
+    rc = rec.get("runtime_coverage") if isinstance(rec.get("runtime_coverage"), Mapping) else {}
+    dep = str(rec.get("deployment") or rc.get("deployment") or "").strip().lower()
+    agg_ok = dep == "agg"
+    disagg_ok = dep == "disagg" and (rc.get("disagg_kv_transfer_observed", True) is not False)
+    disk_obs = (
+        rc.get("disk_io_observed") if "disk_io_observed" in rc else rc.get("disk_tier_io_observed")
+    )
+    disk_ok = bool(
+        rec.get("disk_tier_covered")
+        or disk_obs
+        or (rc.get("disk_tier_configured") and disk_obs is not False)
+    )
+    return agg_ok, disagg_ok, disk_ok
+
+
 @dataclass
 class LedgerItem:
     """One landed optimization entry tracked in :class:`AttributionLedger`."""
@@ -549,11 +791,18 @@ class AttributionLedger:
         passed: bool,
         *,
         commit_shas: Sequence[str] | None = None,
+        coverage_floor: MilestoneCoverageFloor | None = None,
     ) -> ReconcileBatchResult:
         """Reconcile owed provisional items against an L2 milestone receipt.
 
-        When ``passed`` is True and ``milestone_receipt.all_checks_passed`` is True, all
-        selected owed items transition to ``verified`` with ``e2e_reconcile_owed = False``.
+        When ``passed`` is True and ``milestone_receipt.all_checks_passed`` is True:
+        - If ``coverage_floor`` is omitted or satisfied by the cumulative passing milestone
+          legs recorded for ``milestone_receipt.commit_sha``, all selected owed items
+          transition to ``verified`` with ``e2e_reconcile_owed = False``.
+        - If ``coverage_floor`` still has unmet dimensions (e.g., an Agg leg passed while
+          a parallel Disagg/Disk leg is still pending), the leg is recorded as passing
+          without triggering a bisect, and owed items remain provisional until the
+          remaining required leg(s) pass.
         Otherwise, items remain provisional and a :class:`BisectSession` is returned over
         the suspect commits.
         """
@@ -568,17 +817,90 @@ class AttributionLedger:
             targets = owed
 
         effective_pass = bool(passed) and milestone_receipt.all_checks_passed
-        self.milestones.append(
-            {
-                "milestone_id": milestone_receipt.milestone_id,
-                "commit_sha": milestone_receipt.commit_sha,
-                "passed": effective_pass,
-                "target_commits": [item.commit_sha for item in targets],
-                "recorded_at": _utc_now_iso(),
-            }
+        rc_map = (
+            dict(milestone_receipt.runtime_coverage)
+            if isinstance(milestone_receipt.runtime_coverage, Mapping)
+            else {}
         )
+        leg_dep = (
+            str(
+                rc_map.get("deployment")
+                or milestone_receipt.frontier_metrics.get("deployment")
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        leg_disk = bool(
+            rc_map.get("disk_io_observed")
+            or (rc_map.get("disk_tier_configured") and rc_map.get("disk_io_observed") is not False)
+        )
+        milestone_entry: dict[str, Any] = {
+            "milestone_id": milestone_receipt.milestone_id,
+            "commit_sha": milestone_receipt.commit_sha,
+            "passed": effective_pass,
+            "target_commits": [item.commit_sha for item in targets],
+            "recorded_at": _utc_now_iso(),
+        }
+        if leg_dep:
+            milestone_entry["deployment"] = leg_dep
+        if leg_disk:
+            milestone_entry["disk_tier_covered"] = True
+        if milestone_receipt.coverage_verdict:
+            milestone_entry["coverage_verdict"] = milestone_receipt.coverage_verdict
+        if rc_map:
+            milestone_entry["runtime_coverage"] = rc_map
+        self.milestones.append(milestone_entry)
 
         if effective_pass:
+            if coverage_floor is not None and not coverage_floor.is_empty:
+                agg_cov = False
+                disagg_cov = False
+                disk_cov = False
+                has_any_typed_leg = False
+                for m_rec in self.milestones:
+                    if not m_rec.get("passed"):
+                        continue
+                    if str(m_rec.get("commit_sha") or "") != milestone_receipt.commit_sha:
+                        continue
+                    a_ok, d_ok, k_ok = _coverage_flags_from_record(m_rec)
+                    if a_ok or d_ok or k_ok or m_rec.get("runtime_coverage"):
+                        has_any_typed_leg = True
+                    agg_cov = agg_cov or a_ok
+                    disagg_cov = disagg_cov or d_ok
+                    disk_cov = disk_cov or k_ok
+                if has_any_typed_leg:
+                    missing = coverage_floor.missing_dimensions(
+                        agg_covered=agg_cov,
+                        disagg_covered=disagg_cov,
+                        disk_tier_covered=disk_cov,
+                    )
+                    if missing:
+                        covered_dims = [
+                            name
+                            for name, ok in (
+                                ("agg", agg_cov),
+                                ("disagg", disagg_cov),
+                                ("disk_tier", disk_cov),
+                            )
+                            if ok
+                        ]
+                        return ReconcileBatchResult(
+                            milestone_id=milestone_receipt.milestone_id,
+                            passed=True,
+                            promoted_commits=(),
+                            remaining_owed_commits=tuple(
+                                item.commit_sha for item in self.owed_items()
+                            ),
+                            bisect_session=None,
+                            reason=(
+                                f"Milestone leg {milestone_receipt.milestone_id} passed "
+                                f"(covered={covered_dims or ['unspecified']}); awaiting remaining "
+                                f"coverage floor dimension(s): {', '.join(missing)} before "
+                                "promoting provisional batch."
+                            ),
+                        )
+
             promoted: list[str] = []
             for item in targets:
                 item.land_status = "verified"
@@ -664,9 +986,15 @@ def reconcile_provisional_batch(
     passed: bool,
     *,
     commit_shas: Sequence[str] | None = None,
+    coverage_floor: MilestoneCoverageFloor | None = None,
 ) -> ReconcileBatchResult:
     """Module-level wrapper around :meth:`AttributionLedger.reconcile_provisional_batch`."""
-    return ledger.reconcile_provisional_batch(milestone_receipt, passed, commit_shas=commit_shas)
+    return ledger.reconcile_provisional_batch(
+        milestone_receipt,
+        passed,
+        commit_shas=commit_shas,
+        coverage_floor=coverage_floor,
+    )
 
 
 __all__ = [
@@ -677,11 +1005,14 @@ __all__ = [
     "BisectStep",
     "ItemLandStatus",
     "LedgerItem",
+    "MilestoneCoverageFloor",
     "ReconcileBatchResult",
     "RoiAction",
     "RoiEvaluation",
     "RoiVerdictKind",
+    "compute_milestone_coverage_floor",
     "evaluate_heavy_item_roi",
+    "evaluate_milestone_runtime_coverage",
     "plan_bisect_step",
     "reconcile_provisional_batch",
 ]

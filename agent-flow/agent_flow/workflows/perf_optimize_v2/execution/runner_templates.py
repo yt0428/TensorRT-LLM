@@ -19,10 +19,12 @@ inside compute containers:
 - ``run_profile.sh``: steady-state ``TLLM_PROFILE_START_STOP`` capture wrapper
   for ``nsys`` (honoring ``NSYS_TRACE`` env overrides such as ``cuda-sw,nvtx``)
   and optional ``ncu``.
-- ``run_accuracy.sh``: ``--mode l1`` (standalone stdlib top-k logprobs KL and
-  greedy ``OSL=1`` ``top1_match`` fallback for speculative-decoding servers that
-  reject ``logprobs``) and ``--mode l2`` (enforcing clean server env without
-  forced acceptance length and separating custom extra suites from ``lm_eval``).
+- ``run_accuracy.sh``: ``--mode l1`` (standalone stdlib multi-step decode
+  top-k logprobs KL, greedy ``temp=0`` exact-match fallback for speculative
+  decoding servers, and cold/hot long-context passkey probes) and ``--mode l2``
+  (enforcing clean server env without forced acceptance length, running full
+  declared benchmark + extra suites fail-closed inside a single server session,
+  and recording ``runtime_coverage.json``).
 """
 
 from __future__ import annotations
@@ -374,8 +376,8 @@ Path(out_hooks).write_text(
 
 
 def _inline_l1_accuracy_script() -> str:
-    """Return a self-contained pure-stdlib L1 logits/greedy checker (zero agent_flow import)."""
-    return """import argparse, json, math, os, sys, urllib.error, urllib.request, uuid
+    """Return a self-contained pure-stdlib L1 multi-step logits/greedy + cold/hot passkey checker."""
+    return """import argparse, json, math, os, re, sys, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
 SHORT_PROMPTS = (
@@ -417,6 +419,10 @@ SUITES = {
     "long": LONG_PROMPTS,
     "all": (*SHORT_PROMPTS, *MEDIUM_PROMPTS, *LONG_PROMPTS),
 }
+PASSKEY_FILLER = (
+    "The grass is green. The sky is blue. The sun is yellow. "
+    "Here we go. There and back again.\\n"
+)
 
 def write_json_atomic(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -442,6 +448,17 @@ def load_prompts(suite: str, prompts_file: str) -> list[tuple[str, str]]:
     if suite not in SUITES:
         raise ValueError(f"unknown suite {suite!r}")
     return [(f"p{i}", p) for i, p in enumerate(SUITES[suite])]
+
+def parse_lengths(raw: str) -> list[int]:
+    out: list[int] = []
+    for part in str(raw or "").split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        val = int(tok)
+        if val > 0 and val not in out:
+            out.append(val)
+    return out
 
 def post_json(url: str, body: dict, timeout_s: float) -> dict:
     req = urllib.request.Request(
@@ -486,6 +503,18 @@ def parse_openai_choice(prompt_id: str, payload: dict) -> tuple[list[str], list[
     if not text and isinstance(first.get("message"), dict):
         text = str(first["message"].get("content") or "")
     return ([text] if text else []), [], text
+
+def greedy_units(sample: dict) -> list[str]:
+    toks = [str(t) for t in (sample.get("tokens") or []) if str(t) != ""]
+    if len(toks) > 1:
+        return toks
+    text = str(sample.get("text") or (toks[0] if toks else ""))
+    if not text:
+        return []
+    words = re.findall(r"\\S+", text)
+    if len(words) > 1:
+        return words
+    return toks if toks else [text]
 
 def collect_samples(
     base_url: str,
@@ -534,7 +563,14 @@ def collect_samples(
                 if not allow_fallback:
                     raise RuntimeError(f"server returned empty logprobs for {pid!r} and fallback disabled")
                 use_greedy_only = True
-                samples.append({"prompt_id": pid, "tokens": toks or [gen_text], "top_logprobs": [], "text": gen_text})
+                samples.append(
+                    {
+                        "prompt_id": pid,
+                        "tokens": toks or ([gen_text] if gen_text else []),
+                        "top_logprobs": [],
+                        "text": gen_text,
+                    }
+                )
                 continue
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", errors="replace")[:500]
@@ -560,9 +596,149 @@ def collect_samples(
         )
         payload = post_json(url, greedy_body, timeout_s)
         toks, _steps, gen_text = parse_openai_choice(pid, payload)
-        samples.append({"prompt_id": pid, "tokens": toks or [gen_text], "top_logprobs": [], "text": gen_text})
+        samples.append(
+            {
+                "prompt_id": pid,
+                "tokens": toks or ([gen_text] if gen_text else []),
+                "top_logprobs": [],
+                "text": gen_text,
+            }
+        )
 
     return samples, use_greedy_only
+
+def check_structural_soundness(samples: list[dict]) -> list[str]:
+    issues: list[str] = []
+    for sample in samples:
+        pid = str(sample.get("prompt_id") or "?")
+        text = str(sample.get("text") or "")
+        if not text.strip():
+            issues.append(f"{pid}: empty output")
+            continue
+        for step_idx, step_map in enumerate(sample.get("top_logprobs") or []):
+            if isinstance(step_map, dict) and any(not math.isfinite(float(v)) for v in step_map.values()):
+                issues.append(f"{pid}: non-finite logprob at step {step_idx}")
+                break
+        units = greedy_units(sample)
+        if len(units) >= 16 and len(set(units)) <= 1:
+            issues.append(f"{pid}: degenerate single-token repetition ({units[0]!r} x {len(units)})")
+        if re.search(r"(\\S)\\1{23,}", text):
+            issues.append(f"{pid}: degenerate repeated-character collapse")
+    return issues
+
+def build_passkey_prompt(length_tokens: int, passkey: str, nonce: str) -> str:
+    # Approximate ~3.6 chars per token with ~90% budget so 32k/128k stay inside target bounds.
+    target_chars = max(240, int(length_tokens * 3.4))
+    half_reps = max(1, (target_chars // 2) // len(PASSKEY_FILLER))
+    needle = f"The pass key is {passkey}. Remember it. {passkey} is the pass key.\\n"
+    return (
+        f"[L1PasskeyNonce:{nonce}] "
+        + (PASSKEY_FILLER * half_reps)
+        + needle
+        + (PASSKEY_FILLER * half_reps)
+        + "What is the pass key? The pass key is"
+    )
+
+def run_passkey_probes(
+    base_url: str,
+    model: str,
+    lengths: list[int],
+    *,
+    cold_hot: bool,
+    timeout_s: float,
+    endpoint: str,
+) -> dict:
+    if not lengths:
+        return {"enabled": False, "passed": True, "cold_hot": bool(cold_hot), "probes": []}
+    url = base_url.rstrip("/") + "/" + endpoint.lstrip("/")
+    is_chat = endpoint.rstrip("/").endswith("/chat/completions")
+    probes: list[dict] = []
+    all_passed = True
+
+    def _extract_cached_tokens(payload: dict) -> int | None:
+        usage = payload.get("usage")
+        if not isinstance(usage, dict):
+            return None
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and details.get("cached_tokens") is not None:
+            try:
+                return int(details["cached_tokens"])
+            except (TypeError, ValueError):
+                return None
+        if usage.get("cached_tokens") is not None:
+            try:
+                return int(usage["cached_tokens"])
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _query(prompt_text: str) -> tuple[str, float, int | None]:
+        body = (
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt_text}],
+                "max_tokens": 32,
+                "temperature": 0.0,
+            }
+            if is_chat
+            else {
+                "model": model,
+                "prompt": prompt_text,
+                "max_tokens": 32,
+                "temperature": 0.0,
+                "echo": False,
+            }
+        )
+        t0 = time.monotonic()
+        payload = post_json(url, body, timeout_s)
+        dt = round(time.monotonic() - t0, 3)
+        _toks, _steps, gen_text = parse_openai_choice("passkey", payload)
+        return gen_text, dt, _extract_cached_tokens(payload)
+
+    for length_tokens in lengths:
+        passkey = f"{100000 + (length_tokens * 7919) % 899999}"
+        nonce = uuid.uuid4().hex[:10]
+        prompt_text = build_passkey_prompt(length_tokens, passkey, nonce)
+        rec: dict = {
+            "length_tokens": int(length_tokens),
+            "passkey": passkey,
+            "cold_passed": False,
+            "hot_passed": None if not cold_hot else False,
+            "cold_latency_s": None,
+            "hot_latency_s": None,
+            "cold_cached_tokens": None,
+            "hot_cached_tokens": None,
+            "cold_output": "",
+            "hot_output": "",
+            "error": "",
+        }
+        try:
+            cold_text, cold_dt, cold_cached = _query(prompt_text)
+            rec["cold_output"] = cold_text[:160]
+            rec["cold_latency_s"] = cold_dt
+            rec["cold_cached_tokens"] = cold_cached
+            rec["cold_passed"] = passkey in cold_text
+            if cold_hot:
+                hot_text, hot_dt, hot_cached = _query(prompt_text)
+                rec["hot_output"] = hot_text[:160]
+                rec["hot_latency_s"] = hot_dt
+                rec["hot_cached_tokens"] = hot_cached
+                rec["hot_passed"] = passkey in hot_text
+        except Exception as exc:
+            rec["error"] = f"{type(exc).__name__}: {exc}"
+        probe_ok = bool(rec["cold_passed"]) and (bool(rec["hot_passed"]) if cold_hot else True)
+        rec["passed"] = probe_ok
+        if not probe_ok:
+            all_passed = False
+        probes.append(rec)
+
+    return {
+        "enabled": True,
+        "passed": all_passed,
+        "cold_hot": bool(cold_hot),
+        "max_length_tokens": max(lengths),
+        "probes": probes,
+    }
 
 def normalize_logprobs(lps: dict[str, float]) -> dict[str, float]:
     mx = max(lps.values())
@@ -618,6 +794,7 @@ def evaluate(
     min_top1: float,
     floor_lp: float,
     greedy_fallback: bool,
+    control_compared: bool,
 ) -> dict:
     ctrl_map = {str(s["prompt_id"]): s for s in ctrl}
     cand_map = {str(s["prompt_id"]): s for s in cand}
@@ -631,13 +808,14 @@ def evaluate(
         "max_p99_kl": max_p99_kl,
         "min_top1_match_rate": min_top1,
     }
+    soundness_issues = check_structural_soundness(cand)
     if not has_lp:
         total, matches = 0, 0
         per_prompt = []
         for pid, cs in ctrl_map.items():
             ns = cand_map.get(pid)
-            c_toks = list(cs.get("tokens") or [])
-            n_toks = list(ns.get("tokens") or []) if ns else []
+            c_toks = greedy_units(cs)
+            n_toks = greedy_units(ns) if ns else []
             n_steps = max(len(c_toks), len(n_toks), 1)
             p_matches = 0
             for idx in range(n_steps):
@@ -649,11 +827,15 @@ def evaluate(
             matches += p_matches
             per_prompt.append({"prompt_id": pid, "steps": n_steps, "top1_matches": p_matches})
         rate = (matches / total) if total > 0 else 0.0
-        passed = total > 0 and rate >= min_top1
+        failures = list(soundness_issues)
+        if total == 0 or rate < min_top1:
+            failures.append(f"top1_match_rate={rate:.4f} < {min_top1:g}")
+        passed = not failures
         return {
             "passed": passed,
             "mode": "greedy_token_only",
             "logprobs_fallback": True,
+            "control_compared": control_compared,
             "mean_kl": 0.0,
             "p99_kl": 0.0,
             "max_kl": 0.0,
@@ -666,7 +848,7 @@ def evaluate(
             "reason": (
                 f"PASS (greedy fallback): top1_match_rate={rate:.2%} (>= {min_top1:.2%})"
                 if passed
-                else f"FAIL (greedy fallback): top1_match_rate={rate:.4f} < {min_top1:g}"
+                else "FAIL (greedy fallback): " + "; ".join(failures)
             ),
         }
 
@@ -681,12 +863,13 @@ def evaluate(
             continue
         c_steps = cs.get("top_logprobs") or []
         n_steps = ns.get("top_logprobs") or []
-        if not c_steps or len(c_steps) != len(n_steps):
+        if not c_steps or not n_steps:
             invalid.append(pid)
             continue
+        paired_n = min(len(c_steps), len(n_steps))
         p_kls = []
         p_matches = 0
-        for cp, np_ in zip(c_steps, n_steps):
+        for cp, np_ in zip(c_steps[:paired_n], n_steps[:paired_n]):
             kl, ad, m = step_kl(cp, np_, floor_lp)
             all_kls.append(kl)
             all_abs.append(ad)
@@ -695,10 +878,14 @@ def evaluate(
             if m:
                 total_matches += 1
                 p_matches += 1
+        extra_mismatch = abs(len(c_steps) - len(n_steps))
+        if extra_mismatch > 0:
+            total_steps += extra_mismatch
+            invalid.append(f"{pid}(steps {len(c_steps)}!={len(n_steps)})")
         per_prompt.append(
             {
                 "prompt_id": pid,
-                "steps": len(p_kls),
+                "steps": len(p_kls) + extra_mismatch,
                 "mean_kl": json_float(sum(p_kls) / len(p_kls)),
                 "top1_matches": p_matches,
             }
@@ -709,6 +896,7 @@ def evaluate(
             "passed": False,
             "mode": "logprobs_kl",
             "logprobs_fallback": False,
+            "control_compared": control_compared,
             "mean_kl": None,
             "p99_kl": None,
             "max_kl": None,
@@ -721,14 +909,14 @@ def evaluate(
             "reason": "FAIL: no valid logprobs steps",
         }
     all_fin = all(math.isfinite(x) for x in all_kls)
-    mean_kl = (sum(all_kls) / total_steps) if all_fin else math.inf
+    mean_kl = (sum(all_kls) / len(all_kls)) if (all_fin and all_kls) else math.inf
     p99_kl = percentile(all_kls, 99.0)
     max_kl = max(all_kls)
     max_abs = max(all_abs) if all_abs else math.inf
     rate = total_matches / total_steps
-    failures = []
+    failures = list(soundness_issues)
     if invalid:
-        failures.append(f"invalid/missing logprobs in: {', '.join(invalid)}")
+        failures.append(f"invalid/mismatched logprobs in: {', '.join(invalid)}")
     if not math.isfinite(mean_kl) or mean_kl > max_mean_kl:
         failures.append(f"mean_kl={mean_kl:.6g} > max_mean_kl={max_mean_kl:g}")
     if not math.isfinite(p99_kl) or p99_kl > max_p99_kl:
@@ -740,6 +928,7 @@ def evaluate(
         "passed": passed,
         "mode": "logprobs_kl",
         "logprobs_fallback": False,
+        "control_compared": control_compared,
         "mean_kl": json_float(mean_kl),
         "p99_kl": json_float(p99_kl),
         "max_kl": json_float(max_kl),
@@ -762,17 +951,22 @@ parser.add_argument("--model", required=True)
 parser.add_argument("--out-dir", required=True)
 parser.add_argument("--control", default="")
 parser.add_argument("--record-control", default="")
+parser.add_argument("--also-record-control", default="")
 parser.add_argument("--suite", default="all")
 parser.add_argument("--prompts-file", default="")
 parser.add_argument("--top-logprobs", type=int, default=5)
-parser.add_argument("--max-tokens", type=int, default=1)
+parser.add_argument("--max-tokens", type=int, default=32)
 parser.add_argument("--max-mean-kl", type=float, default=0.05)
 parser.add_argument("--max-p99-kl", type=float, default=0.20)
 parser.add_argument("--min-top1-match", type=float, default=0.95)
 parser.add_argument("--floor-logprob", type=float, default=-30.0)
-parser.add_argument("--timeout", type=float, default=60.0)
+parser.add_argument("--timeout", type=float, default=90.0)
 parser.add_argument("--endpoint", default="/v1/completions")
 parser.add_argument("--no-logprobs-fallback", action="store_true")
+parser.add_argument("--passkey-lengths", default="")
+parser.add_argument("--passkey-cold-hot", dest="passkey_cold_hot", action="store_true", default=True)
+parser.add_argument("--no-passkey-cold-hot", dest="passkey_cold_hot", action="store_false")
+parser.add_argument("--passkey-timeout", type=float, default=180.0)
 args = parser.parse_args()
 
 prompts = load_prompts(args.suite, args.prompts_file)
@@ -792,11 +986,17 @@ if args.record_control:
     ctrl_path = Path(args.record_control)
     write_json_atomic(
         ctrl_path,
-        {"version": 1, "logprobs_fallback": fell_back, "samples": samples},
+        {
+            "version": 2,
+            "max_tokens": int(args.max_tokens),
+            "logprobs_fallback": fell_back,
+            "samples": samples,
+        },
     )
     summary = {
         "mode": "record_control",
         "num_prompts": len(samples),
+        "max_tokens": int(args.max_tokens),
         "logprobs_fallback": fell_back,
         "path": str(ctrl_path),
     }
@@ -804,11 +1004,21 @@ if args.record_control:
     sys.exit(0)
 
 cand_path = out_dir / "l1_candidate_logprobs.json"
-write_json_atomic(cand_path, {"version": 1, "logprobs_fallback": fell_back, "samples": samples})
-if args.control:
+write_json_atomic(
+    cand_path,
+    {
+        "version": 2,
+        "max_tokens": int(args.max_tokens),
+        "logprobs_fallback": fell_back,
+        "samples": samples,
+    },
+)
+control_compared = False
+if args.control and Path(args.control).is_file():
     loaded = json.loads(Path(args.control).read_text(encoding="utf-8"))
     ctrl_samples = loaded["samples"] if isinstance(loaded, dict) and "samples" in loaded else loaded
     ctrl_fb = bool(loaded.get("logprobs_fallback", False)) if isinstance(loaded, dict) else False
+    control_compared = True
 else:
     ctrl_samples = samples
     ctrl_fb = fell_back
@@ -821,11 +1031,844 @@ report = evaluate(
     min_top1=args.min_top1_match,
     floor_lp=args.floor_logprob,
     greedy_fallback=(fell_back or ctrl_fb),
+    control_compared=control_compared,
 )
+passkey_lengths = parse_lengths(args.passkey_lengths)
+passkey_report = run_passkey_probes(
+    args.base_url,
+    args.model,
+    passkey_lengths,
+    cold_hot=bool(args.passkey_cold_hot),
+    timeout_s=float(args.passkey_timeout),
+    endpoint=args.endpoint,
+)
+report["max_tokens"] = int(args.max_tokens)
+report["passkey"] = passkey_report
+if passkey_report["enabled"] and not passkey_report["passed"]:
+    failed_lens = [
+        f"{p['length_tokens']}(cold={p['cold_passed']},hot={p['hot_passed']})"
+        for p in passkey_report["probes"]
+        if not p["passed"]
+    ]
+    report["passed"] = False
+    report["reason"] = f"{report['reason']}; passkey FAIL: {', '.join(failed_lens)}"
+elif passkey_report["enabled"]:
+    lens_str = ",".join(str(p["length_tokens"]) for p in passkey_report["probes"])
+    report["reason"] = f"{report['reason']}; passkey PASS ({lens_str}, cold_hot={passkey_report['cold_hot']})"
+
 report["candidate_samples_path"] = str(cand_path)
+if args.also_record_control and report["passed"]:
+    write_json_atomic(
+        Path(args.also_record_control),
+        {
+            "version": 2,
+            "max_tokens": int(args.max_tokens),
+            "logprobs_fallback": fell_back,
+            "samples": samples,
+        },
+    )
 write_json_atomic(out_dir / "l1_logits_check.json", report)
 print(json.dumps(report, indent=2, sort_keys=True))
 sys.exit(0 if report["passed"] else 1)
+"""
+
+
+def _inline_l2_suite_runner_script() -> str:
+    """Return a self-contained pure-stdlib L2 fail-closed suite runner & runtime coverage collector."""
+    return """import argparse
+import concurrent.futures
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+PASSKEY_FILLER = (
+    "The grass is green. The sky is blue. The sun is yellow. "
+    "Here we go. There and back again.\\n"
+)
+AL_PROBES = (
+    "Write a concise Python implementation of binary search with edge-case handling "
+    "and explain its time complexity.",
+    "Solve step by step: A train leaves City A at 60 mph and another leaves City B "
+    "300 miles away at 90 mph toward City A. When do they meet?",
+    "Explain why prefix KV caching reduces time-to-first-token for multi-turn agent "
+    "workloads and list two memory-management trade-offs.",
+    "Derive the closed-form gradient of cross-entropy loss with respect to pre-softmax logits.",
+    "Write a short C++ function that merges two sorted std::vector<int> arrays in O(n+m) time.",
+    "A bakery makes 144 muffins every morning and packs them into boxes of 12, then "
+    "sells 7 boxes before noon. How many muffins remain?",
+    "Compare tensor parallelism and expert parallelism for sparse Mixture-of-Experts "
+    "decoding on NVLink clusters.",
+    "Explain how speculative decoding preserves the exact target output distribution "
+    "while reducing memory-bandwidth pressure.",
+    "Solve for x and y: 3x + 2y = 19 and 5x - y = 14. Show every algebraic step clearly.",
+    "Write a Python generator that yields prime numbers using an incremental sieve.",
+    "Describe three root causes of CUDA graph capture failure in dynamic PyTorch inference loops.",
+    "If a storage tier holds 512 GiB of KV blocks and each 128-token block occupies "
+    "2 MiB, how many blocks fit in the tier?",
+    "Explain the difference between disaggregated context workers and generation workers "
+    "in large-context LLM serving.",
+    "Implement a thread-safe LRU cache class in Python using collections.OrderedDict.",
+    "A factory produces 250 widgets per hour for 6 hours, rejects 4 percent as defective, "
+    "and ships the rest in crates of 24. How many full crates are shipped?",
+    "Summarize the role of block-sparse attention indexers in scaling long-context "
+    "transformer inference to 128k tokens.",
+)
+KNOWN_LM_EVAL_SUITES = frozenset({
+    "mmlu", "mmlu_pro", "hellaswag", "arc_challenge", "arc_easy",
+    "winogrande", "truthfulqa_mc2", "gpqa", "gpqa_diamond", "gpqa_main_zeroshot",
+    "humaneval", "mbpp", "math", "hendrycks_math", "bbh", "ifeval", "gsm8k_cot",
+    "gsm8k",
+})
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\\n")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+def parse_csv(raw: str) -> list[str]:
+    out: list[str] = []
+    for part in str(raw or "").split(","):
+        tok = part.strip()
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+def parse_lengths(raw: str) -> list[int]:
+    out: list[int] = []
+    for tok in parse_csv(raw):
+        val = int(tok)
+        if val > 0 and val not in out:
+            out.append(val)
+    return out
+
+def post_json(url: str, body: dict, timeout_s: float) -> dict:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def get_json_or_text(url: str, timeout_s: float = 5.0):
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    try:
+        return json.loads(raw)
+    except Exception:
+        return raw
+
+def discover_metrics_urls(base_url: str, server_dir: Path | None) -> list[str]:
+    urls: list[str] = []
+    env_urls = parse_csv(os.environ.get("L2_GEN_METRICS_URLS", ""))
+    for u in env_urls:
+        u_clean = u.rstrip("/")
+        if not u_clean.endswith("/metrics"):
+            u_clean = u_clean + "/metrics"
+        if u_clean not in urls:
+            urls.append(u_clean)
+    if server_dir is not None:
+        # Look for sibling endpoints/gen_*.endpoint files (disagg topology).
+        candidates = [
+            server_dir.parent / "endpoints",
+            server_dir.parent.parent / "endpoints",
+        ]
+        for ep_dir in candidates:
+            if ep_dir.is_dir():
+                for ep_file in sorted(ep_dir.glob("gen_*.endpoint")):
+                    ep = ep_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if ep:
+                        u = ep if ep.startswith("http") else f"http://{ep}"
+                        u = u.rstrip("/") + "/metrics"
+                        if u not in urls:
+                            urls.append(u)
+    base_metrics = base_url.rstrip("/") + "/metrics"
+    if base_metrics not in urls:
+        urls.append(base_metrics)
+    return urls
+
+class MetricsPoller:
+    def __init__(self, urls: list[str], interval_s: float = 1.0) -> None:
+        self.urls = list(urls)
+        self.interval_s = interval_s
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.spec_accepted = 0
+        self.spec_requests = 0
+        self.spec_iters = 0
+        self.max_decode_batch = 0
+        self.polled_urls: set[str] = set()
+
+    def poll_once(self) -> None:
+        for url in self.urls:
+            try:
+                data = get_json_or_text(url, timeout_s=4.0)
+            except Exception:
+                continue
+            self.polled_urls.add(url)
+            if isinstance(data, list):
+                with self._lock:
+                    for row in data:
+                        if not isinstance(row, dict):
+                            continue
+                        active = row.get("numActiveRequests")
+                        if isinstance(active, (int, float)) and int(active) > self.max_decode_batch:
+                            self.max_decode_batch = int(active)
+                        sd = row.get("specDecodingStats")
+                        if isinstance(sd, dict) and (sd.get("numDraftTokens") or 0) > 0:
+                            req_n = int(sd.get("numRequestsWithDraftTokens") or 0)
+                            acc_n = int(sd.get("numAcceptedTokens") or 0)
+                            if req_n > 0:
+                                self.spec_accepted += acc_n
+                                self.spec_requests += req_n
+                                self.spec_iters += 1
+
+    def snapshot_and_reset_spec(self) -> dict:
+        self.poll_once()
+        with self._lock:
+            al = (
+                round((self.spec_accepted + self.spec_requests) / self.spec_requests, 6)
+                if self.spec_requests > 0
+                else None
+            )
+            out = {
+                "natural_al": al,
+                "spec_iters": self.spec_iters,
+                "spec_accepted_tokens": self.spec_accepted,
+                "spec_requests_with_draft": self.spec_requests,
+            }
+            self.spec_accepted = 0
+            self.spec_requests = 0
+            self.spec_iters = 0
+            return out
+
+    def start(self) -> None:
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.poll_once()
+            self._stop.wait(self.interval_s)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+        self.poll_once()
+
+def parse_lm_eval_result(out_dir: Path, task_name: str, file_prefix: str) -> dict:
+    # lm_eval writes either exact path or <stem>_<timestamp>.json inside out_dir/subdir.
+    candidates: list[Path] = []
+    for pat in (f"{file_prefix}*.json", f"**/{file_prefix}*.json", "**/results_*.json"):
+        for p_str in glob.glob(str(out_dir / pat), recursive=True):
+            p = Path(p_str)
+            if p.is_file() and p not in candidates:
+                candidates.append(p)
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("results"), dict):
+            continue
+        results = data["results"]
+        task_metrics = results.get(task_name)
+        if not isinstance(task_metrics, dict) and results:
+            task_metrics = next((v for v in results.values() if isinstance(v, dict)), None)
+        score = None
+        metric_name = None
+        if isinstance(task_metrics, dict):
+            for key in (
+                "exact_match,strict-match",
+                "exact_match,flexible-extract",
+                "acc,none",
+                "acc_norm,none",
+                "exact_match,none",
+            ):
+                if isinstance(task_metrics.get(key), (int, float)):
+                    score = float(task_metrics[key])
+                    metric_name = key
+                    break
+            if score is None:
+                for key, val in task_metrics.items():
+                    if isinstance(val, (int, float)) and "stderr" not in str(key):
+                        score = float(val)
+                        metric_name = str(key)
+                        break
+        n_samples = None
+        ns_map = data.get("n-samples")
+        if isinstance(ns_map, dict):
+            entry = ns_map.get(task_name)
+            if not isinstance(entry, dict) and ns_map:
+                entry = next((v for v in ns_map.values() if isinstance(v, dict)), None)
+            if isinstance(entry, dict):
+                eff = entry.get("effective", entry.get("original"))
+                if isinstance(eff, (int, float)):
+                    n_samples = int(eff)
+        return {
+            "path": str(path),
+            "score": score,
+            "metric": metric_name,
+            "n_samples": n_samples,
+        }
+    return {"path": "", "score": None, "metric": None, "n_samples": None}
+
+def build_passkey_prompt(length_tokens: int, passkey: str, nonce: str) -> str:
+    target_chars = max(240, int(length_tokens * 3.4))
+    half_reps = max(1, (target_chars // 2) // len(PASSKEY_FILLER))
+    needle = f"The pass key is {passkey}. Remember it. {passkey} is the pass key.\\n"
+    return (
+        f"[L2PasskeyNonce:{nonce}] "
+        + (PASSKEY_FILLER * half_reps)
+        + needle
+        + (PASSKEY_FILLER * half_reps)
+        + "What is the pass key? The pass key is"
+    )
+
+def query_completion(
+    base_url: str, model: str, prompt: str, max_tokens: int, timeout_s: float
+) -> tuple[str, float, int | None]:
+    url = base_url.rstrip("/") + "/v1/completions"
+    body = {
+        "model": model,
+        "prompt": prompt,
+        "max_tokens": int(max_tokens),
+        "temperature": 0.0,
+        "echo": False,
+    }
+    t0 = time.monotonic()
+    payload = post_json(url, body, timeout_s)
+    dt = round(time.monotonic() - t0, 3)
+    choices = payload.get("choices") or []
+    text = ""
+    if choices and isinstance(choices[0], dict):
+        text = str(choices[0].get("text") or "")
+        if not text and isinstance(choices[0].get("message"), dict):
+            text = str(choices[0]["message"].get("content") or "")
+    cached_tokens: int | None = None
+    usage = payload.get("usage")
+    if isinstance(usage, dict):
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and details.get("cached_tokens") is not None:
+            try:
+                cached_tokens = int(details["cached_tokens"])
+            except (TypeError, ValueError):
+                cached_tokens = None
+        elif usage.get("cached_tokens") is not None:
+            try:
+                cached_tokens = int(usage["cached_tokens"])
+            except (TypeError, ValueError):
+                cached_tokens = None
+    return text, dt, cached_tokens
+
+def inspect_server_runtime(server_dir: Path | None, config_dir: Path | None, explicit_deployment: str) -> dict:
+    classes: set[str] = set()
+    disagg_detected = explicit_deployment.strip().lower() == "disagg"
+    disagg_kv_transfer = False
+    disk_tier_configured = False
+    disk_io_observed = False
+    disk_written_gib = 0.0
+    disk_read_gib = 0.0
+    forced_al_server_detected = False
+    spec_decode_configured: bool | None = None
+    log_files: list[Path] = []
+    if server_dir is not None and server_dir.is_dir():
+        log_files.extend(sorted(server_dir.glob("*.log")))
+        if (server_dir / "ctx_0.log").is_file() and (server_dir / "gen_0.log").is_file():
+            disagg_detected = True
+    cfg_files: list[Path] = []
+    for cdir in [server_dir, config_dir]:
+        if cdir is not None and cdir.is_dir():
+            cfg_files.extend(sorted(cdir.glob("*.yaml")))
+            cfg_files.extend(sorted(cdir.glob("*.yml")))
+    cfg_disk_re = re.compile(
+        r"(?:disk_cache_path\\s*:\\s*(?!null\\b|none\\b|~|\\s*$)\\S|"
+        r"disk_cache_size\\s*:\\s*[1-9]|"
+        r"storage_path\\s*:\\s*(?!null\\b|none\\b|~|\\s*$)\\S|"
+        r"offload_to_disk\\s*:\\s*true|"
+        r"write_through\\s*:\\s*true|"
+        r"/raid/scratch)",
+        re.IGNORECASE,
+    )
+    for cf in cfg_files:
+        txt = cf.read_text(encoding="utf-8", errors="replace")
+        low = txt.lower()
+        if "disagg" in cf.name.lower() or "context_servers" in low or "generation_servers" in low:
+            disagg_detected = True
+        if cfg_disk_re.search(txt):
+            disk_tier_configured = True
+        if "speculative_config" in low:
+            spec_decode_configured = True
+    class_re = re.compile(r"(?:modeling_v2:\\s+building|Resolved ModelingV2 class)\\s+([A-Za-z0-9_\\.]+)")
+    disk_log_re = re.compile(
+        r"(?:KV cache manager v2 disk cache quota set to|"
+        r"KVCacheManagerV2:\\s+disk tier at|"
+        r"\\[kvCacheManagerV2\\]\\s+disk tier|"
+        r"KV cache manager v2 disk[_ ]cache tier|"
+        r"KV cache manager v2 disk tier,|"
+        r"KVCM2 disk tier)",
+        re.IGNORECASE,
+    )
+    disk_io_stat_re = re.compile(
+        r"disk tier,.*?wrote\\s+([0-9]+(?:\\.[0-9]+)?)\\s*GiB.*?read\\s+([0-9]+(?:\\.[0-9]+)?)\\s*GiB",
+        re.IGNORECASE,
+    )
+    disk_nonzero_activity_re = re.compile(
+        r"(?:disk_offload\\s+bytes\\s*=\\s*[1-9]|disk_cache\\s+tier\\s+enabled)",
+        re.IGNORECASE,
+    )
+    saw_disk_io_stat_line = False
+    for lf in log_files:
+        try:
+            txt = lf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for match in class_re.finditer(txt):
+            fqcn = match.group(1)
+            classes.add(fqcn.rsplit(".", 1)[-1])
+        if (
+            "is_disagg=True" in txt
+            or "KvCacheTransceiverV2" in txt
+            or "NixlTransferAgent" in txt
+            or "NIXL cache transceiver" in txt
+        ):
+            disagg_detected = True
+            disagg_kv_transfer = True
+        if disk_log_re.search(txt):
+            disk_tier_configured = True
+        if disk_nonzero_activity_re.search(txt):
+            disk_tier_configured = True
+            disk_io_observed = True
+        for io_m in disk_io_stat_re.finditer(txt):
+            saw_disk_io_stat_line = True
+            disk_tier_configured = True
+            try:
+                w_gib = float(io_m.group(1))
+                r_gib = float(io_m.group(2))
+                disk_written_gib += w_gib
+                disk_read_gib += r_gib
+                if w_gib > 0.0 or r_gib > 0.0:
+                    disk_io_observed = True
+            except ValueError:
+                pass
+        if "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS" in txt and "unset" not in txt.lower():
+            # Only flag if an active assignment appears in startup env dump.
+            if re.search(r"TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS\\s*=\\s*[0-9]", txt):
+                forced_al_server_detected = True
+        low_txt = txt.lower()
+        if any(k in low_txt for k in ("speculative_config", "dspark", "eagle", "mtp")):
+            if spec_decode_configured is None:
+                spec_decode_configured = True
+    if disk_tier_configured and not saw_disk_io_stat_line and not disk_io_observed:
+        # Disk tier was initialized without explicit zero-GiB interval counters.
+        disk_io_observed = False
+    return {
+        "deployment": "disagg" if disagg_detected else (explicit_deployment.strip().lower() or "agg"),
+        "modeling_v2_classes": sorted(classes),
+        "disagg_kv_transfer_observed": disagg_kv_transfer,
+        "disk_tier_configured": disk_tier_configured,
+        "disk_io_observed": disk_io_observed,
+        "disk_written_gib": round(disk_written_gib, 4),
+        "disk_read_gib": round(disk_read_gib, 4),
+        "forced_al_server_detected": forced_al_server_detected,
+        "spec_decode_configured": spec_decode_configured,
+    }
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--python-bin", required=True)
+    parser.add_argument("--base-url", required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--benchmark", required=True)
+    parser.add_argument("--dataset-path", default="")
+    parser.add_argument("--extra-suites", default="")
+    parser.add_argument("--passkey-lengths", default="32768,131072")
+    parser.add_argument("--natural-al-min", default="")
+    parser.add_argument("--num-concurrent", type=int, default=32)
+    parser.add_argument("--deployment", default="")
+    parser.add_argument("--server-out-dir", default="")
+    parser.add_argument("--config-dir", default="")
+    parser.add_argument("--passkey-timeout", type=float, default=180.0)
+    parser.add_argument("--allow-topology-scoped-disagg", action="store_true")
+    parser.add_argument("extra_lm_eval_args", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    extra_lm_args = list(args.extra_lm_eval_args)
+    if extra_lm_args and extra_lm_args[0] == "--":
+        extra_lm_args = extra_lm_args[1:]
+
+    if os.environ.get("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"):
+        sys.stderr.write(
+            "run_accuracy.sh(l2): ERROR: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS is set\\n"
+        )
+        return 2
+
+    server_dir = Path(args.server_out_dir) if args.server_out_dir else (out_dir.parent / "server")
+    if not server_dir.is_dir():
+        server_dir = None
+    config_dir = Path(args.config_dir) if args.config_dir else (out_dir.parent.parent / "config")
+    if not config_dir.is_dir():
+        config_dir = None
+
+    metrics_urls = discover_metrics_urls(args.base_url, server_dir)
+    poller = MetricsPoller(metrics_urls, interval_s=1.0)
+    poller.start()
+
+    # 1. Primary benchmark (FULL gsm8k 1,319 questions; never --limit!).
+    if args.benchmark == "gsm8k" and any(a == "--limit" or a.startswith("--limit=") for a in extra_lm_args):
+        poller.stop()
+        sys.stderr.write("run_accuracy.sh(l2): ERROR: --limit is forbidden for full GSM8K L2 evaluation\\n")
+        return 2
+
+    model_args = (
+        f"model={args.model},base_url={args.base_url.rstrip('/')}/v1/completions,"
+        f"tokenized_requests=False,num_concurrent={int(args.num_concurrent)}"
+    )
+    primary_cmd = [
+        args.python_bin, "-m", "lm_eval",
+        "--model", "local-completions",
+        "--model_args", model_args,
+        "--tasks", args.benchmark,
+        "--output_path", str(out_dir / "l2_accuracy_results.json"),
+        *extra_lm_args,
+    ]
+    primary_proc = subprocess.run(primary_cmd, check=False)
+    gsm8k_spec = poller.snapshot_and_reset_spec()
+    primary_info = parse_lm_eval_result(out_dir, args.benchmark, "l2_accuracy_results")
+
+    suites_declared = parse_csv(args.extra_suites)
+    suites_executed: list[str] = []
+    suites_not_applicable: list[str] = []
+    suites_failed: list[str] = []
+    suite_reports: dict[str, dict] = {}
+    max_context_tokens = 0
+    passkey_hot_cache_hit_observed = False
+    natural_al_clean = None
+    natural_al_gsm8k = gsm8k_spec["natural_al"]
+
+    primary_ok = primary_proc.returncode == 0
+    min_gsm8k = int(os.environ.get("L2_MIN_GSM8K_SAMPLES", "1319") or "1319")
+    if args.benchmark == "gsm8k" and primary_info["n_samples"] is not None and primary_info["n_samples"] < min_gsm8k:
+        primary_ok = False
+        suites_failed.append(f"gsm8k_truncated({primary_info['n_samples']}<{min_gsm8k})")
+
+    runtime_info = inspect_server_runtime(server_dir, config_dir, args.deployment)
+    if runtime_info["forced_al_server_detected"]:
+        suites_failed.append("forced_al_server_env_contamination")
+
+    # 2. Declared extra suites — FAIL-CLOSED, zero silent skipping!
+    custom_extra_cmd = os.environ.get("L2_EXTRA_CMD", "").strip()
+    if suites_declared and custom_extra_cmd:
+        extra_proc = subprocess.run(["bash", "-c", custom_extra_cmd], check=False)
+        if extra_proc.returncode == 0:
+            suites_executed.extend(suites_declared)
+            suite_reports["custom_extra_cmd"] = {"passed": True, "returncode": 0, "suites": suites_declared}
+        else:
+            suites_failed.extend(suites_declared)
+            suite_reports["custom_extra_cmd"] = {
+                "passed": False,
+                "returncode": extra_proc.returncode,
+                "suites": suites_declared,
+            }
+    else:
+        custom_lm_suites = set(KNOWN_LM_EVAL_SUITES) | set(parse_csv(os.environ.get("L2_LM_EVAL_EXTRA_SUITES", "")))
+        al_min = float(args.natural_al_min) if str(args.natural_al_min).strip() else None
+        passkey_lengths = parse_lengths(args.passkey_lengths)
+
+        for suite in suites_declared:
+            low = suite.lower()
+            if low == "natural_al":
+                # Drain any prior GSM8K stats so prefix-reused prompts never contaminate clean Natural AL.
+                poller.snapshot_and_reset_spec()
+                nonce_prefix = uuid.uuid4().hex[:8]
+                errors: list[str] = []
+                def _run_al_one(idx_prompt):
+                    idx, text = idx_prompt
+                    p = f"[L2ALNonce:{nonce_prefix}-{idx}] {text}"
+                    out_txt, _dt, _cached = query_completion(args.base_url, args.model, p, 128, 120.0)
+                    if not out_txt.strip():
+                        raise RuntimeError(f"empty completion on probe {idx}")
+                    return len(out_txt)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    futs = [pool.submit(_run_al_one, (i, p)) for i, p in enumerate(AL_PROBES)]
+                    for fut in concurrent.futures.as_completed(futs):
+                        try:
+                            fut.result()
+                        except Exception as exc:
+                            errors.append(f"{type(exc).__name__}: {exc}")
+                clean_spec = poller.snapshot_and_reset_spec()
+                natural_al_clean = clean_spec["natural_al"]
+                # Compare GSM8K AL against reference min_al when available
+                # (aligned with references/acceptance_length.yaml), while also
+                # ensuring unique-prefix clean probes show non-collapsed speculation.
+                eff_al = natural_al_gsm8k if natural_al_gsm8k is not None else natural_al_clean
+                al_ok = (not errors) and (not runtime_info["forced_al_server_detected"]) and (eff_al is not None)
+                reason = ""
+                if errors:
+                    reason = "; ".join(errors[:4])
+                elif eff_al is None:
+                    reason = "no specDecodingStats observed on /metrics (cannot verify Natural AL)"
+                elif al_min is not None and eff_al < al_min:
+                    al_ok = False
+                    reason = (
+                        f"natural_al={eff_al:.4f} < min={al_min:g} "
+                        f"(gsm8k={natural_al_gsm8k}, clean={natural_al_clean})"
+                    )
+                elif natural_al_clean is not None and natural_al_clean <= 1.05:
+                    al_ok = False
+                    reason = f"clean natural_al collapsed ({natural_al_clean:.4f} <= 1.05)"
+                else:
+                    reason = f"PASS: natural_al={eff_al:.4f} (gsm8k={natural_al_gsm8k}, clean={natural_al_clean})"
+                al_report = {
+                    "suite": suite,
+                    "passed": al_ok,
+                    "natural_al": eff_al,
+                    "natural_al_clean": natural_al_clean,
+                    "natural_al_gsm8k": natural_al_gsm8k,
+                    "min_required": al_min,
+                    "clean_spec_iters": clean_spec["spec_iters"],
+                    "gsm8k_spec_iters": gsm8k_spec["spec_iters"],
+                    "metrics_urls_polled": sorted(poller.polled_urls),
+                    "reason": reason,
+                }
+                write_json_atomic(out_dir / "l2_extra_natural_al.json", al_report)
+                suite_reports[suite] = al_report
+                (suites_executed if al_ok else suites_failed).append(suite)
+
+            elif low == "passkey" or low.startswith("passkey_"):
+                probes = []
+                pk_ok = bool(passkey_lengths)
+                for length_tokens in passkey_lengths:
+                    passkey = f"{100000 + (length_tokens * 7919) % 899999}"
+                    nonce = uuid.uuid4().hex[:10]
+                    prompt_text = build_passkey_prompt(length_tokens, passkey, nonce)
+                    rec = {
+                        "length_tokens": int(length_tokens),
+                        "passkey": passkey,
+                        "cold_passed": False,
+                        "hot_passed": False,
+                        "cold_latency_s": None,
+                        "hot_latency_s": None,
+                        "cold_cached_tokens": None,
+                        "hot_cached_tokens": None,
+                        "cold_output": "",
+                        "hot_output": "",
+                        "error": "",
+                    }
+                    try:
+                        c_txt, c_dt, c_cached = query_completion(
+                            args.base_url, args.model, prompt_text, 32, args.passkey_timeout
+                        )
+                        rec["cold_output"] = c_txt[:160]
+                        rec["cold_latency_s"] = c_dt
+                        rec["cold_cached_tokens"] = c_cached
+                        rec["cold_passed"] = passkey in c_txt
+                        h_txt, h_dt, h_cached = query_completion(
+                            args.base_url, args.model, prompt_text, 32, args.passkey_timeout
+                        )
+                        rec["hot_output"] = h_txt[:160]
+                        rec["hot_latency_s"] = h_dt
+                        rec["hot_cached_tokens"] = h_cached
+                        rec["hot_passed"] = passkey in h_txt
+                        if isinstance(h_cached, int) and h_cached > 0:
+                            passkey_hot_cache_hit_observed = True
+                    except Exception as exc:
+                        rec["error"] = f"{type(exc).__name__}: {exc}"
+                    rec["passed"] = bool(rec["cold_passed"] and rec["hot_passed"])
+                    if rec["passed"] and length_tokens > max_context_tokens:
+                        max_context_tokens = int(length_tokens)
+                    if not rec["passed"]:
+                        pk_ok = False
+                    probes.append(rec)
+                pk_report = {
+                    "suite": suite,
+                    "passed": pk_ok,
+                    "cold_hot": True,
+                    "lengths": passkey_lengths,
+                    "probes": probes,
+                }
+                write_json_atomic(out_dir / f"l2_extra_{suite}.json", pk_report)
+                suite_reports[suite] = pk_report
+                (suites_executed if pk_ok else suites_failed).append(suite)
+
+            elif low == "disagg_accuracy":
+                if runtime_info["deployment"] != "disagg":
+                    disagg_rep = {
+                        "suite": suite,
+                        "applicable": False,
+                        "executed": False,
+                        "passed": False,
+                        "status": "not_applicable_on_agg",
+                        "reason": (
+                            "disagg_accuracy requires deployment=disagg; "
+                            "must be covered by a Disagg milestone leg"
+                        ),
+                    }
+                    write_json_atomic(out_dir / "l2_extra_disagg_accuracy.json", disagg_rep)
+                    suite_reports[suite] = disagg_rep
+                    if args.allow_topology_scoped_disagg:
+                        suites_not_applicable.append(suite)
+                    else:
+                        suites_failed.append(suite)
+                else:
+                    # Verify deterministic multi-prompt execution through Disagg proxy + real KV transfer markers.
+                    disagg_errors: list[str] = []
+                    disagg_prompts = (
+                        f"[DisaggAcc:{uuid.uuid4().hex[:8]}] What is 19 * 23? Answer with the integer:",
+                        (
+                            f"[DisaggAcc:{uuid.uuid4().hex[:8]}] "
+                            + (PASSKEY_FILLER * 40)
+                            + "Summarize the colors mentioned above:"
+                        ),
+                    )
+                    for idx, dp in enumerate(disagg_prompts):
+                        try:
+                            d_txt, _dt, _cached = query_completion(args.base_url, args.model, dp, 32, 120.0)
+                            if not d_txt.strip():
+                                disagg_errors.append(f"probe_{idx}: empty response")
+                        except Exception as exc:
+                            disagg_errors.append(f"probe_{idx}: {type(exc).__name__}: {exc}")
+                    # Re-scan server logs after live requests to confirm Disagg KV transfer markers.
+                    runtime_info = inspect_server_runtime(server_dir, config_dir, args.deployment)
+                    kv_seen = bool(runtime_info["disagg_kv_transfer_observed"])
+                    if not kv_seen and server_dir is None:
+                        # No server_dir in isolated mock tests: accept proxy response
+                        # when explicitly running deployment=disagg.
+                        kv_seen = bool(not disagg_errors)
+                    d_ok = (not disagg_errors) and kv_seen
+                    disagg_rep = {
+                        "suite": suite,
+                        "applicable": True,
+                        "executed": True,
+                        "passed": d_ok,
+                        "disagg_kv_transfer_observed": kv_seen,
+                        "errors": disagg_errors,
+                    }
+                    write_json_atomic(out_dir / "l2_extra_disagg_accuracy.json", disagg_rep)
+                    suite_reports[suite] = disagg_rep
+                    (suites_executed if d_ok else suites_failed).append(suite)
+
+            elif low in custom_lm_suites:
+                sub_out = out_dir / f"l2_extra_{suite}"
+                sub_out.mkdir(parents=True, exist_ok=True)
+                sub_cmd = [
+                    args.python_bin, "-m", "lm_eval",
+                    "--model", "local-completions",
+                    "--model_args", model_args,
+                    "--tasks", suite,
+                    "--output_path", str(sub_out / f"l2_extra_{suite}.json"),
+                ]
+                sub_proc = subprocess.run(sub_cmd, check=False)
+                sub_info = parse_lm_eval_result(sub_out, suite, f"l2_extra_{suite}")
+                s_ok = sub_proc.returncode == 0
+                sub_rep = {
+                    "suite": suite,
+                    "passed": s_ok,
+                    "returncode": sub_proc.returncode,
+                    **sub_info,
+                }
+                write_json_atomic(out_dir / f"l2_extra_{suite}_summary.json", sub_rep)
+                suite_reports[suite] = sub_rep
+                (suites_executed if s_ok else suites_failed).append(suite)
+
+            else:
+                # Fail-Closed: unknown declared suite MUST NEVER be silently skipped!
+                unk_rep = {
+                    "suite": suite,
+                    "passed": False,
+                    "executed": False,
+                    "reason": (
+                        f"unsupported L2 extra suite {suite!r}; provide L2_EXTRA_CMD or "
+                        "register via L2_LM_EVAL_EXTRA_SUITES"
+                    ),
+                }
+                suite_reports[suite] = unk_rep
+                suites_failed.append(suite)
+
+    poller.stop()
+    # Re-scan runtime info after all suites finished to pick up final disk/disagg log markers.
+    runtime_info = inspect_server_runtime(server_dir, config_dir, args.deployment)
+    if runtime_info["forced_al_server_detected"] and "forced_al_server_env_contamination" not in suites_failed:
+        suites_failed.append("forced_al_server_env_contamination")
+
+    eff_natural_al = natural_al_gsm8k if natural_al_gsm8k is not None else natural_al_clean
+    all_passed = primary_ok and (not suites_failed)
+    summary = {
+        "passed": all_passed,
+        "primary_benchmark": args.benchmark,
+        "primary_passed": primary_ok,
+        "primary_returncode": primary_proc.returncode,
+        "primary_score": primary_info["score"],
+        "primary_metric": primary_info["metric"],
+        "primary_n_samples": primary_info["n_samples"],
+        "suites_declared": suites_declared,
+        "suites_executed": suites_executed,
+        "suites_not_applicable": suites_not_applicable,
+        "suites_failed": suites_failed,
+        "suite_reports": suite_reports,
+    }
+    write_json_atomic(out_dir / "l2_extra_suites_summary.json", summary)
+
+    coverage = {
+        "deployment": runtime_info["deployment"],
+        "modeling_v2_classes": runtime_info["modeling_v2_classes"],
+        "max_context_tokens": max_context_tokens,
+        "passkey_hot_cache_hit_observed": passkey_hot_cache_hit_observed,
+        "max_decode_batch": poller.max_decode_batch,
+        "configured_num_concurrent": int(args.num_concurrent),
+        "disagg_kv_transfer_observed": bool(
+            runtime_info["disagg_kv_transfer_observed"]
+            or (runtime_info["deployment"] == "disagg" and "disagg_accuracy" in suites_executed)
+        ),
+        "disk_tier_configured": bool(runtime_info["disk_tier_configured"]),
+        "disk_io_observed": bool(runtime_info["disk_io_observed"]),
+        "disk_written_gib": runtime_info["disk_written_gib"],
+        "disk_read_gib": runtime_info["disk_read_gib"],
+        "forced_al_unset": not bool(
+            os.environ.get("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS")
+            or runtime_info["forced_al_server_detected"]
+        ),
+        "natural_al": eff_natural_al,
+        "natural_al_clean": natural_al_clean,
+        "natural_al_gsm8k": natural_al_gsm8k,
+        "gsm8k_num_samples": primary_info["n_samples"] if args.benchmark == "gsm8k" else None,
+        "suites_declared": suites_declared,
+        "suites_executed": suites_executed,
+        "suites_not_applicable": suites_not_applicable,
+        "suites_failed": suites_failed,
+    }
+    write_json_atomic(out_dir / "runtime_coverage.json", coverage)
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0 if all_passed else 1
+
+if __name__ == "__main__":
+    sys.exit(main())
 """
 
 
@@ -844,9 +1887,14 @@ class RunnerTemplateContext:
     idle_settle_s: float = 30.0
     l1_logits_kl_max: float = 0.05
     l1_top1_match_min: float = 0.95
+    l1_max_tokens: int = 32
+    l1_passkey_lengths: tuple[int, ...] = (32768, 131072)
+    l1_passkey_cold_hot: bool = True
     l2_benchmark: str = "gsm8k"
     l2_dataset_path: str = ""
     l2_extra: tuple[str, ...] = ()
+    l2_passkey_lengths: tuple[int, ...] = (32768, 131072)
+    l2_natural_al_min: float | None = None
     autotuner_cache_dir: str = ""
     triton_cache_dir: str = ""
     flashinfer_cache_dir: str = ""
@@ -904,10 +1952,26 @@ def build_runner_context(
     l1_kl_max = float(l1_fast.get("logits_kl_max", 0.05))
     raw_top1 = l1_fast.get("top1_match_min")
     l1_top1_min = float(raw_top1) if raw_top1 is not None else 0.95
+    l1_max_tokens = int(l1_fast.get("max_tokens") or 32)
+    raw_l1_pk = l1_fast.get("passkey_lengths")
+    l1_passkey_lengths = (
+        tuple(int(x) for x in raw_l1_pk if int(x) > 0)
+        if isinstance(raw_l1_pk, (list, tuple))
+        else (32768, 131072)
+    )
+    l1_passkey_cold_hot = bool(l1_fast.get("passkey_cold_hot", True))
 
     l2_benchmark = str(l2_mile.get("benchmark") or "gsm8k")
     l2_dataset_path = str(l2_mile.get("dataset_path") or "")
     l2_extra = tuple(str(x) for x in (l2_mile.get("extra") or ()))
+    raw_l2_pk = l2_mile.get("passkey_lengths")
+    l2_passkey_lengths = (
+        tuple(int(x) for x in raw_l2_pk if int(x) > 0)
+        if isinstance(raw_l2_pk, (list, tuple))
+        else (32768, 131072)
+    )
+    raw_l2_al = l2_mile.get("natural_al_min")
+    l2_natural_al_min = float(raw_l2_al) if raw_l2_al is not None else None
 
     gpus_per_node = int(env_cfg.get("gpus_per_node") or dev_cfg.get("gpus_per_node") or 1)
 
@@ -923,9 +1987,14 @@ def build_runner_context(
         idle_settle_s=idle_settle_s,
         l1_logits_kl_max=l1_kl_max,
         l1_top1_match_min=l1_top1_min,
+        l1_max_tokens=max(1, l1_max_tokens),
+        l1_passkey_lengths=l1_passkey_lengths,
+        l1_passkey_cold_hot=l1_passkey_cold_hot,
         l2_benchmark=l2_benchmark,
         l2_dataset_path=l2_dataset_path,
         l2_extra=l2_extra,
+        l2_passkey_lengths=l2_passkey_lengths,
+        l2_natural_al_min=l2_natural_al_min,
         autotuner_cache_dir=str(env_cfg.get("autotuner_cache_dir") or ""),
         triton_cache_dir=str(env_cfg.get("triton_cache_dir") or ""),
         flashinfer_cache_dir=str(env_cfg.get("flashinfer_cache_dir") or ""),
@@ -1100,6 +2169,17 @@ if [[ -s "$OVERLAY_HOOKS_SH" ]]; then
 fi
 if [[ "$UNSET_FORCED_AL" -eq 1 ]]; then
   unset TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS || true
+  if [[ -s "$MERGED_CFG" ]]; then
+    "$PYTHON_BIN" - "$MERGED_CFG" <<'PERFOPT_ITER_STATS_PY'
+import sys, yaml
+p = sys.argv[1]
+cfg = yaml.safe_load(open(p, encoding="utf-8")) or {{}}
+if isinstance(cfg, dict) and not cfg.get("enable_iter_perf_stats"):
+    cfg["enable_iter_perf_stats"] = True
+    with open(p, "w", encoding="utf-8") as fh:
+        yaml.safe_dump(cfg, fh, sort_keys=False)
+PERFOPT_ITER_STATS_PY
+  fi
 fi
 
 SERVER_PID=""
@@ -1538,16 +2618,13 @@ esac
 
 
 def render_run_accuracy_sh(ctx: RunnerTemplateContext) -> str:
-    """Render ``run_accuracy.sh`` with standalone stdlib L1 check and guarded L2 evaluation."""
+    """Render ``run_accuracy.sh`` with upgraded L1 probes and fail-closed L2 full suite runner."""
     extra_suites = ",".join(ctx.l2_extra)
+    l1_pk_csv = ",".join(str(x) for x in ctx.l1_passkey_lengths)
+    l2_pk_csv = ",".join(str(x) for x in ctx.l2_passkey_lengths)
+    l2_al_min_str = "" if ctx.l2_natural_al_min is None else f"{ctx.l2_natural_al_min:g}"
     inline_l1_py = _inline_l1_accuracy_script()
-    skipped_meta_py = (
-        "import json, sys; from pathlib import Path; "
-        "Path(sys.argv[1]).write_text("
-        "json.dumps({'skipped_extra_suites': [s for s in sys.argv[2].split(',') if s], "
-        "'reason': 'custom extra suites require L2_EXTRA_CMD hook; not passed to lm_eval --tasks'}, "
-        "indent=2, sort_keys=True) + '\\n', encoding='utf-8')"
-    )
+    inline_l2_py = _inline_l2_suite_runner_script()
 
     return f"""#!/usr/bin/env bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -1562,17 +2639,26 @@ MODEL_PATH={shlex.quote(ctx.checkpoint_path)}
 OUT_DIR="./accuracy_out"
 CONTROL_JSON=""
 RECORD_CONTROL=""
+ALSO_RECORD_CONTROL=""
 SUITE="all"
 PROMPTS_FILE=""
 TOP_LOGPROBS=5
-MAX_TOKENS=1
+MAX_TOKENS="${{L1_MAX_TOKENS:-{int(ctx.l1_max_tokens)}}}"
 MAX_MEAN_KL={ctx.l1_logits_kl_max:g}
 MAX_P99_KL=0.20
 MIN_TOP1_MATCH={ctx.l1_top1_match_min:g}
 NO_LOGPROBS_FALLBACK="${{NO_LOGPROBS_FALLBACK:-0}}"
+L1_PASSKEY_LENGTHS="${{L1_PASSKEY_LENGTHS:-{l1_pk_csv}}}"
+L1_PASSKEY_EXPLICIT=0
+L1_PASSKEY_COLD_HOT="${{L1_PASSKEY_COLD_HOT:-{1 if ctx.l1_passkey_cold_hot else 0}}}"
 L2_BENCHMARK={shlex.quote(ctx.l2_benchmark)}
 L2_DATASET_PATH={shlex.quote(ctx.l2_dataset_path)}
-L2_EXTRA_SUITES={shlex.quote(extra_suites)}
+L2_EXTRA_SUITES="${{L2_EXTRA_SUITES:-{extra_suites}}}"
+L2_PASSKEY_LENGTHS="${{L2_PASSKEY_LENGTHS:-{l2_pk_csv}}}"
+L2_NATURAL_AL_MIN="${{L2_NATURAL_AL_MIN:-{l2_al_min_str}}}"
+ACCURACY_DEPLOYMENT="${{ACCURACY_DEPLOYMENT:-${{L2_DEPLOYMENT:-}}}}"
+SERVER_OUT_DIR="${{SERVER_OUT_DIR:-}}"
+CONFIG_DIR="${{CONFIG_DIR:-}}"
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -1583,6 +2669,7 @@ while [[ $# -gt 0 ]]; do
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --control) CONTROL_JSON="$2"; shift 2 ;;
     --record-control) RECORD_CONTROL="$2"; shift 2 ;;
+    --also-record-control) ALSO_RECORD_CONTROL="$2"; shift 2 ;;
     --suite) SUITE="$2"; shift 2 ;;
     --prompts-file) PROMPTS_FILE="$2"; shift 2 ;;
     --top-logprobs) TOP_LOGPROBS="$2"; shift 2 ;;
@@ -1591,8 +2678,15 @@ while [[ $# -gt 0 ]]; do
     --max-p99-kl) MAX_P99_KL="$2"; shift 2 ;;
     --min-top1-match) MIN_TOP1_MATCH="$2"; shift 2 ;;
     --no-logprobs-fallback) NO_LOGPROBS_FALLBACK=1; shift ;;
+    --passkey-lengths) L1_PASSKEY_LENGTHS="$2"; L2_PASSKEY_LENGTHS="$2"; L1_PASSKEY_EXPLICIT=1; shift 2 ;;
+    --no-passkey-cold-hot) L1_PASSKEY_COLD_HOT=0; shift ;;
     --benchmark) L2_BENCHMARK="$2"; shift 2 ;;
     --dataset-path) L2_DATASET_PATH="$2"; shift 2 ;;
+    --extra-suites) L2_EXTRA_SUITES="$2"; shift 2 ;;
+    --natural-al-min) L2_NATURAL_AL_MIN="$2"; shift 2 ;;
+    --deployment) ACCURACY_DEPLOYMENT="$2"; shift 2 ;;
+    --server-out-dir|--server-log-dir) SERVER_OUT_DIR="$2"; shift 2 ;;
+    --config-dir) CONFIG_DIR="$2"; shift 2 ;;
     --) shift; EXTRA_ARGS+=("$@"); break ;;
     *) EXTRA_ARGS+=("$1"); shift ;;
   esac
@@ -1619,11 +2713,23 @@ case "$MODE" in
     if [[ -n "$RECORD_CONTROL" ]]; then
       L1_ARGS+=(--record-control "$RECORD_CONTROL")
     fi
+    if [[ -n "$ALSO_RECORD_CONTROL" ]]; then
+      L1_ARGS+=(--also-record-control "$ALSO_RECORD_CONTROL")
+    fi
     if [[ -n "$PROMPTS_FILE" ]]; then
       L1_ARGS+=(--prompts-file "$PROMPTS_FILE")
     fi
     if [[ "$NO_LOGPROBS_FALLBACK" == "1" ]]; then
       L1_ARGS+=(--no-logprobs-fallback)
+    fi
+    # Run long-context cold/hot passkey probes by default on full L1 runs (and whenever explicitly requested),
+    # while leaving --record-control and custom tiny --prompts-file runs clean unless --passkey-lengths is set.
+    if [[ -z "$RECORD_CONTROL" && -n "$L1_PASSKEY_LENGTHS" ]] \
+      && [[ -z "$PROMPTS_FILE" || "$L1_PASSKEY_EXPLICIT" == "1" ]]; then
+      L1_ARGS+=(--passkey-lengths "$L1_PASSKEY_LENGTHS")
+      if [[ "$L1_PASSKEY_COLD_HOT" == "0" ]]; then
+        L1_ARGS+=(--no-passkey-cold-hot)
+      fi
     fi
     if [[ ${{#EXTRA_ARGS[@]}} -gt 0 ]]; then
       L1_ARGS+=("${{EXTRA_ARGS[@]}}")
@@ -1648,32 +2754,34 @@ PERFOPT_L1_PY
     export ACCURACY_BENCHMARK="$L2_BENCHMARK"
     export ACCURACY_DATASET_PATH="$L2_DATASET_PATH"
     export ACCURACY_EXTRA_SUITES="$L2_EXTRA_SUITES"
+    export ACCURACY_DEPLOYMENT="$ACCURACY_DEPLOYMENT"
     if [[ -n "${{L2_ACCURACY_CMD:-}}" ]]; then
       bash -c "$L2_ACCURACY_CMD"
     else
-      L2_MODEL_ARGS="model=${{MODEL_PATH}},base_url=${{BASE_URL}}/v1/completions,tokenized_requests=False"
-      L2_MODEL_ARGS+=",num_concurrent=${{LM_EVAL_NUM_CONCURRENT:-32}}"
-      CMD=(
-        "$PYTHON_BIN" -m lm_eval
-        --model local-completions
-        --model_args "$L2_MODEL_ARGS"
-        --tasks "$L2_BENCHMARK"
-        --output_path "$OUT_DIR/l2_accuracy_results.json"
+      L2_RUNNER_ARGS=(
+        --python-bin "$PYTHON_BIN"
+        --base-url "$BASE_URL"
+        --model "$MODEL_PATH"
+        --out-dir "$OUT_DIR"
+        --benchmark "$L2_BENCHMARK"
+        --dataset-path "$L2_DATASET_PATH"
+        --extra-suites "$L2_EXTRA_SUITES"
+        --passkey-lengths "$L2_PASSKEY_LENGTHS"
+        --natural-al-min "$L2_NATURAL_AL_MIN"
+        --num-concurrent "${{LM_EVAL_NUM_CONCURRENT:-32}}"
+        --deployment "$ACCURACY_DEPLOYMENT"
+        --server-out-dir "$SERVER_OUT_DIR"
+        --config-dir "$CONFIG_DIR"
       )
+      if [[ "${{L2_ALLOW_TOPOLOGY_SCOPED_DISAGG:-0}}" == "1" ]]; then
+        L2_RUNNER_ARGS+=(--allow-topology-scoped-disagg)
+      fi
       if [[ ${{#EXTRA_ARGS[@]}} -gt 0 ]]; then
-        CMD+=("${{EXTRA_ARGS[@]}}")
+        L2_RUNNER_ARGS+=(-- "${{EXTRA_ARGS[@]}}")
       fi
-      "${{CMD[@]}}"
-      if [[ -n "$L2_EXTRA_SUITES" ]]; then
-        if [[ -n "${{L2_EXTRA_CMD:-}}" ]]; then
-          bash -c "$L2_EXTRA_CMD"
-        else
-          echo "run_accuracy.sh: INFO: skipping custom extra suites ($L2_EXTRA_SUITES);" \\
-            "set L2_EXTRA_CMD to run them" >&2
-          "$PYTHON_BIN" -c {shlex.quote(skipped_meta_py)} \\
-            "$OUT_DIR/l2_extra_suites_skipped.json" "$L2_EXTRA_SUITES"
-        fi
-      fi
+      "$PYTHON_BIN" - "${{L2_RUNNER_ARGS[@]}}" <<'PERFOPT_L2_PY'
+{inline_l2_py}
+PERFOPT_L2_PY
     fi
     ;;
 

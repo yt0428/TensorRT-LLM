@@ -17,7 +17,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import Any, Literal, Mapping, Sequence
 
 import yaml
 
@@ -150,7 +150,14 @@ NOISE_GATE_KEYS: tuple[str, ...] = (
     "max_tradeoff_regress_pct",
 )
 ACCURACY_GATE_KEYS: tuple[str, ...] = ("l1_fast", "l2_milestone")
-L1_ACCURACY_KEYS: tuple[str, ...] = ("logits_kl_max", "top1_match_min", "enabled")
+L1_ACCURACY_KEYS: tuple[str, ...] = (
+    "logits_kl_max",
+    "top1_match_min",
+    "enabled",
+    "max_tokens",
+    "passkey_lengths",
+    "passkey_cold_hot",
+)
 L2_ACCURACY_KEYS: tuple[str, ...] = (
     "benchmark",
     "reference",
@@ -160,6 +167,8 @@ L2_ACCURACY_KEYS: tuple[str, ...] = (
     "k_se",
     "extra",
     "dataset_path",
+    "natural_al_min",
+    "passkey_lengths",
 )
 HYGIENE_GATE_KEYS: tuple[str, ...] = (
     "static_debt",
@@ -514,11 +523,14 @@ class NoiseGateSpec:
 
 @dataclass(frozen=True)
 class L1AccuracySpec:
-    """Fast L1 accuracy guard (e.g., logits KL divergence)."""
+    """Fast L1 accuracy guard (multi-step logits KL, greedy exact match, cold/hot passkey)."""
 
     logits_kl_max: float = 0.05
     top1_match_min: float | None = None
     enabled: bool = True
+    max_tokens: int = 32
+    passkey_lengths: tuple[int, ...] = ()
+    passkey_cold_hot: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -527,6 +539,12 @@ class L1AccuracySpec:
         }
         if self.top1_match_min is not None:
             out["top1_match_min"] = self.top1_match_min
+        if self.max_tokens != 32:
+            out["max_tokens"] = self.max_tokens
+        if self.passkey_lengths:
+            out["passkey_lengths"] = list(self.passkey_lengths)
+        if not self.passkey_cold_hot:
+            out["passkey_cold_hot"] = self.passkey_cold_hot
         return out
 
 
@@ -542,6 +560,8 @@ class L2AccuracySpec:
     k_se: float | None = None
     extra: tuple[str, ...] = ()
     dataset_path: str | None = None
+    natural_al_min: float | None = None
+    passkey_lengths: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -561,6 +581,10 @@ class L2AccuracySpec:
             out["extra"] = list(self.extra)
         if self.dataset_path is not None:
             out["dataset_path"] = self.dataset_path
+        if self.natural_al_min is not None:
+            out["natural_al_min"] = self.natural_al_min
+        if self.passkey_lengths:
+            out["passkey_lengths"] = list(self.passkey_lengths)
         return out
 
 
@@ -1309,10 +1333,32 @@ def _validate_gates(block: Any, errors: list[str]) -> GatesSpec:
             if not isinstance(enabled, bool):
                 errors.append("'gates.accuracy.l1_fast.enabled' must be true or false")
                 enabled = True
+            l1_max_tokens = raw_l1.get("max_tokens", 32)
+            if not _is_int(l1_max_tokens) or l1_max_tokens < 1:
+                errors.append("'gates.accuracy.l1_fast.max_tokens' must be an int >= 1")
+                l1_max_tokens = 32
+            raw_l1_pk = raw_l1.get("passkey_lengths")
+            l1_pk: list[int] = []
+            if raw_l1_pk is not None:
+                if not isinstance(raw_l1_pk, list) or not all(
+                    _is_int(x) and x > 0 for x in raw_l1_pk
+                ):
+                    errors.append(
+                        "'gates.accuracy.l1_fast.passkey_lengths' must be a list of positive ints"
+                    )
+                else:
+                    l1_pk = [int(x) for x in raw_l1_pk]
+            l1_cold_hot = raw_l1.get("passkey_cold_hot", True)
+            if not isinstance(l1_cold_hot, bool):
+                errors.append("'gates.accuracy.l1_fast.passkey_cold_hot' must be true or false")
+                l1_cold_hot = True
             l1 = L1AccuracySpec(
                 logits_kl_max=float(kl_max),
                 top1_match_min=top1_val,
                 enabled=enabled,
+                max_tokens=int(l1_max_tokens),
+                passkey_lengths=tuple(l1_pk),
+                passkey_cold_hot=l1_cold_hot,
             )
 
         raw_l2 = raw_acc.get("l2_milestone")
@@ -1371,6 +1417,26 @@ def _validate_gates(block: Any, errors: list[str]) -> GatesSpec:
                     "'gates.accuracy.l2_milestone.dataset_path' must be a non-empty string"
                 )
                 dataset_path = None
+            raw_nat_al = raw_l2.get("natural_al_min")
+            nat_al_min: float | None = None
+            if raw_nat_al is not None:
+                if not _is_number(raw_nat_al) or float(raw_nat_al) <= 0:
+                    errors.append(
+                        "'gates.accuracy.l2_milestone.natural_al_min' must be a positive number"
+                    )
+                else:
+                    nat_al_min = float(raw_nat_al)
+            raw_l2_pk = raw_l2.get("passkey_lengths")
+            l2_pk: list[int] = []
+            if raw_l2_pk is not None:
+                if not isinstance(raw_l2_pk, list) or not all(
+                    _is_int(x) and x > 0 for x in raw_l2_pk
+                ):
+                    errors.append(
+                        "'gates.accuracy.l2_milestone.passkey_lengths' must be a list of positive ints"
+                    )
+                else:
+                    l2_pk = [int(x) for x in raw_l2_pk]
             l2 = L2AccuracySpec(
                 benchmark=None if benchmark is None else str(benchmark).strip(),
                 reference=ref_val,
@@ -1380,6 +1446,8 @@ def _validate_gates(block: Any, errors: list[str]) -> GatesSpec:
                 k_se=k_se_val,
                 extra=extra,
                 dataset_path=None if dataset_path is None else str(dataset_path).strip(),
+                natural_al_min=nat_al_min,
+                passkey_lengths=tuple(l2_pk),
             )
         accuracy = AccuracyGateSpec(l1_fast=l1, l2_milestone=l2)
 
@@ -1555,6 +1623,7 @@ def build_run_manifest(
     task: TaskSpec,
     *,
     adapter_sha1: str = "",
+    compatible_adapter_sha1s: Sequence[str] = (),
     base_commit: str = "",
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1572,6 +1641,13 @@ def build_run_manifest(
         "budget": task.budget.to_dict(),
         "autonomy": task.autonomy,
     }
+    compat = [
+        str(s).strip()
+        for s in compatible_adapter_sha1s
+        if str(s).strip() and str(s).strip() != adapter_sha1
+    ]
+    if compat:
+        manifest["compatible_adapter_sha1s"] = list(dict.fromkeys(compat))
     if task.device is not None:
         manifest["device"] = task.device.to_dict()
     if extra:
@@ -1582,13 +1658,33 @@ def build_run_manifest(
 def verify_run_manifest(
     existing: Mapping[str, Any],
     current: Mapping[str, Any],
+    *,
+    compatible_adapter_sha1s: Sequence[str] = (),
 ) -> list[str]:
     """Check that immutable run manifest fields have not drifted across restarts."""
     mismatches: list[str] = []
+    extra_compat = {
+        str(s).strip() for s in compatible_adapter_sha1s if isinstance(s, str) and s.strip()
+    }
     for key in ("identity", "scenario_sha1", "adapter_sha1"):
         old_val = existing.get(key)
         new_val = current.get(key)
         if old_val != new_val:
+            if key == "adapter_sha1":
+                old_str = str(old_val or "").strip()
+                new_str = str(new_val or "").strip()
+                cur_compat = {
+                    str(s).strip()
+                    for s in (current.get("compatible_adapter_sha1s") or ())
+                    if isinstance(s, str) and s.strip()
+                } | extra_compat
+                old_compat = {
+                    str(s).strip()
+                    for s in (existing.get("compatible_adapter_sha1s") or ())
+                    if isinstance(s, str) and s.strip()
+                } | extra_compat
+                if (old_str and old_str in cur_compat) or (new_str and new_str in old_compat):
+                    continue
             mismatches.append(f"manifest '{key}' drifted: saved={old_val!r} vs current={new_val!r}")
     return mismatches
 

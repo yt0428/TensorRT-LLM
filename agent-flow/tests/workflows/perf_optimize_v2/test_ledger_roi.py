@@ -265,3 +265,136 @@ def test_evaluate_heavy_item_roi_policy() -> None:
     assert ev_core.is_heavy is True
     assert ev_core.verdict == "SUSPECT_LOW_ROI_NOTIFY"
     assert ev_core.stop_campaign is False
+
+
+def test_milestone_coverage_floor_coarse_and_cumulative_legs() -> None:
+    """Cut 4(a): coarse floor extracts Agg/Disagg/Disk from receipts + frontier and reconciles cumulatively."""
+    from agent_flow.workflows.perf_optimize_v2.gates.ledger_roi import (
+        compute_milestone_coverage_floor,
+        evaluate_milestone_runtime_coverage,
+    )
+
+    agg_item = LedgerItem(
+        item_id="opt-agg",
+        commit_sha="aaa111",
+        title="Agg kernel opt",
+        tier="tier2_authoritative",
+        land_status="provisional",
+        e2e_reconcile_owed=True,
+    )
+    shared_item = LedgerItem(
+        item_id="opt-shared",
+        commit_sha="bbb222",
+        title="Shared KVCM2 disk cache opt",
+        tier="tier2_authoritative",
+        land_status="provisional",
+        e2e_reconcile_owed=True,
+        touches_shared_core=True,
+    )
+
+    # 1. Pure Agg item requires only Agg (even if frontier has Disagg).
+    floor_agg = compute_milestone_coverage_floor(
+        [agg_item],
+        receipts_by_item={"opt-agg": {"metrics": {"deployment": "agg"}}},
+        frontier_deployments=["agg", "disagg"],
+    )
+    assert floor_agg.require_agg is True
+    assert floor_agg.require_disagg is False
+    assert floor_agg.require_disk_tier is False
+
+    # 2. Shared-core + Disk-tier receipt + frontier with Disagg requires Agg + Disagg + Disk.
+    floor_both = compute_milestone_coverage_floor(
+        [agg_item, shared_item],
+        receipts_by_item={
+            "opt-agg": {"metrics": {"deployment": "agg"}},
+            "opt-shared": {"metrics": {"deployment": "disagg", "disk_tier": True}},
+        },
+        frontier_deployments=["agg", "disagg"],
+    )
+    assert floor_both.require_agg is True
+    assert floor_both.require_disagg is True
+    assert floor_both.require_disk_tier is True
+    assert floor_both.required_legs == ("agg", "disagg", "disk_tier")
+
+    # 3. Cumulative 2-leg reconciliation: Agg leg passes first -> items stay provisional until Disagg+Disk passes.
+    ledger = AttributionLedger(items=[agg_item, shared_item])
+    ms_agg = MilestoneReceipt(
+        milestone_id="ms-agg",
+        commit_sha="bbb222",
+        scenario_sha1="sc1",
+        adapter_sha1="ad1",
+        hygiene_ok=True,
+        provenance_ok=True,
+        bench_passed=True,
+        accuracy_passed=True,
+        frontier_metrics={"deployment": "agg"},
+        runtime_coverage={
+            "deployment": "agg",
+            "modeling_v2_class": "DeepSeekV3ForCausalLM",
+        },
+        coverage_verdict="PASS",
+    )
+    rec1 = reconcile_provisional_batch(ledger, ms_agg, passed=True, coverage_floor=floor_both)
+    assert rec1.passed is True
+    assert rec1.promoted_commits == ()
+    assert set(rec1.remaining_owed_commits) == {"aaa111", "bbb222"}
+    assert len(ledger.owed_items()) == 2
+
+    ms_disagg_disk = MilestoneReceipt(
+        milestone_id="ms-disagg-disk",
+        commit_sha="bbb222",
+        scenario_sha1="sc1",
+        adapter_sha1="ad1",
+        hygiene_ok=True,
+        provenance_ok=True,
+        bench_passed=True,
+        accuracy_passed=True,
+        frontier_metrics={"deployment": "disagg"},
+        runtime_coverage={
+            "deployment": "disagg",
+            "modeling_v2_class": "DeepSeekV3ForCausalLM",
+            "disagg_kv_transfer_observed": True,
+            "disk_tier_io_observed": True,
+        },
+        coverage_verdict="PASS",
+    )
+    rec2 = reconcile_provisional_batch(
+        ledger, ms_disagg_disk, passed=True, coverage_floor=floor_both
+    )
+    assert rec2.passed is True
+    assert set(rec2.promoted_commits) == {"aaa111", "bbb222"}
+    assert rec2.remaining_owed_commits == ()
+    assert len(ledger.owed_items()) == 0
+
+    # 4. Runtime coverage verdict checks (PASS / INCONCLUSIVE / FAIL).
+    v_pass, _ = evaluate_milestone_runtime_coverage(
+        {
+            "deployment": "disagg",
+            "modeling_v2_class": "DeepSeekV3ForCausalLM",
+            "disagg_kv_transfer_observed": True,
+            "disk_tier_io_observed": True,
+        },
+        expected_deployment="disagg",
+        expected_disk_tier=True,
+    )
+    assert v_pass == "PASS"
+
+    v_inc, inc_reasons = evaluate_milestone_runtime_coverage(
+        {
+            "deployment": "disagg",
+            "modeling_v2_class": "DeepSeekV3ForCausalLM",
+            "disagg_kv_transfer_observed": False,
+        },
+        expected_deployment="disagg",
+    )
+    assert v_inc == "INCONCLUSIVE"
+    assert inc_reasons
+
+    v_fail, _ = evaluate_milestone_runtime_coverage(
+        {
+            "deployment": "agg",
+            "modeling_v2_class": "DeepSeekV3ForCausalLM",
+            "skipped_extra_suites": ["passkey"],
+        }
+    )
+    assert v_fail == "FAIL"
