@@ -2425,6 +2425,8 @@ def test_l1_forced_acceptance_caps_max_tokens_and_skips_passkey(tmp_path: Path) 
         "passkey_session_headers": [],
         "corrupt_token1": False,
         "garble_multitoken": True,
+        "emit_empty": False,
+        "emit_ws_collapse": False,
     }
 
     class _Handler(BaseHTTPRequestHandler):
@@ -2447,10 +2449,21 @@ def test_l1_forced_acceptance_caps_max_tokens_and_skips_passkey(tmp_path: Path) 
                     text = f" {m.group(1)[:3]}We need answer user. likely promptiddle"
                 else:
                     text = f" {m.group(1)}."
+            elif state["emit_empty"]:
+                text = ""
+            elif state["emit_ws_collapse"]:
+                text = " " * max(1, max_toks)
             else:
-                tok1 = " WRONG" if state["corrupt_token1"] else " Paris"
+                if state["corrupt_token1"]:
+                    tok1 = " WRONG"
+                elif "17 times 23" in prompt or "Water boils" in prompt or "derivative" in prompt:
+                    tok1 = " "
+                else:
+                    tok1 = " Paris"
                 if state["garble_multitoken"] and max_toks > 1:
                     text = tok1 + " garbled forced draft tokens"
+                elif max_toks > 1 and tok1 == " ":
+                    text = " 391"
                 else:
                     text = tok1
             resp = {
@@ -2611,6 +2624,61 @@ def test_l1_forced_acceptance_caps_max_tokens_and_skips_passkey(tmp_path: Path) 
         assert len(state["passkey_session_headers"]) == 2
         assert state["passkey_session_headers"][0]
         assert state["passkey_session_headers"][0] == state["passkey_session_headers"][1]
+
+        # 4. Forced-AL max_tokens=1 still FAILS FAST on truly empty 0-token outputs "".
+        state["emit_empty"] = True
+        out_forced_empty = tmp_path / "out_forced_empty"
+        r_empty = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--mode",
+                "l1",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--out-dir",
+                str(out_forced_empty),
+                "--suite",
+                "short",
+            ],
+            env=forced_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_empty.returncode != 0
+        rep_empty = json.loads(
+            (out_forced_empty / "l1_logits_check.json").read_text(encoding="utf-8")
+        )
+        assert rep_empty["passed"] is False
+        assert "empty output" in rep_empty["reason"]
+
+        # 5. Clean multi-token server (max_tokens=32) still FAILS FAST on whitespace-only collapse.
+        state["emit_empty"] = False
+        state["emit_ws_collapse"] = True
+        out_clean_ws = tmp_path / "out_clean_ws"
+        r_ws = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--mode",
+                "l1",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--out-dir",
+                str(out_clean_ws),
+                "--suite",
+                "short",
+            ],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_ws.returncode != 0
+        rep_ws = json.loads((out_clean_ws / "l1_logits_check.json").read_text(encoding="utf-8"))
+        assert rep_ws["passed"] is False
+        assert "empty output" in rep_ws["reason"]
     finally:
         server.shutdown()
         server.server_close()
