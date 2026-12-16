@@ -460,11 +460,14 @@ def parse_lengths(raw: str) -> list[int]:
             out.append(val)
     return out
 
-def post_json(url: str, body: dict, timeout_s: float) -> dict:
+def post_json(url: str, body: dict, timeout_s: float, headers: dict[str, str] | None = None) -> dict:
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=req_headers,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
@@ -647,9 +650,13 @@ def run_passkey_probes(
     cold_hot: bool,
     timeout_s: float,
     endpoint: str,
+    skipped_reason: str = "",
 ) -> dict:
     if not lengths:
-        return {"enabled": False, "passed": True, "cold_hot": bool(cold_hot), "probes": []}
+        res: dict = {"enabled": False, "passed": True, "cold_hot": bool(cold_hot), "probes": []}
+        if skipped_reason:
+            res["skipped_reason"] = str(skipped_reason)
+        return res
     url = base_url.rstrip("/") + "/" + endpoint.lstrip("/")
     is_chat = endpoint.rstrip("/").endswith("/chat/completions")
     probes: list[dict] = []
@@ -672,7 +679,7 @@ def run_passkey_probes(
                 return None
         return None
 
-    def _query(prompt_text: str) -> tuple[str, float, int | None]:
+    def _query(prompt_text: str, extra_headers: dict[str, str] | None = None) -> tuple[str, float, int | None]:
         body = (
             {
                 "model": model,
@@ -690,7 +697,7 @@ def run_passkey_probes(
             }
         )
         t0 = time.monotonic()
-        payload = post_json(url, body, timeout_s)
+        payload = post_json(url, body, timeout_s, headers=extra_headers)
         dt = round(time.monotonic() - t0, 3)
         _toks, _steps, gen_text = parse_openai_choice("passkey", payload)
         return gen_text, dt, _extract_cached_tokens(payload)
@@ -699,6 +706,7 @@ def run_passkey_probes(
         passkey = f"{100000 + (length_tokens * 7919) % 899999}"
         nonce = uuid.uuid4().hex[:10]
         prompt_text = build_passkey_prompt(length_tokens, passkey, nonce)
+        probe_headers = {"X-Dynamo-Parent-Session-ID": f"l1-passkey-{length_tokens}-{nonce}"}
         rec: dict = {
             "length_tokens": int(length_tokens),
             "passkey": passkey,
@@ -713,13 +721,13 @@ def run_passkey_probes(
             "error": "",
         }
         try:
-            cold_text, cold_dt, cold_cached = _query(prompt_text)
+            cold_text, cold_dt, cold_cached = _query(prompt_text, probe_headers)
             rec["cold_output"] = cold_text[:160]
             rec["cold_latency_s"] = cold_dt
             rec["cold_cached_tokens"] = cold_cached
             rec["cold_passed"] = passkey in cold_text
             if cold_hot:
-                hot_text, hot_dt, hot_cached = _query(prompt_text)
+                hot_text, hot_dt, hot_cached = _query(prompt_text, probe_headers)
                 rec["hot_output"] = hot_text[:160]
                 rec["hot_latency_s"] = hot_dt
                 rec["hot_cached_tokens"] = hot_cached
@@ -967,7 +975,15 @@ parser.add_argument("--passkey-lengths", default="")
 parser.add_argument("--passkey-cold-hot", dest="passkey_cold_hot", action="store_true", default=True)
 parser.add_argument("--no-passkey-cold-hot", dest="passkey_cold_hot", action="store_false")
 parser.add_argument("--passkey-timeout", type=float, default=180.0)
+parser.add_argument("--passkey-skip-reason", default="")
+parser.add_argument("--forced-acceptance-env", default="")
 args = parser.parse_args()
+
+forced_al_env = (
+    str(args.forced_acceptance_env or "").strip()
+    or str(os.environ.get("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS") or "").strip()
+)
+forced_al_active = bool(forced_al_env)
 
 prompts = load_prompts(args.suite, args.prompts_file)
 samples, fell_back = collect_samples(
@@ -989,6 +1005,8 @@ if args.record_control:
         {
             "version": 2,
             "max_tokens": int(args.max_tokens),
+            "forced_acceptance_active": forced_al_active,
+            "forced_acceptance_env": forced_al_env or None,
             "logprobs_fallback": fell_back,
             "samples": samples,
         },
@@ -997,6 +1015,8 @@ if args.record_control:
         "mode": "record_control",
         "num_prompts": len(samples),
         "max_tokens": int(args.max_tokens),
+        "forced_acceptance_active": forced_al_active,
+        "forced_acceptance_env": forced_al_env or None,
         "logprobs_fallback": fell_back,
         "path": str(ctrl_path),
     }
@@ -1009,6 +1029,8 @@ write_json_atomic(
     {
         "version": 2,
         "max_tokens": int(args.max_tokens),
+        "forced_acceptance_active": forced_al_active,
+        "forced_acceptance_env": forced_al_env or None,
         "logprobs_fallback": fell_back,
         "samples": samples,
     },
@@ -1041,8 +1063,11 @@ passkey_report = run_passkey_probes(
     cold_hot=bool(args.passkey_cold_hot),
     timeout_s=float(args.passkey_timeout),
     endpoint=args.endpoint,
+    skipped_reason=str(args.passkey_skip_reason or "").strip(),
 )
 report["max_tokens"] = int(args.max_tokens)
+report["forced_acceptance_active"] = forced_al_active
+report["forced_acceptance_env"] = forced_al_env or None
 report["passkey"] = passkey_report
 if passkey_report["enabled"] and not passkey_report["passed"]:
     failed_lens = [
@@ -1055,6 +1080,8 @@ if passkey_report["enabled"] and not passkey_report["passed"]:
 elif passkey_report["enabled"]:
     lens_str = ",".join(str(p["length_tokens"]) for p in passkey_report["probes"])
     report["reason"] = f"{report['reason']}; passkey PASS ({lens_str}, cold_hot={passkey_report['cold_hot']})"
+elif passkey_report.get("skipped_reason"):
+    report["reason"] = f"{report['reason']}; passkey skipped ({passkey_report['skipped_reason']})"
 
 report["candidate_samples_path"] = str(cand_path)
 if args.also_record_control and report["passed"]:
@@ -1158,11 +1185,14 @@ def parse_lengths(raw: str) -> list[int]:
             out.append(val)
     return out
 
-def post_json(url: str, body: dict, timeout_s: float) -> dict:
+def post_json(url: str, body: dict, timeout_s: float, headers: dict[str, str] | None = None) -> dict:
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=req_headers,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
@@ -1356,6 +1386,7 @@ def query_completion(
     timeout_s: float,
     *,
     min_tokens: int | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[str, float, int | None]:
     url = base_url.rstrip("/") + "/v1/completions"
     body = {
@@ -1369,11 +1400,11 @@ def query_completion(
         body["min_tokens"] = int(min_tokens)
     t0 = time.monotonic()
     try:
-        payload = post_json(url, body, timeout_s)
+        payload = post_json(url, body, timeout_s, headers=extra_headers)
     except urllib.error.HTTPError as exc:
         if "min_tokens" in body and exc.code in (400, 422):
             body.pop("min_tokens", None)
-            payload = post_json(url, body, timeout_s)
+            payload = post_json(url, body, timeout_s, headers=extra_headers)
         else:
             raise
     dt = round(time.monotonic() - t0, 3)
@@ -1745,16 +1776,29 @@ def main() -> int:
                         "hot_output": "",
                         "error": "",
                     }
+                    probe_headers = {
+                        "X-Dynamo-Parent-Session-ID": f"l2-passkey-{length_tokens}-{nonce}"
+                    }
                     try:
                         c_txt, c_dt, c_cached = query_completion(
-                            args.base_url, args.model, prompt_text, 32, args.passkey_timeout
+                            args.base_url,
+                            args.model,
+                            prompt_text,
+                            32,
+                            args.passkey_timeout,
+                            extra_headers=probe_headers,
                         )
                         rec["cold_output"] = c_txt[:160]
                         rec["cold_latency_s"] = c_dt
                         rec["cold_cached_tokens"] = c_cached
                         rec["cold_passed"] = passkey in c_txt
                         h_txt, h_dt, h_cached = query_completion(
-                            args.base_url, args.model, prompt_text, 32, args.passkey_timeout
+                            args.base_url,
+                            args.model,
+                            prompt_text,
+                            32,
+                            args.passkey_timeout,
+                            extra_headers=probe_headers,
                         )
                         rec["hot_output"] = h_txt[:160]
                         rec["hot_latency_s"] = h_dt
@@ -2725,6 +2769,7 @@ SUITE="all"
 PROMPTS_FILE=""
 TOP_LOGPROBS=5
 MAX_TOKENS="${{L1_MAX_TOKENS:-{int(ctx.l1_max_tokens)}}}"
+L1_MAX_TOKENS_EXPLICIT=0
 MAX_MEAN_KL={ctx.l1_logits_kl_max:g}
 MAX_P99_KL=0.20
 MIN_TOP1_MATCH={ctx.l1_top1_match_min:g}
@@ -2755,7 +2800,7 @@ while [[ $# -gt 0 ]]; do
     --suite) SUITE="$2"; shift 2 ;;
     --prompts-file) PROMPTS_FILE="$2"; shift 2 ;;
     --top-logprobs) TOP_LOGPROBS="$2"; shift 2 ;;
-    --max-tokens) MAX_TOKENS="$2"; shift 2 ;;
+    --max-tokens) MAX_TOKENS="$2"; L1_MAX_TOKENS_EXPLICIT=1; shift 2 ;;
     --max-mean-kl) MAX_MEAN_KL="$2"; shift 2 ;;
     --max-p99-kl) MAX_P99_KL="$2"; shift 2 ;;
     --min-top1-match) MIN_TOP1_MATCH="$2"; shift 2 ;;
@@ -2779,16 +2824,30 @@ mkdir -p "$OUT_DIR"
 
 case "$MODE" in
   l1)
+    FORCED_AL_VAL="${{TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS:-}}"
+    L1_EFF_MAX_TOKENS="$MAX_TOKENS"
+    L1_EFF_PASSKEY_LENGTHS="$L1_PASSKEY_LENGTHS"
+    L1_PASSKEY_SKIP_REASON=""
+    if [[ -n "$FORCED_AL_VAL" && "${{L1_ALLOW_FORCED_AL_MULTI_TOKEN:-0}}" != "1" ]]; then
+      if [[ "$L1_MAX_TOKENS_EXPLICIT" != "1" ]]; then
+        L1_EFF_MAX_TOKENS=1
+      fi
+      if [[ "$L1_PASSKEY_EXPLICIT" != "1" ]]; then
+        L1_EFF_PASSKEY_LENGTHS=""
+        L1_PASSKEY_SKIP_REASON="forced_acceptance_active"
+      fi
+    fi
     L1_ARGS=(
       --base-url "$BASE_URL"
       --model "$MODEL_PATH"
       --out-dir "$OUT_DIR"
       --suite "$SUITE"
       --top-logprobs "$TOP_LOGPROBS"
-      --max-tokens "$MAX_TOKENS"
+      --max-tokens "$L1_EFF_MAX_TOKENS"
       --max-mean-kl "$MAX_MEAN_KL"
       --max-p99-kl "$MAX_P99_KL"
       --min-top1-match "$MIN_TOP1_MATCH"
+      --forced-acceptance-env "$FORCED_AL_VAL"
     )
     if [[ -n "$CONTROL_JSON" ]]; then
       L1_ARGS+=(--control "$CONTROL_JSON")
@@ -2805,14 +2864,17 @@ case "$MODE" in
     if [[ "$NO_LOGPROBS_FALLBACK" == "1" ]]; then
       L1_ARGS+=(--no-logprobs-fallback)
     fi
-    # Run long-context cold/hot passkey probes by default on full L1 runs (and whenever explicitly requested),
-    # while leaving --record-control and custom tiny --prompts-file runs clean unless --passkey-lengths is set.
-    if [[ -z "$RECORD_CONTROL" && -n "$L1_PASSKEY_LENGTHS" ]] \
+    # Run long-context cold/hot passkey probes by default on full clean L1 runs (and whenever explicitly requested),
+    # while leaving --record-control, forced-AL benchmark servers, and custom tiny --prompts-file runs clean
+    # unless --passkey-lengths is explicitly set.
+    if [[ -z "$RECORD_CONTROL" && -n "$L1_EFF_PASSKEY_LENGTHS" ]] \
       && [[ -z "$PROMPTS_FILE" || "$L1_PASSKEY_EXPLICIT" == "1" ]]; then
-      L1_ARGS+=(--passkey-lengths "$L1_PASSKEY_LENGTHS")
+      L1_ARGS+=(--passkey-lengths "$L1_EFF_PASSKEY_LENGTHS")
       if [[ "$L1_PASSKEY_COLD_HOT" == "0" ]]; then
         L1_ARGS+=(--no-passkey-cold-hot)
       fi
+    elif [[ -z "$RECORD_CONTROL" && -n "$L1_PASSKEY_SKIP_REASON" ]]; then
+      L1_ARGS+=(--passkey-skip-reason "$L1_PASSKEY_SKIP_REASON")
     fi
     if [[ ${{#EXTRA_ARGS[@]}} -gt 0 ]]; then
       L1_ARGS+=("${{EXTRA_ARGS[@]}}")
