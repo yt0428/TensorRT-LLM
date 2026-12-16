@@ -168,6 +168,7 @@ L2_ACCURACY_KEYS: tuple[str, ...] = (
     "extra",
     "dataset_path",
     "natural_al_min",
+    "natural_al_min_disagg",
     "passkey_lengths",
 )
 HYGIENE_GATE_KEYS: tuple[str, ...] = (
@@ -561,6 +562,7 @@ class L2AccuracySpec:
     extra: tuple[str, ...] = ()
     dataset_path: str | None = None
     natural_al_min: float | None = None
+    natural_al_min_disagg: float | Literal["skip", "waive"] | None = None
     passkey_lengths: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -583,6 +585,8 @@ class L2AccuracySpec:
             out["dataset_path"] = self.dataset_path
         if self.natural_al_min is not None:
             out["natural_al_min"] = self.natural_al_min
+        if self.natural_al_min_disagg is not None:
+            out["natural_al_min_disagg"] = self.natural_al_min_disagg
         if self.passkey_lengths:
             out["passkey_lengths"] = list(self.passkey_lengths)
         return out
@@ -1426,6 +1430,25 @@ def _validate_gates(block: Any, errors: list[str]) -> GatesSpec:
                     )
                 else:
                     nat_al_min = float(raw_nat_al)
+            raw_nat_al_disagg = raw_l2.get("natural_al_min_disagg")
+            nat_al_min_disagg: float | Literal["skip", "waive"] | None = None
+            if raw_nat_al_disagg is not None:
+                if isinstance(raw_nat_al_disagg, str):
+                    low_disagg_al = raw_nat_al_disagg.strip().lower()
+                    if low_disagg_al in ("skip", "waive"):
+                        nat_al_min_disagg = low_disagg_al  # type: ignore[assignment]
+                    else:
+                        errors.append(
+                            "'gates.accuracy.l2_milestone.natural_al_min_disagg' "
+                            "must be a number >= 0, 'skip', or 'waive'"
+                        )
+                elif _is_number(raw_nat_al_disagg) and float(raw_nat_al_disagg) >= 0:
+                    nat_al_min_disagg = float(raw_nat_al_disagg)
+                else:
+                    errors.append(
+                        "'gates.accuracy.l2_milestone.natural_al_min_disagg' "
+                        "must be a number >= 0, 'skip', or 'waive'"
+                    )
             raw_l2_pk = raw_l2.get("passkey_lengths")
             l2_pk: list[int] = []
             if raw_l2_pk is not None:
@@ -1447,6 +1470,7 @@ def _validate_gates(block: Any, errors: list[str]) -> GatesSpec:
                 extra=extra,
                 dataset_path=None if dataset_path is None else str(dataset_path).strip(),
                 natural_al_min=nat_al_min,
+                natural_al_min_disagg=nat_al_min_disagg,
                 passkey_lengths=tuple(l2_pk),
             )
         accuracy = AccuracyGateSpec(l1_fast=l1, l2_milestone=l2)
