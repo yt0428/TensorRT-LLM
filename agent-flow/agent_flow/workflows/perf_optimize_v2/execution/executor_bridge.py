@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import threading
@@ -551,6 +552,87 @@ class ExecutorPollResult:
     def to_dict(self) -> dict[str, Any]:
         """Serialize this poll result to a plain dictionary."""
         return asdict(self)
+
+
+_SPOOL_HEADER_TOKEN_RE = re.compile(r"\btoken=([^\s]+)")
+
+
+def discover_job_token(
+    job_id: str,
+    *,
+    watch_paths: Sequence[str | Path] = (),
+    executor_job_path: str | Path = "",
+    ignore_token: str = "",
+) -> str:
+    """Best-effort local lookup of a rebound job's token from ``executor_job.json`` or spool metadata."""
+    cleaned_job = str(job_id or "").strip()
+    if not cleaned_job:
+        return ""
+    ignored = str(ignore_token or "").strip()
+
+    def _accept(candidate: str) -> str:
+        tok = str(candidate or "").strip()
+        if tok and (not ignored or not hmac.compare_digest(tok, ignored)):
+            return tok
+        return ""
+
+    ej_raw = str(executor_job_path or "").strip()
+    if ej_raw:
+        ej = _read_json_safe(Path(ej_raw))
+        if isinstance(ej, Mapping) and str(ej.get("job_id") or "").strip() == cleaned_job:
+            tok = _accept(str(ej.get("token") or ""))
+            if tok:
+                return tok
+
+    seen_spools: set[str] = set()
+    for raw_wp in watch_paths:
+        wp_str = str(raw_wp or "").strip()
+        if not wp_str:
+            continue
+        wp = Path(wp_str)
+        spool_dir = (
+            wp.parent.parent if wp.parent.name in ("done", "running", "pending") else wp.parent
+        )
+        spool_key = str(spool_dir)
+        if spool_key in seen_spools:
+            continue
+        seen_spools.add(spool_key)
+
+        for sub in ("pending", "running", "done"):
+            sh_path = spool_dir / sub / f"{cleaned_job}.sh"
+            try:
+                if sh_path.is_file():
+                    with sh_path.open("r", encoding="utf-8", errors="ignore") as fh:
+                        head = fh.read(2048)
+                    for line in head.splitlines():
+                        if line.startswith("#spool:"):
+                            m = _SPOOL_HEADER_TOKEN_RE.search(line)
+                            if m:
+                                tok = _accept(m.group(1))
+                                if tok:
+                                    return tok
+            except OSError:
+                pass
+
+        json_candidates: list[Path] = [
+            spool_dir / "pending" / f"{cleaned_job}.json",
+            spool_dir / "running" / f"{cleaned_job}.json",
+            spool_dir / "done" / f"{cleaned_job}.json",
+        ]
+        sidecar = wp if wp.suffix.lower() == ".json" else wp.with_suffix(".json")
+        if sidecar not in json_candidates:
+            json_candidates.append(sidecar)
+        for jp in json_candidates:
+            rec = _read_json_safe(jp)
+            if not isinstance(rec, Mapping):
+                continue
+            rec_name = str(rec.get("name") or rec.get("job_id") or "").strip()
+            if rec_name and rec_name != cleaned_job:
+                continue
+            tok = _accept(str(rec.get("token") or ""))
+            if tok:
+                return tok
+    return ""
 
 
 def poll_watch_path(
@@ -1880,6 +1962,27 @@ class AgentDrivenExecutor:
             prev = dict(self._jobs.get(old_job_id) or {})
             merged = {**prev, **{k: v for k, v in new_meta.items() if v is not None and v != ""}}
             merged["job_id"] = new_job_id
+            old_watch = str(prev.get("watch_path") or "").strip()
+            new_watch = str(new_meta.get("watch_path") or "").strip()
+            job_changed = bool(
+                (old_job_id and old_job_id != new_job_id)
+                or (old_watch and new_watch and old_watch != new_watch)
+            )
+            explicit_token = str(new_meta.get("token") or "").strip()
+            if explicit_token:
+                merged["token"] = explicit_token
+            elif job_changed:
+                watch_candidates = self._candidate_local_paths(
+                    new_watch, site_id=str(merged.get("site_id") or "")
+                )
+                merged["token"] = discover_job_token(
+                    new_job_id,
+                    watch_paths=watch_candidates,
+                    executor_job_path=str(merged.get("executor_job_path") or ""),
+                    ignore_token=str(prev.get("token") or ""),
+                )
+            elif "token" in new_meta and new_meta.get("token") == "":
+                merged["token"] = ""
             if old_job_id and old_job_id != new_job_id:
                 self._jobs.pop(old_job_id, None)
             self._jobs[new_job_id] = merged
@@ -2385,6 +2488,7 @@ __all__ = [
     "InvalidRunRequestError",
     "MountPathMapper",
     "RunRequest",
+    "discover_job_token",
     "inspect_collected_outputs",
     "poll_watch_path",
 ]

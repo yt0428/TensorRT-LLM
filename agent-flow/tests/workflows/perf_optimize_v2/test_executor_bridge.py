@@ -2110,3 +2110,119 @@ def test_collect_run_reads_done_json_detail_and_stderr_tail_when_rc_is_passed(
     assert "CUDA_ERROR_OUT_OF_MEMORY" in collected["stderr_tail"]
     assert "Daemon exit status: 1" in collected["stderr_tail"]
     assert collected["log_path"] == str(spool / "logs" / f"{job_id}_node4.log")
+
+
+def test_rebind_job_clears_or_recovers_token_on_job_change(tmp_path: Path) -> None:
+    """Rebinding to a new job_id must never retain the previous job's stale token."""
+    ws = tmp_path / "ws_rebind_tok"
+    ws.mkdir()
+    spool_a = tmp_path / "spool_a"
+    spool_b = tmp_path / "spool_b"
+    for sp in (spool_a, spool_b):
+        for sub in ("pending", "running", "done"):
+            (sp / sub).mkdir(parents=True)
+
+    ops = OpsMemoryStore(ws / "ops_memory")
+    agent_exec = AgentDrivenExecutor(
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=lambda req: ExecutorJobHandle(
+            job_id="old-job-1",
+            watch_path=str(spool_a / "done" / "old-job-1.rc"),
+            token="old_tok_aaaa",
+            site_id="site-a",
+            spool=str(spool_a),
+        ),
+    )
+
+    # Seed old job with old_tok_aaaa.
+    agent_exec.rebind_job(
+        "old-job-1",
+        {
+            "job_id": "old-job-1",
+            "watch_path": str(spool_a / "done" / "old-job-1.rc"),
+            "token": "old_tok_aaaa",
+            "site_id": "site-a",
+            "spool": str(spool_a),
+        },
+    )
+
+    # 1. Same job_id + same watch_path without token -> preserves existing token.
+    same = agent_exec.rebind_job(
+        "old-job-1",
+        {
+            "job_id": "old-job-1",
+            "watch_path": str(spool_a / "done" / "old-job-1.rc"),
+            "slurm_job_id": "999",
+        },
+    )
+    assert same["token"] == "old_tok_aaaa"
+
+    # 2. Rebind to new job_id with omitted token and no sidecar -> clears token to ""
+    #    so poll_job accepts completion instead of deadlocking on stale_token.
+    watch_2 = spool_b / "done" / "new-job-2.rc"
+    rebound_clear = agent_exec.rebind_job(
+        "old-job-1",
+        {
+            "job_id": "new-job-2",
+            "watch_path": str(watch_2),
+            "site_id": "site-b",
+            "spool": str(spool_b),
+        },
+    )
+    assert rebound_clear["token"] == ""
+    watch_2.write_text("0\n", encoding="utf-8")
+    (spool_b / "done" / "new-job-2.json").write_text(
+        json.dumps({"name": "new-job-2", "rc": 0, "token": "real_tok_2222"}),
+        encoding="utf-8",
+    )
+    task = PerfTask(
+        id="opt-t",
+        kind="optimize",
+        goal="rebind token test",
+        waiting_job_id="new-job-2",
+        waiting_watch_path=str(watch_2),
+        waiting_site_id="site-b",
+    )
+    poll_res = agent_exec.poll_job(task, "new-job-2", str(spool_b))
+    assert poll_res.done is True
+    assert poll_res.rc == 0
+
+    # 3. Rebind to new job_id with omitted token when pending .sh has #spool token -> recovers real token.
+    (spool_b / "pending" / "new-job-3.sh").write_text(
+        "#!/bin/bash\n#spool: gpus=1 token=real_tok_3333 wall=600\necho ok\n",
+        encoding="utf-8",
+    )
+    watch_3 = spool_b / "done" / "new-job-3.rc"
+    agent_exec.rebind_job(
+        "new-job-2",
+        {
+            "job_id": "new-job-2",
+            "watch_path": str(watch_2),
+            "token": "stale_tok_2222",
+        },
+    )
+    rebound_disc = agent_exec.rebind_job(
+        "new-job-2",
+        {
+            "job_id": "new-job-3",
+            "watch_path": str(watch_3),
+            "site_id": "site-b",
+            "spool": str(spool_b),
+        },
+    )
+    assert rebound_disc["token"] == "real_tok_3333"
+
+    # 4. Explicit new token takes precedence.
+    watch_4 = spool_b / "done" / "new-job-4.rc"
+    rebound_explicit = agent_exec.rebind_job(
+        "new-job-3",
+        {
+            "job_id": "new-job-4",
+            "watch_path": str(watch_4),
+            "site_id": "site-b",
+            "spool": str(spool_b),
+            "token": "explicit_tok_4444",
+        },
+    )
+    assert rebound_explicit["token"] == "explicit_tok_4444"

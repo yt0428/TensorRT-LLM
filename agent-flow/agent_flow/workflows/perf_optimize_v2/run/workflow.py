@@ -77,6 +77,7 @@ from ..execution.executor_bridge import (
     InvalidRunRequestError,
     MountPathMapper,
     RunRequest,
+    discover_job_token,
     poll_watch_path,
 )
 from ..execution.harness_adapters import HarnessParseError, parse_harness_result
@@ -2248,8 +2249,29 @@ class PerfOptimizeV2Workflow:
 
                 saved = self._read_async_job(tid)
                 old_job_id = str((saved or {}).get("job_id") or "").strip()
+                resolved_token = new_token
                 if saved is not None:
                     meta = dict(saved.get("meta") or {})
+                    old_watch = str(meta.get("watch_path") or "").strip()
+                    ej_path_raw = str(meta.get("executor_job_path") or "").strip()
+                    job_changed = bool(
+                        (old_job_id and old_job_id != new_job_id)
+                        or (old_watch and new_watch and old_watch != new_watch)
+                    )
+                    old_token = str(meta.get("token") or "").strip()
+                    if not resolved_token and job_changed:
+                        cand_fn = getattr(self.spool_executor, "_candidate_local_paths", None)
+                        watch_candidates: Sequence[str | Path] = (
+                            cand_fn(new_watch, site_id=new_site or str(meta.get("site_id") or ""))
+                            if callable(cand_fn)
+                            else (new_watch,)
+                        )
+                        resolved_token = discover_job_token(
+                            new_job_id,
+                            watch_paths=watch_candidates,
+                            executor_job_path=ej_path_raw,
+                            ignore_token=old_token,
+                        )
                     meta["job_id"] = new_job_id
                     meta["watch_path"] = new_watch
                     meta["spool"] = new_spool
@@ -2259,8 +2281,10 @@ class PerfOptimizeV2Workflow:
                         meta["slurm_job_id"] = new_slurm
                     if new_out:
                         meta["out_dir"] = new_out
-                    if new_token:
-                        meta["token"] = new_token
+                    if resolved_token:
+                        meta["token"] = resolved_token
+                    elif job_changed:
+                        meta["token"] = ""
                     meta["submitted_at"] = utc_now()
                     self._write_async_job(
                         tid,
@@ -2272,7 +2296,6 @@ class PerfOptimizeV2Workflow:
                         if isinstance(saved.get("context"), Mapping)
                         else None,
                     )
-                    ej_path_raw = str(meta.get("executor_job_path") or "").strip()
                     if ej_path_raw:
                         try:
                             ExecutorJobHandle(
@@ -2289,19 +2312,20 @@ class PerfOptimizeV2Workflow:
                         except (OSError, ValueError):
                             pass
                 if callable(rebind_fn):
+                    rebind_payload: dict[str, Any] = {
+                        "job_id": new_job_id,
+                        "watch_path": new_watch,
+                        "spool": new_spool,
+                        "site_id": new_site,
+                        "slurm_job_id": new_slurm,
+                        "out_dir": new_out,
+                    }
+                    if saved is not None:
+                        rebind_payload["token"] = str(meta.get("token") or "")
+                    elif resolved_token:
+                        rebind_payload["token"] = resolved_token
                     try:
-                        rebind_fn(
-                            old_job_id,
-                            {
-                                "job_id": new_job_id,
-                                "watch_path": new_watch,
-                                "spool": new_spool,
-                                "site_id": new_site,
-                                "slurm_job_id": new_slurm,
-                                "out_dir": new_out,
-                                "token": new_token,
-                            },
-                        )
+                        rebind_fn(old_job_id, rebind_payload)
                     except Exception:
                         pass
                 counts["rebound_jobs"] += 1
