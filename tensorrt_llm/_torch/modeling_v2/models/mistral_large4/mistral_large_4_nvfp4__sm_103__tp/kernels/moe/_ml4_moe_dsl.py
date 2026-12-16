@@ -280,17 +280,6 @@ SH_SFB_GU = SH_SFA + 4 * 8
 SH_SFB_DN = SH_SFB_GU + 4 * SH_GT
 SH_PF = max(2, (SH_STAGES - SH_NST + 31) // 32) if SHARED else 2
 SH_TMEM = 256 if SH_SFB_DN + 4 * SH_DKT <= 256 else 512
-SH_FC2_OFFLOAD = bool(_cfg("sh_fc2_offload", 0)) and SHARED and (LOCALITY_MODE == 0) and (NSH > 0)
-SH_ACC2_COL = 0
-SH_SFB2_COL = 2 * N2
-SH_SFA2_COL = SH_SFB2_COL + 2 * KT2 * NUM_KB * 4
-SH_FC2_STAGES = min(4, STAGES, max(1, (SH_TMEM - SH_SFA2_COL) // 16))
-RM_STRIDE = 512
-RM_TAG = 0
-RM_GN = 1
-RM_EL = 2
-RM_KPOS = 34
-RM_W = 290
 if SHARED:
     assert FUSED_ROUTER, "shared expert requires fused router"
     assert SH_NST >= 3 and _SB_END <= BIG and SH_SFB_DN + 4 * SH_DKT <= SH_TMEM, (
@@ -300,13 +289,6 @@ if SHARED:
         SH_SFB_DN + 4 * SH_DKT,
         SH_TMEM,
     )
-if SH_FC2_OFFLOAD:
-    assert SH_FC2_STAGES >= 2 and SH_SFA2_COL + SH_FC2_STAGES * 16 <= SH_TMEM, (
-        SH_FC2_STAGES,
-        SH_SFA2_COL,
-        SH_TMEM,
-    )
-    assert M_MAX * TOP_K <= 32 and G_CAP <= 32, (M_MAX, TOP_K, G_CAP)
 
 
 # =============================================================================
@@ -850,19 +832,6 @@ def _red_release_add(addr, val, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _st_release_u32(addr, val, *, loc=None, ip=None):
-    _asm(
-        None,
-        [cutlass.Int64(addr), cutlass.Int32(val)],
-        "st.release.gpu.global.u32 [$0], $1;",
-        "l,r",
-        True,
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
 def _ld_acquire_u32(addr, *, loc=None, ip=None):
     return cutlass.Int32(
         _asm(
@@ -1233,9 +1202,7 @@ def _swiglu_quant_ml4(xv, gate_raw, is_up, out1_gate, out1):
 
 
 @cute.jit
-def _sfa_to_tmem(
-    sSFA: cutlass.Array, stage, base_row, base_col, sfa_col: cutlass.Constexpr = SFA1_COL
-):
+def _sfa_to_tmem(sSFA: cutlass.Array, stage, base_row, base_col):
     s2t_shape, s2t_mc = prims.S2TCopyMode.S2T_32x128b_WARPX4
     sd0 = prims.Tcgen05SmemDesc.build(
         sSFA.subview(stage * cutlass.Int32(NUM_WORDS_SFA)),
@@ -1247,7 +1214,7 @@ def _sfa_to_tmem(
     for kb in cutlass.range_constexpr(NUM_KB):
         prims.tcgen05_cp(
             s2t_shape,
-            _tptr(base_row, base_col + sfa_col + stage * cutlass.Int32(16) + kb * 4),
+            _tptr(base_row, base_col + SFA1_COL + stage * cutlass.Int32(16) + kb * 4),
             sd0 + (kb * 512 >> 4),
             multicast=s2t_mc,
         )
@@ -1421,33 +1388,6 @@ def _shared_cta(
     tmem_ptr_i32: cutlass.Array,
     loc_state: cutlass.Array,
     loc_slot,
-    sA: cutlass.Array,
-    sSFA: cutlass.Array,
-    sB2: cutlass.Array,
-    sSFB2: cutlass.Array,
-    ys: cutlass.Array,
-    s_el: cutlass.Array,
-    s_kpos: cutlass.Array,
-    s_w: cutlass.Array,
-    s_esc: cutlass.Array,
-    s_ard: cutlass.Array,
-    s_ar_slot: cutlass.Array,
-    ab_full: cutlass.Array,
-    ab_empty: cutlass.Array,
-    acc2_full: cutlass.Array,
-    acc2_empty: cutlass.Array,
-    b2_ready: cutlass.Array,
-    b2_free: cutlass.Array,
-    img_bar: cutlass.Array,
-    tma_a2_d0,
-    s2w_d0: cutlass.Array,
-    s2w_d1: cutlass.Array,
-    escal: cutlass.Array,
-    hbuf32: cutlass.Array,
-    img32: cutlass.Array,
-    b2cnt: cutlass.Array,
-    out: cutlass.Array,
-    route_meta: cutlass.Array,
 ):
     """ML4 shared expert CTA (24 dedicated CTAs): FP8_PB_WO (replicated K128 -> K32 UE8M0) + exact
     1x128 activation quantization + standard SwiGLU (``silu(gate) * up``)."""
@@ -1483,8 +1423,6 @@ def _shared_cta(
     base_row = tmem_raw >> 16
 
     if warp == 0:
-        if cutlass.const_expr(SH_FC2_OFFLOAD):
-            prims.prefetch_tensormap(tma_a2_d0.get_ptr())
         for g in cutlass.range_constexpr(SH_NST):
             _sh_issue(lane, sid, cutlass.Int32(g), s_big, sh_full, sh_pretiled)
         for r in cutlass.range_constexpr(SH_PF):
@@ -1502,9 +1440,6 @@ def _shared_cta(
     cute.arch.griddepcontrol_wait()
     ar_on = arp.load(idx=0) != cutlass.Int64(0)
     ar_off = arp.load(idx=0) == cutlass.Int64(0)
-    if cutlass.const_expr(SH_FC2_OFFLOAD):
-        if ar_on:
-            _latch_ar_smem(arp, s_ard, s_ar_slot, warp, lane)
     if cutlass.const_expr(not LATE_TRIGGER):
         if ar_off:
             if cutlass.const_expr(LOCALITY_MODE > 0):
@@ -1999,493 +1934,10 @@ def _shared_cta(
     cute.arch.sync_warp()
     prims.barrier_cta_sync(0)
 
-    if cutlass.const_expr(SH_FC2_OFFLOAD):
-        rm_base = (ep & cutlass.Int32(1)) * cutlass.Int32(RM_STRIDE)
-        if warp == cutlass.Int32(0):
-            if lane < cutlass.Int32(SH_FC2_STAGES):
-                prims.mbarrier_init(ab_full.subview(lane), 33)
-                prims.mbarrier_init(ab_empty.subview(lane), 1)
-            if lane < cutlass.Int32(2):
-                prims.mbarrier_init(acc2_full.subview(lane), 1)
-                prims.mbarrier_init(acc2_empty.subview(lane), EPI_THREADS)
-                prims.mbarrier_init(b2_ready.subview(lane), 1)
-                prims.mbarrier_init(b2_free.subview(lane), EPI_THREADS)
-                if cutlass.const_expr(B2IMG):
-                    prims.mbarrier_init(img_bar.subview(lane), 1)
-            if lane == cutlass.Int32(0):
-                t0r = cutlass.Int64(0)
-                rm_t = _ld_acquire_u32(
-                    route_meta.subview(rm_base + cutlass.Int32(RM_TAG)).data_ptr().toint()
-                )
-                while rm_t != tag16:
-                    t0r = _hang_tick(t0r)
-                    _nanosleep(B2IMG_NS)
-                    rm_t = _ld_acquire_u32(
-                        route_meta.subview(rm_base + cutlass.Int32(RM_TAG)).data_ptr().toint()
-                    )
-            cute.arch.sync_warp()
-            g_n0 = _ld_relaxed_u32(
-                route_meta.subview(rm_base + cutlass.Int32(RM_GN)).data_ptr().toint()
-            )
-            if lane == cutlass.Int32(0):
-                s_el.store(g_n0, idx=G_CAP)
-            if lane < g_n0:
-                s_el.store(
-                    _ld_relaxed_u32(
-                        route_meta.subview(rm_base + cutlass.Int32(RM_EL) + lane).data_ptr().toint()
-                    ),
-                    idx=lane,
-                )
-            if lane < cutlass.Int32(M_MAX * TOP_K):
-                s_w.store(
-                    _ld_relaxed_u32(
-                        route_meta.subview(rm_base + cutlass.Int32(RM_W) + lane).data_ptr().toint()
-                    ).bitcast(cutlass.Float32),
-                    idx=lane,
-                )
-            for z in cutlass.range_constexpr((G_CAP * M_MAX + 31) // 32):
-                qi = lane + cutlass.Int32(32 * z)
-                if qi < g_n0 * cutlass.Int32(M_MAX):
-                    s_kpos.store(
-                        _ld_relaxed_u32(
-                            route_meta.subview(rm_base + cutlass.Int32(RM_KPOS) + qi)
-                            .data_ptr()
-                            .toint()
-                        ),
-                        idx=qi,
-                    )
-        prims.fence_mbarrier_init()
-        cute.arch.sync_warp()
-        prims.barrier_cta_sync(0)
-
-        g_n = s_el.load(idx=G_CAP)
-        ng = (g_n + cutlass.Int32(3)) >> cutlass.Int32(2)
-        blk = cutlass.Int32(NB2 - NSH) + sid
-        tagv = ((ep & cutlass.Int32(0x7F)) | cutlass.Int32(0x80)) << cutlass.Int32(24)
-
-        if warp == cutlass.Int32(0):
-            stage = cutlass.Int32(0)
-            phase = cutlass.Int32(1)
-            for g in range(ng):
-                n_here = g_n - g * cutlass.Int32(4)
-                n_here = cutlass.select_(n_here > cutlass.Int32(4), cutlass.Int32(4), n_here)
-                for t2 in cutlass.range_constexpr(KT2):
-                    _wait(ab_empty.subview(stage), phase)
-                    if prims.elect_sync():
-                        prims.mbarrier_arrive_expect_tx(
-                            ab_full.subview(stage),
-                            n_here * cutlass.Int32(NUM_BYTES_BOX1),
-                        )
-                        for jj in cutlass.range_constexpr(4):
-                            if cutlass.Int32(jj) < n_here:
-                                e = s_el.load(idx=g * cutlass.Int32(4) + cutlass.Int32(jj))
-                                prims.cp_async_bulk_tensor_shared_cta_global(
-                                    sA.subview(
-                                        stage * cutlass.Int32(NUM_BYTES_A)
-                                        + cutlass.Int32(jj * NUM_BYTES_BOX1)
-                                    ),
-                                    tma_a2_d0.get_ptr(),
-                                    (
-                                        cutlass.Int32(t2 * KT_BYTES),
-                                        blk * cutlass.Int32(R2),
-                                        e,
-                                    ),
-                                    ab_full.subview(stage),
-                                    l2_cache_hint=EVICT_FIRST,
-                                )
-                    _sf2_cp(
-                        lane,
-                        stage,
-                        g,
-                        blk,
-                        t2,
-                        n_here,
-                        cutlass.Boolean(False),
-                        s_el,
-                        sSFA,
-                        s2w_d0,
-                        s2w_d1,
-                        ab_full,
-                    )
-                    stage = stage + cutlass.Int32(1)
-                    wrap = stage == cutlass.Int32(SH_FC2_STAGES)
-                    stage = cutlass.select_(wrap, cutlass.Int32(0), stage)
-                    phase = cutlass.select_(wrap, phase ^ cutlass.Int32(1), phase)
-        elif warp == cutlass.Int32(1):
-            idesc2 = prims.Tcgen05MxOmmaInstrDesc.build(
-                a_dtype=cutlass.Float4E2M1FN,
-                b_dtype=cutlass.Float4E2M1FN,
-                scale_format=0,
-                n_dim=N2,
-                m_dim=MMA_M,
-                sparsity_version=0,
-            )
-            desc_a0 = prims.Tcgen05SmemDesc.build(
-                sA.subview(0),
-                leading_byte_offset=16,
-                stride_byte_offset=1024,
-                base_offset=0,
-                layout=2,
-            )
-            desc_b20 = prims.Tcgen05SmemDesc.build(
-                sB2.subview(0),
-                leading_byte_offset=16,
-                stride_byte_offset=1024,
-                base_offset=0,
-                layout=2,
-            )
-            tcol = (base_row << 16) | base_col
-            stage = cutlass.Int32(0)
-            phase = cutlass.Int32(0)
-            for g in range(ng):
-                buf = g & cutlass.Int32(1)
-                _wait(b2_ready.subview(buf), (g >> cutlass.Int32(1)) & cutlass.Int32(1))
-                _wait(
-                    acc2_empty.subview(buf),
-                    ((g >> cutlass.Int32(1)) & cutlass.Int32(1)) ^ cutlass.Int32(1),
-                )
-                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-                acc2_ptr = cutlass.inttoptr(
-                    tcol + SH_ACC2_COL + buf * cutlass.Int32(N2), 6, cutlass.Float32
-                )
-                for t2 in cutlass.range_constexpr(KT2):
-                    _wait(ab_full.subview(stage), phase)
-                    prims.fence_proxy("async_shared", space=prims.SharedSpace.shared_cta)
-                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-                    da = desc_a0 + cutlass.Int64(stage * cutlass.Int32(NUM_BYTES_A >> 4))
-                    db = desc_b20 + cutlass.Int64(
-                        (buf * cutlass.Int32(KT2) + cutlass.Int32(t2))
-                        * cutlass.Int32(NUM_BYTES_B2 >> 4)
-                    )
-                    sfa_c = tcol + SH_SFA2_COL + stage * cutlass.Int32(16)
-                    sfb_c = (
-                        tcol
-                        + SH_SFB2_COL
-                        + buf * cutlass.Int32(KT2 * NUM_KB * 4)
-                        + cutlass.Int32(t2 * NUM_KB * 4)
-                    )
-                    if prims.elect_sync():
-                        _sfa_to_tmem(sSFA, stage, base_row, base_col, SH_SFA2_COL)
-                        for kb in cutlass.range_constexpr(_nkb2(t2)):
-                            prims.tcgen05_mma_block_scale(
-                                prims.MMABlockScaleKind.MXF4NVF4,
-                                prims.CTAGroup.CTA_1,
-                                acc2_ptr,
-                                da + INC_K * kb,
-                                db + INC_K * kb,
-                                idesc2,
-                                cutlass.Boolean(t2 > 0 or kb > 0),
-                                cutlass.inttoptr(sfa_c + kb * 4, 6, cutlass.Int32),
-                                cutlass.inttoptr(sfb_c + kb * 4, 6, cutlass.Int32),
-                                scale_vec_size=_SCALE_VEC_BLOCK16,
-                            )
-                        prims.tcgen05_commit(ab_empty.subview(stage))
-                    stage = stage + cutlass.Int32(1)
-                    wrap = stage == cutlass.Int32(SH_FC2_STAGES)
-                    stage = cutlass.select_(wrap, cutlass.Int32(0), stage)
-                    phase = cutlass.select_(wrap, phase ^ cutlass.Int32(1), phase)
-                if prims.elect_sync():
-                    prims.tcgen05_commit(acc2_full.subview(buf))
-        elif (warp == cutlass.Int32(2)) | ((warp == cutlass.Int32(3)) & cutlass.Boolean(not B2IMG)):
-            s2t_shape, s2t_mc = prims.S2TCopyMode.S2T_32x128b_WARPX4
-            if cutlass.const_expr(B2IMG):
-                cnt_target = (ep + cutlass.Int32(1)) * cutlass.Int32(CNT_PER_CALL)
-                for g in range(ng):
-                    buf = g & cutlass.Int32(1)
-                    if g >= cutlass.Int32(2):
-                        _wait(
-                            b2_free.subview(buf),
-                            ((g >> cutlass.Int32(1)) - cutlass.Int32(1)) & cutlass.Int32(1),
-                        )
-                    caddr = b2cnt.subview(g * cutlass.Int32(8)).data_ptr().toint()
-                    if lane == cutlass.Int32(0):
-                        cv = _ld_acquire_u32(caddr)
-                        t0h = cutlass.Int64(0)
-                        while (cv - cnt_target) < cutlass.Int32(0):
-                            t0h = _hang_tick(t0h)
-                            _nanosleep(B2IMG_NS)
-                            cv = _ld_acquire_u32(caddr)
-                        _fence_proxy_async_global()
-                        prims.mbarrier_arrive_expect_tx(img_bar.subview(buf), IMG_BYTES)
-                        prims.cp_async_bulk_shared_cluster_global(
-                            sB2.subview(buf * cutlass.Int32(IMG_B2)),
-                            img32.subview(g * cutlass.Int32(IMG_BYTES // 4)),
-                            img_bar.subview(buf),
-                            IMG_B2,
-                        )
-                        prims.cp_async_bulk_shared_cluster_global(
-                            sSFB2.subview(buf * cutlass.Int32(IMG_SF // 4)),
-                            img32.subview(
-                                g * cutlass.Int32(IMG_BYTES // 4) + cutlass.Int32(IMG_B2 // 4)
-                            ),
-                            img_bar.subview(buf),
-                            IMG_SF,
-                        )
-                    cute.arch.sync_warp()
-                    _wait(img_bar.subview(buf), (g >> cutlass.Int32(1)) & cutlass.Int32(1))
-                    if prims.elect_sync():
-                        sd0 = prims.Tcgen05SmemDesc.build(
-                            sSFB2.subview(0),
-                            leading_byte_offset=16,
-                            stride_byte_offset=128,
-                            base_offset=0,
-                            layout=0,
-                        )
-                        for a in cutlass.range_constexpr(KT2 * NUM_KB):
-                            prims.tcgen05_cp(
-                                s2t_shape,
-                                _tptr(
-                                    base_row,
-                                    base_col
-                                    + SH_SFB2_COL
-                                    + buf * cutlass.Int32(KT2 * NUM_KB * 4)
-                                    + a * 4,
-                                ),
-                                sd0
-                                + cutlass.Int64(
-                                    (buf * cutlass.Int32(KT2 * NUM_KB) + cutlass.Int32(a))
-                                    * cutlass.Int32(512 >> 4)
-                                ),
-                                multicast=s2t_mc,
-                            )
-                        prims.tcgen05_commit(b2_ready.subview(buf))
-                    cute.arch.sync_warp()
-            else:
-                xi = warp - cutlass.Int32(2)
-                sSFB2_8 = cutlass.Array(
-                    sSFB2.data_ptr(0),
-                    shape=(2 * KT2 * NUM_KB * 512,),
-                    dtype=cutlass.Int8,
-                    alignment=16,
-                )
-                sB2_32 = cutlass.Array(
-                    sB2.data_ptr(0),
-                    shape=(2 * KT2 * NUM_BYTES_B2 // 4,),
-                    dtype=cutlass.Int32,
-                    alignment=16,
-                )
-                nrec_cap = 4 * M_MAX * UNITS_ROW
-                hb_off = cutlass.Int32(0)
-                if cutlass.const_expr(HB_REPL > 1):
-                    hb_off = (bx % cutlass.Int32(HB_REPL)) * cutlass.Int32(HB_STRIDE)
-                NZ_SH = (nrec_cap + 63) // 64
-                for g in range(ng):
-                    buf = g & cutlass.Int32(1)
-                    if g >= cutlass.Int32(2):
-                        _wait(
-                            b2_free.subview(buf),
-                            ((g >> cutlass.Int32(1)) - cutlass.Int32(1)) & cutlass.Int32(1),
-                        )
-                    n_here = g_n - g * cutlass.Int32(4)
-                    n_here = cutlass.select_(n_here > cutlass.Int32(4), cutlass.Int32(4), n_here)
-                    nrec = n_here * cutlass.Int32(M_MAX * UNITS_ROW)
-                    rec0 = g * cutlass.Int32(4 * M_MAX * UNITS_ROW)
-                    for z in cutlass.range_constexpr(NZ_SH):
-                        qi = lane + cutlass.Int32(64 * z) + cutlass.Int32(32) * xi
-                        if qi < nrec:
-                            rec_off = (rec0 + qi) * cutlass.Int32(4) + (
-                                hb_off if HB_REPL > 1 else 0
-                            )
-                            v4 = prims.load_ext(
-                                hbuf32.subview(rec_off),
-                                dtype=cutlass.Int32,
-                                count=4,
-                                order="relaxed",
-                                scope="gpu",
-                            )
-                            w0 = cutlass.Int32(v4[0])
-                            w1 = cutlass.Int32(v4[1])
-                            w2 = cutlass.Int32(v4[2])
-                            t0h = cutlass.Int64(0)
-                            while (
-                                ((w0 ^ tagv) | (w1 ^ tagv) | (w2 ^ tagv)) & cutlass.Int32(-16777216)
-                            ) != cutlass.Int32(0):
-                                t0h = _hang_tick(t0h)
-                                if cutlass.const_expr(B2_POLL_NS > 0):
-                                    _nanosleep(B2_POLL_NS)
-                                v4 = prims.load_ext(
-                                    hbuf32.subview(rec_off),
-                                    dtype=cutlass.Int32,
-                                    count=4,
-                                    order="relaxed",
-                                    scope="gpu",
-                                )
-                                w0 = cutlass.Int32(v4[0])
-                                w1 = cutlass.Int32(v4[1])
-                                w2 = cutlass.Int32(v4[2])
-                            rr = qi // cutlass.Int32(UNITS_ROW)
-                            c = qi - rr * cutlass.Int32(UNITS_ROW)
-                            t2 = c >> cutlass.Int32(4)
-                            cc = (c >> cutlass.Int32(1)) & cutlass.Int32(7)
-                            lo = (w0 & cutlass.Int32(0xFFFFFF)) | (w1 << cutlass.Int32(24))
-                            hi = ((w1 >> cutlass.Int32(8)) & cutlass.Int32(0xFFFF)) | (
-                                (w2 & cutlass.Int32(0xFFFF)) << cutlass.Int32(16)
-                            )
-                            sB2_32.store(
-                                (lo, hi),
-                                idx=(
-                                    (buf * cutlass.Int32(KT2) + t2) * cutlass.Int32(NUM_BYTES_B2)
-                                    + rr * cutlass.Int32(KT_BYTES)
-                                    + (cc ^ (rr & cutlass.Int32(7))) * cutlass.Int32(16)
-                                    + (c & cutlass.Int32(1)) * cutlass.Int32(8)
-                                )
-                                // cutlass.Int32(4),
-                                alignment=8,
-                            )
-                            sSFB2_8.store(
-                                cutlass.Int8((w2 >> cutlass.Int32(16)) & cutlass.Int32(0xFF)),
-                                idx=(
-                                    (
-                                        (buf * cutlass.Int32(KT2) + t2) * cutlass.Int32(NUM_KB)
-                                        + ((c & cutlass.Int32(15)) >> cutlass.Int32(2))
-                                    )
-                                    * cutlass.Int32(128)
-                                    + rr * cutlass.Int32(4)
-                                )
-                                * cutlass.Int32(4)
-                                + (c & cutlass.Int32(3)),
-                            )
-                    prims.fence_proxy("async_shared", space=prims.SharedSpace.shared_cta)
-                    cute.arch.sync_warp()
-                    cute.arch.barrier(barrier_id=B2_BAR, number_of_threads=64)
-                    cute.arch.sync_warp()
-                    if (xi == cutlass.Int32(0)) & prims.elect_sync():
-                        sd0 = prims.Tcgen05SmemDesc.build(
-                            sSFB2.subview(0),
-                            leading_byte_offset=16,
-                            stride_byte_offset=128,
-                            base_offset=0,
-                            layout=0,
-                        )
-                        for a in cutlass.range_constexpr(KT2 * NUM_KB):
-                            prims.tcgen05_cp(
-                                s2t_shape,
-                                _tptr(
-                                    base_row,
-                                    base_col
-                                    + SH_SFB2_COL
-                                    + buf * cutlass.Int32(KT2 * NUM_KB * 4)
-                                    + a * 4,
-                                ),
-                                sd0
-                                + cutlass.Int64(
-                                    (buf * cutlass.Int32(KT2 * NUM_KB) + cutlass.Int32(a))
-                                    * cutlass.Int32(512 >> 4)
-                                ),
-                                multicast=s2t_mc,
-                            )
-                        prims.tcgen05_commit(b2_ready.subview(buf))
-        elif (warp >= cutlass.Int32(4)) & (warp < cutlass.Int32(8)):
-            qd = warp - cutlass.Int32(4)
-            et = tidx - cutlass.Int32(128)
-            if et < g_n:
-                s_esc.store(
-                    cutlass.Float32(escal.load(idx=cutlass.Int32(2 * E_LOCAL) + s_el.load(idx=et))),
-                    idx=et,
-                )
-            cute.arch.sync_warp()
-            cute.arch.barrier(barrier_id=EPI_BAR, number_of_threads=EPI_THREADS)
-            row_w = base_row + qd * cutlass.Int32(32)
-            for g in range(ng):
-                buf = g & cutlass.Int32(1)
-                _wait(acc2_full.subview(buf), (g >> cutlass.Int32(1)) & cutlass.Int32(1))
-                prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-                yv = prims.tcgen05_ld(
-                    "32x32b",
-                    _tptr(
-                        row_w,
-                        base_col
-                        + SH_ACC2_COL
-                        + buf * cutlass.Int32(N2)
-                        + qd * cutlass.Int32(M_MAX),
-                        cutlass.Float32,
-                    ),
-                    num=LD_POW2,
-                )
-                prims.tcgen05_wait(prims.Tcgen05Wait.LOAD)
-                prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
-                prims.mbarrier_arrive(acc2_empty.subview(buf))
-                sl = g * cutlass.Int32(4) + qd
-                if sl < g_n:
-                    a2s = s_esc.load(idx=sl)
-                    for t in cutlass.range_constexpr(M_MAX):
-                        kp = s_kpos.load(idx=sl * cutlass.Int32(M_MAX) + cutlass.Int32(t))
-                        if kp >= cutlass.Int32(0):
-                            ys.store(
-                                _bf16_round(_mul_rn(cutlass.Float32(yv[t]), a2s)),
-                                idx=(cutlass.Int32(t * TOP_K) + kp) * cutlass.Int32(R2) + lane,
-                            )
-                prims.mbarrier_arrive(b2_free.subview(buf))
-            cute.arch.sync_warp()
-            cute.arch.barrier(barrier_id=EPI_BAR, number_of_threads=EPI_THREADS)
-            cl = (
-                blk * cutlass.Int32(R2)
-                + cutlass.Int32(4) * (lane & cutlass.Int32(7))
-                + (lane >> cutlass.Int32(3))
-            )
-            acc_arr = [cutlass.Float32(0.0) for _ in range((M_MAX + 3) // 4)]
-            for bt in cutlass.range_constexpr((M_MAX + 3) // 4):
-                t = qd + cutlass.Int32(bt * 4)
-                if t < cutlass.Int32(M_MAX):
-                    acc_o = cutlass.Float32(0.0)
-                    for k in cutlass.range_constexpr(TOP_K):
-                        acc_o = _fma_rn(
-                            s_w.load(idx=t * cutlass.Int32(TOP_K) + cutlass.Int32(k)),
-                            ys.load(
-                                idx=(t * cutlass.Int32(TOP_K) + cutlass.Int32(k))
-                                * cutlass.Int32(R2)
-                                + lane
-                            ),
-                            acc_o,
-                        )
-                    ch = t * cutlass.Int32(H) + cl
-                    wy = _ld_relaxed_u32(dnx.subview(ch).data_ptr().toint())
-                    t0h = cutlass.Int64(0)
-                    while ((wy >> cutlass.Int32(16)) & cutlass.Int32(0xFFFF)) != tag16:
-                        t0h = _hang_tick(t0h)
-                        wy = _ld_relaxed_u32(dnx.subview(ch).data_ptr().toint())
-                    acc_o = _add_rn(
-                        (wy << cutlass.Int32(16)).bitcast(cutlass.Float32),
-                        _bf16_round(acc_o),
-                    )
-                    if ar_on:
-                        acc_arr[bt] = _bf16_round(acc_o)
-                    else:
-                        out.store(cutlass.BFloat16(acc_o), idx=ch)
-            if ar_on:
-                cute.arch.sync_warp()
-                cute.arch.barrier(barrier_id=EPI_BAR, number_of_threads=EPI_THREADS)
-                if cutlass.const_expr(not EARLY_AR):
-                    if et == cutlass.Int32(0):
-                        cute.arch.griddepcontrol_launch_dependents()
-                ard_now = (
-                    cutlass.Int64(s_ard.load(idx=0)),
-                    cutlass.Int64(s_ard.load(idx=1)),
-                    cutlass.Int64(s_ard.load(idx=2)),
-                    cutlass.Int64(s_ard.load(idx=3)),
-                    cutlass.Int64(s_ard.load(idx=4)),
-                    cutlass.Int64(s_ard.load(idx=5)),
-                )
-                slot_cached = cutlass.Int32(s_ar_slot.load(idx=0))
-                is_mode0 = ard_now[4] == cutlass.Int64(0)
-                for bt in cutlass.range_constexpr((M_MAX + 3) // 4):
-                    t = qd + cutlass.Int32(bt * 4)
-                    if t < cutlass.Int32(M_MAX):
-                        slot_now = slot_cached
-                        if is_mode0:
-                            slot_now = _ar_slot_word(arp, ard_now[4], t, cl)
-                        _ar_push_pre(ard_now, slot_now, acc_arr[bt], lane, t, cl)
-        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
-        cute.arch.sync_warp()
-        prims.barrier_cta_sync(0)
-        if ar_off & cutlass.Boolean(LATE_TRIGGER):
+    if cutlass.const_expr(LOCALITY_MODE == 0):
+        if (ar_on & cutlass.Boolean(not EARLY_AR)) | (ar_off & cutlass.Boolean(LATE_TRIGGER)):
             if tidx == cutlass.Int32(0):
                 cute.arch.griddepcontrol_launch_dependents()
-    else:
-        if cutlass.const_expr(LOCALITY_MODE == 0):
-            if (ar_on & cutlass.Boolean(not EARLY_AR)) | (ar_off & cutlass.Boolean(LATE_TRIGGER)):
-                if tidx == cutlass.Int32(0):
-                    cute.arch.griddepcontrol_launch_dependents()
 
     if warp == 1:
         prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
@@ -2532,7 +1984,6 @@ def ml4_moe_kernel(
     b2cnt: cutlass.Array,  # B2IMG: int32 [NG_CAP * 8 + 8]
     lmap: cutlass.Array,  # LOCALITY_MODE > 0: int32 [GRID_CTAS] smid -> preferred slot [0, GRID_CTAS)
     loc_state: cutlass.Array,  # LOCALITY_MODE > 0: int32 [LOC_STATE_WORDS] 4-slot claim ring
-    route_meta: cutlass.Array,  # SH_FC2_OFFLOAD: int32 [2 * RM_STRIDE] routing broadcast
 ):
     tidx, _, _ = cute.arch.thread_idx()
     raw_bx, _, _ = cute.arch.block_idx()
@@ -3253,48 +2704,6 @@ def ml4_moe_kernel(
                         s_plan_all.load(idx=gcnt * cutlass.Int32(NG_CAP + 1) + lane), idx=lane
                     )
                 cute.arch.sync_warp()
-                if cutlass.const_expr(SH_FC2_OFFLOAD):
-                    if bx == cutlass.Int32(0):
-                        rm_base = (ep & cutlass.Int32(1)) * cutlass.Int32(RM_STRIDE)
-                        if lane == cutlass.Int32(0):
-                            _st_relaxed_u32(
-                                route_meta.subview(rm_base + cutlass.Int32(RM_GN))
-                                .data_ptr()
-                                .toint(),
-                                gcnt,
-                            )
-                        if lane < gcnt:
-                            _st_relaxed_u32(
-                                route_meta.subview(rm_base + cutlass.Int32(RM_EL) + lane)
-                                .data_ptr()
-                                .toint(),
-                                cutlass.Int32(s_el.load(idx=lane)),
-                            )
-                        if lane < cutlass.Int32(M_MAX * TOP_K):
-                            _st_relaxed_u32(
-                                route_meta.subview(rm_base + cutlass.Int32(RM_W) + lane)
-                                .data_ptr()
-                                .toint(),
-                                cutlass.Float32(s_w.load(idx=lane)).bitcast(cutlass.Int32),
-                            )
-                        for z in cutlass.range_constexpr((G_CAP * M_MAX + 31) // 32):
-                            qi = lane + cutlass.Int32(32 * z)
-                            if qi < gcnt * cutlass.Int32(M_MAX):
-                                _st_relaxed_u32(
-                                    route_meta.subview(rm_base + cutlass.Int32(RM_KPOS) + qi)
-                                    .data_ptr()
-                                    .toint(),
-                                    cutlass.Int32(s_kpos.load(idx=qi)),
-                                )
-                        cute.arch.sync_warp()
-                        if lane == cutlass.Int32(0):
-                            _st_release_u32(
-                                route_meta.subview(rm_base + cutlass.Int32(RM_TAG))
-                                .data_ptr()
-                                .toint(),
-                                tag16,
-                            )
-                    cute.arch.sync_warp()
                 if cutlass.const_expr(B2IMG):
                     if (bx == 0) & (lane < cutlass.Int32(NG_CAP)):
                         nh = gcnt - lane * cutlass.Int32(4)
@@ -4306,33 +3715,6 @@ def ml4_moe_kernel(
                 tmem_ptr_i32,
                 loc_state,
                 loc_slot,
-                sA,
-                sSFA,
-                sB2,
-                sSFB2,
-                ys,
-                s_el,
-                s_kpos,
-                s_w,
-                s_esc,
-                s_ard,
-                s_ar_slot,
-                ab_full,
-                ab_empty,
-                acc2_full,
-                acc2_empty,
-                b2_ready,
-                b2_free,
-                img_bar,
-                tma_a2_d0,
-                s2w_d0,
-                s2w_d1,
-                escal,
-                hbuf32,
-                img32,
-                b2cnt,
-                out,
-                route_meta,
             )
 
 
@@ -4369,7 +3751,6 @@ def ml4_moe(
     b2cnt: cute.Tensor,
     lmap: cute.Tensor,
     loc_state: cute.Tensor,
-    route_meta: cute.Tensor,
     stream: cuda_driver.CUstream,
 ):
     a1_rows = I_TP if LOCALITY_MODE == 1 else TWO_I
@@ -4446,7 +3827,6 @@ def ml4_moe(
         b2cnt,
         lmap,
         loc_state,
-        route_meta,
     ).launch(
         grid=(GRID_CTAS if LOCALITY_MODE > 0 else NCTA + NSH, 1, 1),
         block=(THREADS, 1, 1),

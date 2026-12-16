@@ -332,6 +332,7 @@ def build_workspace(
     moe_skip_publish_opts = {
         **_FUSED_OPTIONS,
         "elide_self_rank": False,
+        "defer_pdl_wait": bool(use_pdl and sm103_parallel),
     }
     pure = _ar.compile_pure_for_rank(
         rank,

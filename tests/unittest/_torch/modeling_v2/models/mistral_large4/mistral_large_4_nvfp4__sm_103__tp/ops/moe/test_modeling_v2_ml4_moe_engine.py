@@ -60,20 +60,18 @@ def test_sm103_moe_phase_plan_scales_and_ar_desc() -> None:
     assert default_shared_ctas(384, 4) == 24
     assert default_shared_ctas(384, 8) == 12
 
-    # Cumulative-load CTA-perm planner and shared-CTA 1-blk FC2 offload invariants.
-    for i_tp, m_max, nsh in ((384, 4, 24), (384, 8, 12), (768, 4, 24)):
+    # Cumulative-load CTA-perm planner invariants across TP16/TP8 low-M cells.
+    nb2_full = HIDDEN // 32
+    for i_tp, m_max, nsh in ((384, 4, 24), (384, 8, 12), (768, 4, 24), (768, 8, 12)):
         r_ctas = 152 - nsh
-        nb2_routed = HIDDEN // 32 - nsh
-        plan, nb_cap = make_phase_plan_host(
-            r_ctas, m_max, i_tp=i_tp, nb2_routed=nb2_routed, cum_balance=True
-        )
+        plan, nb_cap = make_phase_plan_host(r_ctas, m_max, i_tp=i_tp, cum_balance=True)
         assert nb_cap == 2
         covered = []
         for c in range(r_ctas):
             w = plan[4 * m_max][c][m_max]
             b0, nb = w & 0xFFFF, w >> 16
             covered.extend(range(b0, b0 + nb))
-        assert covered == list(range(nb2_routed))
+        assert covered == list(range(nb2_full))
         u1_full = 2 * i_tp // 32
         for g in (4, 4 * m_max):
             ng = (g + 3) // 4

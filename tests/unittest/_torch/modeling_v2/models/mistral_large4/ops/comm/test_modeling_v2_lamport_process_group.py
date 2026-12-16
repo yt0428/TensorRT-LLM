@@ -272,6 +272,9 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
     assert recorded["fused_skip_publish_moe"]["skip_publish"] is True
     assert recorded["fused_skip_publish_moe"]["multicast_publish"] is True
     assert recorded["fused_skip_publish_moe"]["elide_self_rank"] is False
+    assert recorded["fused_skip_publish_moe"]["defer_pdl_wait"] is bool(
+        recorded["fused_skip_publish_moe"]["use_pdl"]
+    )
     assert recorded["fused_skip_publish_moe"]["pdl_release_policy"] == "output_safe"
     assert ws_mc.fused_quant_skip_publish == "quant_skip_publish"
     assert recorded["quant_skip_publish"]["skip_publish"] is True
@@ -329,6 +332,9 @@ def test_build_workspace_sizes_ready_flags_by_four_row_blocks(monkeypatch):
         assert recorded["fused_skip_publish"]["pdl_release_policy"] == "post_signal_advance"
         assert ws_w.fused_skip_publish_moe == "fused_skip_publish_moe"
         assert recorded["fused_skip_publish_moe"]["elide_self_rank"] is False
+        assert recorded["fused_skip_publish_moe"]["defer_pdl_wait"] is bool(
+            recorded["fused_skip_publish_moe"]["use_pdl"]
+        )
         assert recorded["fused_skip_publish_moe"]["pdl_release_policy"] == "output_safe"
         assert recorded["fused_skip_publish_mid"]["elide_self_rank"] is expect_elide
         assert recorded["fused_skip_publish_mid"]["pdl_release_policy"] == "post_signal_advance"

@@ -106,7 +106,6 @@ _TP4_EARLY0_BY_M = (1, 0, 0, 0, 1, 1, 1, 0)
 _TP4_LATE_TRIGGER_BY_M = (1, 1, 1, 1, 0, 0, 0, 0)
 _TP4_LG_REPL_BY_M = (16, 16, 16, 16, 32, 32, 32, 16)
 _TP4_B2_POLL_NS_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
-_TP4_SH_OFFLOAD_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 
 _TP8_NSH_BY_M = (24, 24, 24, 24, 24, 24, 24, 12)
 _TP8_B2IMG_BY_M = (0, 0, 1, 1, 0, 0, 0, 1)
@@ -118,7 +117,6 @@ _TP8_EARLY0_BY_M = (0, 1, 1, 1, 1, 1, 1, 1)
 _TP8_LATE_TRIGGER_BY_M = (0, 1, 1, 1, 0, 1, 0, 0)
 _TP8_LG_REPL_BY_M = (32, 16, 16, 16, 32, 32, 32, 32)
 _TP8_B2_POLL_NS_BY_M = (0, 0, 0, 0, 0, 50, 0, 0)
-_TP8_SH_OFFLOAD_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 
 _TP16_NSH_BY_M = (24, 24, 24, 24, 12, 24, 12, 12)
 _TP16_B2IMG_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
@@ -130,7 +128,6 @@ _TP16_EARLY0_BY_M = (1, 1, 1, 1, 1, 1, 1, 0)
 _TP16_LATE_TRIGGER_BY_M = (0, 1, 1, 1, 1, 1, 0, 1)
 _TP16_LG_REPL_BY_M = (32, 32, 16, 32, 32, 32, 32, 16)
 _TP16_B2_POLL_NS_BY_M = (0, 25, 0, 0, 0, 0, 0, 0)
-_TP16_SH_OFFLOAD_BY_M = (0, 0, 0, 0, 0, 0, 0, 0)
 
 _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
     1536: {
@@ -144,7 +141,6 @@ _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
         "late_trigger": _TP4_LATE_TRIGGER_BY_M,
         "lg_repl": _TP4_LG_REPL_BY_M,
         "b2_poll_ns": _TP4_B2_POLL_NS_BY_M,
-        "sh_fc2_offload": _TP4_SH_OFFLOAD_BY_M,
     },
     768: {
         "nsh": _TP8_NSH_BY_M,
@@ -157,7 +153,6 @@ _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
         "late_trigger": _TP8_LATE_TRIGGER_BY_M,
         "lg_repl": _TP8_LG_REPL_BY_M,
         "b2_poll_ns": _TP8_B2_POLL_NS_BY_M,
-        "sh_fc2_offload": _TP8_SH_OFFLOAD_BY_M,
     },
     384: {
         "nsh": _TP16_NSH_BY_M,
@@ -170,7 +165,6 @@ _TUNING_TABLES: dict[int, dict[str, tuple[int, ...]]] = {
         "late_trigger": _TP16_LATE_TRIGGER_BY_M,
         "lg_repl": _TP16_LG_REPL_BY_M,
         "b2_poll_ns": _TP16_B2_POLL_NS_BY_M,
-        "sh_fc2_offload": _TP16_SH_OFFLOAD_BY_M,
     },
 }
 
@@ -396,7 +390,6 @@ def make_phase_plan_host(
     m_max: int,
     *,
     i_tp: int = 1536,
-    nb2_routed: Optional[int] = None,
     lag: int = _LAG,
     tail_w: float = 1.0,
     early0: bool = True,
@@ -408,10 +401,7 @@ def make_phase_plan_host(
     if i_tp not in SUPPORTED_INTER:
         raise ValueError(f"unsupported i_tp={i_tp}; expected one of {SUPPORTED_INTER}")
     gcap = TOP_K * m_max
-    max_nb2 = HIDDEN // 32
-    nb2 = max_nb2 if nb2_routed is None else int(nb2_routed)
-    if not (0 < nb2 <= max_nb2):
-        raise ValueError(f"unsupported nb2_routed={nb2}; expected in (0, {max_nb2}]")
+    nb2 = HIDDEN // 32
     u1_full = 2 * i_tp // 32
     unit_bytes = 32 * (HIDDEN // 2 + HIDDEN // 16)
     row2_bytes = i_tp // 2 + i_tp // 16
@@ -475,7 +465,6 @@ def make_phase_plan(
     m_max: int,
     *,
     i_tp: int = 1536,
-    nb2_routed: Optional[int] = None,
     lag: int = _LAG,
     tail_w: float = 1.0,
     early0: bool = True,
@@ -488,7 +477,6 @@ def make_phase_plan(
         num_ctas,
         m_max,
         i_tp=i_tp,
-        nb2_routed=nb2_routed,
         lag=lag,
         tail_w=tail_w,
         early0=early0,
@@ -808,19 +796,11 @@ class Ml4MoeState:
         heavy_fc2 = bool(ovr.pop("heavy_fc2_only", tbl["heavy_fc2_only"][m_idx]))
         early0 = bool(ovr.pop("early0", tbl["early0"][m_idx]))
         cum_balance = bool(ovr.pop("cum_balance", 1))
-        sh_fc2_offload = (
-            bool(ovr.pop("sh_fc2_offload", tbl["sh_fc2_offload"][m_idx]))
-            and self.shared
-            and self.nsh > 0
-            and self.nsh < max_routed
-        )
-        nb2_routed = max_routed - self.nsh if sh_fc2_offload else max_routed
 
         plan, nb_cap = make_phase_plan(
             self.num_ctas,
             num_tokens,
             i_tp=inter,
-            nb2_routed=nb2_routed,
             lag=_LAG,
             tail_w=0.0 if num_tokens == 1 else 1.0,
             early0=early0,
@@ -843,7 +823,6 @@ class Ml4MoeState:
             "shared": int(self.shared),
             "nsh": self.nsh,
             "sh_i": self.shared_inter,
-            "sh_fc2_offload": int(sh_fc2_offload),
             "b2img": int(tbl["b2img"][m_idx]),
             "ar_pre": int(tbl["ar_pre"][m_idx]),
             "late_trigger": int(tbl["late_trigger"][m_idx]),
@@ -875,7 +854,6 @@ class Ml4MoeState:
         self.hbuf32 = torch.zeros(hb_words, dtype=torch.int32, **kw)
         self.epochs = torch.zeros(self.num_ctas + mod.NSH, dtype=torch.int32, **kw)
         self.route_dbg = torch.zeros(num_tokens, 8, dtype=torch.int32, **kw)
-        self.route_meta = torch.zeros(2 * 512, dtype=torch.int32, **kw)
         self.tdbg = torch.zeros(self.num_ctas + mod.NSH, 64, dtype=torch.int64, **kw)
         self.lgbuf = torch.zeros(mod.LG_REPL * mod.LG_STRIDE, dtype=torch.int64, **kw)
         self._dummy = torch.zeros(4, dtype=torch.int32, **kw)
@@ -1068,7 +1046,6 @@ class Ml4MoeState:
             self.cnt,
             self.lmap,
             self.loc_state,
-            self.route_meta,
         )
 
     def _ensure_compiled(self, args: tuple, cute) -> None:
@@ -1103,7 +1080,6 @@ class Ml4MoeState:
             16,
             16,
             4,
-            16,
             16,
         )
         sig = [_view(t, a) for t, a in zip(args, aligns)]
