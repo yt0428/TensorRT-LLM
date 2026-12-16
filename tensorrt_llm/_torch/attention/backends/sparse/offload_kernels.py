@@ -1052,18 +1052,34 @@ def remap_verify_slots(
     )
 
 
-@triton.jit(do_not_specialize=["num_tokens", "num_rows", "stride_ib", "stride_iq", "stride_br"])
+@triton.jit(
+    do_not_specialize=[
+        "num_tokens",
+        "num_rows",
+        "stride_ib",
+        "stride_iq",
+        "stride_br",
+        "stride_pos",
+        "stride_hl",
+    ]
+)
 def _gather_sparse_write_slots_kernel(
     in_flight_ptr,
     batch_rows_ptr,
+    positions_ptr,
+    history_lengths_ptr,
     out_ptr,
     stride_ib,
     stride_iq,
     stride_br,
+    stride_pos,
+    stride_hl,
     num_rows,
     num_tokens,
     Q_LEN: tl.constexpr,
     MAX_IN_FLIGHT: tl.constexpr,
+    UNIT_TOKENS: tl.constexpr,
+    USE_POS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     tok = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -1071,8 +1087,16 @@ def _gather_sparse_write_slots_kernel(
     req = tok // Q_LEN
     q = tok - req * Q_LEN
     row = tl.load(batch_rows_ptr + req * stride_br, mask=in_range, other=-1)
-    valid = in_range & (row >= 0) & (row < num_rows) & (q < MAX_IN_FLIGHT)
-    val = tl.load(in_flight_ptr + row * stride_ib + q * stride_iq, mask=valid, other=-1)
+    live = in_range & (row >= 0) & (row < num_rows)
+    if USE_POS:
+        pos_val = tl.load(positions_ptr + tok * stride_pos, mask=live, other=-1).to(tl.int32)
+        hist_tokens = tl.load(history_lengths_ptr + row * stride_hl, mask=live, other=0)
+        slot_off = (pos_val // UNIT_TOKENS) - (hist_tokens // UNIT_TOKENS)
+        valid = live & (pos_val >= 0) & (slot_off >= 0) & (slot_off < MAX_IN_FLIGHT)
+    else:
+        slot_off = q
+        valid = live & (slot_off < MAX_IN_FLIGHT)
+    val = tl.load(in_flight_ptr + row * stride_ib + slot_off * stride_iq, mask=valid, other=-1)
     tl.store(out_ptr + tok, tl.where(valid, val, -1), mask=in_range)
 
 
@@ -1082,41 +1106,72 @@ def gather_sparse_write_slots(
     out: torch.Tensor,
     *,
     q_len: int,
+    positions: torch.Tensor | None = None,
+    history_lengths: torch.Tensor | None = None,
+    unit_tokens: int = 1,
 ) -> torch.Tensor:
     """Gather per-token in-flight arena write slots ``[num_seqs * q_len]`` in one kernel launch.
 
-    Replaces the 6-op PyTorch gather sequence (``clamp_min``, ``long``, ``>= 0``,
-    ``index_select``, ``where``, ``copy_``) with a single CUDA-graph-safe kernel.
+    When ``positions`` and ``history_lengths`` are supplied, each token selects
+    ``in_flight_data[row, (pos // unit_tokens) - (history_lengths[row] // unit_tokens)]``,
+    keeping concurrent overlap-scheduled speculative steps in disjoint in-flight slots.
+    Otherwise falls back to ``in_flight_data[row, q]``.
     """
+    if (positions is None) != (history_lengths is None):
+        raise ValueError("positions and history_lengths must be passed together")
+    if unit_tokens <= 0:
+        raise ValueError(f"unit_tokens must be positive, got {unit_tokens}")
     num_rows, max_in_flight = in_flight_data.shape
     num_tokens = out.numel()
     if num_tokens == 0:
         return out
+    use_pos = positions is not None and history_lengths is not None
     if in_flight_data.device.type != "cuda":
         num_seqs = num_tokens // q_len
         for req in range(num_seqs):
             row = int(batch_rows[req].item())
+            hist_u = (
+                int(history_lengths[row].item()) // unit_tokens
+                if (use_pos and 0 <= row < num_rows)
+                else 0
+            )
             for q in range(q_len):
                 tok = req * q_len + q
-                if 0 <= row < num_rows and q < max_in_flight:
-                    out[tok] = int(in_flight_data[row, q].item())
+                if 0 <= row < num_rows:
+                    if use_pos:
+                        pos_val = int(positions[tok].item())
+                        slot_off = (pos_val // unit_tokens) - hist_u if pos_val >= 0 else -1
+                    else:
+                        slot_off = q
+                    if 0 <= slot_off < max_in_flight:
+                        out[tok] = int(in_flight_data[row, slot_off].item())
+                    else:
+                        out[tok] = -1
                 else:
                     out[tok] = -1
         return out
 
+    pos_arg = positions if use_pos else batch_rows
+    hl_arg = history_lengths if use_pos else batch_rows
     block = 128
     with torch.cuda.device(out.device):
         _gather_sparse_write_slots_kernel[(triton.cdiv(num_tokens, block),)](
             in_flight_data,
             batch_rows,
+            pos_arg,
+            hl_arg,
             out,
             in_flight_data.stride(0),
             in_flight_data.stride(1),
             batch_rows.stride(0),
+            pos_arg.stride(0),
+            hl_arg.stride(0),
             num_rows,
             num_tokens,
             Q_LEN=q_len,
             MAX_IN_FLIGHT=max_in_flight,
+            UNIT_TOKENS=unit_tokens,
+            USE_POS=use_pos,
             BLOCK=block,
         )
     return out

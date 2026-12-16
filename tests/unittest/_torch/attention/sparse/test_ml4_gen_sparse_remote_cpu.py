@@ -990,3 +990,415 @@ def test_sparse_offload_peek_hit_miss_telemetry(monkeypatch) -> None:
     assert snap2["window_misses"] == 20_000
     assert snap2["hit_rate"] == pytest.approx(0.80)
     assert snap2["cumulative_hit_rate"] == pytest.approx(230_000 / 300_000)
+
+
+@pytest.mark.cpu_only
+def test_gather_sparse_write_slots_uses_position_minus_history_offset_under_overlap() -> None:
+    """Overlap step t writes at (pos // unit_tokens) - (history // unit_tokens), sparing step t-1."""
+    max_in_flight = 10
+    in_flight = torch.arange(1000, 1000 + 4 * max_in_flight, dtype=torch.int32).view(
+        4, max_in_flight
+    )
+    batch_rows = torch.tensor([2, -1, 0], dtype=torch.int32)
+    history_lengths = torch.tensor([500, 0, 100, 0], dtype=torch.int32)
+    q_len = 4
+
+    # Row 2 (req 0): step t-1 accepted a=3 tokens (100..102), step t writes pos 103..106.
+    # Row -1 (req 1): padded dummy request -> all -1.
+    # Row 0 (req 2): step t-1 accepted a=4 tokens (500..503), step t writes pos 504..507.
+    positions = torch.tensor(
+        [103, 104, 105, 106, 0, 1, 2, 3, 504, 505, 506, 507], dtype=torch.int64
+    )
+    out = torch.full((3 * q_len,), -99, dtype=torch.int32)
+    gather_sparse_write_slots(
+        in_flight,
+        batch_rows,
+        out,
+        q_len=q_len,
+        positions=positions,
+        history_lengths=history_lengths,
+        unit_tokens=1,
+    )
+    assert out[0:4].tolist() == in_flight[2, 3:7].tolist()
+    assert out[4:8].tolist() == [-1, -1, -1, -1]
+    assert out[8:12].tolist() == in_flight[0, 4:8].tolist()
+
+    # Step t-1's accepted slots [0..2] (row 2) and [0..3] (row 0) are completely disjoint.
+    assert set(out[0:4].tolist()).isdisjoint(set(in_flight[2, 0:3].tolist()))
+    assert set(out[8:12].tolist()).isdisjoint(set(in_flight[0, 0:4].tolist()))
+
+    # Out-of-bounds / negative positions map cleanly to -1.
+    oob_pos = torch.tensor([99, 110, -1, 100], dtype=torch.int32)
+    oob_out = torch.full((4,), -99, dtype=torch.int32)
+    gather_sparse_write_slots(
+        in_flight,
+        torch.tensor([2], dtype=torch.int32),
+        oob_out,
+        q_len=4,
+        positions=oob_pos,
+        history_lengths=history_lengths,
+        unit_tokens=1,
+    )
+    assert oob_out.tolist() == [-1, -1, -1, int(in_flight[2, 0].item())]
+
+    # unit_tokens > 1 computes unit offsets cleanly.
+    u4_hist = torch.tensor([64, 0, 0, 0], dtype=torch.int32)
+    u4_pos = torch.tensor([68, 72, 76, 80], dtype=torch.int32)
+    u4_out = torch.full((4,), -99, dtype=torch.int32)
+    gather_sparse_write_slots(
+        in_flight,
+        torch.tensor([0], dtype=torch.int32),
+        u4_out,
+        q_len=4,
+        positions=u4_pos,
+        history_lengths=u4_hist,
+        unit_tokens=4,
+    )
+    assert u4_out.tolist() == in_flight[0, 1:5].tolist()
+
+    # Passing only one of (positions, history_lengths) raises ValueError.
+    with pytest.raises(ValueError, match="must be passed together"):
+        gather_sparse_write_slots(
+            in_flight,
+            batch_rows[:1],
+            oob_out,
+            q_len=4,
+            positions=oob_pos,
+        )
+
+
+@pytest.mark.cpu_only
+def test_dspark_overlap_multi_step_lifecycle_preserves_inflight_and_host_history() -> None:
+    """End-to-end simulation of DSpark K=3 + Sparse Offload under the overlap scheduler.
+
+    Verifies that concurrent overlap steps t-1 and t keep disjoint in-flight arena slots,
+    never exceed C++ maxInputLength (10), flush exact uncorrupted KV payloads to Host DRAM,
+    remap both step t-1 accepted and step t verify tokens accurately, revert cleanly on
+    skipped overlap steps, and preserve seated rows when a request is temporarily unscheduled.
+    """
+    max_in_flight = 10
+    draft_len = 3
+    verify_tokens = 1 + draft_len
+
+    class _SimCache:
+        def __init__(self, history: int, capacity: int) -> None:
+            self.history_length = history
+            self.capacity = capacity
+            self.is_active = True
+            self.beam_width = 1
+            self.cuda_stream = 42
+            self.num_blocks = 1
+            self.host_kv: dict[int, int] = {i: 10_000 + i for i in range(history)}
+
+        def resize(self, new_cap: int | None, new_hist: int | None = None) -> bool:
+            target_cap = self.capacity if new_cap is None else new_cap
+            target_hist = self.history_length if new_hist is None else new_hist
+            assert 0 <= target_hist <= target_cap
+            assert (target_cap - target_hist) <= max_in_flight, (
+                f"C++ invariant violated: cap={target_cap} - hist={target_hist} > {max_in_flight}"
+            )
+            self.capacity = target_cap
+            self.history_length = target_hist
+            return True
+
+    class _SimBatch:
+        def __init__(self, max_batch_size: int) -> None:
+            self.max_batch_size = max_batch_size
+            self.rows: dict[int, _SimCache] = {}
+            self.published_hist = torch.zeros(max_batch_size, dtype=torch.int32)
+            self.published_cap = torch.zeros(max_batch_size, dtype=torch.int32)
+            # Per-row arena mapping ordinal -> (slot_id, payload).
+            self.arena_slots: dict[int, dict[int, int]] = {r: {} for r in range(max_batch_size)}
+            self.arena_kv: dict[int, int] = {}
+            self._next_slot = 100
+
+        def wait_published(self) -> None:
+            return
+
+        def add_kv_cache(self, cache: _SimCache) -> int:
+            for r in range(self.max_batch_size):
+                if r not in self.rows:
+                    self.rows[r] = cache
+                    self.arena_slots[r] = {}
+                    return r
+            raise RuntimeError("No free batch rows")
+
+        def remove_kv_cache(self, row: int) -> None:
+            self.rows.pop(row, None)
+            self.arena_slots[row] = {}
+
+        def publish(self) -> None:
+            self.published_hist.zero_()
+            self.published_cap.zero_()
+            for r, cache in self.rows.items():
+                self.published_hist[r] = cache.history_length
+                self.published_cap[r] = cache.capacity
+
+        def prepare_write_indices(self) -> torch.Tensor:
+            out = torch.full((self.max_batch_size, max_in_flight), -1, dtype=torch.int32)
+            for r in self.rows:
+                h = int(self.published_hist[r].item())
+                cap = int(self.published_cap[r].item())
+                for off in range(cap - h):
+                    ordinal = h + off
+                    slot = self.arena_slots[r].get(ordinal)
+                    if slot is None:
+                        slot = self._next_slot
+                        self._next_slot += 1
+                        self.arena_slots[r][ordinal] = slot
+                    out[r, off] = slot
+            return out
+
+        def flush_sparse_units(self, histories: list[int]) -> None:
+            for r, cache in self.rows.items():
+                new_h = histories[r]
+                old_h = cache.history_length
+                assert new_h >= old_h and new_h <= cache.capacity
+                for ordinal in range(old_h, new_h):
+                    slot = self.arena_slots[r][ordinal]
+                    assert slot in self.arena_kv, f"Missing arena write for row={r} ord={ordinal}"
+                    cache.host_kv[ordinal] = self.arena_kv[slot]
+
+    class _Base:
+        def try_allocate_generation(self, req: object) -> bool:
+            rid = req.py_request_id
+            cache = self.kv_cache_map[rid]
+            d = self._generation_draft_slots(req)
+            assert cache.resize(cache.capacity + 1 + d)
+            self._allocated_draft_lens[rid] = d
+            self._inflight_draft_lens.setdefault(rid, []).append(d)
+            return True
+
+        def revert_allocate_generation(self, req: object) -> None:
+            raise AssertionError("Speculative offload revert should be handled by mixin")
+
+    class _Harness(SparseOffloadCacheMixin, _Base):
+        def __init__(self) -> None:
+            self._init_sparse_offload(enabled=True, topk=16, max_input_tokens=max_in_flight)
+            self._stream = SimpleNamespace(cuda_stream=42, device="cpu", wait_stream=lambda s: None)
+            self.max_batch_size = 4
+            self.max_blocks_per_seq = 64
+            self.kv_cache_map = {
+                10: _SimCache(history=50, capacity=50),
+                20: _SimCache(history=80, capacity=80),
+            }
+            self._retained_generation_allocations: dict[int, int] = {}
+            self._allocated_draft_lens: dict[int, int] = {}
+            self._inflight_draft_lens: dict[int, list[int]] = {}
+            self._sparse_batch = _SimBatch(max_batch_size=4)
+            self._sparse_batch_members = {
+                10: SimpleNamespace(row=self._sparse_batch.add_kv_cache(self.kv_cache_map[10]), cache=self.kv_cache_map[10], blocks=1),
+                20: SimpleNamespace(row=self._sparse_batch.add_kv_cache(self.kv_cache_map[20]), cache=self.kv_cache_map[20], blocks=1),
+            }
+
+        def _has_sparse_offload_layers(self) -> bool:
+            return True
+
+        def _refresh_sparse_page_index_bufs(self) -> None:
+            return
+
+        def _generation_draft_slots(self, req: object) -> int:
+            return draft_len
+
+        def _ensure_generation_beam_width(self, req: object, cache: object) -> bool:
+            return True
+
+        def _fill_fresh_kv_pages(self, req_id: int) -> None:
+            return
+
+        def _log_window_crossing(self, *args: object) -> None:
+            return
+
+        def _undo_generation_step(self, req: object) -> None:
+            return
+
+        def _after_shrink(self, req_id: int, cache: object) -> None:
+            return
+
+    h = _Harness()
+    req10 = SimpleNamespace(py_request_id=10)
+    req20 = SimpleNamespace(py_request_id=20)
+    batch = h._sparse_batch
+    # Per-request live logical sequence length (advanced by GPU sampler before host flush).
+    logical_len = {10: 50, 20: 80}
+    expected_host_kv = {
+        10: dict(h.kv_cache_map[10].host_kv),
+        20: dict(h.kv_cache_map[20].host_kv),
+    }
+
+    # Pre-chosen acceptance counts per step exercising all K+1 outcomes (1, 2, 3, 4).
+    accept_plan = [
+        {10: 3, 20: 1},
+        {10: 4, 20: 2},
+        {10: 1, 20: 4},
+        {10: 2, 20: 3},
+        {10: 4, 20: 4},
+        {10: 1, 20: 1},
+    ]
+
+    def _run_forward_step(step_idx: int, active_reqs: list[int]) -> dict[int, list[int]]:
+        batch.publish()
+        in_flight = batch.prepare_write_indices()
+        rows = torch.tensor(
+            [h._sparse_batch_members[rid].row for rid in active_reqs], dtype=torch.int32
+        )
+        pos_list: list[int] = []
+        for rid in active_reqs:
+            base = logical_len[rid]
+            pos_list.extend(range(base, base + verify_tokens))
+        pos = torch.tensor(pos_list, dtype=torch.int32)
+        write_slots = torch.full((len(active_reqs) * verify_tokens,), -1, dtype=torch.int32)
+        gather_sparse_write_slots(
+            in_flight,
+            rows,
+            write_slots,
+            q_len=verify_tokens,
+            positions=pos,
+            history_lengths=batch.published_hist,
+            unit_tokens=1,
+        )
+        written_by_req: dict[int, list[int]] = {}
+        for i, rid in enumerate(active_reqs):
+            base = logical_len[rid]
+            slots_for_req = write_slots[i * verify_tokens : (i + 1) * verify_tokens].tolist()
+            assert all(s >= 0 for s in slots_for_req), f"step {step_idx} rid={rid}: {slots_for_req}"
+            written_by_req[rid] = slots_for_req
+            for q, slot in enumerate(slots_for_req):
+                # Distinct deterministic KV signature for (rid, step_idx, ordinal).
+                payload = rid * 1_000_000 + step_idx * 1_000 + (base + q)
+                batch.arena_kv[slot] = payload
+
+        # Also validate remap_verify_slots reads both prior accepted and current verify tokens.
+        topk_w = 12
+        topk_orig = torch.full((len(active_reqs), verify_tokens, topk_w), -1, dtype=torch.int32)
+        remap = torch.zeros_like(topk_orig)
+        fetched = torch.full((batch.max_batch_size, verify_tokens * topk_w), 7777, dtype=torch.int32)
+        out_slots = torch.full((len(active_reqs) * verify_tokens, topk_w), -99, dtype=torch.int32)
+        for i, rid in enumerate(active_reqs):
+            hist_now = int(batch.published_hist[h._sparse_batch_members[rid].row].item())
+            base = logical_len[rid]
+            # Query the last verify token over: 2 history tokens + all prior un-flushed accepted
+            # tokens + all 4 current verify tokens.
+            tail_ords = [hist_now - 2, hist_now - 1] + list(range(hist_now, base + verify_tokens))
+            for q in range(verify_tokens):
+                for k, ord_v in enumerate(tail_ords[:topk_w]):
+                    topk_orig[i, q, k] = ord_v
+                    remap[i, q, k] = k
+        remap_verify_slots(
+            fetched,
+            in_flight,
+            rows,
+            batch.published_hist,
+            topk_orig,
+            remap,
+            out_slots,
+            unit_tokens=1,
+        )
+        out_3d = out_slots.view(len(active_reqs), verify_tokens, topk_w)
+        for i, rid in enumerate(active_reqs):
+            row = h._sparse_batch_members[rid].row
+            hist_now = int(batch.published_hist[row].item())
+            base = logical_len[rid]
+            tail_ords = [hist_now - 2, hist_now - 1] + list(range(hist_now, base + verify_tokens))
+            for k, ord_v in enumerate(tail_ords[:topk_w]):
+                got_slot = int(out_3d[i, verify_tokens - 1, k].item())
+                if ord_v < hist_now:
+                    assert got_slot == 7777
+                else:
+                    assert got_slot == batch.arena_slots[row][ord_v]
+        return written_by_req
+
+    # Step 0: allocate + forward (stays in flight; NOT flushed yet!).
+    assert h.try_allocate_generation(req10) is True
+    assert h.try_allocate_generation(req20) is True
+    prev_written = _run_forward_step(0, [10, 20])
+    # GPU sampler advances logical_len by step 0's accepted counts before step 1 runs!
+    prev_step_accept = accept_plan[0]
+    for rid, a in prev_step_accept.items():
+        base = logical_len[rid]
+        for q in range(a):
+            expected_host_kv[rid][base + q] = rid * 1_000_000 + 0 * 1_000 + (base + q)
+        logical_len[rid] += a
+
+    # Overlap iterations t = 1 .. len(accept_plan)-1:
+    # allocate(t) -> forward(t) -> flush_accepted(t-1)!
+    for t in range(1, len(accept_plan)):
+        assert h.try_allocate_generation(req10) is True
+        assert h.try_allocate_generation(req20) is True
+
+        # Verify revert_allocate_generation rolls back ONLY step t without touching step t-1.
+        if t == 2:
+            cap_before = (h.kv_cache_map[10].capacity, h.kv_cache_map[20].capacity)
+            h.revert_allocate_generation(req10)
+            assert h._inflight_draft_lens[10] == [draft_len]
+            assert h._allocated_draft_lens[10] == draft_len
+            assert h.kv_cache_map[10].capacity == cap_before[0] - verify_tokens
+            # Re-allocate step t cleanly.
+            assert h.try_allocate_generation(req10) is True
+            assert h.kv_cache_map[10].capacity == cap_before[0]
+
+        curr_written = _run_forward_step(t, [10, 20])
+        # Step t MUST NOT overwrite ANY of step t-1's accepted arena slots!
+        for rid, a_prev in prev_step_accept.items():
+            assert set(curr_written[rid]).isdisjoint(set(prev_written[rid][:a_prev]))
+
+        # Now _process_previous_batch(t-1) flushes step t-1's accepted tokens to Host DRAM.
+        flushed = h.flush_accepted_sparse_units(prev_step_accept)
+        for rid, a_prev in prev_step_accept.items():
+            old_h, new_h = flushed[rid]
+            assert new_h - old_h == a_prev
+            # Host DRAM MUST contain step t-1's exact uncorrupted KV payloads!
+            assert h.kv_cache_map[rid].host_kv == expected_host_kv[rid]
+            # Capacity MUST preserve step t's 4 in-flight slots above new_h!
+            assert h.kv_cache_map[rid].capacity == new_h + verify_tokens
+            assert h._inflight_draft_lens[rid] == [draft_len]
+
+        # GPU sampler advances logical_len for step t.
+        prev_written = curr_written
+        prev_step_accept = accept_plan[t]
+        for rid, a in prev_step_accept.items():
+            base = logical_len[rid]
+            for q in range(a):
+                expected_host_kv[rid][base + q] = rid * 1_000_000 + t * 1_000 + (base + q)
+            logical_len[rid] += a
+
+    # Test request 10 temporarily unscheduled on step T while still awaiting flush from T-1:
+    # _prepare_sparse_batch([20]) must keep request 10 seated, and get_sparse_batch([20]) must pass.
+    with patch("torch.cuda.is_current_stream_capturing", return_value=False), patch(
+        "torch.cuda.current_stream", return_value=h._stream
+    ):
+        h._prepare_sparse_batch([20])
+    assert 10 in h._sparse_batch_members and 20 in h._sparse_batch_members
+    assert h.get_sparse_batch([20]) is batch
+
+    # Drain final in-flight step cleanly: both requests flush and rewind capacity == history_length.
+    h.flush_accepted_sparse_units(prev_step_accept)
+    for rid in (10, 20):
+        assert h.kv_cache_map[rid].history_length == logical_len[rid]
+        assert h.kv_cache_map[rid].capacity == logical_len[rid]
+        assert h.kv_cache_map[rid].host_kv == expected_host_kv[rid]
+        assert rid not in h._inflight_draft_lens
+        assert rid not in h._sparse_step_growth
+
+
+@pytest.mark.cpu_only
+def test_ml4_cache_manager_overlap_max_input_tokens_and_arena_smem_budget() -> None:
+    """Overlap DSpark K=3 reserves max_input_tokens=10 without growing the 12,320-entry arena."""
+    # Formula from MistralLarge4CacheManager.__init__:
+    for max_draft, expected_max_input in ((0, 1), (1, 4), (3, 10)):
+        verify_tokens = 1 + max_draft
+        extra_spec = max(0, max_draft - 1) if max_draft > 0 else 0
+        max_concurrent = 2 if max_draft > 0 else 1
+        assert max_concurrent * verify_tokens + extra_spec == expected_max_input
+
+    # For DSpark K=3 (W=8192, factor=1.5, units_per_cell=32), max_in_flight=10 produces the
+    # exact same 385 cells (12,320 entries) as max_in_flight=6 (zero extra GPU arena memory!).
+    cells_6 = sparse_cache_cells(
+        cache_factor=1.5, num_selected_units=8192, units_per_cell=32, max_in_flight_units=6
+    )
+    cells_10 = sparse_cache_cells(
+        cache_factor=1.5, num_selected_units=8192, units_per_cell=32, max_in_flight_units=10
+    )
+    assert cells_6 == cells_10 == 385
+    assert cells_10 * 32 == 12_320
+

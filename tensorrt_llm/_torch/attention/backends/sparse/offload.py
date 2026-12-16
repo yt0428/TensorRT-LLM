@@ -483,6 +483,7 @@ class SparseOffloadCacheMixin:
         self._sparse_batch = None
         self._sparse_batch_members: dict[int, _SparseBatchMember] = {}
         self._sparse_batch_prepared = False
+        self._sparse_step_growth: dict[int, list[int]] = {}
         raw_interval = os.environ.get("TRTLLM_SPARSE_OFFLOAD_STATS_INTERVAL_S", "5.0")
         try:
             self._sparse_stats_interval_s = max(0.0, float(raw_interval))
@@ -706,6 +707,15 @@ class SparseOffloadCacheMixin:
         else:
             self._prepare_sparse_batch(request_ids)
 
+    def _has_pending_sparse_flush(self, request_id: int) -> bool:
+        """Whether a seated speculative request still awaits flush from an earlier overlap step."""
+        if self._sparse_max_input_tokens <= 1:
+            return False
+        cache = self.kv_cache_map.get(request_id)
+        if cache is None or not cache.is_active:
+            return False
+        return bool(getattr(self, "_inflight_draft_lens", {}).get(request_id))
+
     def _prepare_sparse_batch(self, request_ids: list[int]) -> None:
         """Publish the scheduled caches before a forward.
 
@@ -748,7 +758,9 @@ class SparseOffloadCacheMixin:
         try:
             batch.wait_published()
             self._release_sparse_batch(
-                request_id for request_id in self._sparse_batch_members if request_id not in caches
+                request_id
+                for request_id in self._sparse_batch_members
+                if request_id not in caches and not self._has_pending_sparse_flush(request_id)
             )
             for request_id, cache in caches.items():
                 member = self._sparse_batch_members.get(request_id)
@@ -773,21 +785,36 @@ class SparseOffloadCacheMixin:
     def get_sparse_batch(self, request_ids: list[int]) -> Batch:
         """Return the published Batch after checking the attention metadata's requests.
 
-        The live requests must be the Batch's members, each once, in any order: each
+        The live requests must be seated Batch members, each once, in any order: each
         keeps its own row, which ``prepare_sparse_offload`` maps from the input
-        position. CUDA graph padding is a trailing suffix of dummy requests, which map
-        to no row. Fetch inputs must use Batch.max_batch_size rows, even when a smaller
-        attention profile is executing.
+        position. Under speculative overlap scheduling, a prior step's request awaiting
+        flush may also remain seated while not scheduled in the current forward. CUDA
+        graph padding is a trailing suffix of dummy requests, which map to no row.
+        Fetch inputs must use Batch.max_batch_size rows, even when a smaller attention
+        profile is executing.
         """
         if self._sparse_batch is None or not self._sparse_batch_prepared:
             raise RuntimeError("Sparse Batch must be prepared before model execution")
         members = self._sparse_batch_members
-        live_ids = request_ids[: len(members)]
+        live_ids: list[int] = []
+        padding = False
+        for req in request_ids:
+            if _is_cuda_graph_dummy_request_id(req):
+                padding = True
+                continue
+            if padding:
+                raise ValueError(
+                    "Attention requests do not match the published sparse Batch "
+                    f"(request_ids={request_ids}, members={list(members.keys())})"
+                )
+            live_ids.append(req)
+        live_set = set(live_ids)
+        missing_from_live = members.keys() - live_set
         if (
             len(request_ids) > self._sparse_batch.max_batch_size
-            or len(live_ids) != len(members)
-            or set(live_ids) != members.keys()
-            or any(not _is_cuda_graph_dummy_request_id(req) for req in request_ids[len(members) :])
+            or len(live_set) != len(live_ids)
+            or not live_set.issubset(members.keys())
+            or any(not self._has_pending_sparse_flush(rid) for rid in missing_from_live)
         ):
             raise ValueError(
                 "Attention requests do not match the published sparse Batch "
@@ -847,14 +874,23 @@ class SparseOffloadCacheMixin:
             # host table so subsequent resizes also reach the dense consumers.
             self._set_page_index_bufs(request_id, member.cache)
 
+    def _sparse_step_growth_map(self) -> dict[int, list[int]]:
+        growth = getattr(self, "_sparse_step_growth", None)
+        if growth is None:
+            growth = {}
+            self._sparse_step_growth = growth
+        return growth
+
     def suspend_request(self, req: llm_request.LlmRequest) -> None:
         self._release_sparse_batch([req.py_request_id])
         self._order_sparse_history_update([req])
+        self._sparse_step_growth_map().pop(req.py_request_id, None)
         super().suspend_request(req)
 
     def free_resources(self, request: llm_request.LlmRequest, pin_on_release: bool = False) -> None:
         self._release_sparse_batch([request.py_request_id])
         self._order_sparse_history_update([request])
+        self._sparse_step_growth_map().pop(request.py_request_id, None)
         super().free_resources(request, pin_on_release)
 
     def release_index_slot(self, request_id: int) -> None:
@@ -864,6 +900,7 @@ class SparseOffloadCacheMixin:
     def shutdown(self) -> None:
         self._release_sparse_batch()
         self._sparse_batch = None
+        self._sparse_step_growth_map().clear()
         super().shutdown()
 
     def _validate_sparse_history_policy(self) -> None:
@@ -928,11 +965,12 @@ class SparseOffloadCacheMixin:
         """Reserve a decode request's next input tokens without exceeding the sparse in-flight bound.
 
         With offload, a cache may already hold capacity beyond its history (attention-DP
-        padding dummies, disagg gen-init extra headroom, or a DSpark request suspended while
-        its in-flight capacity was still reserved). Growing from ``capacity`` instead of
-        ``history_length`` would push ``capacity - history_length`` past ``maxInputLength()``.
-        Resume suspended caches first, then either reuse the existing reservation or top up
-        only to ``history_length + 1 + draft_slots``.
+        padding dummies, disagg gen-init extra headroom, a DSpark request suspended while
+        its in-flight capacity was still reserved, or an overlap-scheduled speculative step
+        running while the prior step awaits flush). Non-speculative offload reuses any
+        existing reservation; speculative offload sizes capacity to
+        ``history_length + sum(1 + d for d in inflight) + 1 + draft_slots`` so concurrent
+        overlap steps stay in disjoint in-flight slots within ``maxInputLength()``.
 
         A step a KV-moving connector kept (`keep_generation_allocation`) also
         leaves capacity beyond history, but goes to the base manager, which
@@ -949,22 +987,34 @@ class SparseOffloadCacheMixin:
                         return False
                     self._restore_page_index_bufs(request_id, cache)
                 if cache.capacity > cache.history_length:
-                    draft_slots = self._generation_draft_slots(req)
-                    target_capacity = cache.history_length + 1 + draft_slots
-                    if cache.capacity >= target_capacity:
+                    if self._sparse_max_input_tokens <= 1:
                         return True
-                    if not self._ensure_generation_beam_width(req, cache):
-                        return False
-                    pre_capacity = cache.capacity
-                    if not cache.resize(target_capacity):
-                        return False
-                    self._fill_fresh_kv_pages(request_id)
-                    self._log_window_crossing(
-                        req, cache, pre_capacity, target_capacity, "generation"
-                    )
+                    draft_slots = self._generation_draft_slots(req)
+                    inflight = self._inflight_draft_lens.get(request_id)
+                    pending_tokens = sum(1 + d for d in inflight) if inflight else 0
+                    target_capacity = cache.history_length + pending_tokens + 1 + draft_slots
+                    grew = 0
+                    if cache.capacity < target_capacity:
+                        if not self._ensure_generation_beam_width(req, cache):
+                            return False
+                        pre_capacity = cache.capacity
+                        if not cache.resize(target_capacity):
+                            return False
+                        self._fill_fresh_kv_pages(request_id)
+                        self._log_window_crossing(
+                            req, cache, pre_capacity, target_capacity, "generation"
+                        )
+                        grew = target_capacity - pre_capacity
                     self._allocated_draft_lens[request_id] = draft_slots
                     self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
+                    self._sparse_step_growth_map().setdefault(request_id, []).append(grew)
                     return True
+            pre_capacity = cache.capacity if cache is not None else 0
+            ok = super().try_allocate_generation(req)
+            if ok and cache is not None and self._sparse_max_input_tokens > 1:
+                grew = max(0, cache.capacity - pre_capacity)
+                self._sparse_step_growth_map().setdefault(request_id, []).append(grew)
+            return ok
         return super().try_allocate_generation(req)
 
     def revert_allocate_generation(self, req: llm_request.LlmRequest) -> None:
@@ -972,7 +1022,56 @@ class SparseOffloadCacheMixin:
         # batch; keeping a skipped step's allocation frees no page.
         if self._sparse_batch is not None:
             self._sparse_batch.wait_published()
+        if self._enable_kv_cache_offload and self._sparse_max_input_tokens > 1:
+            request_id = req.py_request_id
+            growth_map = self._sparse_step_growth_map()
+            growth = growth_map.get(request_id)
+            if growth:
+                grew = growth.pop()
+                if not growth:
+                    del growth_map[request_id]
+                self._undo_generation_step(req)
+                draft_slots = self._allocated_draft_lens.pop(request_id, None)
+                if draft_slots is None:
+                    return
+                inflight = self._inflight_draft_lens.get(request_id)
+                if inflight:
+                    inflight.pop()
+                    if not inflight:
+                        del self._inflight_draft_lens[request_id]
+                    else:
+                        self._allocated_draft_lens[request_id] = inflight[-1]
+                kv_cache = self.kv_cache_map.get(request_id)
+                if kv_cache is None or not kv_cache.is_active or grew <= 0:
+                    return
+                reverted_cap = kv_cache.capacity - grew
+                if reverted_cap < kv_cache.history_length:
+                    return
+                if not kv_cache.resize(reverted_cap):
+                    raise RuntimeError(
+                        f"Failed to revert KV cache capacity for request "
+                        f"{request_id} from {kv_cache.capacity} to {reverted_cap}"
+                    )
+                self._after_shrink(request_id, kv_cache)
+                return
         super().revert_allocate_generation(req)
+
+    def extend_capacity_for_tokens(self, request: llm_request.LlmRequest) -> None:
+        if self._enable_kv_cache_offload and self._sparse_batch is not None:
+            self._sparse_batch.wait_published()
+        request_id = request.py_request_id
+        cache = (
+            self.kv_cache_map.get(request_id)
+            if self._enable_kv_cache_offload and self._sparse_max_input_tokens > 1
+            else None
+        )
+        pre_capacity = cache.capacity if cache is not None else 0
+        super().extend_capacity_for_tokens(request)
+        if cache is not None:
+            delta = cache.capacity - pre_capacity
+            growth = self._sparse_step_growth_map().get(request_id)
+            if delta > 0 and growth:
+                growth[-1] += delta
 
     def update_forward_resources(
         self, scheduled_batch: ScheduledRequests, *, wait_for_input_copy: Callable[[], None]
@@ -1022,6 +1121,12 @@ class SparseOffloadCacheMixin:
                 inflight.pop(0)
                 if not inflight:
                     del self._inflight_draft_lens[request_id]
+            growth_map = self._sparse_step_growth_map()
+            growth = growth_map.get(request_id)
+            if growth:
+                growth.pop(0)
+                if not growth:
+                    del growth_map[request_id]
         self._sparse_batch_prepared = False
         self._record_sparse_offload_step(len(scheduled_batch.generation_requests))
 
@@ -1029,6 +1134,10 @@ class SparseOffloadCacheMixin:
         self, accepted_counts: dict[int, int]
     ) -> dict[int, tuple[int, int]]:
         """Flush only verified accepted tokens to host DRAM and rewind rejected draft slots.
+
+        When a subsequent overlap step is already in flight for ``request_id``,
+        capacity preserves that step's reserved tokens above ``new_hist`` rather than
+        truncating back to ``new_hist``.
 
         Args:
             accepted_counts: Mapping from ``request_id`` to number of newly accepted
@@ -1072,18 +1181,29 @@ class SparseOffloadCacheMixin:
             batch.flush_sparse_units(histories)
         for request_id, (_, new_hist) in flushed_ranges.items():
             cache = self.kv_cache_map[request_id]
-            # Shrink capacity back to new_hist so rejected draft tokens are dropped cleanly.
-            if not cache.resize(new_hist, new_hist):
-                raise ValueError(
-                    f"Failed to advance/rewind sparse KV history for request {request_id} "
-                    f"to {new_hist} tokens after speculative verification"
-                )
-            self._allocated_draft_lens.pop(request_id, None)
             inflight = self._inflight_draft_lens.get(request_id)
             if inflight:
                 inflight.pop(0)
                 if not inflight:
                     del self._inflight_draft_lens[request_id]
+            growth_map = self._sparse_step_growth_map()
+            growth = growth_map.get(request_id)
+            if growth:
+                growth.pop(0)
+                if not growth:
+                    del growth_map[request_id]
+            remaining_inflight = self._inflight_draft_lens.get(request_id)
+            if remaining_inflight:
+                remaining_tokens = sum(1 + d for d in remaining_inflight)
+                new_cap = min(cache.capacity, new_hist + remaining_tokens)
+            else:
+                self._allocated_draft_lens.pop(request_id, None)
+                new_cap = new_hist
+            if not cache.resize(new_cap, new_hist):
+                raise ValueError(
+                    f"Failed to advance/rewind sparse KV history for request {request_id} "
+                    f"to {new_hist} tokens after speculative verification"
+                )
         self._sparse_batch_prepared = False
         self._record_sparse_offload_step(len(flushed_ranges))
         return flushed_ranges
@@ -1349,8 +1469,9 @@ class SparseOffloadCacheMixin:
             if state.batch is None:
                 state.history_lengths = torch.from_dlpack(batch.history_lengths())
                 state.batch = batch
-            live = len(self._sparse_batch_members)
-            rows = [self._sparse_batch_members[request_id].row for request_id in request_ids[:live]]
+            live_ids = [rid for rid in request_ids if not _is_cuda_graph_dummy_request_id(rid)]
+            live = len(live_ids)
+            rows = [self._sparse_batch_members[request_id].row for request_id in live_ids]
             rows += [-1] * (batch.max_batch_size - live)
             # Pinned memory returns to the caching host allocator only after the copy runs.
             state.batch_rows.copy_(

@@ -298,15 +298,18 @@ class MistralLarge4CacheManager(DSACacheManagerV2):
             if self.offloaded_owner_layers and len(index_sharing) == num_layers
             else ([], [])
         )
-        # Verify step appends 1 + max_draft_len tokens; KVCacheManagerV2 also adds
-        # _kv_alloc_extra_tokens (max_draft_len - 1 in one-engine spec modes like DSpark)
-        # to capacity above history_length during warmup and generation allocation.
+        # Verify step appends 1 + max_draft_len tokens; under the overlap scheduler, two
+        # verify steps can be in flight concurrently before the older step's accepted tokens
+        # are flushed to host history, alongside KVCacheManagerV2's _kv_alloc_extra_tokens.
         max_draft = (
             int(getattr(spec_config, "max_draft_len", 0) or 0) if spec_config is not None else 0
         )
         self._ml4_verify_tokens = 1 + max_draft
         extra_spec_tokens = max(0, max_draft - 1) if max_draft > 0 else 0
-        self._ml4_max_input_tokens = self._ml4_verify_tokens + extra_spec_tokens
+        max_concurrent_verify = 2 if max_draft > 0 else 1
+        self._ml4_max_input_tokens = (
+            max_concurrent_verify * self._ml4_verify_tokens + extra_spec_tokens
+        )
         self._sparse_arena_kv_views: dict[int, torch.Tensor] = {}
 
         super().__init__(

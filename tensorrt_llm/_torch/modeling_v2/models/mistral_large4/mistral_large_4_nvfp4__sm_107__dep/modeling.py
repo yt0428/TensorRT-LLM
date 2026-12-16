@@ -1326,6 +1326,9 @@ class DecodeTarget:
                 offload_state.batch_rows[:num_seqs],
                 oscr.write_slots_tok,
                 q_len=q_len,
+                positions=pos,
+                history_lengths=offload_state.history_lengths,
+                unit_tokens=desc.unit_tokens,
             )
 
             def _run_query_and_append(*, wait_write: bool = False) -> None:
