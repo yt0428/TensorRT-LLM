@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ctypes
 import tempfile
+import time
 from pathlib import Path
 from typing import cast
 
@@ -47,7 +48,9 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
 
 _TOKENS_PER_BLOCK = 4
-_SLOT_BYTES = 16 * 1024  # 16 KiB per block (multiple of 4096 for O_DIRECT)
+_SLOT_BYTES = (
+    256 * 1024
+)  # 256 KiB per block (clean 2 MiB slab multiple, 4 KiB-aligned for O_DIRECT)
 _CUDA_MEMCPY_H2D = 1
 _CUDA_MEMCPY_D2H = 2
 
@@ -238,6 +241,33 @@ def _push_tokens_to_disk(
     raise AssertionError("Prefix never reached disk tier")
 
 
+def _quiesce_disk_writes(manager: KVCacheManager, timeout_s: float = 5.0) -> tuple[int, int]:
+    """Drain asynchronous background disk writes and return accumulated (write_bytes, write_ops)."""
+    total_bytes = 0
+    total_ops = 0
+    idle_polls = 0
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        st = manager.get_and_reset_disk_io_stats()
+        wb = int(st.write_bytes)
+        wo = int(st.write_ops)
+        total_bytes += wb
+        total_ops += wo
+        if wb == 0 and wo == 0:
+            idle_polls += 1
+            if idle_polls >= 3:
+                break
+        else:
+            idle_polls = 0
+        time.sleep(0.02)
+    return total_bytes, total_ops
+
+
+def _drain_gpu_and_quiesce_disk_writes(manager: KVCacheManager, stream: torch.cuda.Stream) -> None:
+    _evict_gpu_with_uncommitted_filler(manager, stream)
+    _quiesce_disk_writes(manager)
+
+
 def _d2h_gpu_to_host_pages(manager: KVCacheManager) -> int:
     """Exact count of pages that entered Host via GPU->Host D2H (by Host tier mass balance)."""
     gpu = manager.get_storage_statistics(CacheLevel(0))[0]
@@ -256,6 +286,9 @@ def test_invariant_1_and_2_bit_exact_bypass_zero_disk_writes(tmp_path: Path) -> 
         prompt = [TokenId(1000 + i) for i in range(num_blocks * _TOKENS_PER_BLOCK)]
         _commit_sequence(manager, prompt, seed_offset=41, stream=stream)
         _push_tokens_to_disk(manager, prompt, stream, next_tok)
+        _drain_gpu_and_quiesce_disk_writes(manager, stream)
+        gpu_stats = manager.get_storage_statistics(CacheLevel(0))[0]
+        assert gpu_stats.free == gpu_stats.total
 
         # Restore prefix Disk -> Host -> GPU (retains Disk copy, matching production PyExecutor).
         reader = manager.create_kv_cache(input_tokens=prompt)
@@ -431,7 +464,7 @@ def test_invariant_6_full_disk_held_pressure_reclaims_bypassed_pages(tmp_path: P
     slot_bytes = 256 * 1024
     manager = _make_manager(
         str(tmp_path),
-        gpu_slots=32,
+        gpu_slots=64,
         host_slots=4,
         disk_slots=8,
         slot_bytes=slot_bytes,
@@ -441,9 +474,11 @@ def test_invariant_6_full_disk_held_pressure_reclaims_bypassed_pages(tmp_path: P
     stream = torch.cuda.Stream()
     next_tok = [300_000]
     try:
+        gpu_total = manager.get_storage_statistics(CacheLevel(0))[0].total
         host_total = manager.get_storage_statistics(CacheLevel(1))[0].total
         disk_total = manager.get_storage_statistics(CacheLevel(2))[0].total
         assert host_total >= 1 and disk_total >= 2
+        assert gpu_total >= host_total + 2 * disk_total
 
         # Fill Disk completely with prompt while leaving GPU free so held.resize() does not
         # preemptively evict the retained Disk copies before the full-GPU HELD pressure eviction.
@@ -572,7 +607,7 @@ def test_invariant_7_event_sink_direct_transition_and_gpu_ready_event_ordering(
 def test_stop_gate_1_95pct_reuse_replay_d2h_drop_and_zero_extra_pwrite() -> None:
     """Stop-Gate 1 replay: 95%-reuse multi-request workload drops GPU->Host D2H >=85% with delta_pwrite==0."""
     stream = torch.cuda.Stream()
-    slot_bytes = 64 * 1024  # 64 KiB per block
+    slot_bytes = 256 * 1024  # 256 KiB per block (clean 2 MiB slab multiple)
     num_shared_prefixes = 6
     blocks_per_prefix = 20  # 120 shared blocks total
     gpu_slots = 48
@@ -604,10 +639,11 @@ def test_stop_gate_1_95pct_reuse_replay_d2h_drop_and_zero_extra_pwrite() -> None
                         manager, toks, seed_offset=seed, stream=stream, slot_bytes=slot_bytes
                     )
                     prefixes.append((toks, seed))
-                # Push all seeded prefixes off GPU and Host onto Disk.
+                # Push all seeded prefixes off GPU and Host onto Disk, then drain filler pages off GPU.
                 next_tok = [900_000]
                 for toks, _ in prefixes:
                     _push_tokens_to_disk(manager, toks, stream, next_tok, slot_bytes=slot_bytes)
+                _drain_gpu_and_quiesce_disk_writes(manager, stream)
 
                 # Phase 2: steady-state 95%-reuse replay (20 reused blocks + 1 new block per request x 24 reqs).
                 manager.get_and_reset_disk_io_stats()
@@ -649,13 +685,13 @@ def test_stop_gate_1_95pct_reuse_replay_d2h_drop_and_zero_extra_pwrite() -> None
 
                 # Flush remaining GPU pages to measure steady-state eviction of reused prefixes.
                 _evict_gpu_with_uncommitted_filler(manager, stream)
-                io_stats = manager.get_and_reset_disk_io_stats()
+                write_bytes, write_ops = _quiesce_disk_writes(manager)
                 d2h_pages = _d2h_gpu_to_host_pages(manager) - d2h_start
                 reused_delta = _introspection.disk_copy_counters(manager)["reused"] - reused_start
                 return {
                     "d2h_pages": d2h_pages,
-                    "write_bytes": int(io_stats.write_bytes),
-                    "write_ops": int(io_stats.write_ops),
+                    "write_bytes": write_bytes,
+                    "write_ops": write_ops,
                     "reused_delta": int(reused_delta),
                     "mismatches": mismatches,
                 }

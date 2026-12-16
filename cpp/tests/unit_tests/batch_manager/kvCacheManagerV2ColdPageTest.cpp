@@ -2532,7 +2532,7 @@ TEST_F(KvCacheManagerV2DiskIoTest, FullDiskHeldPressureReclaimsBypassedPagesWith
     config.tokensPerBlock = 4;
     constexpr size_t kSlotBytes = 512ULL << 10;
     constexpr size_t kColdBytes = kSlotBytes + 64;
-    config.cacheTiers.emplace_back(GpuCacheTierConfig{16 * kSlotBytes});
+    config.cacheTiers.emplace_back(GpuCacheTierConfig{32 * kSlotBytes});
     config.cacheTiers.emplace_back(HostCacheTierConfig{2 * kColdBytes});
     DiskCacheTierConfig disk{4 * kColdBytes, "/tmp"};
     disk.numIoThreads = 4;
