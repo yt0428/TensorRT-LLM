@@ -161,7 +161,7 @@ def _use_evict_first_kv(num_heads: int, num_splits: int) -> bool:
 def _coop_direct_vup_modes(num_heads: int) -> tuple[tuple[int, bool], ...]:
     """Compiled (num_splits, evict_first_kv) cooperative combine+V-up variants per head count."""
     if num_heads == 4:
-        return ((32, False), (16, False))
+        return ((32, False),)
     if num_heads == 8:
         return ((32, True), (32, False))
     return ((32, True),)
@@ -169,16 +169,14 @@ def _coop_direct_vup_modes(num_heads: int) -> tuple[tuple[int, bool], ...]:
 
 def _coop_direct_vup_key(num_heads: int, rows: int, num_splits: int) -> tuple[int, bool] | None:
     """Select single-launch cooperative combine+V-up variant for winning low-row (H, M, ns) cells."""
-    if num_splits == 32:
-        if num_heads == 4:
-            return (32, False)
-        if num_heads == 8:
-            return (32, rows == 1)
-        if num_heads == 16:
-            return (32, True)
+    if num_splits != 32:
         return None
-    if num_splits == 16 and num_heads == 4:
-        return (16, False)
+    if num_heads == 4:
+        return (32, False)
+    if num_heads == 8:
+        return (32, rows == 1)
+    if num_heads == 16:
+        return (32, True)
     return None
 
 

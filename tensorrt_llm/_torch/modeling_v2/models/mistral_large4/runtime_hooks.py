@@ -1394,7 +1394,9 @@ class MistralLarge4SteadyDSAMetadata(DSAtrtllmAttentionMetadata):
                 if nb_s < bt_width:
                     self.block_table[s, nb_s:bt_width].fill_(-1)
             snap.raw_blocks[s, :] = cur_row
-        if churn_rows and self.indexer_k_cache_block_offsets.is_cuda:
+        if (
+            churn_rows or (ix_patches and not step_inputs.is_open())
+        ) and self.indexer_k_cache_block_offsets.is_cuda:
             ix_ev = getattr(self, "_ml4_ix_row_event", None)
             if ix_ev is None:
                 ix_ev = torch.cuda.Event()

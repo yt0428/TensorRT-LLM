@@ -1083,6 +1083,7 @@ def test_steady_dsa_metadata_b1_single_slot_churn_and_shrink(monkeypatch) -> Non
         def __init__(self, done: bool = False) -> None:
             self.done = done
             self.syncs = 0
+            self.records = 0
 
         def query(self) -> bool:
             return self.done
@@ -1091,6 +1092,11 @@ def test_steady_dsa_metadata_b1_single_slot_churn_and_shrink(monkeypatch) -> Non
             self.syncs += 1
             order.append("sync")
             self.done = True
+
+        def record(self, _stream=None) -> None:
+            self.records += 1
+            order.append("record")
+            self.done = False
 
     class _HostRowSpy:
         def __init__(self, buf: torch.Tensor, ev_ref: list[_FakeIxEvent]) -> None:
@@ -1108,6 +1114,7 @@ def test_steady_dsa_metadata_b1_single_slot_churn_and_shrink(monkeypatch) -> Non
 
     class _FakeCudaIx:
         is_cuda = True
+        device = torch.device("cpu")
 
         def __getitem__(self, key):
             return dev_ix[key]
@@ -1123,14 +1130,20 @@ def test_steady_dsa_metadata_b1_single_slot_churn_and_shrink(monkeypatch) -> Non
     monkeypatch.setattr(
         rh.step_inputs, "copy_", lambda dst, src: dst.copy_(getattr(src, "_view", src))
     )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev=None: None)
     host_kv[0, 0, 0, 5] = 15
     assert md._try_prepare_steady_dsa([384]) is True
-    assert order == ["sync", "write_host"] and ev1.syncs == 1 and dev_ix[0, 5].item() == 30
+    assert (
+        order == ["sync", "write_host", "record"]
+        and ev1.syncs == 1
+        and ev1.records == 1
+        and dev_ix[0, 5].item() == 30
+    )
 
     order.clear()
     host_kv[0, 0, 0, 6] = 16
     assert md._try_prepare_steady_dsa([448]) is True
-    assert order == ["write_host"] and ev1.syncs == 1
+    assert order == ["sync", "write_host", "record"] and ev1.syncs == 2 and ev1.records == 2
 
     ev2 = _FakeIxEvent(done=False)
     ev_ref[0] = md._ml4_ix_row_event = ev2
