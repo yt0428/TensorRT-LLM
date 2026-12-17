@@ -2226,3 +2226,119 @@ def test_rebind_job_clears_or_recovers_token_on_job_change(tmp_path: Path) -> No
         },
     )
     assert rebound_explicit["token"] == "explicit_tok_4444"
+
+
+def test_l2_allow_topology_scoped_disagg_exempt_from_locked_env_and_provenance(
+    tmp_path: Path,
+) -> None:
+    """L2_ALLOW_TOPOLOGY_SCOPED_DISAGG is a harness-only flag exempt from TCB locked_env checks."""
+    out_dir = tmp_path / "ms_out"
+    out_dir.mkdir(parents=True)
+    l2_file = out_dir / "l2" / "l2_accuracy.json"
+    l2_file.parent.mkdir(parents=True, exist_ok=True)
+    l2_file.write_text(json.dumps({"passed": True, "gsm8k": 0.925}), encoding="utf-8")
+
+    cfg = {"tensor_parallel_size": 8, "max_batch_size": 8}
+    spec = build_run_spec(
+        run_id="milestone-agg-tp8-1",
+        task_id="milestone-agg-tp8",
+        expected_commit_sha=COMMIT_A,
+        config_payload=cfg,
+        scenario_sha1=SCENARIO_SHA1,
+        exec_recipe_id="distilled_nvl72_gang_py_rsh",
+        expected_gpus=8,
+        deployment="agg",
+        locked_env={
+            "TRTLLM_LOCKED_MODE": "strict",
+            "L2_ALLOW_TOPOLOGY_SCOPED_DISAGG": "1",
+        },
+    )
+    # Compute-node provenance.json captures server env (TRTLLM_LOCKED_MODE) but omits
+    # the inline run_accuracy.sh flag L2_ALLOW_TOPOLOGY_SCOPED_DISAGG.
+    prov_path = out_dir / "provenance.json"
+    prov_path.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "commit_sha": COMMIT_A,
+                "config_sha256": spec.expected_config_sha256,
+                "nonce": spec.nonce,
+                "actual_gpus": 8,
+                "exec_recipe_sha1": spec.exec_recipe_sha1,
+                "env": {"TRTLLM_LOCKED_MODE": "strict"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    clean = inspect_collected_outputs(
+        out_dir, run_spec=spec, baseline_recipe_sha1=spec.exec_recipe_sha1
+    )
+    assert clean["provenance_ok"] is True
+    assert clean["tcb_ok"] is True
+    assert clean["violations"] == []
+
+    # A real locked server env mismatch must still fail closed.
+    prov_path.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "commit_sha": COMMIT_A,
+                "config_sha256": spec.expected_config_sha256,
+                "nonce": spec.nonce,
+                "actual_gpus": 8,
+                "exec_recipe_sha1": spec.exec_recipe_sha1,
+                "env": {"TRTLLM_LOCKED_MODE": "drifted"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad = inspect_collected_outputs(
+        out_dir, run_spec=spec, baseline_recipe_sha1=spec.exec_recipe_sha1
+    )
+    assert bad["provenance_ok"] is False
+    assert any("TRTLLM_LOCKED_MODE" in v for v in bad["violations"])
+
+    # submit_milestone_reconcile must also omit L2_ALLOW_TOPOLOGY_SCOPED_DISAGG from locked_env.
+    ws = tmp_path / "ws"
+    ops = OpsMemoryStore(ws / "ops_memory")
+    repo = _make_signed_repo(tmp_path)
+    spool_a = tmp_path / "spool_a"
+    spool_a.mkdir()
+    site_yaml, _, task_yaml = _write_site_and_task(tmp_path, repo, spool_a=spool_a)
+    task_spec = load_and_validate_task_yaml(task_yaml, site_path=site_yaml)
+    dispatched: list[RunRequest] = []
+
+    def _dispatch(req: RunRequest) -> ExecutorJobHandle:
+        dispatched.append(req)
+        return ExecutorJobHandle(
+            job_id=req.request_id,
+            watch_path=str(Path(req.out_dir) / "done.rc"),
+            site_id="site_alpha",
+            spool=str(spool_a),
+            token="tok-ms",
+        )
+
+    agent_exec = AgentDrivenExecutor(
+        task_spec=task_spec,
+        workspace=ws,
+        ops_memory=ops,
+        dispatch_fn=_dispatch,
+        site_config_paths=(site_yaml,),
+    )
+    agent_exec.submit_milestone_reconcile(
+        PerfTask(id="ms-agg", kind="milestone_reconcile", goal="l2 agg"),
+        commit_sha=COMMIT_A,
+        runner_dir=ws / "runner",
+        out_dir=ws / "milestones" / "ms-agg",
+        deployment="agg",
+        gpus=8,
+        extra_env={
+            "L2_ALLOW_TOPOLOGY_SCOPED_DISAGG": "1",
+            "SAFE_FLAG": "1",
+        },
+    )
+    ms_req = dispatched[-1]
+    assert ms_req.run_spec is not None
+    locked = dict(ms_req.run_spec.locked_env)
+    assert "L2_ALLOW_TOPOLOGY_SCOPED_DISAGG" not in locked
+    assert locked["SAFE_FLAG"] == "1"

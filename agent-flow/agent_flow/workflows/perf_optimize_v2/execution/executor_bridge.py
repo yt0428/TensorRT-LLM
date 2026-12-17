@@ -753,6 +753,7 @@ _NON_LOCKED_INFRA_ENV_KEYS = frozenset(
         "TMPDIR",
         "CUDA_DEVICE_MAX_CONNECTIONS",
         "NSYS_TRACE",
+        "L2_ALLOW_TOPOLOGY_SCOPED_DISAGG",
     }
 )
 _NON_LOCKED_INFRA_ENV_PREFIXES = ("UCX_", "OMPI_", "PMIX_", "NCCL_")
@@ -1431,7 +1432,13 @@ class AgentDrivenExecutor:
                     locked_env[str(k)] = str(v)
         locked_env.update(overlay_env)
         if extra_env:
-            locked_env.update({str(k): str(v) for k, v in extra_env.items() if str(k).strip()})
+            locked_env.update(
+                {
+                    str(k): str(v)
+                    for k, v in extra_env.items()
+                    if str(k).strip() and not _is_non_locked_infra_env_key(str(k))
+                }
+            )
         if unset_forced_al:
             locked_env.pop("TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS", None)
 
