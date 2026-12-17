@@ -163,6 +163,7 @@ from ..ops.attention.ssmax_q_absorb_rope import ssmax_q_absorb_rope
 from ..runtime_hooks import build_dep_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
+from .kernels.moe.sm103_2cta_moe_runner import Sm103UltraMoeExecutor
 from .ops.activation.silu_and_mul_fp8_quantize import silu_and_mul_fp8_quantize
 from .ops.activation.triton_widen_softcap import triton_widen_softcap
 from .ops.attention.flash_mla_sparse_ctx import flash_mla_sparse_ctx
@@ -213,6 +214,8 @@ _PREFILL_SKIP_EMPTY_MAX_ROWS = 8192
 # SM split for disjoint CUDA Green Contexts overlapping shared_mlp and a2a_moe_combine on GB300.
 _PREFILL_GREEN_SHARED_SMS = 120
 _PREFILL_GREEN_MIN_COMM_SMS = 16
+# Minimum max_num_tokens to enable context-only SM103a 2-CTA Ultra NVFP4 MoE on eager DEP workers.
+_SM103_ULTRA_MOE_MIN_MAX_TOKENS = 4096
 # Upper context workspace ceiling (1.125 GiB): holds one 1M-context request whole.
 _CTX_WORKSPACE_MAX_ROWS = 1 << 20
 # 64-head DEP small-delta crossover: above 128K KV, paged-FP8 decode beats dequant-gather + prefill.
@@ -292,6 +295,25 @@ def _routed_experts_permuted(
     return permuted, idx, g_weights
 
 
+def _use_sm103_ultra_ctx_moe(model_config: ModelConfig) -> bool:
+    """True on eager SM103 DEP context/prefill workers where 2-CTA SM103a Ultra NVFP4 MoE
+    replaces trtllmGen Sm100f cubins with zero decode/CUDA-graph impact."""
+    if (
+        bool(getattr(model_config, "use_cuda_graph", False))
+        or getattr(model_config, "spec_config", None) is not None
+        or int(getattr(model_config, "max_num_tokens", 0) or 0) < _SM103_ULTRA_MOE_MIN_MAX_TOKENS
+    ):
+        return False
+    cfg = model_config.pretrained_config
+    mapping = model_config.mapping
+    local_experts = cfg.n_routed_experts // mapping.moe_ep_size
+    return (
+        cfg.hidden_size % 256 == 0
+        and cfg.moe_intermediate_size % 256 == 0
+        and 1 <= local_experts <= 32
+    )
+
+
 def _routed_experts(
     core: "MistralLarge4DepModelingV2",
     m,
@@ -303,6 +325,22 @@ def _routed_experts(
 ) -> torch.Tensor:
     """Run this rank's NVFP4 expert window over dispatched rows in bounded chunks."""
     codes, scales, ids, weights = gathered
+    if getattr(core, "_use_sm103_ultra_moe", False) and core._sm103_moe is not None:
+        return core._sm103_moe.run(
+            codes,
+            scales,
+            ids,
+            weights,
+            m.fc1_w,
+            m.fc1_s,
+            m.fc2_w,
+            m.fc2_s,
+            m.out1_gate,
+            m.gscale2,
+            m.out2,
+            out=out,
+            call_tokens=core.expert_call_tokens,
+        )
     total = codes.shape[0]
     sf_row = scales.numel() // total
     call = core.expert_call_tokens
@@ -384,6 +422,7 @@ def _layer_views(core: "MistralLarge4DepModelingV2") -> list[SimpleNamespace]:
                 fc1_s=w[p + "fc1_s"],
                 fc2_w=w[p + "fc2_w"],
                 fc2_s=w[p + "fc2_s"],
+                gscale2=(1.0 / w[p + "isc2"]).contiguous(),
                 **vars(_moe_scalars(w[p + "isc1"], w[p + "isc2"], w[p + "ws2_13"], w[p + "ws2_2"])),
             )
         layers.append(
@@ -463,6 +502,8 @@ class MistralLarge4DepModelingV2(DecoderModel):
         self.local_experts = self.num_experts // mapping.moe_ep_size
         self.expert_offset = self.local_experts * mapping.moe_ep_rank
         self.rope_rows = model_config.max_seq_len or cfg.max_position_embeddings
+        self._use_sm103_ultra_moe = _use_sm103_ultra_ctx_moe(model_config)
+        self._sm103_moe: Sm103UltraMoeExecutor | None = None
 
         self.w = _weights.MODEL_WEIGHTS.declare(_weights.MODEL_WEIGHTS.dims(self))
 
@@ -515,6 +556,20 @@ class MistralLarge4DepModelingV2(DecoderModel):
                 _A2A_WORLDS,
                 self.dp_pg,
                 lamport_max_rows=lamport_rows,
+            )
+        if self._use_sm103_ultra_moe and self._sm103_moe is None:
+            t0 = time.monotonic()
+            self._sm103_moe = Sm103UltraMoeExecutor(
+                num_experts=self.num_experts,
+                top_k=self.topk,
+                local_experts=self.local_experts,
+                expert_offset=self.expert_offset,
+            )
+            self._sm103_moe.warmup(torch.device("cuda", dev), self.hidden, self.moe_inter)
+            logger.info(
+                "modeling_v2 Mistral Large 4 NVFP4: SM103a 2-CTA Ultra MoE compiled "
+                f"(local_experts={self.local_experts}, offset={self.expert_offset}, "
+                f"{time.monotonic() - t0:.1f} s)"
             )
         self._prefill = PrefillTarget(self)
         self._decode = DecodeTarget(self)
@@ -1221,7 +1276,12 @@ class PrefillTarget:
         del o
         gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
         del codes, scales, weights
-        if one_shot and sum(counts) <= core.expert_call_tokens and core.topk <= 4:
+        if (
+            one_shot
+            and sum(counts) <= core.expert_call_tokens
+            and core.topk <= 4
+            and not getattr(core, "_use_sm103_ultra_moe", False)
+        ):
             permuted, idx, g_weights = _routed_experts_permuted(core, m, gathered)
             del gathered
             if overlap:
@@ -1657,7 +1717,12 @@ class DecodeTarget:
         core = self.core
         m = L.moe
         one_shot = use_one_shot(counts, core.moe_comm)
-        use_sparse = one_shot and sum(counts) <= core.expert_call_tokens and core.topk <= 4
+        use_sparse = (
+            one_shot
+            and sum(counts) <= core.expert_call_tokens
+            and core.topk <= 4
+            and not getattr(core, "_use_sm103_ultra_moe", False)
+        )
         if not use_sparse:
             ids, weights = _own_routing(core, m, o)
             codes, scales = _own_codes(m, o)
