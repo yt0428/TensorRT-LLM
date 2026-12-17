@@ -41,8 +41,8 @@ from tensorrt_llm.llmapi.llm_args import (
 
 pytestmark = pytest.mark.cpu_only
 
-KVB850_CAP = 24100.0
-KVB850_CREF = 208618.0
+KVB850_CAP = 37000.0
+KVB850_CREF = 82100.0
 CONTEXT_INIT = LlmRequestState.CONTEXT_INIT.value
 GEN_IN_PROGRESS = LlmRequestState.GENERATION_IN_PROGRESS.value
 
@@ -195,58 +195,57 @@ def _make_scheduler(
 
 def test_runtime_hooks_arming_matrix():
     assert RuntimeHooks().context_kv_cost_budget is None
+    assert RuntimeHooks().prompts_to_owners is False
 
     def _m(tp_size, adp=True):
         return SimpleNamespace(local_rank=0, enable_attention_dp=adp, tp_size=tp_size)
 
-    assert build_dep_runtime_hooks(mapping=_m(8), use_cuda_graph=False).context_kv_cost_budget == (
-        KVB850_CAP,
-        KVB850_CREF,
+    dep8_eager = build_dep_runtime_hooks(mapping=_m(8), use_cuda_graph=False)
+    assert dep8_eager.context_kv_cost_budget == (KVB850_CAP, KVB850_CREF)
+    assert dep8_eager.prompts_to_owners is True
+
+    dep16_eager = build_dep_runtime_hooks(mapping=_m(16), use_cuda_graph=False)
+    assert dep16_eager.context_kv_cost_budget == (KVB850_CAP, KVB850_CREF)
+    assert dep16_eager.prompts_to_owners is True
+
+    dep8_graph = build_dep_runtime_hooks(mapping=_m(8), use_cuda_graph=True)
+    assert dep8_graph.context_kv_cost_budget is None
+    assert dep8_graph.prompts_to_owners is False
+
+    dep16_graph = build_dep_runtime_hooks(mapping=_m(16), use_cuda_graph=True)
+    assert dep16_graph.context_kv_cost_budget is None
+    assert dep16_graph.prompts_to_owners is False
+
+    dep4_eager = build_dep_runtime_hooks(mapping=_m(4), use_cuda_graph=False)
+    assert dep4_eager.context_kv_cost_budget is None
+    assert dep4_eager.prompts_to_owners is True
+    dep8_no_adp = build_dep_runtime_hooks(
+        mapping=_m(8, adp=False), use_cuda_graph=False, enable_attention_dp=False
     )
-    assert build_dep_runtime_hooks(mapping=_m(16), use_cuda_graph=False).context_kv_cost_budget == (
-        KVB850_CAP,
-        KVB850_CREF,
-    )
-    assert (
-        build_dep_runtime_hooks(mapping=_m(8), use_cuda_graph=True).context_kv_cost_budget is None
-    )
-    assert (
-        build_dep_runtime_hooks(mapping=_m(16), use_cuda_graph=True).context_kv_cost_budget is None
-    )
-    assert (
-        build_dep_runtime_hooks(mapping=_m(4), use_cuda_graph=False).context_kv_cost_budget is None
-    )
-    assert (
-        build_dep_runtime_hooks(
-            mapping=_m(8, adp=False), use_cuda_graph=False, enable_attention_dp=False
-        ).context_kv_cost_budget
-        is None
-    )
+    assert dep8_no_adp.context_kv_cost_budget is None
+    assert dep8_no_adp.prompts_to_owners is False
+
     assert (
         build_dep_runtime_hooks(mapping=_m(None), use_cuda_graph=False).context_kv_cost_budget
         is None
     )
-    assert (
-        build_tp_runtime_hooks(
-            mapping=_m(8, adp=False), use_cuda_graph=False
-        ).context_kv_cost_budget
-        is None
-    )
-    assert (
-        build_tep_runtime_hooks(
-            mapping=_m(8, adp=False), use_cuda_graph=False
-        ).context_kv_cost_budget
-        is None
-    )
+    tp_hooks = build_tp_runtime_hooks(mapping=_m(8, adp=False), use_cuda_graph=False)
+    assert tp_hooks.context_kv_cost_budget is None
+    assert tp_hooks.prompts_to_owners is False
+
+    tep_hooks = build_tep_runtime_hooks(mapping=_m(8, adp=False), use_cuda_graph=False)
+    assert tep_hooks.context_kv_cost_budget is None
+    assert tep_hooks.prompts_to_owners is False
 
 
 @pytest.mark.parametrize(
     ("c_cur", "expected_min_u", "expected_max_u"),
     [
-        (0, 16384, 24100),
-        (100_000, 15880, 15884),
-        (450_000, 7587, 7591),
-        (1_048_576, 3990, 3994),
+        (0, 31104, 31108),
+        (95_114, 16384, 16385),
+        (100_000, 15978, 15982),
+        (450_000, 5676, 5680),
+        (1_048_576, 2681, 2685),
     ],
 )
 def test_budget_tracker_quadratic_root_and_hold_release(
@@ -279,10 +278,20 @@ def test_scheduler_cold_t0_unclamped_high_c_clamped_and_multi_req_packing():
     assert [r.py_request_id for r in out_cold.context_requests] == [1]
     assert cold_req.context_chunk_size == 16384
 
+    boundary_req = _make_ctx_req(101, c_cur=95_114, remaining=32768)
+    out_boundary = sched.schedule_request([boundary_req], set())
+    assert [r.py_request_id for r in out_boundary.context_requests] == [101]
+    assert boundary_req.context_chunk_size == 16384
+
+    above_boundary_req = _make_ctx_req(102, c_cur=95_115, remaining=32768)
+    out_above_boundary = sched.schedule_request([above_boundary_req], set())
+    assert [r.py_request_id for r in out_above_boundary.context_requests] == [102]
+    assert above_boundary_req.context_chunk_size == 16352
+
     high_c_req = _make_ctx_req(2, c_cur=450_000, remaining=16384)
     out_high = sched.schedule_request([high_c_req], set())
     assert [r.py_request_id for r in out_high.context_requests] == [2]
-    assert high_c_req.context_chunk_size == 7584
+    assert high_c_req.context_chunk_size == 5664
     assert high_c_req.context_chunk_size % 32 == 0
 
     req_a = _make_ctx_req(3, c_cur=450_000, remaining=4000)
@@ -313,7 +322,7 @@ def test_starved_pass2_protected_by_proportional_kv_cost_hold():
     starved_a.py_ctx_sched_since_iter = 0
     starved_b = _make_ctx_req(11, c_cur=400_000, remaining=16384, uncached_estimate=16384)
     starved_b.py_ctx_sched_since_iter = 1
-    # Many short high-C requests in Pass 1 that would consume all 24100 eff tokens without kv_cost_held.
+    # Many short high-C requests in Pass 1 that would consume all 37000 eff tokens without kv_cost_held.
     shorts = [
         _make_ctx_req(20 + i, c_cur=400_000, remaining=1024, uncached_estimate=1024)
         for i in range(12)
@@ -325,9 +334,30 @@ def test_starved_pass2_protected_by_proportional_kv_cost_hold():
     scheduled_ids = [r.py_request_id for r in out.context_requests]
     assert 10 in scheduled_ids
     assert 11 in scheduled_ids
-    assert starved_a.context_chunk_size >= 2048
-    assert starved_b.context_chunk_size >= 2048
+    assert starved_a.context_chunk_size >= 1536
+    assert starved_b.context_chunk_size >= 1536
     assert len(scheduled_ids) < 2 + len(shorts)
+
+    # Four simultaneously starved 1M-context requests in Pass 2 must all make chunked progress.
+    mgr_1m = _make_kv_mgr(tokens_per_block=32)
+    sched_1m = _make_scheduler(
+        mgr_1m,
+        context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+        context_starvation_iterations=64,
+    )
+    sched_1m._sched_iter = 100
+    starved_1m = [
+        _make_ctx_req(100 + i, c_cur=1_048_576, remaining=16384, uncached_estimate=16384)
+        for i in range(4)
+    ]
+    for i, req in enumerate(starved_1m):
+        req.py_ctx_sched_since_iter = i
+    short_1m = _make_ctx_req(200, c_cur=1_048_576, remaining=1024, uncached_estimate=1024)
+    short_1m.py_ctx_sched_since_iter = 99
+    out_1m = sched_1m.schedule_request([*starved_1m, short_1m], set())
+    assert [r.py_request_id for r in out_1m.context_requests] == [100, 101, 102, 103]
+    assert [r.context_chunk_size for r in starved_1m] == [1024, 288, 672, 672]
+    assert all(r.context_chunk_size >= 288 and r.context_chunk_size % 32 == 0 for r in starved_1m)
 
 
 def test_min_floor_uses_ctx_requests_committed_not_num_requests():
@@ -366,21 +396,21 @@ def test_deferred_and_disk_onboard_requests_do_not_leak_kv_cost_and_stop_probe_w
         exact_context_demotion=True,
     )
     demoted = _make_ctx_req(1, c_cur=0, remaining=512, uncached_estimate=512)
-    follower = _make_ctx_req(2, c_cur=450_000, remaining=7584, uncached_estimate=7584)
+    follower = _make_ctx_req(2, c_cur=450_000, remaining=5664, uncached_estimate=5664)
     out_demote = sched_demote.schedule_request([demoted, follower], set())
     assert [r.py_request_id for r in out_demote.context_requests] == [2]
-    assert follower.context_chunk_size == 7584
+    assert follower.context_chunk_size == 5664
 
     # (b) Disk-deferred request leaks zero KV-cost; once exhausted, trailing requests skip disk check.
     mgr_disk = _make_kv_mgr(tokens_per_block=32, disk_defer_ids={10})
     sched_disk = _make_scheduler(mgr_disk)
-    r_disk = _make_ctx_req(10, c_cur=450_000, remaining=8192)
-    r_full = _make_ctx_req(11, c_cur=450_000, remaining=16384)
-    r_tail = _make_ctx_req(12, c_cur=450_000, remaining=4096)
+    r_disk = _make_ctx_req(10, c_cur=451_000, remaining=8192)
+    r_full = _make_ctx_req(11, c_cur=451_000, remaining=16384)
+    r_tail = _make_ctx_req(12, c_cur=451_000, remaining=4096)
 
     out_disk = sched_disk.schedule_request([r_disk, r_full, r_tail], set())
     assert [r.py_request_id for r in out_disk.context_requests] == [11]
-    assert r_full.context_chunk_size == 7584
+    assert r_full.context_chunk_size == 5664
     probed_ids = [
         call.args[0].py_request_id
         for call in mgr_disk.should_defer_context_for_disk_onboard.call_args_list

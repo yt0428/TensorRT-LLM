@@ -1633,7 +1633,7 @@ def _build_runtime_hooks(
         _DEP_HBM_PLANNERS.add(admission_planner)
     tp_size = getattr(mapping, "tp_size", 0)
     kv_cost_budget: Optional[tuple[float, float]] = (
-        (24100.0, 208618.0)
+        (37000.0, 82100.0)
         if enable_attention_dp and not graph_worker and isinstance(tp_size, int) and tp_size >= 8
         else None
     )
@@ -1656,6 +1656,7 @@ def _build_runtime_hooks(
         perf_metrics_timing_side_stream=True,
         kv_balanced_admission_planner=admission_planner,
         context_kv_cost_budget=kv_cost_budget,
+        prompts_to_owners=enable_attention_dp and not graph_worker,
     )
 
 
