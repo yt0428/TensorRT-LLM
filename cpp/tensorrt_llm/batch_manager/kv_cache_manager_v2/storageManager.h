@@ -358,6 +358,10 @@ public:
     //! Update in-flight disk batch records when an UncommittedPage converts into a CommittedPage.
     void rebindPageInDiskBatches(Page const* oldPage, SharedPtr<Page> const& newPage) noexcept;
 
+    //! Promote a host-only committed page (priority in [coldTierOffloadMinPriority, diskOffloadMinPriority)) to the
+    //! default keep priority when a cache locks it for reuse.
+    void promoteOnReuseLock(Page& page);
+
     //! Settle completed disk transfers: return deferred slots whose I/O landed, and mark/detach failed pages.
     void reapDiskIo();
 
@@ -910,6 +914,9 @@ private:
     bool promoteIfPending(RetainedCopy const& copy) const;
     bool mDiskWriteThrough{false};              // any disk tier writes through
     TypedVec<CacheLevel, bool> mWriteThroughAt; // per level: writeThrough of that disk tier
+    TypedVec<CacheLevel, Priority> mDiskOffloadMinPriorityAt;
+    Priority mDiskPromoteBelowPriority{0};
+    Priority mDiskPromoteTargetPriority{0};
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

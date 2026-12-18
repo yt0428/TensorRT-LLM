@@ -2639,4 +2639,207 @@ TEST_F(KvCacheManagerV2DiskIoTest, FullDiskHeldPressureReclaimsBypassedPagesWith
     held->close();
 }
 
+TEST_F(KvCacheManagerV2DiskIoTest, DiskOffloadMinPriorityValidation)
+{
+    for (int valid : {0, 1, 35, 45, 50, 100})
+    {
+        auto disk = defaultAsyncDiskConfig();
+        disk.offloadMinPriority = valid;
+        auto config = makeHostDiskTierConfig(std::move(disk));
+        EXPECT_NO_THROW(config.validate());
+    }
+    for (int invalid : {-1, -42, 101, 200})
+    {
+        auto disk = defaultAsyncDiskConfig();
+        disk.offloadMinPriority = invalid;
+        auto config = makeHostDiskTierConfig(std::move(disk));
+        EXPECT_THROW(config.validate(), std::invalid_argument);
+    }
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, P40FlatSkipsWriteThroughAndDropsAtHostEviction)
+{
+    DiskCacheTierConfig disk{4 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.directIo = false;
+    disk.writeThrough = true;
+    disk.offloadMinPriority = 45;
+
+    auto config = makeHostDiskTierConfig(std::move(disk));
+    config.coldTierOffloadMinPriority = 35;
+    mManager = std::make_shared<KvCacheManager>(std::move(config));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+
+    std::vector<TokenIdExt> tokens;
+    auto const span = makeTokenSpan(tokens, 16, /*firstToken=*/3100);
+    auto source
+        = mManager->createKvCache({}, {}, mNextCacheId++, [](BlockOrdinal, LifeCycleId) { return Priority{40}; });
+    ASSERT_TRUE(source->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(source->resize(16));
+    source->commit(span);
+    std::vector<CommittedPage*> pages;
+    for (auto const& block : source->blocks())
+    {
+        if (block.treeBlock && block.treeBlock->getPage(mLifeCycle) != nullptr)
+        {
+            pages.push_back(block.treeBlock->getPage(mLifeCycle));
+        }
+    }
+    ASSERT_EQ(pages.size(), 4U);
+    for (auto const* p : pages)
+    {
+        EXPECT_EQ(p->priority(), Priority{40});
+    }
+    source->close();
+
+    // GPU -> Host eviction: prio=40 >= 35 enters Host, but < 45 skips Disk write-through.
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        storage().flushDiskIo();
+    }
+    EXPECT_EQ(storage().diskCopyCounters().writeThroughPages, 0U);
+    for (auto const* p : pages)
+    {
+        EXPECT_EQ(p->cacheLevel, kHostLevel);
+    }
+
+    // Host eviction: prio=40 < 45 is dropped directly at Host with 0 Disk writes.
+    size_t droppedAtHost = 0;
+    DropRecorder dropRecorder = [&](std::vector<SharedPtr<Page>> const& dropped, CacheLevel level)
+    {
+        if (level == kHostLevel)
+        {
+            droppedAtHost += dropped.size();
+        }
+    };
+    {
+        auto const apiLock = mManager->lockExclusive();
+        auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
+        TypedVec<PoolGroupIndex, SlotCount> goals(storage().numPoolGroups(kHostLevel), SlotCount{0});
+        goals[hostGroup] = storage().getStatistics(kHostLevel, hostGroup).total;
+        storage().prepareFreeSlots(kHostLevel, goals, {}, dropRecorder);
+        storage().flushDiskIo();
+    }
+    EXPECT_EQ(droppedAtHost, 4U);
+    auto const ioStats = mManager->getAndResetDiskIoStats();
+    EXPECT_EQ(ioStats.writeOps, 0U);
+    EXPECT_EQ(ioStats.writeBytes, 0U);
+    auto const diskGroup = storage().getPoolGroupIndex(kDiskLevel, mLifeCycle);
+    EXPECT_EQ(storage().getStatistics(kDiskLevel, diskGroup).evictable, 0);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, P40FlatFlatLruOrderingAndPromoteOnReuseLock)
+{
+    DiskCacheTierConfig disk{4 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.directIo = false;
+    disk.writeThrough = true;
+    disk.offloadMinPriority = 45;
+
+    auto config = makeHostDiskTierConfig(std::move(disk));
+    config.coldTierOffloadMinPriority = 35;
+    mManager = std::make_shared<KvCacheManager>(std::move(config));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+
+    // Commit one prio=50 block first (older), then one prio=40 block second (newer).
+    std::vector<TokenIdExt> tokens50;
+    auto const span50 = makeTokenSpan(tokens50, 4, /*firstToken=*/4100);
+    auto c50 = mManager->createKvCache({}, {}, mNextCacheId++, [](BlockOrdinal, LifeCycleId) { return Priority{50}; });
+    ASSERT_TRUE(c50->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(c50->resize(4));
+    c50->commit(span50);
+    auto* page50 = c50->blocks().front().treeBlock->getPage(mLifeCycle);
+    ASSERT_NE(page50, nullptr);
+    c50->close();
+
+    // Evict page50 to Host first so it enters Host LRU ahead of page40.
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        storage().flushDiskIo();
+    }
+    EXPECT_EQ(page50->cacheLevel, kHostLevel);
+
+    std::vector<TokenIdExt> tokens40;
+    auto const span40 = makeTokenSpan(tokens40, 4, /*firstToken=*/4200);
+    auto c40 = mManager->createKvCache({}, {}, mNextCacheId++, [](BlockOrdinal, LifeCycleId) { return Priority{40}; });
+    ASSERT_TRUE(c40->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(c40->resize(4));
+    c40->commit(span40);
+    auto* page40 = c40->blocks().front().treeBlock->getPage(mLifeCycle);
+    ASSERT_NE(page40, nullptr);
+    c40->close();
+
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        storage().flushDiskIo();
+    }
+    EXPECT_EQ(page40->cacheLevel, kHostLevel);
+    EXPECT_EQ(page40->priority(), Priority{40});
+
+    // Evict exactly 1 slot from Host: flat-LRU bucket [35,50)->50 must evict older page50 first, NOT newer page40!
+    {
+        auto const apiLock = mManager->lockExclusive();
+        auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
+        auto const hostStats = storage().getStatistics(kHostLevel, hostGroup);
+        TypedVec<PoolGroupIndex, SlotCount> goals(storage().numPoolGroups(kHostLevel), SlotCount{0});
+        goals[hostGroup] = hostStats.free + SlotCount{1};
+        storage().prepareFreeSlots(kHostLevel, goals);
+        storage().flushDiskIo();
+    }
+    EXPECT_EQ(page50->cacheLevel, kDiskLevel);
+    EXPECT_EQ(page40->cacheLevel, kHostLevel);
+
+    // Reuse page40 via resume(): batchedLockPages() promotes committed prio=40 -> 50 while LOCKED.
+    auto const wtBefore = storage().diskCopyCounters().writeThroughPages;
+    {
+        auto reader = mManager->createKvCache({}, span40, mNextCacheId++);
+        ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(mStream)));
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+        EXPECT_EQ(page40->priority(), Priority{50});
+        reader->close();
+    }
+    EXPECT_EQ(page40->priority(), Priority{50});
+
+    // Now evicting promoted page40 from GPU->Host must trigger Disk write-through.
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        storage().flushDiskIo();
+    }
+    EXPECT_GT(storage().diskCopyCounters().writeThroughPages, wtBefore);
+    EXPECT_EQ(page40->cacheLevel, kHostLevel);
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, P40FlatUncommittedPageNotPromotedOnPreemption)
+{
+    DiskCacheTierConfig disk{4 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.directIo = false;
+    disk.writeThrough = true;
+    disk.offloadMinPriority = 45;
+
+    auto config = makeHostDiskTierConfig(std::move(disk));
+    config.coldTierOffloadMinPriority = 35;
+    mManager = std::make_shared<KvCacheManager>(std::move(config));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+
+    auto cache
+        = mManager->createKvCache({}, {}, mNextCacheId++, [](BlockOrdinal, LifeCycleId) { return Priority{40}; });
+    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(cache->resize(4));
+    EXPECT_EQ(cache->getPagePriorities(mLifeCycle), (std::vector<Priority>{Priority{40}}));
+
+    // Preempt (suspend) and resume uncommitted page: priority must remain 40 (not promoted to 50).
+    cache->suspend();
+    ASSERT_TRUE(cache->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    EXPECT_EQ(cache->getPagePriorities(mLifeCycle), (std::vector<Priority>{Priority{40}}));
+    cache->close();
+}
+
 } // namespace

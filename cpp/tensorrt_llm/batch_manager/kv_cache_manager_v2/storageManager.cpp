@@ -723,6 +723,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     mKeepCopyAfterRestoreAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
     mProtectedCopyFractionAt = TypedVec<CacheLevel, float>(numCacheLevels(), 1.0F);
     mWriteThroughAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
+    mDiskOffloadMinPriorityAt = TypedVec<CacheLevel, Priority>(numCacheLevels(), 0);
     mHostReserveFractionAt = TypedVec<CacheLevel, float>(numCacheLevels(), 0.0F);
     mMaxPendingWriteBytesAt = TypedVec<CacheLevel, size_t>(numCacheLevels(), size_t{8} << 30);
     for (CacheLevel level{0}; level < config.cacheTiers.size(); ++level)
@@ -733,6 +734,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             mLockStepDiskIo = mLockStepDiskIo || disk->lockStepDiskIo;
             mKeepCopyAfterRestoreAt[level] = disk->keepCopyAfterRestore;
             mProtectedCopyFractionAt[level] = disk->protectedCopyFraction;
+            mDiskOffloadMinPriorityAt[level] = disk->offloadMinPriority;
             mHostReserveFractionAt[level] = disk->hostReserveFraction;
             mMaxPendingWriteBytesAt[level] = disk->maxPendingWriteBytes;
             // Write-through copies pages as they are evicted into the host tier right above this disk tier. Without
@@ -747,6 +749,15 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             }
             mWriteThroughAt[level] = disk->writeThrough && hostAbove;
             mDiskWriteThrough = mDiskWriteThrough || mWriteThroughAt[level];
+            if (hostAbove && disk->offloadMinPriority > mColdTierOffloadMinPriority)
+            {
+                Priority const promoteTarget = std::min(kPriorityMax, std::max(disk->offloadMinPriority, Priority{50}));
+                mDiskPromoteBelowPriority = std::max(mDiskPromoteBelowPriority, disk->offloadMinPriority);
+                mDiskPromoteTargetPriority = std::max(mDiskPromoteTargetPriority, promoteTarget);
+                mLevels.at(kHotLevel).controller.setFlatPriorityRange(mColdTierOffloadMinPriority, promoteTarget);
+                mLevels.at(CacheLevel{level.value() - 1})
+                    .controller.setFlatPriorityRange(mColdTierOffloadMinPriority, promoteTarget);
+            }
             configureAsyncDiskIo(static_cast<size_t>(disk->numIoThreads)); // validate() rejects negative values
         }
     }
@@ -1975,6 +1986,20 @@ std::shared_ptr<DiskIoTicket> StorageManager::pendingDiskWriteTicket(Page const&
     return nullptr;
 }
 
+void StorageManager::promoteOnReuseLock(Page& page)
+{
+    if (mDiskPromoteBelowPriority == 0 || !page.isCommitted())
+    {
+        return;
+    }
+    Priority const prio = page.priority();
+    if (prio >= mColdTierOffloadMinPriority && prio < mDiskPromoteBelowPriority && prio < mDiskPromoteTargetPriority)
+    {
+        TLLM_CHECK_DEBUG(!page.scheduledForEviction() && page.status() == PageStatus::LOCKED);
+        updatePriority(page, mDiskPromoteTargetPriority);
+    }
+}
+
 void StorageManager::writeThroughToDisk(CacheLevel hostLevel, std::vector<SharedPtr<Page>> const& pages)
 {
     CacheLevel const diskLevel = hostLevel + 1;
@@ -1983,10 +2008,11 @@ void StorageManager::writeThroughToDisk(CacheLevel hostLevel, std::vector<Shared
     {
         return;
     }
+    Priority const minDiskPrio = mDiskOffloadMinPriorityAt.at(diskLevel);
     std::map<LayerGroupId, std::vector<SharedPtr<Page>>> batches;
     for (auto const& page : pages)
     {
-        if (page->cacheLevel == hostLevel && hasFinalContent(*page)
+        if (page->cacheLevel == hostLevel && hasFinalContent(*page) && page->priority() >= minDiskPrio
             && mRetainedByPage.find(page.get()) == mRetainedByPage.end())
         {
             batches[getMigrationBatchingLayerGroupId(diskLevel, hostLevel, page->lifeCycle)].push_back(page);
@@ -2430,8 +2456,12 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         for (auto iter = pages.begin(); iter != pages.end();)
         {
             auto const& page = *iter;
-            if (page->cacheLevel == kHotLevel && page->status() == PageStatus::DROPPABLE
-                && page->priority() < mColdTierOffloadMinPriority)
+            bool const dropAtHot = page->cacheLevel == kHotLevel && page->status() == PageStatus::DROPPABLE
+                && page->priority() < mColdTierOffloadMinPriority;
+            bool const dropAtHostForDisk = cacheTier(lvlId) == CacheTier::DISK && page->cacheLevel < lvlId
+                && cacheTier(page->cacheLevel) == CacheTier::HOST_MEM && page->status() == PageStatus::DROPPABLE
+                && page->priority() < mDiskOffloadMinPriorityAt.at(lvlId) && !hasRetainedCopy(*page, lvlId);
+            if (dropAtHot || dropAtHostForDisk)
             {
                 belowOffloadThreshold.at(page->lifeCycle).push_back(std::move(*iter));
                 iter = pages.erase(iter);
@@ -2928,13 +2958,25 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
             recordDroppedPage(*page);
         }
     }
-    if (dropRecorder)
-        for (auto const& pages : belowOffloadThreshold)
-            if (!pages.empty())
-                dropRecorder(pages, kHotLevel);
     for (auto const& pages : belowOffloadThreshold)
     {
-        recordDroppedPages(pages, true);
+        if (pages.empty())
+        {
+            continue;
+        }
+        std::map<CacheLevel, std::vector<SharedPtr<Page>>> byLevel;
+        for (auto const& page : pages)
+        {
+            byLevel[page->cacheLevel].push_back(page);
+        }
+        for (auto const& [fromLevel, levelPages] : byLevel)
+        {
+            if (dropRecorder)
+            {
+                dropRecorder(levelPages, fromLevel);
+            }
+            recordDroppedPages(levelPages, true);
+        }
     }
     restoreBelowThreshold.cancel();
 }

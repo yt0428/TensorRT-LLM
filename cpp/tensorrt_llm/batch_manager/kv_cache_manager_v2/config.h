@@ -130,6 +130,11 @@ struct DiskCacheTierConfig
     //! release freed slots immediately with their ready event so eviction and drop counts cannot diverge across ranks.
     bool lockStepDiskIo = false;
 
+    //! Unreferenced host pages below this priority skip write-through and drop on host eviction instead of writing
+    //! to this disk tier. When above coldTierOffloadMinPriority, pages in [coldTierOffloadMinPriority,
+    //! offloadMinPriority) share the default keep eviction bucket on GPU/host and promote on first reuse lock.
+    Priority offloadMinPriority = 0;
+
     [[nodiscard]] CacheTier tier() const noexcept
     {
         return CacheTier::DISK;

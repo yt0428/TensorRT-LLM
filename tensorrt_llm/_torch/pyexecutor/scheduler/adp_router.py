@@ -1368,6 +1368,11 @@ class ConversationAwareADPRouter(ADPRouter):
         self._max_sessions = max(1, int(max_sessions))
         self._fair_share_multiplier = max(1.0, float(fair_share_multiplier))
         self._round_robin_cursor = 0
+        # Broadcast-deterministic per-rank write/read pressure trackers (R1c_JOINT_WR_GUARD):
+        # updated strictly from broadcast requests + _conv_last_prompt so all ranks agree.
+        self._rank_cum_write_tokens: list[float] = []
+        self._rank_read_ema_tokens: list[float] = []
+        self._read_ema_decay: float = math.exp(-1.0 / 600.0)
 
     def create_rank_state(
         self,
@@ -1581,6 +1586,27 @@ class ConversationAwareADPRouter(ADPRouter):
         waiting_queue.mark_admitted(chosen)
         return chosen, placement
 
+    def _ensure_wr_guard_state(self, tp_size: int) -> None:
+        if len(self._rank_cum_write_tokens) != tp_size:
+            self._rank_cum_write_tokens = [0.0] * tp_size
+            self._rank_read_ema_tokens = [0.0] * tp_size
+
+    def _record_wr_guard_placement(
+        self, req_item: RequestQueueItem, rank: int, tp_size: int
+    ) -> None:
+        if self._new_conv_placement != "least_prefill" or req_item.request is None:
+            return
+        self._ensure_wr_guard_state(tp_size)
+        prompt_len = _item_num_input_tokens(req_item)
+        u_est = getattr(req_item.request, "py_uncached_prefill_tokens", None)
+        unmatched = prompt_len if u_est is None else max(0, min(int(u_est), prompt_len))
+        matched = max(0, prompt_len - unmatched)
+        decay = self._read_ema_decay
+        for i in range(tp_size):
+            self._rank_read_ema_tokens[i] *= decay
+        self._rank_read_ema_tokens[rank] += float(matched)
+        self._rank_cum_write_tokens[rank] += float(max(unmatched, 32))
+
     def _pick_rank(self, num_active: List[int], token_load: List[int], soft_cap: int) -> int:
         """``new_conv_placement`` over all ranks, preferring ranks under ``soft_cap``.
 
@@ -1589,6 +1615,37 @@ class ConversationAwareADPRouter(ADPRouter):
         tp_size = len(num_active)
         preferred = [r for r in range(tp_size) if num_active[r] < soft_cap]
         cands = preferred or list(range(tp_size))
+        if (
+            self._new_conv_placement == "least_prefill"
+            and len(self._rank_cum_write_tokens) == tp_size
+        ):
+            total_w = sum(self._rank_cum_write_tokens)
+            total_r = sum(self._rank_read_ema_tokens)
+            if total_w > 0.0 or total_r > 0.0:
+                min_tok = min(token_load[r] for r in cands)
+                elig = [r for r in cands if token_load[r] <= min_tok + 16384] or cands
+                mw = max(total_w / tp_size, 1.0)
+                mr = max(total_r / tp_size, 1.0)
+                node_ranks = 4 if tp_size >= 8 and tp_size % 4 == 0 else tp_size
+                num_nodes = max(1, tp_size // node_ranks)
+                node_w = [
+                    sum(self._rank_cum_write_tokens[n * node_ranks : (n + 1) * node_ranks])
+                    for n in range(num_nodes)
+                ]
+                mnw = max(sum(node_w) / num_nodes, 1.0)
+                rank = min(
+                    elig,
+                    key=lambda r: (
+                        2.0 * (node_w[r // node_ranks] / mnw - 1.0)
+                        + 0.5 * (self._rank_cum_write_tokens[r] / mw - 1.0)
+                        + 0.6 * (self._rank_read_ema_tokens[r] / mr - 1.0),
+                        token_load[r],
+                        num_active[r],
+                        (r - self._round_robin_cursor) % tp_size,
+                    ),
+                )
+                self._round_robin_cursor = (rank + 1) % tp_size
+                return rank
         if self._new_conv_placement in ("least_tokens", "least_prefill"):
             rank = min(
                 cands,
@@ -1639,6 +1696,9 @@ class ConversationAwareADPRouter(ADPRouter):
             ):
                 all_ranks_num_active_requests[target_dp_rank] += 1
                 self._publish_uncached_prefill_estimate(req_item, target_dp_rank, None)
+                self._record_wr_guard_placement(
+                    req_item, target_dp_rank, len(all_ranks_num_active_requests)
+                )
                 all_ranks_new_requests[target_dp_rank].append(req_item)
                 if conv_id is not None:
                     self._record_target_rank(conv_id, target_dp_rank)
@@ -1668,6 +1728,7 @@ class ConversationAwareADPRouter(ADPRouter):
                 continue
             self._record_target_rank(self._conversation_id(req_item), rank)  # LRU touch
             self._publish_uncached_prefill_estimate(req_item, rank, rank)
+            self._record_wr_guard_placement(req_item, rank, tp_size)
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
 
@@ -1688,6 +1749,7 @@ class ConversationAwareADPRouter(ADPRouter):
                 unreserved.append(req_item)
                 continue
             self._publish_uncached_prefill_estimate(req_item, rank, rank)
+            self._record_wr_guard_placement(req_item, rank, tp_size)
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
             self._record_target_rank(self._conversation_id(req_item), rank)
@@ -1769,6 +1831,7 @@ class ConversationAwareADPRouter(ADPRouter):
                     self._record_target_rank(conv_id, rank)
 
             self._publish_uncached_prefill_estimate(req_item, rank, home_rank)
+            self._record_wr_guard_placement(req_item, rank, tp_size)
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
             if by_tokens:

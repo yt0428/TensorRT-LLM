@@ -1180,6 +1180,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
             logprobs_mode)  # handle passed a raw string
         self.py_disaggregated_params = None
         self.py_conversation_params = None
+        self.py_scheduling_params = None
         # Prompt tokens beyond the conversation's previous turn, set by the
         # conversation-aware attention-DP router; None when not estimated.
         self.py_uncached_prefill_tokens: int | None = None
@@ -1591,6 +1592,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         child.py_original_end_id = self.py_original_end_id
         child.py_disaggregated_params = deepcopy(self.py_disaggregated_params)
         child.py_conversation_params = deepcopy(self.py_conversation_params)
+        child.py_scheduling_params = deepcopy(self.py_scheduling_params)
         child.py_kv_hints = self.py_kv_hints
         child.py_uncached_prefill_tokens = self.py_uncached_prefill_tokens
         child.py_disable_speculative_decoding = self.py_disable_speculative_decoding
@@ -2156,6 +2158,7 @@ def executor_request_to_llm_request(
     llm_request.py_original_end_id = inputs.original_end_id
     llm_request.py_disaggregated_params = inputs.disaggregated_params
     llm_request.py_conversation_params = inputs.conversation_params
+    llm_request.py_scheduling_params = inputs.scheduling_params
     # Published by the attention-DP router before this conversion, if at all.
     llm_request.py_uncached_prefill_tokens = inputs.uncached_prefill_tokens
     llm_request.py_kv_hints = inputs.kv_hints

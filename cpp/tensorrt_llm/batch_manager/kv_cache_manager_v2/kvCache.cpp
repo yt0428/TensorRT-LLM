@@ -1084,18 +1084,15 @@ bool KvCache::prefetch(CacheLevel target, int64_t* blocksMigrated)
 
     LifeCycleId const numLifeCycles = storageMgr.numLifeCycles();
     TypedVec<CacheLevel, std::vector<SharedPtr<Page>>> pagesByDestination(numTiers);
-    std::set<Page*> seen;
+    uint64_t const visit = storageMgr.nextVisitStamp();
     for (auto const& activePage : _activePages())
     {
         auto page = _page(activePage.ordinal, activePage.beamIdx, activePage.lcId);
-        if (!page)
+        if (!page || page->cacheLevel < target || page->visitStamp == visit)
         {
             continue;
         }
-        if (page->cacheLevel < target || !seen.insert(page.get()).second)
-        {
-            continue;
-        }
+        page->visitStamp = visit;
         pagesByDestination.at(target).push_back(std::move(page));
     }
 

@@ -33,6 +33,7 @@ lifecycle boundaries (``py_executor.py``: ``after_warmup``, ``before_overlap_loo
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import gc
 import math
@@ -761,13 +762,17 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
     """
 
     AUTO_COLD_TIER_OFFLOAD_MIN_PRIORITY: int = 35
+    AUTO_DISK_OFFLOAD_MIN_PRIORITY: int = 45
     RETENTION_DROP_PRIORITY: int = 30
+    RETENTION_HOST_ONLY_PRIORITY: int = 40
     RETENTION_KEEP_PRIORITY: int = 50
     RETENTION_SHORT_T0_MAX_TOKENS: int = 16384
+    RETENTION_SUBAGENT_T0_PURE_U_MAX_TOKENS: int = 163840
     RETENTION_SEEN_CONV_CAP: int = 65536
 
     def __init__(self, *args, **kwargs) -> None:
         self._ml4_cold_tier_offload_min_priority: int = 0
+        self._ml4_disk_offload_min_priority: int = 0
         self._ml4_seen_conv_ids: OrderedDict[object, None] = OrderedDict()
         super().__init__(*args, **kwargs)
         self._kv_offset_ints: List[int] = self.kv_offset.tolist()
@@ -779,7 +784,9 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
             logger.info(
                 f"{_LOG}: static non-TTL KV retention filter active "
                 f"(cold_tier_offload_min_priority={self._ml4_cold_tier_offload_min_priority}, "
+                f"disk_offload_min_priority={self._ml4_disk_offload_min_priority}, "
                 f"drop_prio={self.RETENTION_DROP_PRIORITY}, "
+                f"host_only_prio={self.RETENTION_HOST_ONLY_PRIORITY}, "
                 f"keep_prio={self.RETENTION_KEEP_PRIORITY}, "
                 f"short_t0_max_tokens={self.RETENTION_SHORT_T0_MAX_TOKENS})"
             )
@@ -799,18 +806,33 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
         tokens_per_block: int,
         cache_tiers,
     ):
-        config = super()._build_manager_config(
-            kv_cache_config,
-            tokens_per_block=tokens_per_block,
-            cache_tiers=cache_tiers,
-        )
-        if (
+        auto_retention = (
             getattr(kv_cache_config, "enable_block_reuse", False)
             and not getattr(self, "is_draft", False)
             and not getattr(self, "is_estimating_kv_cache", False)
             and bool(getattr(kv_cache_config, "disk_cache_path", None))
             and getattr(kv_cache_config, "cold_tier_offload_min_priority", None) is None
-        ):
+        )
+        disk_offload_min_prio = 0
+        tiers_for_build = cache_tiers
+        if cache_tiers:
+            updated_tiers = []
+            for tier in cache_tiers:
+                if hasattr(tier, "offload_min_priority"):
+                    cur_prio = int(getattr(tier, "offload_min_priority", 0) or 0)
+                    if auto_retention and cur_prio == 0:
+                        tier = copy.copy(tier)
+                        setattr(tier, "offload_min_priority", self.AUTO_DISK_OFFLOAD_MIN_PRIORITY)
+                        cur_prio = self.AUTO_DISK_OFFLOAD_MIN_PRIORITY
+                    disk_offload_min_prio = max(disk_offload_min_prio, cur_prio)
+                updated_tiers.append(tier)
+            tiers_for_build = updated_tiers
+        config = super()._build_manager_config(
+            kv_cache_config,
+            tokens_per_block=tokens_per_block,
+            cache_tiers=tiers_for_build,
+        )
+        if auto_retention:
             config = replace(
                 config,
                 cold_tier_offload_min_priority=self.AUTO_COLD_TIER_OFFLOAD_MIN_PRIORITY,
@@ -818,6 +840,7 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
         self._ml4_cold_tier_offload_min_priority = int(
             getattr(config, "cold_tier_offload_min_priority", 0)
         )
+        self._ml4_disk_offload_min_priority = disk_offload_min_prio
         return config
 
     @staticmethod
@@ -872,6 +895,32 @@ class MistralLarge4PerfCacheManager(MistralLarge4CacheManager):
                     decode_retention_priority=drop_prio,
                     decode_duration_ms=None,
                 )
+
+        disk_min_prio = int(getattr(self, "_ml4_disk_offload_min_priority", 0))
+        host_only_prio = self.RETENTION_HOST_ONLY_PRIORITY
+        if disk_min_prio > host_only_prio and host_only_prio >= min_offload_prio:
+            sched = getattr(req, "py_scheduling_params", None)
+            affinity_id = (
+                getattr(sched, "subagent_affinity_id", None) if sched is not None else None
+            )
+            is_subagent = bool(affinity_id) and affinity_id != conv_id
+            if is_subagent and prompt_len > 0:
+                probed = self.probe_context_reuse(req)
+                matched = max(0, min(int(probed) if probed is not None else 0, prompt_len))
+                unmatched = prompt_len - matched
+                if (not is_first_turn) or unmatched < self.RETENTION_SUBAGENT_T0_PURE_U_MAX_TOKENS:
+                    if matched > 0:
+                        ranges = [
+                            token_range_cls(0, matched, keep_prio, None),
+                            token_range_cls(matched, None, host_only_prio, None),
+                        ]
+                    else:
+                        ranges = [token_range_cls(0, None, host_only_prio, None)]
+                    return KvCacheRetentionConfig(
+                        ranges,
+                        decode_retention_priority=host_only_prio,
+                        decode_duration_ms=None,
+                    )
 
         return KvCacheRetentionConfig(
             [token_range_cls(0, None, keep_prio, None)],

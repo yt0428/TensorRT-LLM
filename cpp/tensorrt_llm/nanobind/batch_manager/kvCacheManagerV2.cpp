@@ -1820,12 +1820,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("validate", &kv::HostMemBackingConfig::validate) DEF_COPY(kv::HostMemBackingConfig);
 
     nb::class_<kv::DiskCacheTierConfig>(m, "DiskCacheTierConfig")
-        .def(nb::init<size_t, std::string, int, bool, bool, float, bool, float, size_t, bool>(), nb::arg("quota"),
-            nb::arg("path"), nb::arg("num_io_threads") = 0, nb::arg("keep_copy_after_restore") = false,
-            nb::arg("write_through") = false, nb::arg("protected_copy_fraction") = 1.0F, nb::arg("direct_io") = false,
+        .def(nb::init<size_t, std::string, int, bool, bool, float, bool, float, size_t, bool, kv::Priority>(),
+            nb::arg("quota"), nb::arg("path"), nb::arg("num_io_threads") = 0,
+            nb::arg("keep_copy_after_restore") = false, nb::arg("write_through") = false,
+            nb::arg("protected_copy_fraction") = 1.0F, nb::arg("direct_io") = false,
             nb::arg("host_reserve_fraction") = 0.0F,
             nb::arg("max_pending_write_bytes") = kv::DiskCacheTierConfig{}.maxPendingWriteBytes,
-            nb::arg("lock_step_disk_io") = false)
+            nb::arg("lock_step_disk_io") = false, nb::arg("offload_min_priority") = 0)
         .def_rw("quota", &kv::DiskCacheTierConfig::quota)
         .def_rw("path", &kv::DiskCacheTierConfig::path)
         .def_rw("num_io_threads", &kv::DiskCacheTierConfig::numIoThreads)
@@ -1836,6 +1837,7 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_rw("host_reserve_fraction", &kv::DiskCacheTierConfig::hostReserveFraction)
         .def_rw("max_pending_write_bytes", &kv::DiskCacheTierConfig::maxPendingWriteBytes)
         .def_rw("lock_step_disk_io", &kv::DiskCacheTierConfig::lockStepDiskIo)
+        .def_rw("offload_min_priority", &kv::DiskCacheTierConfig::offloadMinPriority)
         .def_prop_ro("tier", &kv::DiskCacheTierConfig::tier)
         .def("validate", &kv::DiskCacheTierConfig::validate) DEF_COPY(kv::DiskCacheTierConfig);
 

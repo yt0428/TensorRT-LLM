@@ -7,7 +7,7 @@ from __future__ import annotations
 import statistics
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +36,7 @@ _INDEX_LAYERS = [layer for layer in range(72) if layer < 17 or (layer - 17) % 4 
 @dataclass
 class _StubManagerConfig:
     cold_tier_offload_min_priority: int = 30
+    cache_tiers: list = field(default_factory=list)
 
 
 def _make_manager(**overrides) -> MistralLarge4PerfCacheManager:
@@ -388,5 +389,135 @@ def test_real_kvcm2_static_filter_zero_cold_writes_exact_reload_and_probe_latenc
             f"miss_p95={miss_p95:.2f}us"
         )
         assert hit_p95 < 100.0 and miss_p95 < 100.0
+    finally:
+        mgr.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_p40flat_subagent_retention_policy_and_disk_tier_wiring(monkeypatch) -> None:
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import DiskCacheTierConfig
+
+    disk_tier = DiskCacheTierConfig(quota=64 << 20, path="/tmp")
+
+    def _stub_base_build(self, kv_cache_config, *, tokens_per_block, cache_tiers):
+        explicit = kv_cache_config.cold_tier_offload_min_priority
+        return _StubManagerConfig(
+            cold_tier_offload_min_priority=30 if explicit is None else explicit,
+            cache_tiers=list(cache_tiers),
+        )
+
+    monkeypatch.setattr(MistralLarge4CacheManager, "_build_manager_config", _stub_base_build)
+    mgr = _make_manager(_ml4_cold_tier_offload_min_priority=0)
+    built = mgr._build_manager_config(
+        SimpleNamespace(
+            enable_block_reuse=True,
+            disk_cache_path="/tmp/kv_disk",
+            cold_tier_offload_min_priority=None,
+        ),
+        tokens_per_block=32,
+        cache_tiers=[disk_tier],
+    )
+    assert built.cold_tier_offload_min_priority == 35
+    assert getattr(disk_tier, "offload_min_priority", 0) == 0
+    assert getattr(built.cache_tiers[0], "offload_min_priority", 0) == 45
+    assert mgr._ml4_disk_offload_min_priority == 45
+
+    def _make_sub_req(
+        prompt_len: int,
+        *,
+        req_id: int,
+        conv_id: str,
+        affinity_id: str = "parent-conv",
+    ) -> SimpleNamespace:
+        req = _make_req(prompt_len, req_id=req_id, conv_id=conv_id)
+        req.py_scheduling_params = SimpleNamespace(subagent_affinity_id=affinity_id)
+        return req
+
+    # Subagent T0 pure uncached < 160k -> prio 40.
+    mgr.probe_context_reuse = lambda _req: 0
+    _assert_ranges(
+        mgr._retention_config_for_request(_make_sub_req(100_000, req_id=20, conv_id="sub-short")),
+        [(0, None, 40, None)],
+        40,
+    )
+    # Subagent T0 pure uncached >= 160k -> prio 50.
+    _assert_ranges(
+        mgr._retention_config_for_request(_make_sub_req(163_840, req_id=21, conv_id="sub-long")),
+        [(0, None, 50, None)],
+        50,
+    )
+    # Subagent T>=1 (seen conv) -> [0, matched)=50, [matched, None)=40.
+    mgr._mark_conversation_seen("sub-seen")
+    mgr.probe_context_reuse = lambda _req: 32_768
+    _assert_ranges(
+        mgr._retention_config_for_request(_make_sub_req(120_000, req_id=22, conv_id="sub-seen")),
+        [(0, 32_768, 50, None), (32_768, None, 40, None)],
+        40,
+    )
+    # Subagent T>=1 with full prompt match keeps reused prefix at 50 and suffix/decode at 40.
+    mgr.probe_context_reuse = lambda _req: 120_000
+    _assert_ranges(
+        mgr._retention_config_for_request(_make_sub_req(120_000, req_id=23, conv_id="sub-seen")),
+        [(0, 120_000, 50, None), (120_000, None, 40, None)],
+        40,
+    )
+    # Root conversation (affinity_id == conv_id) keeps all tokens at prio 50.
+    mgr.probe_context_reuse = lambda _req: 0
+    _assert_ranges(
+        mgr._retention_config_for_request(
+            _make_sub_req(100_000, req_id=24, conv_id="root-conv", affinity_id="root-conv")
+        ),
+        [(0, None, 50, None)],
+        50,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_real_kvcm2_p40flat_disk_filter(tmp_path) -> None:
+    torch.cuda.init()
+    disk_dir = tmp_path / "disk_p40"
+    disk_dir.mkdir()
+    mgr = _real_ml4_manager(disk_path=str(disk_dir), disk_size=128 << 20)
+    try:
+        disk_tiers = [
+            t for t in mgr.impl.init_config.cache_tiers if hasattr(t, "offload_min_priority")
+        ]
+        assert len(disk_tiers) == 1 and disk_tiers[0].offload_min_priority == 45
+
+        tokens = [88000 + i for i in range(128)]
+        req = _real_req(701, tokens, None)
+        blocks = _run_real_context(mgr, req, fill_seed=91)
+        ref = mgr.get_latent_pool()[blocks].clone().cpu()
+        mgr.free_resources(req)
+
+        # Push committed pages to Host by running low-priority pressure requests on GPU.
+        low_prio = KvCacheRetentionConfig(
+            [KvCacheRetentionConfig.TokenRangeRetentionConfig(0, None, 30, None)]
+        )
+        pressure_reqs = []
+        for idx in range(12):
+            g0 = mgr.get_storage_statistics(CacheLevel(0))[0]
+            if sum(s.evictable for s in mgr.get_storage_statistics(CacheLevel(1))) >= 4:
+                break
+            take = min(8, g0.free + g0.evictable)
+            if take <= 0:
+                break
+            pr = _real_req(
+                800 + idx,
+                [(800 + idx) * 10000 + i for i in range(take * 32)],
+                f"p-{idx}",
+                retention_config=low_prio,
+            )
+            _run_real_context(mgr, pr)
+            pressure_reqs.append(pr)
+        for pr in pressure_reqs:
+            mgr.free_resources(pr)
+
+        assert sum(s.evictable for s in mgr.get_storage_statistics(CacheLevel(1))) >= 4
+        next_req = _real_req(702, tokens + [99000 + i for i in range(32)], None)
+        r_blocks = _run_real_context(mgr, next_req)
+        reloaded = mgr.get_latent_pool()[r_blocks[:4]].clone().cpu()
+        torch.testing.assert_close(reloaded, ref[:4], rtol=0, atol=0)
+        mgr.free_resources(next_req)
     finally:
         mgr.shutdown()

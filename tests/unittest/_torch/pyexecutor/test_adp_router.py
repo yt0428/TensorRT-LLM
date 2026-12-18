@@ -2914,3 +2914,105 @@ class TestDefaultADPRouterGraphBucket:
 
         py_executor_mod.PyExecutor._create_adp_router(executor_stub, engine)
         assert captured == [expected_sizes]
+
+
+class TestR1cJointWrGuard:
+    """Tests for broadcast-deterministic R1c_JOINT_WR_GUARD in ConversationAwareADPRouter."""
+
+    @staticmethod
+    def _make_router(tp_size: int = 8) -> ConversationAwareADPRouter:
+        return ConversationAwareADPRouter(
+            dist=_mock_dist(tp_size=tp_size),
+            new_conv_placement="least_prefill",
+        )
+
+    @pytest.mark.cpu_only
+    def test_r1c_joint_wr_guard_cross_rank_determinism(self):
+        router_a = self._make_router(tp_size=8)
+        router_b = self._make_router(tp_size=8)
+
+        reqs_a = [
+            _make_conv_request_item(i, f"c-{i % 4}", num_tokens=4096 + 512 * (i % 5))
+            for i in range(16)
+        ]
+        reqs_b = [
+            _make_conv_request_item(i, f"c-{i % 4}", num_tokens=4096 + 512 * (i % 5))
+            for i in range(16)
+        ]
+        states_a = [
+            RankState(rank=r, num_active_requests=r % 3, num_active_tokens=r * 2048)
+            for r in range(8)
+        ]
+        states_b = [
+            RankState(rank=r, num_active_requests=r % 3, num_active_tokens=r * 2048)
+            for r in range(8)
+        ]
+        res_a, _ = router_a.route_requests(states_a, reqs_a, max_num_active_requests=64)
+        res_b, _ = router_b.route_requests(states_b, reqs_b, max_num_active_requests=64)
+        ids_a = {r: [item.id for item in items] for r, items in res_a.items()}
+        ids_b = {r: [item.id for item in items] for r, items in res_b.items()}
+        assert ids_a == ids_b
+        assert router_a._rank_cum_write_tokens == router_b._rank_cum_write_tokens
+        assert router_a._rank_read_ema_tokens == router_b._rank_read_ema_tokens
+
+    @pytest.mark.cpu_only
+    def test_r1c_joint_wr_guard_balances_write_and_read_pressure(self):
+        router = self._make_router(tp_size=8)
+        router._ensure_wr_guard_state(8)
+        # Seed heavy write & read pressure on node 0 (ranks 0..3) vs idle node 1 (ranks 4..7).
+        for r in range(4):
+            router._rank_cum_write_tokens[r] = 500_000.0
+            router._rank_read_ema_tokens[r] = 500_000.0
+        for r in range(4, 8):
+            router._rank_cum_write_tokens[r] = 1_000.0
+            router._rank_read_ema_tokens[r] = 1_000.0
+
+        reqs = [_make_conv_request_item(100 + i, f"new-{i}", num_tokens=8192) for i in range(8)]
+        states = [RankState(rank=r, num_active_requests=0, num_active_tokens=0) for r in range(8)]
+        res, _ = router.route_requests(states, reqs, max_num_active_requests=64)
+        node1_count = sum(len(res[r]) for r in range(4, 8))
+        # R1c must steer new unmatched write load toward the cooler node (ranks 4..7).
+        assert node1_count >= 5
+
+    @pytest.mark.cpu_only
+    def test_r1c_joint_wr_guard_respects_16384_token_slack_cliff(self):
+        router = self._make_router(tp_size=8)
+        router._ensure_wr_guard_state(8)
+        for r in range(4):
+            router._rank_cum_write_tokens[r] = 500_000.0
+            router._rank_read_ema_tokens[r] = 500_000.0
+        for r in range(4, 8):
+            router._rank_cum_write_tokens[r] = 1_000.0
+            router._rank_read_ema_tokens[r] = 1_000.0
+
+        # Cool rank 4 at exactly min_tok + 16384 is eligible and chosen over hot rank 0.
+        states_within = [
+            RankState(
+                rank=r,
+                num_active_requests=0 if r == 0 else 1,
+                num_active_tokens=0 if r == 0 else (16384 if r == 4 else 32768),
+            )
+            for r in range(8)
+        ]
+        res_within, _ = router.route_requests(
+            states_within,
+            [_make_conv_request_item(200, "within-slack", num_tokens=8192)],
+            max_num_active_requests=64,
+        )
+        assert [r for r, items in res_within.items() if items] == [4]
+
+        # When every cool rank exceeds min_tok + 16384 (16385..65536), R1c must NOT starve hot rank 0.
+        states_beyond = [
+            RankState(
+                rank=r,
+                num_active_requests=0 if r == 0 else 1,
+                num_active_tokens=0 if r == 0 else 16385 + r * 4096,
+            )
+            for r in range(8)
+        ]
+        res_beyond, _ = router.route_requests(
+            states_beyond,
+            [_make_conv_request_item(201, "beyond-slack", num_tokens=8192)],
+            max_num_active_requests=64,
+        )
+        assert [r for r, items in res_beyond.items() if items] == [0]
