@@ -24,6 +24,7 @@ agent-team = "agent_flow.workflows.agent_team.cli:main"
 modeling-bringup = "agent_flow.workflows.modeling_bringup.cli:main"
 perf-analyze = "agent_flow.workflows.perf_analyze.cli:main"
 perf-optimize = "agent_flow.workflows.perf_optimize.cli:main"
+perf-opt-v2 = "agent_flow.workflows.perf_optimize_v2.cli:main"
 trtllm-modeling-v2 = "agent_flow.workflows.trtllm_modeling_v2.cli:main"
 
 [build-system]
@@ -42,6 +43,9 @@ include = ["agent_flow*"]
 # is listed too: it is the template `--task` starts from.
 [tool.setuptools.package-data]
 "agent_flow.workflows.perf_analyze" = ["assets/*.json"]
+"agent_flow.workflows.perf_optimize_v2" = [
+    "agents/prompts/templates/**/*.md.j2",
+]
 "agent_flow.workflows.trtllm_modeling_v2" = [
     "task.example.yaml",
     "agents/skills/**/*.md",

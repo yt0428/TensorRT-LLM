@@ -1,0 +1,8 @@
+{# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 -#}
+## Evidence Discipline
+
+- Never claim a speedup, accuracy preservation, or root cause without machine-readable evidence on disk (raw benchmark JSON, `nsys`/`ncu` output, unit/logits test logs, or Python-issued `BenchReceipt`).
+- Tier-0 conjecture merges are hard-rejected by Python: every candidate integration requires an HMAC-authenticated `BenchReceipt` issued independently by Python's `CheckRunner` under `<workspace>/receipts/`, bound to the exact branch tip `commit_sha`, frozen `scenario_sha1`, `adapter_sha1`, and cross-rank `provenance_ok`. Agents must never self-sign receipts or write to `receipts/`.
+- Report numbers verbatim from tool outputs with exact units, operating point `(deployment, topology, gpus, concurrency)`, and artifact paths.
+- Never alter frozen race-track invariants (`scenario.invariants`, `metric_policy`, client harness flags) to manufacture gains.

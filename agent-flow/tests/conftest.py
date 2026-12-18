@@ -15,6 +15,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """Register opt-in live backend test flag."""
+    parser.addoption(
+        "--run-live-backends",
+        action="store_true",
+        default=False,
+        help="Run live CLI backend smoke tests (claude/codex/devin).",
+    )
+
+
 def pytest_configure() -> None:
     """Forget the repository the caller's environment names, before the suite runs git.
 

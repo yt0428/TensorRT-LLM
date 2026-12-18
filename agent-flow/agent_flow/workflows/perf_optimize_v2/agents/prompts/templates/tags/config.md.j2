@@ -1,0 +1,8 @@
+{# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 -#}
+### Tag Guidance: `config`
+
+- Express serving/runtime knobs declaratively via `candidate_overlay.yaml` (`serving_config_patch`, `env`, `build_required`, `pre_launch_hooks`) rather than editing frozen `<workspace>/runner/*.sh` scripts.
+- Never patch client/evaluation keys (`isl`, `osl`, `concurrency`, `duration_s`, `dataset`, `metric_policy`) or modify locked `scenario.invariants` (config specifications such as `max_seq_len`, precision/quantization constraints, or decoding invariants).
+- Verify AutoTuner and Triton persistent cache paths stay active so comparisons reflect steady-state performance without cold JIT penalties.
+- Record the exact operating point `(deployment, topology, gpus, concurrency)` and config hash when reporting results.
