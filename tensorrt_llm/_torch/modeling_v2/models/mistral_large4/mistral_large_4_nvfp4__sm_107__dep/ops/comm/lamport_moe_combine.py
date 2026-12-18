@@ -5,6 +5,7 @@ shared expert and, on request, the residual and the next layer's RMSNorm."""
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from typing import Optional
 
@@ -86,11 +87,21 @@ class LamportMoeCombine(OpWrapper):
         eps: float,
         counts: Sequence[int],
         workspace: MoeCommWorkspace,
+        *,
+        sparse_ids: Optional[torch.Tensor] = None,
+        local_experts: int = 0,
     ) -> torch.Tensor:
         hidden = partial.shape[1]
         norm = residual is not None
         out = torch.empty_like(shared)
         padded = [int(c) for c in counts] + [0] * (_MAX_WORLD - len(counts))
+        use_sparse = (
+            sparse_ids is not None
+            and local_experts > 0
+            and os.environ.get("TRTLLM_ML4_SPARSE_LAMPORT", "1") == "1"
+        )
+        eff_local = int(local_experts) if use_sparse else 0
+        eff_topk = int(sparse_ids.shape[1]) if use_sparse else 0
         _k.combine_kernel[(min(workspace.world * max(counts), workspace.programs),)](
             partial,
             shared,
@@ -105,10 +116,13 @@ class LamportMoeCombine(OpWrapper):
             *padded,
             workspace.max_rows * workspace.hidden,
             eps,
+            sparse_ids if use_sparse else workspace.state,
             H=hidden,
             WORLD=workspace.world,
             BLOCK=triton.next_power_of_2(hidden),
             NORM=norm,
+            LOCAL_EXPERTS=eff_local,
+            TOPK=eff_topk,
             num_warps=8,
         )
         return out

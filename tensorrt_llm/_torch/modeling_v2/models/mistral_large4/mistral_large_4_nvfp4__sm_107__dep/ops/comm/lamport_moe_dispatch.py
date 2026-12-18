@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 
 import torch
@@ -91,13 +92,18 @@ class LamportMoeDispatch(OpWrapper):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         n = codes.shape[0]
         total, widest = sum(counts), max(counts)
-        widths = (codes.shape[1] // 2, scales.numel() // n // 2, ids.shape[1] * 2, ids.shape[1])
+        scale_bytes_per_row = (scales.numel() // n) if n > 0 else (codes.shape[1] // 8)
+        widths = (codes.shape[1] // 2, scale_bytes_per_row // 2, ids.shape[1] * 2, ids.shape[1])
         row = triton.cdiv(sum(widths), _ROW_ALIGN) * _ROW_ALIGN
         out_codes = codes.new_empty((total, codes.shape[1]))
         out_scales = scales.new_empty((total * widths[1] * 2,))
         out_ids = ids.new_empty((total, ids.shape[1]))
         out_weights = weights.new_empty((total, weights.shape[1]))
         padded = [int(c) for c in counts] + [0] * (_MAX_WORLD - len(counts))
+        # Live 2-node 8-GPU DEP8 silicon A/B (job 3587228) showed multi-CTA send (n_own*WORLD)
+        # beats single-CTA multicast by 0.05..0.22ms at B=32..56 due to 7x higher NVLink store
+        # concurrency; keep multicast opt-in via TRTLLM_ML4_LAMPORT_MULTICAST=1.
+        use_multicast = widest >= 32 and os.environ.get("TRTLLM_ML4_LAMPORT_MULTICAST", "0") == "1"
         _k.dispatch_kernel[(min(workspace.world * widest, workspace.programs),)](
             codes.view(torch.int16),
             scales.view(torch.int16),
@@ -120,6 +126,7 @@ class LamportMoeDispatch(OpWrapper):
             ROW=row,
             WORLD=workspace.world,
             BLOCK=triton.next_power_of_2(row),
+            MULTICAST=use_multicast,
             num_warps=4,
         )
         return out_codes, out_scales, out_ids, out_weights

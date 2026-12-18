@@ -28,6 +28,7 @@ Decode path:
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -172,16 +173,19 @@ from .ops.gemm.layer_norm_fp8_block_scale_linear import layer_norm_fp8_block_sca
 from .ops.gemm.mla_v_up_fp8_block_scale_linear import mla_v_up_fp8_block_scale_linear
 from .ops.moe.moe_finalize import moe_finalize
 
-# capacity: fixed: 256 MiB fp32 prefill logits tile (64 rows at 1M keys).
-_PREFILL_LOGITS_CEILING = 1 << 26
-# Above 128K keys, cap each prefill query tile to one SM wave for tier-0 GVR top-k.
-_TOPK_WAVE_TILE_KEYS = 1 << 17
+# capacity: fixed: 256 MiB fp32 prefill logits tile (64 rows at 1M keys); tunable via env for CTX speedup.
+_PREFILL_LOGITS_CEILING = int(os.environ.get("TRTLLM_ML4_PREFILL_LOGITS_MB", "256")) * (
+    1 << 18
+)  # 1 MiB = 2^18 fp32 elems (baseline 256 MiB = 1<<26, CTX Phase 4 = 2048 MiB = 1<<29)
+# Above 128K keys, cap each prefill query tile to one SM wave for tier-0 GVR top-k; tunable via env.
+_TOPK_WAVE_TILE_KEYS = int(os.environ.get("TRTLLM_ML4_TOPK_WAVE_TILE_KEYS", str(1 << 17)))
 # DSpark verification (next_n=4) rows and columns served by cluster_radix_topk_decode.
 _TOPK_VERIFY_COLUMNS = (20480, 1048584)
 _TOPK_VERIFY_ROWS = tuple(range(4, 257, 4))
 # Max gathered tokens per MoE runner call (per world size, eager vs chunked prefill).
 _EXPERT_CALL_TOKENS = {4: 131072, 8: 32768}
 _EXPERT_CALL_TOKENS_CHUNKED = {4: 32768, 8: 32768}
+_PREFILL_FUSED_NORM = os.environ.get("TRTLLM_ML4_PREFILL_FUSED_NORM", "0") == "1"
 # One-shot Lamport MoE workspace row ceiling per rank (72 MiB at dep4, 144 MiB at dep8).
 _ONE_SHOT_ROWS = 512
 # World size that uses MNNVL alltoall above _ONE_SHOT_ROWS (8-rank multi-node keeps NCCL).
@@ -234,7 +238,13 @@ def _own_expert_inputs(core: "MistralLarge4DepModelingV2", m, o: torch.Tensor) -
 
 
 def _routed_experts(
-    core: "MistralLarge4DepModelingV2", m, gathered, out=None, finalize: bool = False
+    core: "MistralLarge4DepModelingV2",
+    m,
+    gathered,
+    out=None,
+    finalize: bool = False,
+    *,
+    skip_zero_rows: bool = False,
 ) -> torch.Tensor:
     """Run this rank's NVFP4 expert window over dispatched rows in bounded chunks."""
     codes, scales, ids, weights = gathered
@@ -257,7 +267,9 @@ def _routed_experts(
         )  # fmt: skip
         if finalize:
             permuted, _, idx = part
-            moe_finalize(permuted, idx, weights[lo:hi], routed_all[lo:hi])
+            moe_finalize(
+                permuted, idx, weights[lo:hi], routed_all[lo:hi], skip_zero_rows=skip_zero_rows
+            )
             continue
         part = part[0]
         if out is not None:
@@ -527,8 +539,9 @@ class MistralLarge4DepModelingV2(DecoderModel):
             else _EXPERT_CALL_TOKENS
         )
         self.expert_call_tokens = calls[len(self.dp_group)]
+        _tune_cap = int(os.environ.get("TRTLLM_ML4_EXPERT_TUNE_CAP", "32768"))
         self.expert_tune_tokens = min(
-            self.expert_call_tokens, len(self.dp_group) * md.max_num_tokens
+            self.expert_call_tokens, len(self.dp_group) * md.max_num_tokens, _tune_cap
         )
         logger.info(
             f"modeling_v2 Mistral Large 4 NVFP4: sized from the engine: prefill logits budget "
@@ -544,6 +557,34 @@ class MistralLarge4DepModelingV2(DecoderModel):
             verify_columns=_TOPK_VERIFY_COLUMNS,
             verify_rows=_TOPK_VERIFY_ROWS,
         )
+        self._bf16_topk_c8 = None
+        if os.environ.get("TRTLLM_ML4_BF16_INDEXER", "0") == "1":
+            import cutlass
+            import cutlass.cute as cute
+            from cutlass.cute.runtime import (
+                make_fake_compact_tensor,
+                make_fake_stream,
+                make_fake_tensor,
+            )
+
+            from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._cluster_radix_topk_decode_fp16 import (
+                ClusterRadixTopkDecodeFp16Kernel,
+            )
+
+            with torch.cuda.device(dev):
+                _r, _c, _b, _s = cute.sym_int(), cute.sym_int(), cute.sym_int(), cute.sym_int64()
+                _fl = make_fake_tensor(cutlass.Uint16, (_r, _c), stride=(_s, 1), assumed_align=16)
+                _fn = make_fake_compact_tensor(cutlass.Int32, (_b,), assumed_align=4)
+                _fo = make_fake_compact_tensor(
+                    cutlass.Int32, (_r, self.idx_topk), stride_order=(1, 0), assumed_align=4
+                )
+                _fs = make_fake_stream(use_tvm_ffi_env_stream=True)
+                _k16 = ClusterRadixTopkDecodeFp16Kernel(
+                    next_n=4, cluster=8, threads=512, unroll=4, use_pdl=self._use_pdl
+                )
+                self._bf16_topk_c8 = cute.compile(
+                    _k16, _fl, _fn, _fo, _fs, options="--enable-tvm-ffi"
+                )
         if self._ix_logits is None:
             self._ix_logits = build_ix_logits(dev)
         if self._ix_k is None:
@@ -1084,12 +1125,20 @@ class PrefillTarget:
             attn_out = self._attention(
                 step, L, x, pos, req_idx, topk_buf, scratch, ctx, tc, skip_ctx, skip_gen
             )
-            residual = torch.add(residual, cute_dsl_fp8_block_scale_linear(attn_out, L.wo, L.wo_s))
+            wo_out = cute_dsl_fp8_block_scale_linear(attn_out, L.wo, L.wo_s)
             del attn_out
-            o = flashinfer_rmsnorm(residual, L.ffn_norm, core.eps)
+            if _PREFILL_FUSED_NORM:
+                o, residual = flashinfer_fused_add_rmsnorm(wo_out, residual, L.ffn_norm, core.eps)
+            else:
+                residual = torch.add(residual, wo_out)
+                o = flashinfer_rmsnorm(residual, L.ffn_norm, core.eps)
+            del wo_out
             mlp = self._dense(o, L) if L.moe is None else self._moe(o, L, counts)
-            residual = torch.add(residual, mlp)
-            x = flashinfer_rmsnorm(residual, L.next_norm, core.eps)
+            if _PREFILL_FUSED_NORM:
+                x, residual = flashinfer_fused_add_rmsnorm(mlp, residual, L.next_norm, core.eps)
+            else:
+                residual = torch.add(residual, mlp)
+                x = flashinfer_rmsnorm(residual, L.next_norm, core.eps)
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
         return x
@@ -1136,6 +1185,7 @@ class DecodeTarget:
         self._keys_ready = torch.cuda.Event()
         self._latent_ready = torch.cuda.Event()
         self._codes_ready = torch.cuda.Event()
+        self._write_fork = torch.cuda.Event()
         self._write_ready = torch.cuda.Event()
         self._fetch_fork = torch.cuda.Event()
         self._fetch_join = torch.cuda.Event()
@@ -1209,6 +1259,12 @@ class DecodeTarget:
         num_gens = step["num_seqs"]
         next_n = rows // num_gens
         kv_lens = step["kv_lens_cuda"][:num_gens]
+        use_bf16_ix = (
+            core._bf16_topk_c8 is not None
+            and next_n == 4
+            and rows >= 32
+            and os.environ.get("TRTLLM_ML4_BF16_INDEXER", "0") == "1"
+        )
         logits = cute_dsl_fp8_paged_mqa_logits(
             torch.reshape(q_fp8, [num_gens, next_n, core.idx_heads, core.idx_dim]),
             step["ix_pools"][L.index],
@@ -1217,12 +1273,16 @@ class DecodeTarget:
             step["indexer_k_cache_block_offsets"][:num_gens],
             step["scheduler_metadata_buffer"],
             core._max_ctx_len,
+            output_dtype=torch.bfloat16 if use_bf16_ix else torch.float32,
         )
-        dsa_indexer_topk_decode(
-            logits, kv_lens, topk_buf, next_n,
-            step["radix_aux_indices"], step["radix_aux_logits"],
-            selector=core._ix_topk_selector,
-        )  # fmt: skip
+        if use_bf16_ix:
+            core._bf16_topk_c8(logits.view(torch.uint16), kv_lens, topk_buf)
+        else:
+            dsa_indexer_topk_decode(
+                logits, kv_lens, topk_buf, next_n,
+                step["radix_aux_indices"], step["radix_aux_logits"],
+                selector=core._ix_topk_selector,
+            )  # fmt: skip
 
     def _dense(self, o, L):
         act = flashinfer_silu_and_mul(cute_dsl_fp8_block_scale_linear(o, L.mlp_gu, L.mlp_gu_s))
@@ -1243,11 +1303,30 @@ class DecodeTarget:
             shared = self._dense(o, L)
         self._codes_ready.wait()
         gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
+        use_sparse_combine = (
+            max(counts) <= core.moe_comm.one_shot_max_rows
+            and os.environ.get("TRTLLM_ML4_SPARSE_LAMPORT", "1") == "1"
+        )
         routed_all = _routed_experts(
-            core, m, gathered, moe_combine_payload(counts, core.moe_comm), finalize=True
+            core,
+            m,
+            gathered,
+            moe_combine_payload(counts, core.moe_comm),
+            finalize=True,
+            skip_zero_rows=use_sparse_combine,
         )
         main.wait_stream(side)
-        x = moe_combine(routed_all, shared, residual, L.next_norm, core.eps, counts, core.moe_comm)
+        x = moe_combine(
+            routed_all,
+            shared,
+            residual,
+            L.next_norm,
+            core.eps,
+            counts,
+            core.moe_comm,
+            sparse_ids=gathered[2] if use_sparse_combine else None,
+            local_experts=core.local_experts if use_sparse_combine else 0,
+        )
         return x, residual
 
     def _attention(self, step, L, x, pos, req_idx, topk_buf, s, skip_gen: bool, capturing: bool):
@@ -1306,30 +1385,60 @@ class DecodeTarget:
                 self._fetch_join_events[plan.group_member_idx].wait()
                 lat = flash_mla_sparse_decode(
                     s.fused_q, arena_kv, oscr.arena_slots, s.offload_sched, core.softmax_scale,
-                    None, topk_length=s.topk_len,
+                    None, topk_length=s.topk_len, seq_len_q=s.seq_len_q,
                 )  # fmt: skip
                 return mla_v_up_fp8_block_scale_linear(lat, L.v_b_t, L.wo, L.wo_s)
 
             # Group-owner path (runs once per shared-indexer group, e.g. 12x instead of 33x).
             topk_3d = topk_buf.view(num_seqs, q_len, core.idx_topk)
             desc = offload_state.layers[L.index]
-
-            # 1. Reserve 1..K+1 in-flight arena cells and gather per-token write slots in one launch.
-            write_idx = mgr.prepare_sparse_write_indices(offload_state, L.index)
-            data_slot = offload_state.out_slots[L.index][desc.data_buffer_index]
-            if write_idx.ndim == 3:
-                in_flight_data = write_idx[:, data_slot, :]  # [B_batch, max_in_flight]
-            else:
-                in_flight_data = write_idx[:, data_slot].unsqueeze(1)  # [B_batch, 1]
-            gather_sparse_write_slots(
-                in_flight_data,
-                offload_state.batch_rows[:num_seqs],
-                oscr.write_slots_tok,
-                q_len=q_len,
-                positions=pos,
-                history_lengths=offload_state.history_lengths,
-                unit_tokens=desc.unit_tokens,
+            fetch_stream = core._sparse_fetch_stream
+            overlap_indexer_q = capturing and L.indexer is not None
+            async_write = (
+                overlap_indexer_q and os.environ.get("TRTLLM_ML4_ASYNC_SPARSE_WRITE", "1") == "1"
             )
+
+            # 1. Reserve 1..K+1 in-flight arena cells & gather per-token write slots.
+            #    When async_write is active, run on fetch_stream concurrently with _indexer (main)
+            #    and q_proj/bmm/latent (side), hiding ~0.53ms of sparsePrepareWriteKernel!
+            if async_write:
+                self._write_fork.record()
+                with torch.cuda.stream(fetch_stream):
+                    self._write_fork.wait()
+                    write_idx = mgr.prepare_sparse_write_indices(offload_state, L.index)
+                    data_slot = offload_state.out_slots[L.index][desc.data_buffer_index]
+                    in_flight_data = (
+                        write_idx[:, data_slot, :]
+                        if write_idx.ndim == 3
+                        else write_idx[:, data_slot].unsqueeze(1)
+                    )
+                    gather_sparse_write_slots(
+                        in_flight_data,
+                        offload_state.batch_rows[:num_seqs],
+                        oscr.write_slots_tok,
+                        q_len=q_len,
+                        positions=pos,
+                        history_lengths=offload_state.history_lengths,
+                        unit_tokens=desc.unit_tokens,
+                    )
+                    self._write_ready.record()
+            else:
+                write_idx = mgr.prepare_sparse_write_indices(offload_state, L.index)
+                data_slot = offload_state.out_slots[L.index][desc.data_buffer_index]
+                in_flight_data = (
+                    write_idx[:, data_slot, :]
+                    if write_idx.ndim == 3
+                    else write_idx[:, data_slot].unsqueeze(1)
+                )
+                gather_sparse_write_slots(
+                    in_flight_data,
+                    offload_state.batch_rows[:num_seqs],
+                    oscr.write_slots_tok,
+                    q_len=q_len,
+                    positions=pos,
+                    history_lengths=offload_state.history_lengths,
+                    unit_tokens=desc.unit_tokens,
+                )
 
             def _run_query_and_append(*, wait_write: bool = False) -> None:
                 q = cute_dsl_fp8_block_scale_linear(x, L.wq, L.wq_s)
@@ -1355,12 +1464,12 @@ class DecodeTarget:
                         L.rope,
                     )
 
-            overlap_indexer_q = capturing and L.indexer is not None
             if overlap_indexer_q:
-                # Overlap Q projection, absorption, latent projection & arena append on `side`
-                # with `_indexer`, union merge, and host->GPU fetch on main / `_sparse_fetch_stream`.
-                self._write_ready.record()
+                if not async_write:
+                    self._write_ready.record()
                 with torch.cuda.stream(side):
+                    if async_write:
+                        self._write_fork.wait()
                     _run_query_and_append(wait_write=True)
                     self._latent_join.record()
 
@@ -1379,7 +1488,6 @@ class DecodeTarget:
 
             # 3. Launch resolve + host->GPU fetch for this owner layer, immediately followed on
             #    `_sparse_fetch_stream` by async cross-layer prefetch for all follower layers.
-            fetch_stream = core._sparse_fetch_stream
             self._fetch_fork.record()
             with torch.cuda.stream(fetch_stream):
                 self._fetch_fork.wait()
@@ -1416,7 +1524,7 @@ class DecodeTarget:
             )
             lat = flash_mla_sparse_decode(
                 s.fused_q, arena_kv, oscr.arena_slots, s.offload_sched, core.softmax_scale, None,
-                topk_length=s.topk_len,
+                topk_length=s.topk_len, seq_len_q=s.seq_len_q,
             )  # fmt: skip
             return mla_v_up_fp8_block_scale_linear(lat, L.v_b_t, L.wo, L.wo_s)
 
@@ -1461,7 +1569,7 @@ class DecodeTarget:
         )
         lat = flash_mla_sparse_decode(
             s.fused_q, step["latent_kv"], slots, s.sched, core.softmax_scale, None,
-            topk_length=s.topk_len,
+            topk_length=s.topk_len, seq_len_q=s.seq_len_q,
         )  # fmt: skip
         return mla_v_up_fp8_block_scale_linear(lat, L.v_b_t, L.wo, L.wo_s)
 
@@ -1516,15 +1624,33 @@ class DecodeTarget:
                 req_ids=torch.arange(num_seqs, **i32),
                 write_slots_tok=torch.empty([rows], **i32),
             )
+        q_len_dec = rows // num_seqs
+        # Use grouped FlashMLA s_q=q_len only for high-B graphs (rows >= 96, i.e., B >= 24)
+        # where s_q=4 saves -0.43..-0.70ms/step; keep s_q=1 with exact per-token _selection_lengths
+        # for low-B graphs (B=1..23) where short/padded dummy rows are most common and s_q=4 gain is ~0.
+        min_grouped_rows = int(os.environ.get("TRTLLM_ML4_FLASHMLA_GROUPED_MIN_ROWS", "96"))
+        grouped_sq = (
+            q_len_dec
+            if (
+                q_len_dec > 1
+                and rows >= min_grouped_rows
+                and os.environ.get("TRTLLM_ML4_FLASHMLA_GROUPED_SQ", "1") == "1"
+            )
+            else 1
+        )
+        topk_len_dec = (
+            torch.clamp(step["kv_lens_cuda"][:num_seqs], 0, core.idx_topk)
+            if grouped_sq > 1
+            else _selection_lengths(step["kv_lens_cuda"][:num_seqs], q_len_dec, core.idx_topk)
+        )
         scratch = SimpleNamespace(
             fused_q=torch.empty([rows, _FLASH_MLA_HEADS, core.lat_dim], dtype=h.dtype, device=dev),
             nope_lat=torch.zeros([rows, core.lat_dim], dtype=h.dtype, device=dev),
             sched=get_mla_metadata()[0],
             offload_sched=get_mla_metadata()[0] if core._offloaded_layers else None,
             offload=offload_scratch,
-            topk_len=_selection_lengths(
-                step["kv_lens_cuda"][:num_seqs], rows // num_seqs, core.idx_topk
-            ),
+            seq_len_q=grouped_sq,
+            topk_len=topk_len_dec,
         )
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)

@@ -806,11 +806,15 @@ class OpenAIDisaggServer:
 
     async def __call__(self, host: str, port: int, sockets: list[socket.socket] | None = None):
         keep_alive_timeout = self._config.server_keep_alive_timeout
-        config = uvicorn.Config(self.app,
-                                host=host,
-                                port=port,
-                                log_level=logger.level,
-                                timeout_keep_alive=keep_alive_timeout)
+        _loop_opt = os.getenv("TRTLLM_DISAGG_EVENT_LOOP", "auto").lower()
+        config = uvicorn.Config(
+            self.app,
+            host=host,
+            port=port,
+            log_level=logger.level,
+            timeout_keep_alive=keep_alive_timeout,
+            loop=_loop_opt if _loop_opt in ("asyncio", "uvloop", "auto") else "auto",
+        )
         server = create_uvicorn_server(config)
         if not isinstance(self._coordinator, DisaggCoordinatorService):
             await server.serve(sockets=sockets)

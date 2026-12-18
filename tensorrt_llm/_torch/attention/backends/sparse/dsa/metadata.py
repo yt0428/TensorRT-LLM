@@ -249,6 +249,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.num_ctx_mla_kv_tokens = 0
         self.nvfp4_mla_context_fp8_scratch = None
         self._radix_rows_per_sequence = 1
+        self._ix_bt_shadow: Optional[dict] = None
         super().__init__(*args, **kwargs)
         sparse_metadata_params = self.sparse_metadata_params
         if not isinstance(sparse_metadata_params, DSAMetadataParams):
@@ -488,6 +489,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             "slot_mapping_fp8": self.slot_mapping_fp8,
             "slot_mapping_scale": self.slot_mapping_scale,
             "block_table": self.block_table,
+            "host_block_table": self.host_block_table,
             "block_table_expanded": self.block_table_expanded,
             "host_block_table_expanded": self.host_block_table_expanded,
         }
@@ -518,6 +520,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self.swap_for_draft("host_slot_mapping_scale", self.host_draft_slot_mapping_scale)
         self.swap_for_draft("slot_mapping_scale", self.draft_slot_mapping_scale)
         self.swap_for_draft("block_table", self.draft_block_table)
+        self.swap_for_draft("host_block_table", self.host_draft_block_table)
         self.swap_for_draft("block_table_expanded", self.draft_block_table_expanded)
         self.swap_for_draft("host_block_table_expanded", self.host_draft_block_table_expanded)
         # recompute_context_kv_gather_mappings() rebinds the aliases below.
@@ -1199,6 +1202,11 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             dtype=torch.int32,
             capture_graph=capture_graph,
         )
+        self.host_block_table = torch.zeros_like(
+            self.block_table,
+            device="cpu",
+            pin_memory=prefer_pinned(),
+        )
         if is_dsa_cache_manager(self.draft_kv_cache_manager):
             self.draft_block_table = self.get_empty(
                 self.cuda_graph_buffers,
@@ -1209,6 +1217,11 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 cache_name="draft_block_table",
                 dtype=torch.int32,
                 capture_graph=capture_graph,
+            )
+            self.host_draft_block_table = torch.zeros_like(
+                self.draft_block_table,
+                device="cpu",
+                pin_memory=prefer_pinned(),
             )
         self.scheduler_metadata_buffer = self.get_empty(
             self.cuda_graph_buffers,
@@ -1440,6 +1453,11 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     def _update_indexer_k_cache_block_offsets(self) -> torch.Tensor:
         """Refresh INDEX_KEY offsets and return their physical pool slots."""
         cache_manager = self.kv_cache_manager
+        self._invalidate_global_ix_bt_shadow(
+            cache_manager,
+            getattr(self, "block_table", None),
+            getattr(self, "indexer_k_cache_block_offsets", None),
+        )
         # Raw block IDs can exceed the primary pool after host-cache offload;
         # the manager resolves their current physical slots.
         pool_indices = cache_manager.get_pool_block_indices(
@@ -1881,13 +1899,433 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         )
         self.block_table_expanded.clamp_(min=0)
 
+    # Global shadow keyed by physical GPU buffer data_ptr() so multiple CUDA-graph metadata
+    # instances sharing one cuda_graph_buffers pool never go out of sync on dynamic graph-key
+    # transitions (e.g. graph_B8 -> graph_B4 -> graph_B8). Pinned staging ring (4 slots + per-slot
+    # CUDA events) is stored separately so shadow invalidation never reallocates pinned memory
+    # and async H2D copies never race with overlap-scheduled next-step CPU writes.
+    _GLOBAL_IX_BT_SHADOWS = {}
+    _GLOBAL_PINNED_RINGS = {}
+    _PINNED_RING_SLOTS = 4
+    _V3_RING_SLOTS = 8
+    _GLOBAL_V3_RINGS = {}
+
+    @classmethod
+    def _invalidate_global_ix_bt_shadow(
+        cls,
+        cache_manager: object,
+        dev_bt: Optional[torch.Tensor],
+        dev_ix: Optional[torch.Tensor],
+    ) -> None:
+        if cache_manager is None or dev_bt is None or dev_ix is None:
+            return
+        key = (id(cache_manager), int(dev_bt.data_ptr()), int(dev_ix.data_ptr()))
+        cls._GLOBAL_IX_BT_SHADOWS.pop(key, None)
+
+    @classmethod
+    def _get_v3_ring(cls, dev_bt: torch.Tensor, dev_ix: torch.Tensor, min_rows: int) -> dict:
+        dev_idx = dev_bt.device.index if dev_bt.is_cuda and dev_bt.device.index is not None else -1
+        cols = int(dev_bt.shape[1])
+        rkey = (dev_idx, cols)
+        ring = cls._GLOBAL_V3_RINGS.get(rkey)
+        if ring is None or ring["rows"] < min_rows:
+            cap_rows = max(64, min_rows, int(dev_bt.shape[0]))
+            n_slots = cls._V3_RING_SLOTS
+            pin = prefer_pinned() and dev_bt.is_cuda
+            ring = {
+                "rows": cap_rows,
+                "cols": cols,
+                "ring_bt": [
+                    torch.zeros((cap_rows, cols), dtype=dev_bt.dtype, device="cpu", pin_memory=pin)
+                    for _ in range(n_slots)
+                ],
+                "ring_ix": [
+                    torch.zeros((cap_rows, cols), dtype=dev_ix.dtype, device="cpu", pin_memory=pin)
+                    for _ in range(n_slots)
+                ],
+                "ring_ev": [torch.cuda.Event() if dev_bt.is_cuda else None for _ in range(n_slots)],
+                "ring_used": [False] * n_slots,
+                "cursor": 0,
+            }
+            cls._GLOBAL_V3_RINGS[rkey] = ring
+        return ring
+
+    @classmethod
+    def _get_or_create_shadow_v3(
+        cls,
+        cache_manager: object,
+        dev_bt: torch.Tensor,
+        dev_ix: torch.Tensor,
+        cap: int,
+    ) -> dict:
+        """Shape-row-independent shadow keyed by physical (cache_manager, dev_bt_ptr, dev_ix_ptr).
+        Switching graph buckets (e.g. B=24 <-> B=28 <-> B=32 <-> B=36) shares the same pool base
+        pointer and NEVER invalidates the shadow, NEVER calls dev_ix.zero_()/dev_bt.fill_(-1),
+        and NEVER reallocates pinned buffers."""
+        key = (id(cache_manager), int(dev_bt.data_ptr()), int(dev_ix.data_ptr()))
+        cols = int(dev_bt.shape[1])
+        shadow = cls._GLOBAL_IX_BT_SHADOWS.get(key)
+        if shadow is None or shadow.get("v3_cols") != cols:
+            eff_cap = max(64, cap, int(dev_bt.shape[0]))
+            shadow = {
+                "key": key,
+                "v3_cols": cols,
+                "cap": eff_cap,
+                "bt_shape": (eff_cap, cols),
+                "ix_shape": (eff_cap, cols),
+                "rows": [[None, -1, 0, 0, 0, None] for _ in range(eff_cap)],
+                "host_ix_mirror": torch.zeros((eff_cap, cols), dtype=dev_ix.dtype, device="cpu"),
+            }
+            cls._GLOBAL_IX_BT_SHADOWS[key] = shadow
+            dev_ix.zero_()
+            dev_bt.fill_(-1)
+        elif shadow["cap"] < cap:
+            extra = cap - shadow["cap"]
+            shadow["rows"].extend([[None, -1, 0, 0, 0, None] for _ in range(extra)])
+            old_m = shadow["host_ix_mirror"]
+            new_m = torch.zeros((cap, cols), dtype=dev_ix.dtype, device="cpu")
+            new_m[: old_m.shape[0]].copy_(old_m)
+            shadow["host_ix_mirror"] = new_m
+            shadow["cap"] = cap
+        return shadow
+
+    @classmethod
+    def _get_pinned_ring(cls, dev_bt: torch.Tensor, dev_ix: torch.Tensor) -> dict:
+        dev_idx = dev_bt.device.index if dev_bt.is_cuda and dev_bt.device.index is not None else -1
+        rkey = (dev_idx, tuple(dev_bt.shape), tuple(dev_ix.shape))
+        ring = cls._GLOBAL_PINNED_RINGS.get(rkey)
+        if ring is None:
+            n_slots = cls._PINNED_RING_SLOTS
+            pin = prefer_pinned() and dev_bt.is_cuda
+            ring = {
+                "ring_bt": [
+                    torch.zeros(dev_bt.shape, dtype=dev_bt.dtype, device="cpu", pin_memory=pin)
+                    for _ in range(n_slots)
+                ],
+                "ring_ix": [
+                    torch.zeros(dev_ix.shape, dtype=dev_ix.dtype, device="cpu", pin_memory=pin)
+                    for _ in range(n_slots)
+                ],
+                "ring_ev": [torch.cuda.Event() if dev_bt.is_cuda else None for _ in range(n_slots)],
+                "ring_used": [False] * n_slots,
+                "cursor": 0,
+            }
+            cls._GLOBAL_PINNED_RINGS[rkey] = ring
+        return ring
+
+    @classmethod
+    def _get_or_create_shadow(
+        cls,
+        cache_manager: object,
+        dev_bt: torch.Tensor,
+        dev_ix: torch.Tensor,
+        cap: int,
+    ) -> dict:
+        key = (id(cache_manager), int(dev_bt.data_ptr()), int(dev_ix.data_ptr()))
+        shadow = cls._GLOBAL_IX_BT_SHADOWS.get(key)
+        if (
+            shadow is None
+            or shadow["cap"] < cap
+            or shadow["bt_shape"] != tuple(dev_bt.shape)
+            or shadow["ix_shape"] != tuple(dev_ix.shape)
+        ):
+            eff_cap = max(cap, int(dev_bt.shape[0]))
+            shadow = {
+                "key": key,
+                "cap": eff_cap,
+                "bt_shape": tuple(dev_bt.shape),
+                "ix_shape": tuple(dev_ix.shape),
+                # Per row: [req_id, slot, prev_nb, prev_ix_w, prev_bt_w, prev_raw_np]
+                "rows": [[None, -1, 0, 0, 0, None] for _ in range(eff_cap)],
+                # Exact CPU mirror of dev_ix shared across all CUDA-graph metadata instances
+                # sharing this GPU pool (read on CPU by Indexer.prepare() / spec decode).
+                "host_ix_mirror": torch.zeros(dev_ix.shape, dtype=dev_ix.dtype, device="cpu"),
+            }
+            cls._GLOBAL_IX_BT_SHADOWS[key] = shadow
+            # Initialize BOTH tables on first touch so padded CUDA-graph rows never hold garbage.
+            dev_ix.zero_()
+            dev_bt.fill_(-1)
+        return shadow
+
+    def _try_incremental_prepare_indexer_k_cache(
+        self,
+        num_blocks_per_seq: torch.Tensor,
+        max_blocks_used: int,
+    ) -> bool:
+        """Incrementally patch only changed (row, block) spans of indexer_k_cache_block_offsets
+        and block_table using a global data_ptr()-keyed shadow and 4-slot event-guarded pinned
+        staging ring (0 dynamic cudaHostAlloc, 0 async-DMA race, 0 cross-graph stale shadows).
+        """
+        mode = os.environ.get("TRTLLM_DSA_INCREMENTAL_PREP", "1")
+        if mode == "0":
+            return False
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return False
+        cache_manager = self.kv_cache_manager
+        if (
+            cache_manager is None
+            or self.enable_helix
+            or self.beam_width != 1
+            or self.num_seqs <= 0
+            or self.request_ids is None
+            or len(self.request_ids) != self.num_seqs
+        ):
+            return False
+        host_off = getattr(cache_manager, "host_kv_cache_block_offsets", None)
+        index_mapper = getattr(cache_manager, "index_mapper", None)
+        num_blocks_total = getattr(cache_manager, "num_blocks", None)
+        page_scale = getattr(cache_manager, "indexer_k_cache_page_scale", None)
+        if (
+            host_off is None
+            or index_mapper is None
+            or num_blocks_total is None
+            or page_scale is None
+            or hasattr(cache_manager, "_attention_pool_id")
+            or host_off.ndim != 4
+            or host_off.device.type != "cpu"
+        ):
+            return False
+
+        src_np = host_off.numpy()
+        max_cols = int(src_np.shape[3])
+        if (
+            max_blocks_used > self.block_table.shape[1]
+            or max_cols > self.indexer_k_cache_block_offsets.shape[1]
+        ):
+            return False
+
+        copy_idx = index_mapper.get_copy_index(list(self.request_ids), self.num_contexts, 1)
+        slots = copy_idx.tolist()
+        if len(slots) != self.num_seqs:
+            return False
+
+        dev_ix = self.indexer_k_cache_block_offsets
+        dev_bt = self.block_table
+        # v4: ALWAYS use row-shape-independent global shadow + 8-slot non-blocking pinned ring,
+        # and NEVER route multi-KB/MB block-table uploads through StepInputPack (whose 64KB
+        # CAPACITY / 16KB GRAPH_WINDOW / 4-slot ring overflows and stalls overlap on B>=24!).
+        shadow = self._get_or_create_shadow_v3(
+            cache_manager, dev_bt, dev_ix, max(self.max_num_sequences, self.num_seqs)
+        )
+        ring = self._get_v3_ring(dev_bt, dev_ix, max(self.max_num_sequences, self.num_seqs))
+        n_slots = self._V3_RING_SLOTS
+        rows_state = shadow["rows"]
+        max_blk_id = max(0, int(num_blocks_total) - 1)
+        scale_i = int(page_scale)
+        cur_nb_list = num_blocks_per_seq[: self.num_seqs].tolist()
+
+        r_idx = ring["cursor"] % n_slots
+        ring["cursor"] += 1
+        ev = ring["ring_ev"][r_idx]
+        if ring["ring_used"][r_idx] and ev is not None:
+            if not ev.query():
+                ev.synchronize()
+            ring["ring_used"][r_idx] = False
+        host_ix = ring["ring_ix"][r_idx]
+        host_bt = ring["ring_bt"][r_idx]
+        host_ix_mirror = shadow["host_ix_mirror"]
+        did_async_copy = False
+
+        def _h2d_copy(dst_slice: torch.Tensor, host_slice: torch.Tensor) -> None:
+            nonlocal did_async_copy
+            dst_slice.copy_(host_slice, non_blocking=True)
+            did_async_copy = True
+
+        # Check how many rows missed shadow (e.g. dynamic churn / request list reorder):
+        # if >= 4 rows need full refresh, coalesce into 2 bulk H2D copies instead of 2*B launches!
+        n_full_miss = 0
+        for s in range(self.num_seqs):
+            st = rows_state[s]
+            if st[0] != int(self.request_ids[s]) or st[1] != int(slots[s]) or st[5] is None:
+                n_full_miss += 1
+
+        if n_full_miss >= 4:
+            # Vectorized bulk upload of all [0:num_seqs] rows + shrunk-row cleanup in <= 4 H2D ops!
+            slot_arr = np.asarray(slots, dtype=np.int64)
+            max_ix_w = max_blocks_used
+            for s in range(self.num_seqs):
+                if rows_state[s][3] > max_ix_w:
+                    max_ix_w = rows_state[s][3]
+            max_ix_w = min(max_ix_w, max_cols)
+            raw_blk = src_np[0, slot_arr, 0, :max_ix_w]
+            clamped = np.clip(raw_blk, 0, max_blk_id).astype(np.int32, copy=False)
+            nb_arr = np.minimum(np.asarray(cur_nb_list, dtype=np.int32), max_ix_w)
+            col_idx = np.arange(max_ix_w, dtype=np.int32)[None, :]
+            mask_invalid = col_idx >= nb_arr[:, None]
+            ix_mat = clamped * scale_i
+            ix_mat[mask_invalid] = 0
+            bt_w = max_blocks_used
+            for s in range(self.num_seqs):
+                if rows_state[s][4] > bt_w:
+                    bt_w = rows_state[s][4]
+            bt_w = min(bt_w, max_cols)
+            bt_mat = np.full((self.num_seqs, bt_w), -1, dtype=np.int32)
+            copy_w = min(max_ix_w, bt_w)
+            bt_sub = clamped[:, :copy_w].copy()
+            bt_sub[col_idx[:, :copy_w] >= nb_arr[:, None]] = -1
+            bt_mat[:, :copy_w] = bt_sub
+
+            ix_t = torch.from_numpy(ix_mat)
+            host_ix[: self.num_seqs, :max_ix_w].copy_(ix_t)
+            host_ix_mirror[: self.num_seqs, :max_ix_w].copy_(ix_t)
+            if max_ix_w > 0:
+                _h2d_copy(dev_ix[: self.num_seqs, :max_ix_w], host_ix[: self.num_seqs, :max_ix_w])
+            host_bt[: self.num_seqs, :bt_w].copy_(torch.from_numpy(bt_mat))
+            if bt_w > 0:
+                _h2d_copy(dev_bt[: self.num_seqs, :bt_w], host_bt[: self.num_seqs, :bt_w])
+
+            for s in range(self.num_seqs):
+                st = rows_state[s]
+                cur_nb = int(nb_arr[s])
+                snap_arr = src_np[0, int(slots[s]), 0, :].copy()
+                if cur_nb < max_cols:
+                    snap_arr[cur_nb:] = 0
+                st[0] = int(self.request_ids[s])
+                st[1] = int(slots[s])
+                st[2] = cur_nb
+                st[3] = cur_nb
+                st[4] = max_blocks_used
+                st[5] = snap_arr
+        else:
+            for s in range(self.num_seqs):
+                req_id = int(self.request_ids[s])
+                slot = int(slots[s])
+                cur_nb = min(int(cur_nb_list[s]), max_cols)
+                cur_row = src_np[0, slot, 0, :]
+                st = rows_state[s]
+                prev_req_id, prev_slot, prev_nb, prev_ix_w, prev_bt_w, prev_raw = st
+
+                if prev_req_id == req_id and prev_slot == slot and prev_raw is not None:
+                    check_len = max(prev_nb, cur_nb)
+                    changed = check_len > 0 and not np.array_equal(
+                        cur_row[:check_len], prev_raw[:check_len]
+                    )
+                    lo_chg = hi_chg = -1
+                    if changed:
+                        diff = np.flatnonzero(cur_row[:check_len] != prev_raw[:check_len])
+                        lo_chg = int(diff[0])
+                        hi_chg = int(diff[-1]) + 1
+                        clamped = np.clip(cur_row[lo_chg:hi_chg], 0, max_blk_id).astype(
+                            np.int32, copy=False
+                        )
+                        scaled_t = torch.from_numpy(clamped * scale_i)
+                        host_ix[s, lo_chg:hi_chg].copy_(scaled_t)
+                        host_ix_mirror[s, lo_chg:hi_chg].copy_(scaled_t)
+                        _h2d_copy(dev_ix[s, lo_chg:hi_chg], host_ix[s, lo_chg:hi_chg])
+                        prev_raw[lo_chg:hi_chg] = cur_row[lo_chg:hi_chg]
+                        if hi_chg > prev_ix_w:
+                            prev_ix_w = hi_chg
+                    if cur_nb < prev_ix_w:
+                        host_ix[s, cur_nb:prev_ix_w].zero_()
+                        host_ix_mirror[s, cur_nb:prev_ix_w].zero_()
+                        _h2d_copy(dev_ix[s, cur_nb:prev_ix_w], host_ix[s, cur_nb:prev_ix_w])
+                        prev_raw[cur_nb:prev_ix_w] = 0
+                        prev_ix_w = cur_nb
+
+                    bt_lo = max_blocks_used
+                    bt_hi = 0
+                    if changed and lo_chg < cur_nb:
+                        bt_lo = min(bt_lo, lo_chg)
+                        bt_hi = max(bt_hi, min(hi_chg, cur_nb))
+                    if cur_nb != prev_nb:
+                        bt_lo = min(bt_lo, min(prev_nb, cur_nb))
+                        bt_hi = max(bt_hi, max(prev_nb, cur_nb))
+                    if max_blocks_used > prev_bt_w and cur_nb < max_blocks_used:
+                        bt_lo = min(bt_lo, max(prev_bt_w, cur_nb))
+                        bt_hi = max(bt_hi, max_blocks_used)
+                    if bt_hi > bt_lo:
+                        bt_hi = min(bt_hi, max_blocks_used)
+                        if bt_hi > bt_lo:
+                            valid_end = min(bt_hi, cur_nb)
+                            if valid_end > bt_lo:
+                                clamped_bt = np.clip(
+                                    cur_row[bt_lo:valid_end], 0, max_blk_id
+                                ).astype(np.int32, copy=False)
+                                host_bt[s, bt_lo:valid_end].copy_(torch.from_numpy(clamped_bt))
+                            if bt_hi > valid_end:
+                                host_bt[s, max(bt_lo, valid_end) : bt_hi].fill_(-1)
+                            _h2d_copy(dev_bt[s, bt_lo:bt_hi], host_bt[s, bt_lo:bt_hi])
+                    st[2] = cur_nb
+                    st[3] = prev_ix_w
+                    st[4] = max(prev_bt_w, max_blocks_used)
+                else:
+                    ix_w = max(cur_nb, prev_ix_w)
+                    if cur_nb > 0:
+                        clamped = np.clip(cur_row[:cur_nb], 0, max_blk_id).astype(
+                            np.int32, copy=False
+                        )
+                        scaled_t = torch.from_numpy(clamped * scale_i)
+                        host_ix[s, :cur_nb].copy_(scaled_t)
+                        host_ix_mirror[s, :cur_nb].copy_(scaled_t)
+                        host_bt[s, :cur_nb].copy_(torch.from_numpy(clamped))
+                    if ix_w > cur_nb:
+                        host_ix[s, cur_nb:ix_w].zero_()
+                        host_ix_mirror[s, cur_nb:ix_w].zero_()
+                    if ix_w > 0:
+                        _h2d_copy(dev_ix[s, :ix_w], host_ix[s, :ix_w])
+                    bt_w = max(max_blocks_used, prev_bt_w)
+                    if bt_w > cur_nb:
+                        host_bt[s, cur_nb:bt_w].fill_(-1)
+                    if bt_w > 0:
+                        _h2d_copy(dev_bt[s, :bt_w], host_bt[s, :bt_w])
+                    snap_arr = cur_row.copy()
+                    if cur_nb < max_cols:
+                        snap_arr[cur_nb:] = 0
+                    st[0] = req_id
+                    st[1] = slot
+                    st[2] = cur_nb
+                    st[3] = cur_nb
+                    st[4] = max_blocks_used
+                    st[5] = snap_arr
+
+        # Coalesced cleanup of shrunk/padded rows on GPU within current dev_bt row bounds!
+        clean_lim = min(len(rows_state), int(dev_bt.shape[0]))
+        clr_max_ix = 0
+        clr_max_bt = 0
+        clr_hi_row = self.num_seqs
+        for s in range(self.num_seqs, clean_lim):
+            st = rows_state[s]
+            if st[0] is not None or st[3] > 0 or st[4] > 0:
+                clr_hi_row = s + 1
+                if st[3] > clr_max_ix:
+                    clr_max_ix = st[3]
+                if st[4] > clr_max_bt:
+                    clr_max_bt = st[4]
+                st[0] = None
+                st[1] = -1
+                st[2] = 0
+                st[3] = 0
+                st[4] = 0
+                st[5] = None
+        if clr_hi_row > self.num_seqs:
+            if clr_max_ix > 0:
+                host_ix[self.num_seqs : clr_hi_row, :clr_max_ix].zero_()
+                host_ix_mirror[self.num_seqs : clr_hi_row, :clr_max_ix].zero_()
+                _h2d_copy(
+                    dev_ix[self.num_seqs : clr_hi_row, :clr_max_ix],
+                    host_ix[self.num_seqs : clr_hi_row, :clr_max_ix],
+                )
+            if clr_max_bt > 0:
+                host_bt[self.num_seqs : clr_hi_row, :clr_max_bt].fill_(-1)
+                _h2d_copy(
+                    dev_bt[self.num_seqs : clr_hi_row, :clr_max_bt],
+                    host_bt[self.num_seqs : clr_hi_row, :clr_max_bt],
+                )
+
+        # Keep CPU mirror sliced to dev_ix.shape so Indexer.prepare() / spec decode see exact shape & offsets.
+        self.host_indexer_k_cache_block_offsets = host_ix_mirror[
+            : dev_ix.shape[0], : dev_ix.shape[1]
+        ]
+
+        if did_async_copy and ev is not None:
+            ev.record(torch.cuda.current_stream(dev_bt.device))
+            ring["ring_used"][r_idx] = True
+        return True
+
     def prepare_for_indexer_k_cache(self):
         if self.kv_cache_manager is None:
             return
-        # Keep physical slots for the primary-pool TopK conversion below.
-        pool_indices = self._update_indexer_k_cache_block_offsets()
 
-        # Build block_table for topk_indices conversion (actual block allocation)
         cached_token_lens = torch.tensor(
             self.kv_cache_params.num_cached_tokens_per_seq,
             dtype=torch.int,
@@ -1901,24 +2339,30 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             kv_lens = cached_token_lens + self.seq_lens_kv
         tokens_per_block = self.kv_cache_manager.tokens_per_block
         num_blocks_per_seq = (kv_lens[: self.num_seqs] + tokens_per_block - 1) // tokens_per_block
-        max_blocks_used = num_blocks_per_seq.max().item() if self.num_seqs > 0 else 1
-        # pool_indices already has correct values; set padding to -1.
-        # Stage through a fresh pinned buffer: an async H2D from pageable
-        # memory would block the host behind the busy execution stream.
-        host_block_table = torch.empty(
-            (pool_indices.shape[0], max_blocks_used),
-            dtype=pool_indices.dtype,
-            pin_memory=prefer_pinned(),
-        )
-        host_block_table.copy_(pool_indices[:, :max_blocks_used])
+        max_blocks_used = int(num_blocks_per_seq.max().item()) if self.num_seqs > 0 else 1
+
+        if self._try_incremental_prepare_indexer_k_cache(num_blocks_per_seq, max_blocks_used):
+            return
+
+        # Fallback path: invalidate global shadow for this pool and stage through the reusable
+        # 4-slot event-guarded pinned ring (0 dynamic cudaHostAlloc, 0 async-DMA race).
+        pool_indices = self._update_indexer_k_cache_block_offsets()
+        ring = self._get_pinned_ring(self.block_table, self.indexer_k_cache_block_offsets)
+        r_idx = ring["cursor"] % self._PINNED_RING_SLOTS
+        ring["cursor"] += 1
+        ev = ring["ring_ev"][r_idx]
+        if ring["ring_used"][r_idx] and ev is not None:
+            ev.synchronize()
+        host_bt = ring["ring_bt"][r_idx][: self.num_seqs, :max_blocks_used]
+        host_bt.copy_(pool_indices[:, :max_blocks_used])
         pad_cols = torch.arange(max_blocks_used, dtype=num_blocks_per_seq.dtype)
-        host_block_table.masked_fill_(
+        host_bt.masked_fill_(
             pad_cols.unsqueeze(0) >= num_blocks_per_seq[: self.num_seqs].unsqueeze(1), -1
         )
-        # Copy to GPU
-        self.block_table[: self.num_seqs, :max_blocks_used].copy_(
-            host_block_table, non_blocking=True
-        )
+        self.block_table[: self.num_seqs, :max_blocks_used].copy_(host_bt, non_blocking=True)
+        if ev is not None:
+            ev.record(torch.cuda.current_stream(self.block_table.device))
+            ring["ring_used"][r_idx] = True
 
     def prepare_for_skip_indexer(self, kv_lens: torch.Tensor):
         num_extra_kv_tokens = self.kv_cache_params.num_extra_kv_tokens

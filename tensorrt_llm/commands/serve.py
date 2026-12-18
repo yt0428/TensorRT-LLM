@@ -2683,7 +2683,12 @@ def disaggregated(
             gc.disable()
 
         set_lifecycle_phase("serving")
-        uvloop.run(server(disagg_cfg.hostname, disagg_cfg.port, sockets=[s]))
+        if os.getenv("TRTLLM_DISAGG_EVENT_LOOP", "uvloop").lower() == "asyncio":
+            asyncio.run(
+                server(disagg_cfg.hostname, disagg_cfg.port, sockets=[s]))
+        else:
+            uvloop.run(server(disagg_cfg.hostname, disagg_cfg.port,
+                              sockets=[s]))
 
 
 def _launch_disagg_fleet(disagg_cfg, config_file, metadata_server_config_file,

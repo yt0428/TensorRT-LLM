@@ -62,10 +62,21 @@ class MoeCombine(OpWrapper):
         eps: float,
         counts: Sequence[int],
         comm: MoeCommHandle,
+        *,
+        sparse_ids: Optional[torch.Tensor] = None,
+        local_experts: int = 0,
     ) -> torch.Tensor:
         if max(counts) <= comm.one_shot_max_rows:
             return lamport_moe_combine(
-                partial, shared, residual, norm_weight, eps, counts, comm.lamport
+                partial,
+                shared,
+                residual,
+                norm_weight,
+                eps,
+                counts,
+                comm.lamport,
+                sparse_ids=sparse_ids,
+                local_experts=local_experts,
             )
         # MV2-EXCEPTION(op): shape-boundary fallback past one_shot_max_rows (512) uses
         # a2a_moe_combine/reducescatter + add + optional flashinfer_rmsnorm in sequence.

@@ -65,6 +65,8 @@ class MoeFinalize(OpWrapper):
         idx: torch.Tensor,
         weights: torch.Tensor,
         out: torch.Tensor,
+        *,
+        skip_zero_rows: bool = False,
     ) -> torch.Tensor:
         rows, topk = idx.shape
         hidden = out.shape[1]
@@ -80,6 +82,7 @@ class MoeFinalize(OpWrapper):
                 TOPK=topk,
                 BLOCK_H=block_h,
                 USE_PDL=True,
+                SKIP_ZERO_ROWS=skip_zero_rows,
                 num_warps=warps,
                 launch_pdl=True,
             )

@@ -336,6 +336,7 @@ class MoeAlltoAllWorkspace:
                 f"final_hidden_states must be 2D or 3D, got {final_hidden_states.dim()}D"
             )
 
+        use_low_prec = os.environ.get("TRTLLM_ML4_LOW_PREC_MOE_COMBINE", "0") == "1"
         output = torch.ops.trtllm.moe_a2a_combine(
             final_hidden_states,
             local_num_tokens,
@@ -347,7 +348,7 @@ class MoeAlltoAllWorkspace:
             self.top_k,
             combine_payload_offset,
             self.payload_in_workspace,
-            False,
+            use_low_prec,
             False,
             None,
             False,

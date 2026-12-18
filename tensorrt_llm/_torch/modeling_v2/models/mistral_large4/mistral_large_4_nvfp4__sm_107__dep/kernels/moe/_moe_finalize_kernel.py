@@ -20,11 +20,19 @@ def moe_finalize_kernel(
     TOPK: tl.constexpr,
     BLOCK_H: tl.constexpr,
     USE_PDL: tl.constexpr,
+    SKIP_ZERO_ROWS: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     if USE_PDL:
         gdc_wait()
+    if SKIP_ZERO_ROWS:
+        any_hit = False
+        for k in tl.static_range(TOPK):
+            p = tl.load(idx_ptr + row * TOPK + k)
+            any_hit = any_hit | (p >= 0)
+        if not any_hit:
+            return
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
     for k in tl.static_range(TOPK):
         p = tl.load(idx_ptr + row * TOPK + k)

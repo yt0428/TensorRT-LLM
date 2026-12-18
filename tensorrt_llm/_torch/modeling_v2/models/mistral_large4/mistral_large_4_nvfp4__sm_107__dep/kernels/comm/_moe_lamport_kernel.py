@@ -113,27 +113,36 @@ def _poll_wave4(
     rank,
     own_v,
     acc,
+    peer_mask,
     P0: tl.constexpr,
     WORLD: tl.constexpr,
 ):
     """Poll up to four consecutive ranks ``[P0, P0 + 4)`` in parallel and accumulate into
     ``acc`` in strict ascending rank order.
 
-    Issues straight-line vectorized volatile loads for every active remote peer in the wave
-    so NVLink read latencies overlap, packs all four peers' sentinel status bits into a single
-    CTA-wide bitwise-OR reduction (one ``bar.sync`` per wave instead of one per peer), reloads
-    only peers whose bit remains set, and folds ``own_v`` at ``p == rank`` for bit-identical
-    FP32 rank-order summation. Sentinel clearing is deferred until after the output stores.
+    ``peer_mask`` is a bitmask of ranks contributing a non-zero partial for this row (all 1s in
+    dense mode; active routed-expert ranks in sparse mode). Inactive remote peers are neither
+    polled nor accumulated (equivalent to adding +0.0 in FP32, bit-identical to dense mode).
     """
     HAS0: tl.constexpr = P0 < WORLD
     HAS1: tl.constexpr = (P0 + 1) < WORLD
     HAS2: tl.constexpr = (P0 + 2) < WORLD
     HAS3: tl.constexpr = (P0 + 3) < WORLD
 
-    rem0 = (P0 != rank) if HAS0 else False
-    rem1 = ((P0 + 1) != rank) if HAS1 else False
-    rem2 = ((P0 + 2) != rank) if HAS2 else False
-    rem3 = ((P0 + 3) != rank) if HAS3 else False
+    act0 = (((peer_mask >> P0) & 1) != 0) if HAS0 else False
+    act1 = (((peer_mask >> (P0 + 1)) & 1) != 0) if HAS1 else False
+    act2 = (((peer_mask >> (P0 + 2)) & 1) != 0) if HAS2 else False
+    act3 = (((peer_mask >> (P0 + 3)) & 1) != 0) if HAS3 else False
+
+    rem0 = (P0 != rank) & act0 if HAS0 else False
+    rem1 = ((P0 + 1) != rank) & act1 if HAS1 else False
+    rem2 = ((P0 + 2) != rank) & act2 if HAS2 else False
+    rem3 = ((P0 + 3) != rank) & act3 if HAS3 else False
+
+    own0 = (P0 == rank) & act0 if HAS0 else False
+    own1 = ((P0 + 1) == rank) & act1 if HAS1 else False
+    own2 = ((P0 + 2) == rank) & act2 if HAS2 else False
+    own3 = ((P0 + 3) == rank) & act3 if HAS3 else False
 
     src0 = buf + slot_base + P0 * region + row_off
     src1 = buf + slot_base + (P0 + 1) * region + row_off
@@ -181,13 +190,29 @@ def _poll_wave4(
         pending = tl.reduce(next_bits, axis=0, combine_fn=_or_combine)
 
     if HAS0:
-        acc += tl.where(rem0, w0.to(tl.bfloat16, bitcast=True).to(tl.float32), own_v.to(tl.float32))
+        acc += tl.where(
+            rem0,
+            w0.to(tl.bfloat16, bitcast=True).to(tl.float32),
+            tl.where(own0, own_v.to(tl.float32), 0.0),
+        )
     if HAS1:
-        acc += tl.where(rem1, w1.to(tl.bfloat16, bitcast=True).to(tl.float32), own_v.to(tl.float32))
+        acc += tl.where(
+            rem1,
+            w1.to(tl.bfloat16, bitcast=True).to(tl.float32),
+            tl.where(own1, own_v.to(tl.float32), 0.0),
+        )
     if HAS2:
-        acc += tl.where(rem2, w2.to(tl.bfloat16, bitcast=True).to(tl.float32), own_v.to(tl.float32))
+        acc += tl.where(
+            rem2,
+            w2.to(tl.bfloat16, bitcast=True).to(tl.float32),
+            tl.where(own2, own_v.to(tl.float32), 0.0),
+        )
     if HAS3:
-        acc += tl.where(rem3, w3.to(tl.bfloat16, bitcast=True).to(tl.float32), own_v.to(tl.float32))
+        acc += tl.where(
+            rem3,
+            w3.to(tl.bfloat16, bitcast=True).to(tl.float32),
+            tl.where(own3, own_v.to(tl.float32), 0.0),
+        )
     return acc
 
 
@@ -250,6 +275,7 @@ def dispatch_kernel(
     ROW: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
+    MULTICAST: tl.constexpr = False,
 ):
     """Every rank's rows of the four inputs, gathered in rank order.
 
@@ -269,14 +295,12 @@ def dispatch_kernel(
     n_own = _count(rank, c0, c1, c2, c3, c4, c5, c6, c7)
     own = _offset(rank, c0, c1, c2, c3, c4, c5, c6, c7)
     widest = _widest(c0, c1, c2, c3, c4, c5, c6, c7)
-    # Send: this rank's row j to rank q's slot region `rank`, or to its own outputs.
-    # Rotate peer order by `rank` so all ranks do not contend on peer 0 first.
-    for i in range(pid, n_own * WORLD, programs):
-        j = i // WORLD
-        q = (i % WORLD + rank) % WORLD
-        row = _dispatch_row(codes, scales, ids, weights, j, lanes, CODES, SCALES, IDS, WEIGHTS)
-        row = tl.where(row == SENTINEL, 0, row).to(tl.int16)
-        if q == rank:
+    # Send: when MULTICAST is enabled (high-B decode), load each owned row from HBM ONCE,
+    # sanitize SENTINEL once, write locally, and multicast rotated across all remote peers.
+    if MULTICAST:
+        for j in range(pid, n_own, programs):
+            row = _dispatch_row(codes, scales, ids, weights, j, lanes, CODES, SCALES, IDS, WEIGHTS)
+            row = tl.where(row == SENTINEL, 0, row).to(tl.int16)
             _dispatch_store(
                 out_codes,
                 out_scales,
@@ -290,9 +314,33 @@ def dispatch_kernel(
                 IDS,
                 WEIGHTS,
             )
-        else:
-            dst = _peer(peers, q) + slot_base + rank * region + j * ROW
-            tl.store(dst + lanes, row, mask=in_row)
+            for step in tl.static_range(1, WORLD):
+                q = (rank + step) % WORLD
+                dst = _peer(peers, q) + slot_base + rank * region + j * ROW
+                tl.store(dst + lanes, row, mask=in_row)
+    else:
+        for i in range(pid, n_own * WORLD, programs):
+            j = i // WORLD
+            q = (i % WORLD + rank) % WORLD
+            row = _dispatch_row(codes, scales, ids, weights, j, lanes, CODES, SCALES, IDS, WEIGHTS)
+            row = tl.where(row == SENTINEL, 0, row).to(tl.int16)
+            if q == rank:
+                _dispatch_store(
+                    out_codes,
+                    out_scales,
+                    out_ids,
+                    out_weights,
+                    own + j,
+                    row,
+                    lanes,
+                    CODES,
+                    SCALES,
+                    IDS,
+                    WEIGHTS,
+                )
+            else:
+                dst = _peer(peers, q) + slot_base + rank * region + j * ROW
+                tl.store(dst + lanes, row, mask=in_row)
     # Receive: rank q's row j out of this rank's slot region q, clearing sentinels with
     # non-polluting streaming stores after the output writes.
     sentinel = tl.full([BLOCK], SENTINEL, tl.int16)
@@ -341,10 +389,13 @@ def combine_kernel(
     c7,
     region,
     eps,
+    sparse_ids,
     H: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
     NORM: tl.constexpr,
+    LOCAL_EXPERTS: tl.constexpr = 0,
+    TOPK: tl.constexpr = 0,
 ):
     """This rank's rows of the sum of every rank's ``partial``, plus ``shared``.
 
@@ -354,7 +405,13 @@ def combine_kernel(
     With it, ``residual_out = bf16(residual + mlp)`` (it may be ``residual`` itself) and
     ``out = bf16(residual_out * rsqrt(mean(residual_out^2) + eps) * weight)``, fp32 throughout.
     A sender stores +0.0 for -0.0, which changes no sum but an all -0.0 one.
+
+    When ``LOCAL_EXPERTS > 0`` and ``TOPK > 0``, ``sparse_ids`` (``[sum(c), TOPK]`` int32 global
+    expert IDs already replicated by ``dispatch_kernel``) skips sending, polling, reducing, and
+    sentinel-clearing all zero-hit peer rows (58.3% of traffic at DEP8 top-4) while preserving
+    bit-identical FP32 rank-order summation.
     """
+    USE_SPARSE: tl.constexpr = (LOCAL_EXPERTS > 0) & (TOPK > 0)
     pid = tl.program_id(0)
     programs = tl.num_programs(0)
     slot = tl.load(state, volatile=True)
@@ -363,24 +420,52 @@ def combine_kernel(
     cols = tl.arange(0, BLOCK)
     live = cols < H
     widest = _widest(c0, c1, c2, c3, c4, c5, c6, c7)
+    lo_e = rank * LOCAL_EXPERTS
+    hi_e = lo_e + LOCAL_EXPERTS
     for i in range(pid, WORLD * widest, programs):
         q = (i % WORLD + rank) % WORLD
         j = i // WORLD
         if (q != rank) & (j < _count(q, c0, c1, c2, c3, c4, c5, c6, c7)):
             r = tl.cast(_offset(q, c0, c1, c2, c3, c4, c5, c6, c7) + j, tl.int64)
-            words = tl.load(partial + r * H + cols, mask=live, other=0.0).to(tl.int16, bitcast=True)
-            words = tl.where(words == SENTINEL, 0, words).to(tl.int16)
-            dst = _peer(peers, q) + slot_base + rank * region + j * H
-            tl.store(dst + cols, words, mask=live)
+            send_row = True
+            if USE_SPARSE:
+                hit = False
+                for k in tl.static_range(TOPK):
+                    eid = tl.load(sparse_ids + r * TOPK + k)
+                    hit = hit | ((eid >= lo_e) & (eid < hi_e))
+                send_row = hit
+            if send_row:
+                words = tl.load(partial + r * H + cols, mask=live, other=0.0).to(
+                    tl.int16, bitcast=True
+                )
+                words = tl.where(words == SENTINEL, 0, words).to(tl.int16)
+                dst = _peer(peers, q) + slot_base + rank * region + j * H
+                tl.store(dst + cols, words, mask=live)
     n_own = _count(rank, c0, c1, c2, c3, c4, c5, c6, c7)
     own = _offset(rank, c0, c1, c2, c3, c4, c5, c6, c7)
     sentinel = tl.full([BLOCK], SENTINEL, tl.int16)
+    all_peers: tl.constexpr = (1 << WORLD) - 1
+    total_experts: tl.constexpr = WORLD * LOCAL_EXPERTS
     for j in range(pid, n_own, programs):
         row = tl.cast(j, tl.int64) * H + cols
-        own_v = tl.load(partial + tl.cast(own + j, tl.int64) * H + cols, mask=live, other=0.0)
+        r_own = tl.cast(own + j, tl.int64)
+        if USE_SPARSE:
+            peer_mask = tl.full((), 0, tl.int32)
+            for k in tl.static_range(TOPK):
+                eid = tl.load(sparse_ids + r_own * TOPK + k)
+                valid_e = (eid >= 0) & (eid < total_experts)
+                owner_p = tl.where(valid_e, eid // LOCAL_EXPERTS, 0)
+                peer_mask = peer_mask | tl.where(valid_e, 1 << owner_p, 0)
+            own_active = ((peer_mask >> rank) & 1) != 0
+        else:
+            peer_mask = tl.full((), all_peers, tl.int32)
+            own_active = True
+        own_v = tl.load(partial + r_own * H + cols, mask=live & own_active, other=0.0)
         acc = tl.zeros([BLOCK], dtype=tl.float32)
         for wave_base in tl.static_range(0, WORLD, 4):
-            acc = _poll_wave4(buf, slot_base, region, row, live, rank, own_v, acc, wave_base, WORLD)
+            acc = _poll_wave4(
+                buf, slot_base, region, row, live, rank, own_v, acc, peer_mask, wave_base, WORLD
+            )
         s = tl.load(shared + row, mask=live, other=0.0).to(tl.float32)
         mlp = (acc.to(tl.bfloat16).to(tl.float32) + s).to(tl.bfloat16)
         if NORM:
@@ -394,7 +479,7 @@ def combine_kernel(
         else:
             tl.store(out + row, mlp, mask=live)
         for p in tl.static_range(WORLD):
-            if p != rank:
+            if (p != rank) & (((peer_mask >> p) & 1) != 0):
                 tl.store(
                     buf + slot_base + p * region + row,
                     sentinel,

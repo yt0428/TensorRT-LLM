@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -522,8 +523,22 @@ cute_dsl_radix_topk_decode = CuteDslRadixTopkDecode()
 CLUSTER_SIZES = (2, 4, 8, 16, 32)
 #: Portable CUDA cluster limit; larger sizes require non-portable opt-in and device verification.
 _PORTABLE_MAX_CLUSTER = 8
-#: Default verification cluster ladder ordered from high-batch straggler-safe C=4/8 to SM107 wide CGA.
-DEFAULT_VERIFY_CLUSTERS = (4, 8, 16, 32)
+
+
+#: Default verification cluster ladder: keep C>=8 through B<=64
+#: (avoiding C=4 overlapped graph cliff) up to SM107 wide CGA.
+def _default_verify_clusters() -> tuple[int, ...]:
+    raw = os.environ.get("TRTLLM_ML4_TOPK_VERIFY_CLUSTERS", "").strip()
+    if raw:
+        parsed = tuple(
+            sorted({int(x) for x in raw.split(",") if x.strip() and int(x) in CLUSTER_SIZES})
+        )
+        if parsed:
+            return parsed
+    return (8, 16, 32)
+
+
+DEFAULT_VERIFY_CLUSTERS = _default_verify_clusters()
 #: Minimum scorer width (columns) per cluster size so each CTA scans enough vectors to amortize
 #: DSMEM histogram reduction: C=4/8 through 64K, C=16 above 64K, and C=32 from 256K upward when
 #: supported by the device.
@@ -540,8 +555,8 @@ def select_cluster_size(
     heavy-tailed straggler parallelism and DSMEM histogram reduction overhead.
 
     C=16/32 stay within one SM wave (`rows * cluster <= sm_count`), while C=8 is kept up to
-    6x SM count (~156 rows / B=39 on 212-SM VR200) so long-context stragglers keep 8-CTA
-    parallelism before stepping down to C=4 for B=40..64.
+    10x SM count (2120 CTAs >= 256 rows * 8 = 2048 on 212-SM VR200) so long-context stragglers
+    retain 8-CTA parallelism through B=64 under overlapped CUDA-graph execution.
 
     Pure function of host-known static shapes `(rows, width, sm_count)`, safe for CUDA-graph
     capture without inspecting device lengths.
@@ -552,8 +567,9 @@ def select_cluster_size(
     if rows <= 0:
         return candidates[0]
     best = candidates[0]
+    c8_mult = int(os.environ.get("TRTLLM_ML4_TOPK_C8_SM_MULT", "10"))
     for cluster in candidates:
-        cta_budget = sm_count * 6 if cluster == 8 else sm_count
+        cta_budget = sm_count * c8_mult if cluster == 8 else sm_count
         if rows * cluster <= cta_budget and width >= _CLUSTER_MIN_WIDTH.get(cluster, 0):
             best = cluster
     return best
@@ -593,9 +609,7 @@ def _cluster_call_runs(
     rows, width = logits.shape
     max_rows = min(256, _cluster_kernel.MAX_REQUESTS * next_n)
     if not 4096 <= width <= 1048584 or rows > max_rows:
-        raise ValueError(
-            f"cluster radix requires width 4096..1048584 and at most {max_rows} rows"
-        )
+        raise ValueError(f"cluster radix requires width 4096..1048584 and at most {max_rows} rows")
     if logits.stride(1) != 1 or logits.stride(0) < width:
         raise ValueError("logits must have unit column stride and non-overlapping rows")
     if seq_lens.shape != (rows // next_n,) or rows % next_n:

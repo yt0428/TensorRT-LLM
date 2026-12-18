@@ -51,7 +51,8 @@ def v_up_fp8_quantize(lat: torch.Tensor, v_b_t: torch.Tensor) -> tuple[torch.Ten
     scale = torch.empty((padded * heads * v // 32,), dtype=torch.uint8, device=lat.device)
     if rows:
         block_m, block_k, warps, stages = _launch_config(rows)
-        v_up_fp8_quantize_kernel[(heads, padded // block_m)](
+        n_m_blocks = (rows + block_m - 1) // block_m
+        v_up_fp8_quantize_kernel[(heads, n_m_blocks)](
             lat,
             lat.stride(0),
             lat.stride(1),
@@ -62,6 +63,7 @@ def v_up_fp8_quantize(lat: torch.Tensor, v_b_t: torch.Tensor) -> tuple[torch.Ten
             codes,
             scale.view(torch.int32),
             rows,
+            padded,
             heads,
             KV=kv,
             V=v,

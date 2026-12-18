@@ -353,23 +353,42 @@ class FlashMlaSparseDecode(OpWrapper):
         out: torch.Tensor | None,
         *,
         topk_length: torch.Tensor | None = None,
+        seq_len_q: int = 1,
     ) -> torch.Tensor:
         rows, h_q = q.shape[0], q.shape[1]
-        o, _ = _flash_mla_with_kvcache(
-            q.view(rows, 1, h_q, q.shape[-1]),
-            kv_cache,
-            None,
-            None,
-            D_NOPE,
-            sched_meta,
-            softmax_scale=softmax_scale,
-            is_fp8_kvcache=True,
-            indices=indices.view(rows, 1, indices.shape[-1]),
-            topk_length=topk_length,
-        )
+        sq = int(seq_len_q)
+        if sq > 1 and rows % sq == 0:
+            b = rows // sq
+            o, _ = _flash_mla_with_kvcache(
+                q.view(b, sq, h_q, q.shape[-1]),
+                kv_cache,
+                None,
+                None,
+                D_NOPE,
+                sched_meta,
+                softmax_scale=softmax_scale,
+                is_fp8_kvcache=True,
+                indices=indices.view(b, sq, indices.shape[-1]),
+                topk_length=topk_length,
+            )
+            o_flat = o.view(rows, h_q, D_NOPE)
+        else:
+            o, _ = _flash_mla_with_kvcache(
+                q.view(rows, 1, h_q, q.shape[-1]),
+                kv_cache,
+                None,
+                None,
+                D_NOPE,
+                sched_meta,
+                softmax_scale=softmax_scale,
+                is_fp8_kvcache=True,
+                indices=indices.view(rows, 1, indices.shape[-1]),
+                topk_length=topk_length,
+            )
+            o_flat = o[:, 0]
         if out is None:
-            return o[:, 0]
-        out.copy_(o[:, 0, : out.shape[1]])
+            return o_flat
+        out.copy_(o_flat[:, : out.shape[1]])
         return out
 
     def reference(

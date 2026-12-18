@@ -16320,7 +16320,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         kernel_m = m
                         kernel_n = n
 
-                    for split_k in self.split_k_candidates:
+                    # Avoid split-K FP32 partial-reduction regressions on SM107 MXFP8 GEMMs at high M
+                    # (M >= 128, N >= 4096): isolated tuning picks split_k=2/4/8 which adds 331 extra
+                    # reduce_split_k_fp32_kernel launches (+1.0..1.8ms) in overlapped CUDA-graph replay.
+                    no_sk_min_m = int(
+                        os.environ.get("TRTLLM_MXFP8_NO_SPLITK_MIN_M", "128"))
+                    eff_split_k_candidates = ((
+                        1, ) if (self.gemm_name == "MXFP8" and no_sk_min_m > 0
+                                 and m >= no_sk_min_m and n >= 4096) else
+                                              self.split_k_candidates)
+                    for split_k in eff_split_k_candidates:
                         if self._exceeds_split_k_workspace(m, n, split_k):
                             continue
                         fp32_partials = self.split_k_fp32_partials and split_k > 1
@@ -17119,6 +17128,51 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 runner.__class__.tuning_config,
                 inputs,
             )
+            # Also sanitize pre-existing warm autotuner cache entries that stored split_k > 1
+            # for SM107 MXFP8 at M >= TRTLLM_MXFP8_NO_SPLITK_MIN_M (default 128), N >= 4096.
+            no_sk_min_m = int(
+                os.environ.get("TRTLLM_MXFP8_NO_SPLITK_MIN_M", "128"))
+            if (no_sk_min_m > 0 and input.shape[0] >= no_sk_min_m
+                    and weight.shape[0] >= 4096
+                    and isinstance(best_tactic, tuple) and len(best_tactic) >= 9
+                    and best_tactic[0] == "base" and int(best_tactic[8]) > 1):
+                remap_cache = getattr(runner_cls, "_no_splitk_remap_cache",
+                                      None)
+                if remap_cache is None:
+                    remap_cache = {}
+                    runner_cls._no_splitk_remap_cache = remap_cache
+                rkey = (input.shape[0], weight.shape[0], input.shape[1],
+                        best_tactic)
+                mapped = remap_cache.get(rkey)
+                if mapped is None:
+                    cand = (*best_tactic[:8], 1, *best_tactic[9:])
+                    valid = runner.get_valid_tactics(inputs, None)
+                    if cand in valid:
+                        mapped = cand
+                    else:
+                        fallback = (
+                            "base",
+                            (256, 128, 128),
+                            (256, 128, 64),
+                            (2, 1),
+                            False,
+                            False,
+                            "clc_dynamic",
+                            "m",
+                            1,
+                        )
+                        if fallback in valid:
+                            mapped = fallback
+                        else:
+                            non_sk = [
+                                t for t in valid if (isinstance(t, tuple) and (
+                                    t[0] == "mixed_clusters" or
+                                    (t[0] == "base" and len(t) >= 9
+                                     and int(t[8]) == 1)))
+                            ]
+                            mapped = non_sk[0] if non_sk else best_tactic
+                    remap_cache[rkey] = mapped
+                best_tactic = mapped
             return runner(inputs, tactic=best_tactic)
 
         @torch.library.register_fake("trtllm::cute_dsl_mxfp8_gemm_rubin")
