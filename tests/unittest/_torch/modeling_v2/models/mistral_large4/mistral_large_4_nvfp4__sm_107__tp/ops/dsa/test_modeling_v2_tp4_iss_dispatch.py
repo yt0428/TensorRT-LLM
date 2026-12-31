@@ -17,6 +17,10 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.dsa._tp4_iss import (  # noqa: E501
     supports_mapping,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.dsa.paged_mqa_logits_schedule import (  # noqa: E501
+    SPLIT_KV,
+    paged_mqa_logits_schedule,
+)
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -116,6 +120,7 @@ def test_tp4_batched_consumer(monkeypatch: pytest.MonkeyPatch, batch: int, n: in
         tp_size=4,
         _tp4_iss=ws,
         _tp4_page_size=32,
+        _use_pdl=False,
         _decode=SimpleNamespace(_moe_layers=dict.fromkeys(range(1, 9))),
         _decode_low_m=object(),
         _prefill=object(),
@@ -288,3 +293,125 @@ def test_tp4_setup_fabric_policy_convergence_and_comm_free(
     ws_borrowed.close()
     assert ws_borrowed.closed and ws_borrowed.handle is None and ws_borrowed.buffer is None
     borrowed.Free.assert_not_called()
+
+
+def test_paged_mqa_logits_schedule_reference_and_is_valid() -> None:
+    """Verify PagedMqaLogitsSchedule CELLS reference partition and input guards on CPU."""
+    num_sms = 212
+    for cell in paged_mqa_logits_schedule.CELLS:
+        lens_list = list(cell.spec["context_lens"])
+        block_kv = cell.spec["block_kv"]
+        lens_1d = torch.tensor(lens_list, dtype=torch.int32)
+        out = torch.empty((num_sms + 1, 2), dtype=torch.int32)
+        paged_mqa_logits_schedule.is_valid(lens_1d, block_kv, num_sms, out)
+        paged_mqa_logits_schedule.is_valid(lens_1d.view(-1, 1), block_kv, num_sms, out)
+        ref = paged_mqa_logits_schedule.reference(lens_1d, block_kv, num_sms, out)
+        ref_2d = paged_mqa_logits_schedule.reference(lens_1d.view(-1, 1), block_kv, num_sms, out)
+        assert torch.equal(ref, ref_2d)
+        assert tuple(ref.shape) == (num_sms + 1, 2) and ref.dtype == torch.int32
+        assert ref[0].tolist() == [0, 0]
+        assert ref[-1].tolist() == [len(lens_list), 0]
+        # Verify monotonic non-decreasing (request, split) boundaries summing to total 256-key splits.
+        expected_splits = sum(-(-length // SPLIT_KV) for length in lens_list)
+        covered = 0
+        for sm in range(num_sms):
+            r0, s0 = ref[sm].tolist()
+            r1, s1 = ref[sm + 1].tolist()
+            assert (r0, s0) <= (r1, s1)
+            r, s = r0, s0
+            while (r, s) < (r1, s1):
+                req_splits = -(-lens_list[r] // SPLIT_KV)
+                end_s = s1 if r == r1 else req_splits
+                covered += end_s - s
+                r, s = (r + 1, 0) if r < r1 else (r1, s1)
+        assert covered == expected_splits
+
+    lens = torch.tensor([16_385], dtype=torch.int32)
+    out = torch.empty((num_sms + 1, 2), dtype=torch.int32)
+    with pytest.raises(ValueError, match="contiguous int32"):
+        paged_mqa_logits_schedule.is_valid(lens.to(torch.int64), 64, num_sms, out)
+    with pytest.raises(ValueError, match=r"\[B\] or \[B, 1\]"):
+        paged_mqa_logits_schedule.is_valid(torch.zeros((1, 2), dtype=torch.int32), 64, num_sms, out)
+    with pytest.raises(ValueError, match="block_kv"):
+        paged_mqa_logits_schedule.is_valid(lens, 48, num_sms, out)
+    with pytest.raises(ValueError, match="out must have shape"):
+        paged_mqa_logits_schedule.is_valid(lens, 64, num_sms, out[:-1])
+
+
+def test_tp4_prepare_routes_through_paged_mqa_logits_schedule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both Tp4IssWorkspace.prepare and _prepare_hist_iss call paged_mqa_logits_schedule."""
+    ws_calls: list[tuple[tuple[int, ...], int, int, torch.Tensor]] = []
+    hist_calls: list[tuple[tuple[int, ...], int, int, torch.Tensor]] = []
+
+    def _rec_ws(ctx_lens, block_kv, num_sms, out):
+        ws_calls.append((tuple(ctx_lens.shape), block_kv, num_sms, out))
+        return out
+
+    def _rec_hist(ctx_lens, block_kv, num_sms, out):
+        hist_calls.append((tuple(ctx_lens.shape), block_kv, num_sms, out))
+        return out
+
+    monkeypatch.setattr(_tp4_iss, "paged_mqa_logits_schedule", _rec_ws)
+    monkeypatch.setattr(_tp4_iss, "tp4_iss_prepare", Mock())
+    # Build minimal Tp4IssWorkspace without CUDA or MPI.
+    ws = _tp4_iss.Tp4IssWorkspace.__new__(_tp4_iss.Tp4IssWorkspace)
+    object.__setattr__(ws, "closed", False)
+    object.__setattr__(ws, "handle", object())
+    object.__setattr__(ws, "buffer", object())
+    object.__setattr__(ws, "rank", 0)
+    object.__setattr__(ws, "bypass", 65_536)
+    object.__setattr__(ws, "contexts", torch.zeros((16,), dtype=torch.int32))
+    object.__setattr__(
+        ws, "pages", torch.zeros((16 * (_tp4_iss._CAPACITY // 32),), dtype=torch.int32)
+    )
+    object.__setattr__(ws, "schedule", torch.zeros((213, 2), dtype=torch.int32))
+    res = ws.prepare(
+        torch.tensor([80_000, 90_000], dtype=torch.int32),
+        torch.zeros((2, 32), dtype=torch.int32),
+        4,
+        32,
+    )
+    assert len(ws_calls) == 1
+    assert ws_calls[0][:3] == ((2,), 64, 212)
+    assert ws_calls[0][3] is ws.schedule
+    assert res["schedule"] is ws.schedule
+
+    monkeypatch.setattr(modeling, "paged_mqa_logits_schedule", _rec_hist)
+    monkeypatch.setattr(modeling, "hist_shard_meta", Mock())
+    monkeypatch.setattr(modeling, "should_use_iss", lambda *a, **kw: True)
+    monkeypatch.setattr(modeling.torch.cuda, "is_current_stream_capturing", lambda: False)
+    buf_sched = torch.zeros((213, 2), dtype=torch.int32)
+    bufs = dict(
+        shard_ctx=torch.tensor([40_000], dtype=torch.int32),
+        shard_block_table=torch.zeros((1, 16), dtype=torch.int32),
+        schedule=buf_sched,
+        sms=212,
+    )
+    core = SimpleNamespace(
+        _tp4_iss=None,
+        _hist_workspace=object(),
+        _max_ctx_len=131_072,
+        _iss_stats={"capture": 0, "eager_hit": 0, "eager_miss": 0},
+        _iss_logged_capture=True,
+        _iss_logged_eager_hit=True,
+        tp_size=8,
+        tp_rank=0,
+        _ensure_hist_buffers=lambda cap, tpb, dev: bufs,
+    )
+    step = dict(
+        num_seqs=1,
+        num_contexts=0,
+        tokens_per_block=32,
+        max_seq_len=131_072,
+        kv_lens_host=[131_072],
+        kv_lens_cuda=torch.tensor([131_072], dtype=torch.int32),
+        indexer_k_cache_block_offsets=torch.zeros((1, 64), dtype=torch.int32),
+        sparse_offload_state=None,
+    )
+    out_bufs = modeling.MistralLarge4TpModelingV2._prepare_iss_step(core, step, 4, False)
+    assert out_bufs is bufs
+    assert len(hist_calls) == 1
+    assert hist_calls[0][:3] == ((1,), 64, 212)
+    assert hist_calls[0][3] is buf_sched

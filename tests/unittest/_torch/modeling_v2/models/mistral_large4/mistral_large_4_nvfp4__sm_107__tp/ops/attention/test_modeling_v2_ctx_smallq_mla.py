@@ -82,7 +82,9 @@ def _make_cpu_target(
     )
     target._ws_buf = None
     target._gvr_ws = None
-    target._ctx_smallq_mla_supported = enabled and tp_size == 4 and not enable_attention_dp
+    target._ctx_smallq_mla_supported = (
+        enabled and tp_size == 4 and not enable_attention_dp and has_mla_decode
+    )
     return target
 
 
@@ -114,42 +116,94 @@ def _make_step(kv_lens: list[int], *, dev: torch.device = torch.device("cpu")) -
     ],
 )
 def test_threshold_formula_exact_values(total_kv: int, expected_threshold: int) -> None:
-    assert M._ctx_smallq_mla_threshold(total_kv) == expected_threshold
+    assert ctx_mod.ctx_smallq_mla_threshold(total_kv) == expected_threshold
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "total_kv,tc,room,expect_direct",
+    "total_kv,tc,expect_direct",
     [
         # K=131072 -> threshold = min(1024, 256 + 131072 // 1024) = 384.
-        (131072, 1, 1 << 19, True),
-        (131072, 383, 1 << 19, True),
-        (131072, 384, 1 << 19, True),
-        (131072, 385, 1 << 19, False),
-        # K=1048576 -> threshold capped at max_q = 1024 (use room >= 1048576 to isolate in-room).
-        (1048576, 1024, 1 << 20, True),
-        (1048576, 1025, 1 << 20, False),
-        # K=524288 -> threshold = 768, exact room boundary.
-        (524288, 768, 1 << 19, True),
-        (524288, 769, 1 << 19, False),
+        (131072, 1, True),
+        (131072, 383, True),
+        (131072, 384, True),
+        (131072, 385, False),
+        # K=1048576 -> threshold capped at max_q = 1024.
+        (1048576, 1024, True),
+        (1048576, 1025, False),
+        # K=524288 -> threshold = 768.
+        (524288, 768, True),
+        (524288, 769, False),
         # Zero queries or zero KV never route to direct decode.
-        (131072, 0, 1 << 19, False),
-        (0, 16, 1 << 19, False),
+        (131072, 0, False),
+        (0, 16, False),
     ],
 )
 def test_smallq_threshold_boundaries(
-    total_kv: int, tc: int, room: int, expect_direct: bool
+    monkeypatch: pytest.MonkeyPatch, total_kv: int, tc: int, expect_direct: bool
 ) -> None:
-    """Verify exact inclusive boundary tc <= min(1024, 256 + total_kv // 1024)."""
-    target = _make_cpu_target(ctx_workspace_rows=room, enabled=True)
-    assert target._use_ctx_smallq_direct_mla(tc, total_kv) is expect_direct
+    """Verify exact inclusive op-level boundary tc <= min(1024, 256 + total_kv // 1024)."""
+    if tc == 0 or total_kv == 0:
+        assert (
+            tc > 0 and total_kv > 0 and tc <= ctx_mod.ctx_smallq_mla_threshold(total_kv)
+        ) is False
+        return
+    direct_spy = Mock(side_effect=lambda q, kv, sel, scale, out, **kw: out.fill_(1.0))
+    dequant_spy = Mock(
+        side_effect=lambda *a, **kw: torch.zeros((4, _LAT_DIM), dtype=torch.bfloat16)
+    )
+    prefill_spy = Mock(side_effect=lambda q, ws, idx, scale, out: out.fill_(2.0))
+    monkeypatch.setattr(ctx_mod, "cute_dsl_ds_mla_sparse_decode", direct_spy)
+    monkeypatch.setattr(ctx_mod, "ds_mla_dequant_gather_tiled", dequant_spy)
+    monkeypatch.setattr(ctx_mod, "flash_mla_sparse_prefill", prefill_spy)
+
+    # Lightweight ctx with total_kv metadata avoids allocating multi-GB CPU workspace.
+    ctx = SimpleNamespace(
+        ws_buf=torch.empty((4, _LAT_DIM), dtype=torch.bfloat16),
+        kept=None,
+        total_kv=total_kv,
+        n=1,
+        cu_ctx_kv=torch.tensor([0, 4], dtype=torch.int64),
+        kv_req=torch.zeros((4,), dtype=torch.int32),
+        kv_pos=torch.arange(4, dtype=torch.int32),
+        ws_off=torch.zeros((1,), dtype=torch.int32),
+        ws={},
+    )
+    pool = torch.zeros((2, _OWNERS, _TPB, _ROW_BYTES), dtype=torch.uint8)
+    op(
+        torch.zeros((tc, _FLASH_HEADS, _LAT_DIM), dtype=torch.bfloat16),
+        pool,
+        pool.view(-1, _TPB, 1, _ROW_BYTES),
+        torch.zeros((1, 4), dtype=torch.int32),
+        torch.zeros((tc,), dtype=torch.int32),
+        torch.full((tc, _TOPK), -1, dtype=torch.int32),
+        _SCALE,
+        torch.empty((tc, 16, _NOPE), dtype=torch.bfloat16),
+        ctx=ctx,
+        kv_source=0,
+        shared_source=False,
+        pool_row=0,
+        tokens_per_block=_TPB,
+        stride_factor=_OWNERS * _TPB,
+        idx_topk=_TOPK,
+        mla_decode=object(),
+        allow_smallq_direct=True,
+    )
+    if expect_direct:
+        assert direct_spy.called
+        dequant_spy.assert_not_called()
+        prefill_spy.assert_not_called()
+    else:
+        direct_spy.assert_not_called()
+        dequant_spy.assert_called_once()
+        prefill_spy.assert_called_once()
 
 
 @pytest.mark.cpu_only
-def test_ctx_workspace_direct_vs_workspace_and_overflow_precedence(
+def test_ctx_workspace_in_room_vs_overflow_and_op_level_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Overflow (total_kv > room) ALWAYS takes precedence over small-Q direct decode."""
+    """Target._ctx_workspace only branches on workspace capacity; op selects direct vs prefill."""
     fake_sched = object()
     get_meta_calls = 0
 
@@ -159,24 +213,62 @@ def test_ctx_workspace_direct_vs_workspace_and_overflow_precedence(
         return (fake_sched, None)
 
     monkeypatch.setattr(M, "get_mla_metadata", _fake_meta)
-    # Keep room small on CPU so torch.empty([room, 576]) is tiny.
+    direct_spy = Mock(side_effect=lambda q, kv, sel, scale, out, **kw: out.fill_(1.0))
+    dequant_spy = Mock(side_effect=lambda pool, row, req, pos, bt, dst: dst)
+    prefill_spy = Mock(side_effect=lambda q, ws, idx, scale, out: out.fill_(2.0))
+    monkeypatch.setattr(ctx_mod, "cute_dsl_ds_mla_sparse_decode", direct_spy)
+    monkeypatch.setattr(ctx_mod, "ds_mla_dequant_gather_tiled", dequant_spy)
+    monkeypatch.setattr(ctx_mod, "flash_mla_sparse_prefill", prefill_spy)
+
     target = _make_cpu_target(ctx_workspace_rows=2048, enabled=True)
+    pool = torch.zeros((4, _OWNERS, _TPB, _ROW_BYTES), dtype=torch.uint8)
+    step_gpu = dict(
+        latent_pool=pool,
+        latent_kv=pool.view(-1, _TPB, 1, _ROW_BYTES),
+        block_table=torch.zeros((1, 64), dtype=torch.int32),
+        tokens_per_block=_TPB,
+    )
+    L = SimpleNamespace(index=0, kv_source=0)
 
-    # 1. Small Q in-room (total_kv=1024 -> threshold=257, tc=257): direct paged FP8 path.
-    ctx_direct = target._ctx_workspace(_make_step([1024]), tc=257, dev=torch.device("cpu"))
-    assert ctx_direct.ws_buf is None
-    assert ctx_direct.direct_decode is True
-    assert ctx_direct.sub_batches == [(0, 257)]
-    assert ctx_direct.sched == {}
+    # 1. Small Q in-room (total_kv=1024 -> threshold=257, tc=257): Target hands workspace ctx,
+    #    op routes direct without materializing kv_req/kv_pos or running dequant/prefill.
+    ctx_small = target._ctx_workspace(_make_step([1024]), tc=257, dev=torch.device("cpu"))
+    assert ctx_small.ws_buf is not None and ctx_small.ws_buf.shape == (1024, _LAT_DIM)
+    assert ctx_small.kv_req is None
     assert get_meta_calls == 0
-    # Held workspace buffer is still allocated once on first context step to preserve KV sizing.
     assert target._ws_buf is not None and target._ws_buf.shape == (2048, _LAT_DIM)
+    target._attn_ctx(
+        step_gpu,
+        L,
+        torch.zeros((257, _FLASH_HEADS, _LAT_DIM), dtype=torch.bfloat16),
+        torch.empty((257, 16, _NOPE), dtype=torch.bfloat16),
+        torch.zeros((257,), dtype=torch.int32),
+        torch.full((257, _TOPK), -1, dtype=torch.int32),
+        ctx_small,
+    )
+    assert direct_spy.call_count == 1
+    assert ctx_small.kv_req is None and not ctx_small.ws
+    dequant_spy.assert_not_called()
+    prefill_spy.assert_not_called()
 
-    # 2. Just above threshold (tc=258 > 257, total_kv=1024 <= 2048): baseline workspace path.
+    # 2. Just above threshold (tc=258 > 257, total_kv=1024 <= 2048): op lazily builds kv_req
+    #    and runs workspace prefill.
     ctx_ws = target._ctx_workspace(_make_step([1024]), tc=258, dev=torch.device("cpu"))
     assert ctx_ws.ws_buf is not None and ctx_ws.ws_buf.shape == (1024, _LAT_DIM)
     assert ctx_ws.kept is not None and ctx_ws.kept.shape == (1024, _LAT_DIM)
-    assert not getattr(ctx_ws, "direct_decode", False)
+    target._attn_ctx(
+        step_gpu,
+        L,
+        torch.zeros((258, _FLASH_HEADS, _LAT_DIM), dtype=torch.bfloat16),
+        torch.empty((258, 16, _NOPE), dtype=torch.bfloat16),
+        torch.zeros((258,), dtype=torch.int32),
+        torch.full((258, _TOPK), -1, dtype=torch.int32),
+        ctx_ws,
+    )
+    assert ctx_ws.kv_req is not None and ctx_ws.kv_req.shape == (1024,)
+    assert direct_spy.call_count == 1
+    dequant_spy.assert_called_once()
+    prefill_spy.assert_called_once()
 
     # 3. Overflow (total_kv=2049 > room=2048) even with small tc=1: MUST preserve overflow path.
     ctx_ovf = target._ctx_workspace(_make_step([2049]), tc=1, dev=torch.device("cpu"))
@@ -188,37 +280,67 @@ def test_ctx_workspace_direct_vs_workspace_and_overflow_precedence(
 
 
 @pytest.mark.cpu_only
-def test_non_tp4_adp_and_missing_compiled_mla_decode_bypass() -> None:
-    """Only TP4 without ADP and with compiled `_mla_decode` activates small-Q direct MLA."""
-    for tp_size in (1, 2, 8, 16):
-        t = _make_cpu_target(tp_size=tp_size, enabled=True)
-        assert t._use_ctx_smallq_direct_mla(64, 131072) is False
+def test_non_tp4_adp_and_missing_compiled_mla_decode_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only TP4 without ADP and with compiled `_mla_decode` enables op-level small-Q direct MLA."""
+    direct_spy = Mock(side_effect=AssertionError("direct must not run when disabled"))
+    dequant_spy = Mock(side_effect=lambda pool, row, req, pos, bt, dst: dst)
+    prefill_spy = Mock(side_effect=lambda q, ws, idx, scale, out: out.zero_())
+    monkeypatch.setattr(ctx_mod, "cute_dsl_ds_mla_sparse_decode", direct_spy)
+    monkeypatch.setattr(ctx_mod, "ds_mla_dequant_gather_tiled", dequant_spy)
+    monkeypatch.setattr(ctx_mod, "flash_mla_sparse_prefill", prefill_spy)
 
-    t_adp = _make_cpu_target(tp_size=4, enable_attention_dp=True, enabled=True)
-    assert t_adp._use_ctx_smallq_direct_mla(64, 131072) is False
-
-    t_no_compiled = _make_cpu_target(tp_size=4, has_mla_decode=False, enabled=True)
-    assert t_no_compiled._use_ctx_smallq_direct_mla(64, 131072) is False
+    pool = torch.zeros((4, _OWNERS, _TPB, _ROW_BYTES), dtype=torch.uint8)
+    step = dict(
+        latent_pool=pool,
+        latent_kv=pool.view(-1, _TPB, 1, _ROW_BYTES),
+        block_table=torch.zeros((1, 64), dtype=torch.int32),
+        tokens_per_block=_TPB,
+    )
+    L = SimpleNamespace(index=0, kv_source=0)
+    cases = [
+        *(
+            _make_cpu_target(tp_size=tp, ctx_workspace_rows=1024, enabled=True)
+            for tp in (1, 2, 8, 16)
+        ),
+        _make_cpu_target(
+            tp_size=4, enable_attention_dp=True, ctx_workspace_rows=1024, enabled=True
+        ),
+        _make_cpu_target(tp_size=4, has_mla_decode=False, ctx_workspace_rows=1024, enabled=True),
+    ]
+    for t in cases:
+        assert t._ctx_smallq_mla_supported is False
+        ctx = t._ctx_workspace(_make_step([512]), tc=16, dev=torch.device("cpu"))
+        t._attn_ctx(
+            step,
+            L,
+            torch.zeros((16, _FLASH_HEADS, _LAT_DIM), dtype=torch.bfloat16),
+            torch.empty((16, t.core.heads, _NOPE), dtype=torch.bfloat16),
+            torch.zeros((16,), dtype=torch.int32),
+            torch.full((16, _TOPK), -1, dtype=torch.int32),
+            ctx,
+        )
+    direct_spy.assert_not_called()
+    assert dequant_spy.call_count == len(cases)
+    assert prefill_spy.call_count == len(cases)
 
 
 @pytest.mark.cpu_only
-def test_direct_path_skips_dequant_and_shared_layer35_cache_and_uses_unpadded_scratch(
+def test_direct_path_skips_dequant_and_shared_layer35_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Direct paged-FP8 path never calls dequant/prefill/FlashMLA, leaves ctx.ws untouched on
-    layer-35 owner + sharers, and allocates unpadded [rows, heads, 576] fused_q."""
+    """Direct paged-FP8 path inside flash_mla_sparse_ctx skips dequant/prefill/FlashMLA and
+    leaves ctx.ws and lazy kv_req untouched across layer-35 owner + sharers."""
     tc = 64
     heads = 16
     target = _make_cpu_target(ctx_workspace_rows=1024, enabled=True)
     ctx = target._ctx_workspace(_make_step([512]), tc=tc, dev=torch.device("cpu"))
-    assert ctx.ws_buf is None and ctx.direct_decode is True
+    assert ctx.ws_buf is not None and ctx.kv_req is None
 
-    # Unpadded scratch on direct decode steps vs 64-head zero-padded on workspace/overflow steps.
-    s_direct = target._scratch(tc, torch.bfloat16, torch.device("cpu"), pad_heads=False)
-    assert tuple(s_direct.fused_q.shape) == (tc, heads, _LAT_DIM)
-    s_padded = target._scratch(tc, torch.bfloat16, torch.device("cpu"), pad_heads=True)
-    assert tuple(s_padded.fused_q.shape) == (tc, _FLASH_HEADS, _LAT_DIM)
-    assert float(s_padded.fused_q[:, heads:].abs().max()) == 0.0
+    s = target._scratch(tc, torch.bfloat16, torch.device("cpu"))
+    assert tuple(s.fused_q.shape) == (tc, _FLASH_HEADS, _LAT_DIM)
+    assert float(s.fused_q[:, heads:].abs().max()) == 0.0
 
     # Spy on every backend inside flash_mla_sparse_ctx.
     direct_calls: list[dict] = []
@@ -255,18 +377,18 @@ def test_direct_path_skips_dequant_and_shared_layer35_cache_and_uses_unpadded_sc
     for layer_idx in (35, 39, 43):
         L = SimpleNamespace(index=layer_idx, kv_source=35)
         lat_out = torch.empty((tc, heads, _NOPE), dtype=torch.bfloat16)
-        target._attn_ctx(step, L, s_direct.fused_q, lat_out, req_idx, sel, ctx)
+        target._attn_ctx(step, L, s.fused_q, lat_out, req_idx, sel, ctx)
         assert float(lat_out[0, 0, 0]) == 35.0
 
     assert len(direct_calls) == 3
     for call in direct_calls:
-        assert call["q_shape"] == (tc, heads, _LAT_DIM)
+        assert call["q_shape"] == (tc, _FLASH_HEADS, _LAT_DIM)
         assert call["out_shape"] == (tc, heads, _NOPE)
         assert call["compiled"] is target.core._mla_decode
         assert call["layer_id"] == 35
         assert call["block_size"] == _TPB
         assert call["stride_factor"] == _OWNERS * _TPB
-    assert not hasattr(ctx, "ws")
+    assert ctx.kv_req is None and not ctx.ws
     dequant_spy.assert_not_called()
     prefill_spy.assert_not_called()
     conv_spy.assert_not_called()
@@ -323,24 +445,21 @@ def test_overflow_still_calls_convert_and_flash_mla_decode_even_when_smallq_enab
 
 
 @pytest.mark.cpu_only
-def test_mixed_context_plus_gen_tail_preserves_slices_and_unpadded_scratch(
+def test_mixed_context_plus_gen_tail_preserves_slices_and_padded_scratch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Mixed step (rows > tc) with small-Q direct context passes exact disjoint [:tc] and [tc:]
-    views of fused_q, lat_out, req_idx, and topk_buf without clobbering the GEN tail."""
+    views of 64-head fused_q, lat_out, req_idx, and topk_buf without clobbering the GEN tail."""
     tc = 12
     gen = 4
     rows = tc + gen
     heads = 16
     target = _make_cpu_target(ctx_workspace_rows=1024, enabled=True)
     ctx = target._ctx_workspace(_make_step([512]), tc=tc, dev=torch.device("cpu"))
-    assert ctx.ws_buf is None and ctx.direct_decode is True
+    assert ctx.ws_buf is not None and ctx.kv_req is None
 
-    # pad_heads is False for direct small-Q context, matching DecodeTarget's [rows, heads, 576].
-    pad_heads = ctx is not None and not getattr(ctx, "direct_decode", False)
-    assert pad_heads is False
-    s = target._scratch(rows, torch.bfloat16, torch.device("cpu"), pad_heads=pad_heads)
-    assert tuple(s.fused_q.shape) == (rows, heads, _LAT_DIM)
+    s = target._scratch(rows, torch.bfloat16, torch.device("cpu"))
+    assert tuple(s.fused_q.shape) == (rows, _FLASH_HEADS, _LAT_DIM)
 
     # Stub upstream ops inside PrefillTarget._attention so we observe exact ctx vs gen slices.
     monkeypatch.setattr(
@@ -414,8 +533,8 @@ def test_mixed_context_plus_gen_tail_preserves_slices_and_unpadded_scratch(
 
     target._attention(step, L, x, pos, req_idx, topk_buf, s, ctx, tc, True, True)
 
-    assert ctx_call["q_shape"] == (tc, heads, _LAT_DIM)
-    assert gen_call["q_shape"] == (gen, heads, _LAT_DIM)
+    assert ctx_call["q_shape"] == (tc, _FLASH_HEADS, _LAT_DIM)
+    assert gen_call["q_shape"] == (gen, _FLASH_HEADS, _LAT_DIM)
     assert ctx_call["out_shape"] == (tc, heads, _NOPE)
     assert gen_call["out_shape"] == (gen, heads, _NOPE)
     assert ctx_call["q_ptr"] == s.fused_q[:tc].data_ptr()
@@ -554,9 +673,9 @@ def _assert_parity(got: torch.Tensor, target: torch.Tensor, *, label: str) -> No
     ids=["Q1", "Q64_packed", "Q384_packed", "Q1024_packed"],
 )
 def test_sm107_gpu_direct_paged_fp8_matches_reference_and_baseline_prefill(
-    contexts: tuple[tuple[int, int], ...], seed: int
+    monkeypatch: pytest.MonkeyPatch, contexts: tuple[tuple[int, int], ...], seed: int
 ) -> None:
-    """SM107 GPU parity: direct paged-FP8 context MLA matches BOTH FlashMlaSparseCtxTp.reference
+    """SM107 GPU parity: direct paged-FP8 context MLA matches BOTH FlashMlaSparseCtx.reference
     AND the baseline ds_mla_dequant_gather_tiled + flash_mla_sparse_prefill path across
     H=16, Q in {1, 64, 384, 1024}, and packed multi-request contexts."""
     heads = 16
@@ -564,15 +683,14 @@ def test_sm107_gpu_direct_paged_fp8_matches_reference_and_baseline_prefill(
     compiled = _compiled_decode(heads)
     held = max(16384, 2 * fix.total_kv)
 
-    # Direct small-Q target (base_q=1024 ensures Q up to 1024 routes direct on synthetic KV sizes).
-    direct_target = _make_cpu_target(
-        ctx_workspace_rows=held, enabled=True, max_q=1024, base_q=1024, kv_div=1024
-    )
+    # Raise op base_q so Q up to 1024 routes direct on synthetic small-KV fixtures.
+    monkeypatch.setattr(ctx_mod, "CTX_SMALLQ_MLA_BASE_Q", 1024)
+    direct_target = _make_cpu_target(ctx_workspace_rows=held, enabled=True)
     direct_target.core._mla_decode = compiled
     ctx_direct = direct_target._ctx_workspace(fix.step, fix.tc, fix.dev)
-    assert ctx_direct.ws_buf is None and ctx_direct.direct_decode is True
+    assert ctx_direct.ws_buf is not None and ctx_direct.kv_req is None
 
-    # Baseline default-OFF workspace prefill target.
+    # Baseline workspace prefill target (allow_smallq_direct=False).
     base_target = _make_cpu_target(ctx_workspace_rows=held, enabled=False)
     base_target.core._mla_decode = compiled
     ctx_base = base_target._ctx_workspace(fix.step, fix.tc, fix.dev)
@@ -587,7 +705,7 @@ def test_sm107_gpu_direct_paged_fp8_matches_reference_and_baseline_prefill(
 
     with validating(op):
         got_direct = op(
-            fix.q_unpadded,
+            fix.q_padded,
             fix.pool,
             fix.latent_kv,
             fix.table,
@@ -603,6 +721,7 @@ def test_sm107_gpu_direct_paged_fp8_matches_reference_and_baseline_prefill(
             stride_factor=_OWNERS * _TPB,
             idx_topk=_TOPK,
             mla_decode=compiled,
+            allow_smallq_direct=True,
         )
         got_base = op(
             fix.q_padded,
@@ -621,8 +740,11 @@ def test_sm107_gpu_direct_paged_fp8_matches_reference_and_baseline_prefill(
             stride_factor=_OWNERS * _TPB,
             idx_topk=_TOPK,
             mla_decode=compiled,
+            allow_smallq_direct=False,
         )
     assert got_direct is lat_direct and got_base is lat_base
+    assert ctx_direct.kv_req is None and not ctx_direct.ws
+    assert ctx_base.kv_req is not None
 
     # Compare against baseline workspace prefill on ALL rows.
     _assert_parity(got_direct, got_base, label=f"direct_vs_baseline_Q{fix.tc}")
@@ -679,7 +801,7 @@ def test_sm107_gpu_masked_slots_all_neg1_and_layer35_kv_sharing() -> None:
     direct_target = _make_cpu_target(ctx_workspace_rows=held, enabled=True)
     direct_target.core._mla_decode = compiled
     ctx_direct = direct_target._ctx_workspace(fix.step, fix.tc, fix.dev)
-    assert ctx_direct.ws_buf is None and ctx_direct.direct_decode is True
+    assert ctx_direct.ws_buf is not None and ctx_direct.kv_req is None
 
     base_target = _make_cpu_target(ctx_workspace_rows=held, enabled=False)
     base_target.core._mla_decode = compiled
@@ -695,7 +817,7 @@ def test_sm107_gpu_masked_slots_all_neg1_and_layer35_kv_sharing() -> None:
             (fix.tc, heads, _NOPE), float("nan"), dtype=torch.bfloat16, device=fix.dev
         )
         op(
-            fix.q_unpadded,
+            fix.q_padded,
             fix.pool,
             fix.latent_kv,
             fix.table,
@@ -711,6 +833,7 @@ def test_sm107_gpu_masked_slots_all_neg1_and_layer35_kv_sharing() -> None:
             stride_factor=_OWNERS * _TPB,
             idx_topk=_TOPK,
             mla_decode=compiled,
+            allow_smallq_direct=True,
         )
         op(
             fix.q_padded,
@@ -729,6 +852,7 @@ def test_sm107_gpu_masked_slots_all_neg1_and_layer35_kv_sharing() -> None:
             stride_factor=_OWNERS * _TPB,
             idx_topk=_TOPK,
             mla_decode=compiled,
+            allow_smallq_direct=False,
         )
         # All-(-1) masked rows must produce exact zeros.
         for empty_row in (0, 17):
@@ -759,14 +883,14 @@ def test_sm107_gpu_masked_slots_all_neg1_and_layer35_kv_sharing() -> None:
         )
         _assert_parity(lat_direct[active], ref, label=f"layer{layer_idx}_vs_ref")
 
-    # Baseline populated ctx_base.ws[35] (kept workspace cache), while direct never allocated ws.
+    # Baseline populated ctx_base.ws[35] (kept workspace cache), while direct never materialized ws.
     assert 35 in ctx_base.ws
-    assert not hasattr(ctx_direct, "ws")
+    assert ctx_direct.kv_req is None and not ctx_direct.ws
 
 
 @_SM107_SKIP
-def test_sm107_gpu_mixed_context_plus_gen_tail_unpadded_scratch() -> None:
-    """SM107 GPU parity on a mixed step (rows = tc + gen) with unpadded [rows, 16, 576] fused_q,
+def test_sm107_gpu_mixed_context_plus_gen_tail_padded_scratch() -> None:
+    """SM107 GPU parity on a mixed step (rows = tc + gen) with 64-head [rows, 64, 576] fused_q,
     verifying direct context [:tc] and mixed GEN tail [tc:] both match FP32 reference cleanly."""
     heads = 16
     contexts = ((2048, 32), (1024, 16))
@@ -777,10 +901,11 @@ def test_sm107_gpu_mixed_context_plus_gen_tail_unpadded_scratch() -> None:
     compiled = _compiled_decode(heads)
 
     # Extend block_table and inputs for the GEN tail (reusing valid blocks from req 0/1).
-    q_gen = (torch.randn(gen, heads, _LAT_DIM, generator=fix.g, device=fix.dev) * 0.1).to(
-        torch.bfloat16
-    )
-    fused_q = torch.cat([fix.q_unpadded, q_gen], dim=0).contiguous()
+    q_gen = torch.zeros(gen, _FLASH_HEADS, _LAT_DIM, dtype=torch.bfloat16, device=fix.dev)
+    q_gen[:, :heads] = (
+        torch.randn(gen, heads, _LAT_DIM, generator=fix.g, device=fix.dev) * 0.1
+    ).to(torch.bfloat16)
+    fused_q = torch.cat([fix.q_padded, q_gen], dim=0).contiguous()
     req_gen = torch.arange(gen, dtype=torch.int32, device=fix.dev) % len(contexts)
     req_all = torch.cat([fix.req_idx, req_gen], dim=0).contiguous()
     pos_gen = torch.tensor(
@@ -795,9 +920,9 @@ def test_sm107_gpu_mixed_context_plus_gen_tail_unpadded_scratch() -> None:
     direct_target = _make_cpu_target(ctx_workspace_rows=max(16384, 2 * fix.total_kv), enabled=True)
     direct_target.core._mla_decode = compiled
     ctx_direct = direct_target._ctx_workspace(fix.step, tc, fix.dev)
-    assert ctx_direct.ws_buf is None and ctx_direct.direct_decode is True
+    assert ctx_direct.ws_buf is not None and ctx_direct.kv_req is None
 
-    # Context slice [:tc] via flash_mla_sparse_ctx direct path.
+    # Context slice [:tc] via flash_mla_sparse_ctx op-level direct path.
     with validating(op):
         op(
             fused_q[:tc],
@@ -816,7 +941,9 @@ def test_sm107_gpu_mixed_context_plus_gen_tail_unpadded_scratch() -> None:
             stride_factor=_OWNERS * _TPB,
             idx_topk=_TOPK,
             mla_decode=compiled,
+            allow_smallq_direct=True,
         )
+    assert ctx_direct.kv_req is None and not ctx_direct.ws
     # Mixed GEN tail [tc:] must still be untouched (NaN) before GEN call.
     assert bool(torch.isnan(lat_out[tc:].float()).all())
 

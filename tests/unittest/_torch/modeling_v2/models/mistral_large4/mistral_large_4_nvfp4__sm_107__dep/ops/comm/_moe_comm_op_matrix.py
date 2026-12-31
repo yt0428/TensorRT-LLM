@@ -24,6 +24,7 @@ import torch
 
 _MPI_WORKER_FLAG = "--mpi-rank-worker"
 MPI_DEADLINE_S = 1200
+_MIXED_RANK_DEADLINE_S = 60
 WORLD_SIZE = 4
 HIDDEN = 6144
 TOPK = 4
@@ -490,10 +491,151 @@ def check_unified_moe_comm_cells() -> None:
         DRIVEN[c_cell.why] = 1
 
 
+def check_mixed_prefill_decode_lamport_combine() -> None:
+    """Mixed-rank regression: rank 0 runs PrefillTarget._moe while peers run DecodeTarget._moe.
+
+    Bounded by ``_MIXED_RANK_DEADLINE_S`` so any sparse/dense protocol mismatch fails fast
+    instead of spinning indefinitely, and checked against the dense ``lamport_moe_combine``
+    reference over realistic per-rank expert partials (zero on non-hit rows).
+    """
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep import (  # noqa: E501
+        modeling as dep_m,
+    )
+
+    per = EXPERTS // WORLD
+    mixed_patterns = (
+        (16,) + (1,) * (WORLD - 1),
+        (64,) + (1,) * (WORLD - 1),
+    )
+    comm = COMM_HANDLE_CLS(
+        lamport=WS,
+        a2a=None,
+        dp_group=GROUP,
+        dp_pg=None,
+        hidden=HIDDEN,
+        one_shot_max_rows=WS.max_rows,
+        local_experts=per,
+    )
+    side = torch.cuda.Stream()
+    core = SimpleNamespace(
+        dp_rank=RANK,
+        dp_group=GROUP,
+        local_experts=per,
+        num_experts=EXPERTS,
+        topk=TOPK,
+        hidden=HIDDEN,
+        eps=1e-5,
+        moe_comm=comm,
+        _side_stream=side,
+        _use_pdl=False,
+    )
+    prefill = dep_m.PrefillTarget.__new__(dep_m.PrefillTarget)
+    prefill.core = core
+    decode = dep_m.DecodeTarget.__new__(dep_m.DecodeTarget)
+    decode.core = core
+    decode._codes_ready = torch.cuda.Event()
+
+    def _sparse_expert_partial(
+        counts: tuple[int, ...], seed: int, rank: int, global_ids: torch.Tensor
+    ) -> torch.Tensor:
+        partial = _combine_inputs(counts, seed, rank)[0].clone()
+        lo = rank * per
+        hi = lo + per
+        hits = ((global_ids >= lo) & (global_ids < hi)).any(dim=1)
+        partial[~hits] = 0
+        return partial
+
+    orig_routing = dep_m._own_routing
+    orig_codes = dep_m._own_codes
+    orig_routed = dep_m._routed_experts
+    faulthandler.dump_traceback_later(_MIXED_RANK_DEADLINE_S, exit=True)
+    try:
+        for pat_idx, counts in enumerate(mixed_patterns):
+            for step_idx in range(6):
+                seed = 9300 + pat_idx * 100 + step_idx
+                per_rank_disp = [_dispatch_inputs(counts[r], seed, r) for r in range(WORLD)]
+                for r_i, tup in enumerate(per_rank_disp):
+                    # Ensure valid top-k expert IDs in [0, EXPERTS) matching real routing output.
+                    g = _gen(seed + 503, r_i)
+                    valid_ids = (
+                        torch.rand((counts[r_i], EXPERTS), device="cuda", generator=g)
+                        .topk(TOPK, dim=1)
+                        .indices.int()
+                    )
+                    per_rank_disp[r_i] = (tup[0], tup[1], valid_ids, tup[3])
+                global_ids = torch.cat([t[2] for t in per_rank_disp], dim=0)
+                mine = per_rank_disp[RANK]
+                _, shared, residual = _combine_inputs(counts, seed, RANK)
+                res_in = residual.clone()
+                w = _norm_weight(seed)
+                layer = SimpleNamespace(moe=object(), next_norm=w)
+                rank_partial = _sparse_expert_partial(counts, seed, RANK, global_ids)
+
+                dep_m._own_routing = lambda _c, _m, _o, _ids=mine[2], _w=mine[3]: (_ids, _w)
+                dep_m._own_codes = lambda _m, _o, _c=mine[0], _s=mine[1]: (_c, _s)
+                dep_m._routed_experts = (
+                    lambda _c, _m, _g, _out=None, *_a, _p=rank_partial, **_kw: _p
+                )
+                prefill._dense_prequant = lambda _fp8, _s, _L, _sh=shared: _sh
+                decode._dense = lambda _o, _L, _sh=shared: _sh
+
+                if RANK == 0:
+                    emit_fp8 = bool(step_idx % 2)
+                    pack = [
+                        torch.empty((counts[0], HIDDEN), dtype=torch.bfloat16, device="cuda"),
+                        None,
+                        None,
+                        mine[0],
+                        mine[1],
+                    ]
+                    res = prefill._moe(
+                        layer, counts, prequant_pack=pack, residual=residual, emit_fp8=emit_fp8
+                    )
+                    out = res[0] if emit_fp8 else res
+                else:
+                    o_in = torch.empty((counts[RANK], HIDDEN), dtype=torch.bfloat16, device="cuda")
+                    out, residual = decode._moe(o_in, layer, residual, counts)
+
+                torch.cuda.synchronize()
+                # Dense reference: sparse_ids=None, local_experts=0 over all ranks' expert partials.
+                all_partials = [
+                    _sparse_expert_partial(counts, seed, r, global_ids) for r in range(WORLD)
+                ]
+                ref, ref_res = combine.reference(
+                    all_partials,
+                    shared,
+                    res_in,
+                    w,
+                    1e-5,
+                    counts,
+                    WS,
+                    sparse_ids=None,
+                    local_experts=0,
+                )
+                _bitwise(
+                    residual,
+                    ref_res,
+                    f"mixed prefill/decode combine {counts} step {step_idx} residual",
+                )
+                _within_one_ulp(
+                    out,
+                    ref,
+                    f"mixed prefill/decode combine {counts} step {step_idx} norm",
+                )
+    finally:
+        dep_m._own_routing = orig_routing
+        dep_m._own_codes = orig_codes
+        dep_m._routed_experts = orig_routed
+        faulthandler.dump_traceback_later(MPI_DEADLINE_S, exit=True)
+
+
 MPI_CHECKS: List[Callable[[], None]] = [
     check_allgather_list_cells,
     check_one_shot_eager_cells,
     check_one_shot_graph_cells,
+    check_mixed_prefill_decode_lamport_combine,
     check_a2a_cells,
     check_unified_moe_comm_cells,
 ]

@@ -124,7 +124,6 @@ class _FakeCudaTensor:
 
 def _fake_valid_kwargs(
     *,
-    enabled: bool = True,
     tp_size: int = 4,
     rows: int = 16,
     heads: int = 16,
@@ -222,6 +221,7 @@ def _make_decode_fixture(
         _pool_row={i: i for i in range(72)},
         _mla_decode=object(),
         _stride_factor=63 * 32,
+        _use_pdl=False,
     )
     target = tp_modeling.DecodeTarget.__new__(tp_modeling.DecodeTarget)
     target.core = core
@@ -339,7 +339,6 @@ def test_postwq_row_boundaries_and_static_gate() -> None:
 @pytest.mark.parametrize(
     "case,overrides",
     [
-        ("disabled", dict(enabled=False)),
         ("tp8_non_tp4", dict(tp_size=8, heads=8)),
         ("tp16_non_tp4", dict(tp_size=16, heads=4)),
         ("heads_8", dict(heads=8)),
@@ -479,6 +478,7 @@ def test_precompile_target_gemv_toggles_postwq_prewarm(
         kv_lora=KV_LORA_RANK,
         qk_dim=HEAD_DIM,
         rope_dim=ROPE_DIM,
+        _use_pdl=False,
     )
     wq = _FakeCudaTensor((heads * HEAD_DIM, 6144), torch.bfloat16)
     s = _FakeCudaTensor((heads,), torch.bfloat16)
@@ -587,53 +587,111 @@ def test_decode_target_attention_dispatch_and_owner_q_none(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "case,tp_size,heads,enabled",
+    "case,tp_size,heads,has_rope_table,want_enabled",
     [
-        ("tp8_non_tp4", 8, 8, True),
-        ("tp16_non_tp4", 16, 4, True),
-        ("disabled_static_gate", 4, 16, False),
+        ("tp4_valid", 4, 16, True, True),
+        ("tp4_missing_rope_table", 4, 16, False, False),
+        ("tp8_non_tp4", 8, 8, True, False),
+        ("tp16_non_tp4", 16, 4, True, False),
     ],
 )
-def test_decode_target_non_tp4_and_disabled_fall_back(
-    monkeypatch, case: str, tp_size: int, heads: int, enabled: bool
+def test_decode_target_real_static_gate_and_fallback(
+    monkeypatch,
+    case: str,
+    tp_size: int,
+    heads: int,
+    has_rope_table: bool,
+    want_enabled: bool,
 ) -> None:
-    """Non-TP4 layouts and disabled static gates fall back to the unfused attention path."""
+    """``DecodeTarget.__init__`` computes ``_postwq_enabled`` via ``can_use_postwq_static`` and
+    ``DecodeTarget._attention`` falls back to the unfused path whenever the gate is False."""
     del case
     rows = 16
-    _, target, layer, step, x, pos, req_idx, topk_buf, scratch = _make_decode_fixture(
-        tp_size=tp_size,
-        heads=heads,
-        rows=rows,
+    layer_view = SimpleNamespace(
+        index=2,
         rope=True,
+        nope=ROPE_DIM,
         owner=True,
         kv_source=2,
-        enabled=enabled,
+        wq=object(),
+        wq_s=object(),
+        k_b=_FakeCudaTensor((heads, ROPE_DIM, KV_LORA_RANK), torch.bfloat16, ptr=0x2000000),
+        ssmax_s=_FakeCudaTensor((heads,), torch.bfloat16, ptr=0x4000000),
+        ssmax_b=_FakeCudaTensor((heads,), torch.bfloat16, ptr=0x4100000),
+        v_b=object(),
+        v_b_t=object(),
+        indexer=None,
     )
-
-    fused_mock = Mock()
-    ssmax_mock = Mock()
-    bmm_mock = Mock()
-    append_mock = Mock()
-    mla_mock = Mock()
+    rope_table = (
+        _FakeCudaTensor((128, ROPE_DIM), torch.float32, ptr=0x6000000) if has_rope_table else None
+    )
+    core = SimpleNamespace(
+        tp_size=tp_size,
+        heads=heads,
+        qk_dim=HEAD_DIM,
+        kv_lora=KV_LORA_RANK,
+        rope_dim=ROPE_DIM,
+        lat_dim=LAT_DIM,
+        v_dim=HEAD_DIM,
+        softmax_scale=HEAD_DIM**-0.5,
+        _rope=SimpleNamespace(indexer=rope_table) if rope_table is not None else None,
+        _pool_row={2: 2},
+        _mla_decode=object(),
+        _stride_factor=63 * 32,
+        _use_pdl=False,
+        w={"embed": object(), "l0_attn_norm": torch.zeros(1, dtype=torch.bfloat16)},
+    )
+    monkeypatch.setattr(tp_modeling, "step_contract_enabled", lambda: False)
+    monkeypatch.setattr(tp_modeling, "_layer_views", lambda _c: [layer_view])
+    monkeypatch.setattr(tp_modeling, "_build_moe_engines", lambda *_a, **_kw: ({}, {}))
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: object())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: object())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(
-        tp_modeling,
-        "ml4_mx_gemv",
-        lambda *_a, **_kw: torch.zeros((rows, heads * HEAD_DIM), dtype=torch.bfloat16),
-    )
-    monkeypatch.setattr(target, "_latent", lambda *_a, **_kw: torch.zeros((rows, LAT_DIM)))
-    monkeypatch.setattr(tp_modeling, "sm107_tp4_postwq_absorb_rope", fused_mock)
-    monkeypatch.setattr(tp_modeling, "ssmax_scaling_fused_q", ssmax_mock)
-    monkeypatch.setattr(tp_modeling, "bmm_out", bmm_mock)
-    monkeypatch.setattr(tp_modeling, "ds_mla_rope_append", append_mock)
-    monkeypatch.setattr(tp_modeling, "cute_dsl_ds_mla_sparse_decode_vup", mla_mock)
 
-    target._attention(step, layer, x, pos, req_idx, topk_buf, scratch, skip_gen=True)
-    fused_mock.assert_not_called()
-    ssmax_mock.assert_called_once()
-    bmm_mock.assert_called_once()
-    append_mock.assert_called_once()
-    assert append_mock.call_args.args[1] is scratch.fused_q
+    target = tp_modeling.DecodeTarget(core)
+    assert target._postwq_enabled is want_enabled
+
+    if not want_enabled:
+        x = torch.zeros((rows, 6144), dtype=torch.bfloat16)
+        pos = torch.arange(rows, dtype=torch.int32)
+        req_idx = torch.zeros((rows,), dtype=torch.int32)
+        topk_buf = torch.zeros((rows, 2048), dtype=torch.int32)
+        scratch = SimpleNamespace(
+            attn_out=torch.empty((rows, heads * HEAD_DIM), dtype=torch.bfloat16),
+            fused_q=torch.empty((rows, heads, LAT_DIM), dtype=torch.bfloat16),
+            nope_lat=torch.zeros((rows, LAT_DIM), dtype=torch.bfloat16),
+            lat_out=torch.empty((rows, heads, KV_LORA_RANK), dtype=torch.bfloat16),
+        )
+        step = dict(
+            block_table=object(),
+            latent_pool=object(),
+            latent_kv=object(),
+            tokens_per_block=32,
+        )
+        core._rope = SimpleNamespace(indexer=torch.zeros((128, ROPE_DIM), dtype=torch.float32))
+        fused_mock = Mock()
+        ssmax_mock = Mock()
+        bmm_mock = Mock()
+        append_mock = Mock()
+        mla_mock = Mock()
+        monkeypatch.setattr(
+            tp_modeling,
+            "ml4_mx_gemv",
+            lambda *_a, **_kw: torch.zeros((rows, heads * HEAD_DIM), dtype=torch.bfloat16),
+        )
+        monkeypatch.setattr(target, "_latent", lambda *_a, **_kw: torch.zeros((rows, LAT_DIM)))
+        monkeypatch.setattr(tp_modeling, "sm107_tp4_postwq_absorb_rope", fused_mock)
+        monkeypatch.setattr(tp_modeling, "ssmax_scaling_fused_q", ssmax_mock)
+        monkeypatch.setattr(tp_modeling, "bmm_out", bmm_mock)
+        monkeypatch.setattr(tp_modeling, "ds_mla_rope_append", append_mock)
+        monkeypatch.setattr(tp_modeling, "cute_dsl_ds_mla_sparse_decode_vup", mla_mock)
+
+        target._attention(step, layer_view, x, pos, req_idx, topk_buf, scratch, skip_gen=True)
+        fused_mock.assert_not_called()
+        ssmax_mock.assert_called_once()
+        bmm_mock.assert_called_once()
+        append_mock.assert_called_once()
+        assert append_mock.call_args.args[1] is scratch.fused_q
 
 
 @pytest.mark.cpu_only
@@ -653,6 +711,7 @@ def test_prefill_target_attention_never_uses_postwq_fusion(monkeypatch) -> None:
         _pool_row={2: 2},
         _mla_decode=object(),
         _stride_factor=63 * 32,
+        _use_pdl=False,
     )
     target = tp_modeling.PrefillTarget.__new__(tp_modeling.PrefillTarget)
     target.core = core
@@ -824,6 +883,7 @@ def test_draft_model_dspark_block_never_uses_postwq_fusion(monkeypatch) -> None:
         eps=1e-6,
         softmax_scale=HEAD_DIM**-0.5,
         _lamport=object(),
+        _use_pdl=False,
     )
     draft_layer = SimpleNamespace(
         attn_norm=object(),

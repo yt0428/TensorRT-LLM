@@ -40,10 +40,6 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm import deep_gemm as _deep_gemm
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
-from tensorrt_llm._torch.attention.backends.sparse import offload as _sparse_offload_mod
-from tensorrt_llm._torch.attention.backends.sparse import (
-    offload_kernels as _sparse_offload_kernels_mod,
-)
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -91,7 +87,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_ds
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_rope_append import (
     ds_mla_rope_append,
-    ds_mla_rope_append_arena,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.dsa_indexer_topk_decode import (  # noqa: E501
     build_decode_topk_selector,
@@ -134,7 +129,6 @@ from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.flash_mla import get_mla_metadata
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.runtime.kv_cache_manager_v2 import CudaStream
 
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
@@ -168,13 +162,10 @@ from ..runtime_hooks import build_dep_runtime_hooks, build_ml4_copy_plan
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
 from .ops.activation.silu_and_mul_fp8_quantize import silu_and_mul_fp8_quantize
-from .ops.cache.sparse_meta_fused import (
-    fused_remap_verify_slots_group,
-    fused_select_sparse_history_units,
-)
 from .ops.comm._moe_workspace import use_one_shot
 from .ops.comm.moe_combine import moe_combine, moe_combine_epilogue
 from .ops.comm.moe_dispatch import build_moe_comm_handle, moe_combine_payload, moe_dispatch
+from .ops.gemm.cute_dsl_fp8_prequant_linear import cute_dsl_fp8_prequant_linear
 from .ops.gemm.layer_norm_fp8_block_scale_linear import layer_norm_fp8_block_scale_linear
 from .ops.gemm.mla_v_up_fp8_block_scale_linear import (
     SF_TILE_ROWS,
@@ -186,19 +177,6 @@ from .ops.norm.fused_add_rmsnorm_quantize import (
     fused_add_rmsnorm_fp8_fp4_quantize,
     fused_add_rmsnorm_fp8_quantize,
 )
-
-# Optional sparse-offload runtime symbols resolved via capability probing so dense DEP runs
-# standalone when sparse offload runtime helpers are absent.
-_build_offload_layer_plan = getattr(_sparse_offload_mod, "build_offload_layer_plan", None)
-_can_use_native_merge_verify = getattr(
-    _sparse_offload_kernels_mod, "_can_use_native_merge_verify", None
-)
-gather_sparse_write_slots = getattr(_sparse_offload_kernels_mod, "gather_sparse_write_slots", None)
-merge_verify_selections = getattr(_sparse_offload_kernels_mod, "merge_verify_selections", None)
-offset_sparse_slots_inplace = getattr(
-    _sparse_offload_kernels_mod, "offset_sparse_slots_inplace", None
-)
-remap_verify_slots = getattr(_sparse_offload_kernels_mod, "remap_verify_slots", None)
 
 # capacity: fixed: 256 MiB fp32 prefill logits tile (64 rows at 1M keys).
 _PREFILL_LOGITS_CEILING = 1 << 26
@@ -223,8 +201,6 @@ _PREFILL_GREEN_MIN_COMM_SMS = 16
 _PREFILL_GREEN_COSCHEDULED_SMS = 8
 # Minimum decode rows to enable grouped FlashMLA s_q=q_len verification.
 _FLASHMLA_GROUPED_MIN_ROWS = 96
-# Reserved-minus-allocated byte threshold for releasing transient eager-warmup slabs.
-_DECODE_WARMUP_FLUSH_THRESHOLD_BYTES = 512 << 20
 # Upper context workspace ceiling (1.125 GiB): holds one 1M-context request whole.
 _CTX_WORKSPACE_MAX_ROWS = 1 << 20
 
@@ -266,10 +242,24 @@ def _own_codes(m, o: torch.Tensor) -> tuple:
     return fp4_quantize(o, m.gscale, _NVFP4_SF_VEC, False, _NVFP4_SF_LINEAR)
 
 
-def _own_expert_inputs(core: "MistralLarge4DepModelingV2", m, o: torch.Tensor) -> tuple:
-    ids, weights = _own_routing(core, m, o)
-    codes, scales = _own_codes(m, o)
-    return codes, scales, ids, weights
+def _combine_sparse_ids(
+    counts: tuple[int, ...],
+    dp_rank: int,
+    gathered_ids: torch.Tensor,
+    own_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Build sparse-combine expert IDs preserving this rank's own rows' full top-k IDs.
+
+    Sparse CuTe dispatch masks non-hit remote rows' IDs to -1 on non-owning ranks, while
+    sparse Lamport combine reads this rank's own rows to determine which remote peers to poll.
+    """
+    own_off = sum(counts[:dp_rank])
+    own_n = counts[dp_rank]
+    if own_n <= 0:
+        return gathered_ids
+    sparse_ids = gathered_ids.clone()
+    sparse_ids[own_off : own_off + own_n].copy_(own_ids)
+    return sparse_ids
 
 
 def _routed_experts(
@@ -460,10 +450,6 @@ class MistralLarge4DepModelingV2(DecoderModel):
         self._ix_k = None
         self._ix_k_checked = False
         self._pool_row: list[int] = []
-        self._offloaded_layers: frozenset[int] = frozenset()
-        self._offload_plan: dict[int, SimpleNamespace] = {}
-        self._offload_max_group_size: int = 1
-        self._offload_group_offsets: dict[int, tuple[int, ...]] = {}
         self._stride_factor = 0
         self._max_ctx_len = 0
         self.prefill_logits_budget = 0
@@ -552,61 +538,9 @@ class MistralLarge4DepModelingV2(DecoderModel):
                 self.w["final_norm"].device,
                 identity_rows=1,
             )
-        # Partition layers into GPU-resident owners (indexed through latent_pool) and
-        # host-offloaded sparse owners (indexed through per-layer GPU arenas).
-        offloaded = frozenset(
-            i
-            for i in range(self.num_layers)
-            if getattr(mgr, "is_layer_sparse_offloaded", lambda _: False)(i)
-        )
-        self._offloaded_layers = offloaded
-        self._pool_row = [
-            -1 if i in offloaded else mgr.latent_pool_row(i) for i in range(self.num_layers)
-        ]
+        self._pool_row = [mgr.latent_pool_row(i) for i in range(self.num_layers)]
         gpu_owners = getattr(mgr, "gpu_owner_layers", mgr.kv_owner_layers)
         self._stride_factor = len(gpu_owners) * md.tokens_per_block
-        self._arena_kv = {i: mgr.get_sparse_arena_kv(i) for i in offloaded}
-        self._sparse_fetch_stream = torch.cuda.Stream(device=dev) if offloaded else None
-        if offloaded:
-            missing_sparse = [
-                name
-                for name, fn in (
-                    ("offload.build_offload_layer_plan", _build_offload_layer_plan),
-                    ("offload_kernels._can_use_native_merge_verify", _can_use_native_merge_verify),
-                    ("offload_kernels.gather_sparse_write_slots", gather_sparse_write_slots),
-                    ("offload_kernels.merge_verify_selections", merge_verify_selections),
-                    ("offload_kernels.offset_sparse_slots_inplace", offset_sparse_slots_inplace),
-                    ("offload_kernels.remap_verify_slots", remap_verify_slots),
-                )
-                if fn is None
-            ]
-            if missing_sparse:
-                raise RuntimeError(
-                    "Sparse KV offload layers are configured, but required sparse offload runtime "
-                    f"helpers are unavailable in this build: {', '.join(missing_sparse)}"
-                )
-            descriptors = mgr.get_sparse_offload_descriptors()
-            self._offload_plan, self._offload_max_group_size = _build_offload_layer_plan(
-                descriptors
-            )
-            self._offload_group_offsets = {
-                layer_idx: (
-                    0,
-                    *(self._offload_plan[f].offset_from_owner for f in plan.prefetch_followers),
-                )
-                for layer_idx, plan in self._offload_plan.items()
-                if plan.is_group_owner
-            }
-            # Warm native merge_verify_selections opt-in SMEM limit once outside CUDA graph capture.
-            dummy_1d = torch.empty(1, dtype=torch.int32, device=dev)
-            verify_tokens = getattr(mgr, "_ml4_verify_tokens", 1)
-            _can_use_native_merge_verify(verify_tokens * self.idx_topk, dummy_1d, dummy_1d)
-            if self._decode is not None:
-                self._decode._ensure_fetch_join_events(self._offload_max_group_size)
-        else:
-            self._offload_plan = {}
-            self._offload_max_group_size = 1
-            self._offload_group_offsets = {}
         # The decode scorer's column count: frozen into a capture, so an engine constant.
         self._max_ctx_len = md.max_seq_len
         self.prefill_logits_budget = _prefill_logits_budget(md.max_num_tokens, md.max_seq_len)
@@ -967,7 +901,7 @@ class PrefillTarget:
         return cute_dsl_fp8_block_scale_linear(x, w, w_s)
 
     def _linear_fp8_prequant(self, codes, scale, w, w_s):
-        return torch.ops.trtllm.cute_dsl_mxfp8_gemm_rubin(codes, w, scale, w_s, fine_grained_m=True)
+        return cute_dsl_fp8_prequant_linear(codes, scale, w, w_s)
 
     def _latent(self, x, L, nope_lat):
         core = self.core
@@ -1113,38 +1047,6 @@ class PrefillTarget:
                 )
                 del logits
 
-    def _attn_ctx(self, step, L, fused_q, attn_out, req_idx, topk_buf, ctx, ws_rows):
-        core = self.core
-        selects = L.indexer is not None and not step["skip_ctx"]
-        for g in ctx.groups:
-            q0, q1 = g.rows
-            lat = flash_mla_sparse_ctx(
-                fused_q[q0:q1],
-                step["latent_pool"],
-                step["latent_kv"],
-                step["block_table"],
-                req_idx[q0:q1],
-                topk_buf[q0:q1],
-                core.softmax_scale,
-                group=g,
-                ws_rows=ws_rows,
-                sched=ctx.sched,
-                pool_row=core._pool_row[L.kv_source],
-                tokens_per_block=step["tokens_per_block"],
-                stride_factor=core._stride_factor,
-                idx_topk=core.idx_topk,
-                recompute_idx=selects,
-            )
-            self._v_up(L, lat, attn_out[q0:q1])
-
-    def _v_up(self, L, lat, out):
-        core = self.core
-        bmm_out(
-            torch.transpose(lat, 0, 1),
-            L.v_b_t,
-            torch.transpose(torch.reshape(out, [out.shape[0], core.heads, core.v_dim]), 0, 1),
-        )
-
     def _v_up_quantize_into(self, L, lat, codes, scale_u8, row_offset: int, scale_end: int):
         v_up_fp8_quantize_into(
             lat, L.v_b_t, codes, scale_u8, row_offset, scale_end, use_pdl=self.core._use_pdl
@@ -1186,45 +1088,29 @@ class PrefillTarget:
         del gu
         return self._linear_fp8_prequant(codes, scale, L.mlp_dn, L.mlp_dn_s)
 
-    def _dense(self, o, L):
-        gu = self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s)
-        codes, scale = silu_and_mul_fp8_quantize(gu, use_pdl=self.core._use_pdl)
-        del gu
-        return self._linear_fp8_prequant(codes, scale, L.mlp_dn, L.mlp_dn_s)
-
     def _moe(
         self,
-        o,
         L,
         counts: tuple[int, ...],
         *,
-        prequant_pack: list[torch.Tensor] | None = None,
-        residual: torch.Tensor | None = None,
+        prequant_pack: list[torch.Tensor],
+        residual: torch.Tensor,
         emit_fp8: bool = False,
     ):
         core = self.core
         m = L.moe
         comm = core.moe_comm
-        has_prequant = prequant_pack is not None
-        if has_prequant:
-            o_bf16, o_fp8, o_fp8_s, codes, scales = prequant_pack
-            prequant_pack.clear()
-        else:
-            o_bf16, o_fp8, o_fp8_s, codes, scales = o, None, None, None, None
+        o_bf16, o_fp8, o_fp8_s, codes, scales = prequant_pack
+        prequant_pack.clear()
         # Uniform collective decision across all ranks (depends only on shared `counts` and
         # load-time `comm.a2a`, never on rank-local row count alone).
         is_a2a = (not use_one_shot(counts, comm)) and (comm.a2a is not None)
         if is_a2a:
             a2a = comm.a2a
-            if has_prequant:
-                ids, weights = _own_routing(core, m, o_bf16)
-                del o_bf16
-                gathered = moe_dispatch(codes, scales, ids, weights, counts, comm)
-                del codes, scales, ids, weights
-            else:
-                own = _own_expert_inputs(core, m, o_bf16)
-                gathered = moe_dispatch(*own, counts, comm)
-                del own
+            ids, weights = _own_routing(core, m, o_bf16)
+            del o_bf16
+            gathered = moe_dispatch(codes, scales, ids, weights, counts, comm)
+            del codes, scales, ids, weights
             skip_empty = max(counts) <= _PREFILL_SKIP_EMPTY_MAX_ROWS
             routed_all = _routed_experts(
                 core,
@@ -1254,46 +1140,13 @@ class PrefillTarget:
                         _deep_gemm.set_num_sms(self._shared_green_sms)
                     try:
                         with torch.cuda.stream(shared_stream):
-                            shared = (
-                                self._dense_prequant(o_fp8, o_fp8_s, L)
-                                if has_prequant
-                                else self._dense(o_bf16, L)
-                            )
+                            shared = self._dense_prequant(o_fp8, o_fp8_s, L)
                             self._shared_join.record(shared_stream)
                     finally:
                         if can_set_dg_sms and orig_sms is not None:
                             _deep_gemm.set_num_sms(orig_sms)
                     main.wait_event(self._moe_join)
                     main.wait_event(self._shared_join)
-                    if residual is not None:
-                        res = moe_combine_epilogue(
-                            routed,
-                            shared,
-                            residual,
-                            L.next_norm,
-                            core.eps,
-                            emit_fp8=emit_fp8,
-                            use_pdl=core._use_pdl,
-                        )
-                    else:
-                        res = torch.add(routed, shared)
-                    # Keep cross-stream producer outputs alive until main finishes reading them.
-                    self._moe_done.record(main)
-                    comm_stream.wait_event(self._moe_done)
-                    shared_stream.wait_event(self._moe_done)
-                    del routed_all, routed, shared, o_fp8, o_fp8_s
-                    return res
-                with torch.cuda.stream(comm_stream):
-                    routed = a2a_moe_combine(routed_all, a2a)
-                    self._moe_join.record(comm_stream)
-                shared = (
-                    self._dense_prequant(o_fp8, o_fp8_s, L)
-                    if has_prequant
-                    else self._dense(o_bf16, L)
-                )
-                del o_fp8, o_fp8_s
-                main.wait_event(self._moe_join)
-                if residual is not None:
                     res = moe_combine_epilogue(
                         routed,
                         shared,
@@ -1303,20 +1156,19 @@ class PrefillTarget:
                         emit_fp8=emit_fp8,
                         use_pdl=core._use_pdl,
                     )
-                else:
-                    res = torch.add(routed, shared)
-                # Reverse wait keeps comm_stream's `routed` storage live past main's consumer.
-                self._moe_done.record(main)
-                comm_stream.wait_event(self._moe_done)
-                del routed_all, routed, shared
-                return res
-            routed = a2a_moe_combine(routed_all, a2a)
-            shared = (
-                self._dense_prequant(o_fp8, o_fp8_s, L) if has_prequant else self._dense(o_bf16, L)
-            )
-            del routed_all, o_fp8, o_fp8_s
-            if residual is not None:
-                return moe_combine_epilogue(
+                    # Keep cross-stream producer outputs alive until main finishes reading them.
+                    self._moe_done.record(main)
+                    comm_stream.wait_event(self._moe_done)
+                    shared_stream.wait_event(self._moe_done)
+                    del routed_all, routed, shared, o_fp8, o_fp8_s
+                    return res
+                with torch.cuda.stream(comm_stream):
+                    routed = a2a_moe_combine(routed_all, a2a)
+                    self._moe_join.record(comm_stream)
+                shared = self._dense_prequant(o_fp8, o_fp8_s, L)
+                del o_fp8, o_fp8_s
+                main.wait_event(self._moe_join)
+                res = moe_combine_epilogue(
                     routed,
                     shared,
                     residual,
@@ -1325,38 +1177,67 @@ class PrefillTarget:
                     emit_fp8=emit_fp8,
                     use_pdl=core._use_pdl,
                 )
-            routed.add_(shared)
-            return routed
+                # Reverse wait keeps comm_stream's `routed` storage live past main's consumer.
+                self._moe_done.record(main)
+                comm_stream.wait_event(self._moe_done)
+                del routed_all, routed, shared
+                return res
+            routed = a2a_moe_combine(routed_all, a2a)
+            shared = self._dense_prequant(o_fp8, o_fp8_s, L)
+            del routed_all, o_fp8, o_fp8_s
+            return moe_combine_epilogue(
+                routed,
+                shared,
+                residual,
+                L.next_norm,
+                core.eps,
+                emit_fp8=emit_fp8,
+                use_pdl=core._use_pdl,
+            )
 
         # Non-A2A prefill path runs on a single stream to bound peak activation memory.
-        shared = self._dense_prequant(o_fp8, o_fp8_s, L) if has_prequant else self._dense(o_bf16, L)
+        shared = self._dense_prequant(o_fp8, o_fp8_s, L)
         del o_fp8, o_fp8_s
-        if has_prequant:
-            ids, weights = _own_routing(core, m, o_bf16)
-            del o_bf16
-            gathered = moe_dispatch(codes, scales, ids, weights, counts, comm)
-            del codes, scales, ids, weights
-        else:
-            own = _own_expert_inputs(core, m, o_bf16)
-            gathered = moe_dispatch(*own, counts, comm)
-            del own
-        routed_all = _routed_experts(core, m, gathered, moe_combine_payload(counts, comm))
+        ids, weights = _own_routing(core, m, o_bf16)
+        del o_bf16
+        gathered = moe_dispatch(codes, scales, ids, weights, counts, comm)
+        use_sparse_combine = use_one_shot(counts, comm)
+        combine_sparse_ids = (
+            _combine_sparse_ids(counts, core.dp_rank, gathered[2], ids)
+            if use_sparse_combine
+            else None
+        )
+        del codes, scales, ids, weights
+        routed_all = _routed_experts(
+            core,
+            m,
+            gathered,
+            moe_combine_payload(counts, comm),
+            use_triton_finalize=use_sparse_combine,
+            skip_zero_rows=use_sparse_combine,
+        )
         del gathered
-        if residual is not None:
-            if use_one_shot(counts, comm):
-                x_out = moe_combine(
-                    routed_all, shared, residual, L.next_norm, core.eps, counts, comm
-                )
-                return (x_out, None, None) if emit_fp8 else x_out
-            mlp = moe_combine(routed_all, shared, None, None, core.eps, counts, comm)
-            if emit_fp8:
-                o_bf16_out, fp8_c, fp8_s, _ = fused_add_rmsnorm_bf16_fp8_quantize(
-                    mlp, residual, L.next_norm, core.eps, use_pdl=core._use_pdl
-                )
-                return o_bf16_out, fp8_c, fp8_s
-            x_out, _ = flashinfer_fused_add_rmsnorm(mlp, residual, L.next_norm, core.eps)
-            return x_out
-        return moe_combine(routed_all, shared, None, None, core.eps, counts, comm)
+        if use_sparse_combine:
+            x_out = moe_combine(
+                routed_all,
+                shared,
+                residual,
+                L.next_norm,
+                core.eps,
+                counts,
+                comm,
+                sparse_ids=combine_sparse_ids,
+                local_experts=core.local_experts,
+            )
+            return (x_out, None, None) if emit_fp8 else x_out
+        mlp = moe_combine(routed_all, shared, None, None, core.eps, counts, comm)
+        if emit_fp8:
+            o_bf16_out, fp8_c, fp8_s, _ = fused_add_rmsnorm_bf16_fp8_quantize(
+                mlp, residual, L.next_norm, core.eps, use_pdl=core._use_pdl
+            )
+            return o_bf16_out, fp8_c, fp8_s
+        x_out, _ = flashinfer_fused_add_rmsnorm(mlp, residual, L.next_norm, core.eps)
+        return x_out
 
     def _topk_buf(self, step, rows: int, tc: int, skip_ctx: bool, skip_gen: bool):
         if skip_ctx and skip_gen:
@@ -1431,7 +1312,6 @@ class PrefillTarget:
         skip_gen,
         *,
         x_fp8_ref: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
-        return_wo_out: bool = False,
     ):
         core = self.core
         rows = x.shape[0]
@@ -1461,42 +1341,20 @@ class PrefillTarget:
                 self._latent(x, L, s.nope_lat), fq, pos, core._rope.indexer, req_idx,
                 step["block_table"], step["latent_pool"], core._pool_row[L.index], L.rope,
             )  # fmt: skip
-        if return_wo_out:
-            padded = (rows + SF_TILE_ROWS - 1) // SF_TILE_ROWS * SF_TILE_ROWS
-            codes = torch.empty(
-                (rows, core.heads * core.v_dim), dtype=torch.float8_e4m3fn, device=x.device
-            )
-            scale_u8 = torch.empty(
-                (padded * core.heads * core.v_dim // 32,), dtype=torch.uint8, device=x.device
-            )
-            has_gen = rows > tc
-            if tc:
-                ws_rows = buf[q_size:].view(core.ctx_workspace_rows, core.lat_dim)
-                self._attn_ctx_quant(
-                    step, L, fq[:tc], codes, scale_u8, req_idx, topk_buf, ctx, ws_rows, has_gen
-                )
-            if has_gen:
-                slots = convert_req_index_to_global(
-                    req_idx[tc:], step["block_table"], topk_buf[tc:], step["tokens_per_block"],
-                    core.idx_topk, core._stride_factor, core._pool_row[L.kv_source],
-                )  # fmt: skip
-                lat = torch.empty(
-                    [rows - tc, core.heads, core.kv_lora], dtype=torch.bfloat16, device=x.device
-                )
-                flash_mla_sparse_decode(
-                    fq[tc:], step["latent_kv"], slots, s.sched, core.softmax_scale, lat
-                )
-                self._v_up_quantize_into(L, lat, codes, scale_u8, tc, padded)
-                del lat
-            del buf, fq
-            wo_out = self._linear_fp8_prequant(codes, scale_u8, L.wo, L.wo_s)
-            del codes, scale_u8
-            return wo_out
-        attn_out = buf[: rows * core.heads * core.v_dim].view(rows, core.heads * core.v_dim)
+        padded = (rows + SF_TILE_ROWS - 1) // SF_TILE_ROWS * SF_TILE_ROWS
+        codes = torch.empty(
+            (rows, core.heads * core.v_dim), dtype=torch.float8_e4m3fn, device=x.device
+        )
+        scale_u8 = torch.empty(
+            (padded * core.heads * core.v_dim // 32,), dtype=torch.uint8, device=x.device
+        )
+        has_gen = rows > tc
         if tc:
             ws_rows = buf[q_size:].view(core.ctx_workspace_rows, core.lat_dim)
-            self._attn_ctx(step, L, fq[:tc], attn_out[:tc], req_idx, topk_buf, ctx, ws_rows)
-        if rows > tc:
+            self._attn_ctx_quant(
+                step, L, fq[:tc], codes, scale_u8, req_idx, topk_buf, ctx, ws_rows, has_gen
+            )
+        if has_gen:
             slots = convert_req_index_to_global(
                 req_idx[tc:], step["block_table"], topk_buf[tc:], step["tokens_per_block"],
                 core.idx_topk, core._stride_factor, core._pool_row[L.kv_source],
@@ -1507,8 +1365,12 @@ class PrefillTarget:
             flash_mla_sparse_decode(
                 fq[tc:], step["latent_kv"], slots, s.sched, core.softmax_scale, lat
             )
-            self._v_up(L, lat, attn_out[tc:])
-        return attn_out
+            self._v_up_quantize_into(L, lat, codes, scale_u8, tc, padded)
+            del lat
+        del buf, fq
+        wo_out = self._linear_fp8_prequant(codes, scale_u8, L.wo, L.wo_s)
+        del codes, scale_u8
+        return wo_out
 
     def forward(
         self,
@@ -1566,7 +1428,6 @@ class PrefillTarget:
                 skip_ctx,
                 skip_gen,
                 x_fp8_ref=x_fp8_ref,
-                return_wo_out=True,
             )
             del x, x_fp8_ref
             if L.moe is None:
@@ -1601,7 +1462,6 @@ class PrefillTarget:
                 del wo_out
                 residual = o_pack.pop()
                 res = self._moe(
-                    None,
                     L,
                     counts,
                     prequant_pack=o_pack,
@@ -1661,15 +1521,6 @@ class DecodeTarget:
         self._keys_ready = torch.cuda.Event()
         self._latent_ready = torch.cuda.Event()
         self._codes_ready = torch.cuda.Event()
-        self._write_fork = torch.cuda.Event()
-        self._write_ready = torch.cuda.Event()
-        self._fetch_fork = torch.cuda.Event()
-        self._fetch_join = torch.cuda.Event()
-        self._fetch_join_events = [torch.cuda.Event() for _ in range(4)]
-
-    def _ensure_fetch_join_events(self, count: int) -> None:
-        while len(self._fetch_join_events) < count:
-            self._fetch_join_events.append(torch.cuda.Event())
 
     def _check_step_contract(self, md) -> None:
         if not self._contract_pending:
@@ -1757,9 +1608,7 @@ class DecodeTarget:
         gu = cute_dsl_fp8_block_scale_linear(o, L.mlp_gu, L.mlp_gu_s)
         codes, scale = silu_and_mul_fp8_quantize(gu, use_pdl=self.core._use_pdl)
         del gu
-        return torch.ops.trtllm.cute_dsl_mxfp8_gemm_rubin(
-            codes, L.mlp_dn, scale, L.mlp_dn_s, fine_grained_m=True
-        )
+        return cute_dsl_fp8_prequant_linear(codes, scale, L.mlp_dn, L.mlp_dn_s)
 
     def _moe(self, o, L, residual, counts: tuple[int, ...]):
         core = self.core
@@ -1777,20 +1626,11 @@ class DecodeTarget:
         self._codes_ready.wait()
         gathered = moe_dispatch(codes, scales, ids, weights, counts, core.moe_comm)
         use_sparse_combine = use_one_shot(counts, core.moe_comm)
-        # Sparse CuTe dispatch masks non-hit remote rows' ids to -1 on non-owning ranks, while
-        # sparse combine polls remote peers by reading `sparse_ids` on this rank's own rows
-        # (`r_own = own + j`). Preserve `ids` (all 4 original expert IDs for this rank's own rows)
-        # when constructing `sparse_ids` so own rows with non-local experts still poll every remote
-        # owning peer!
-        if use_sparse_combine:
-            own_off = sum(counts[: core.dp_rank])
-            own_n = counts[core.dp_rank]
-            combine_sparse_ids = gathered[2]
-            if own_n > 0:
-                combine_sparse_ids = combine_sparse_ids.clone()
-                combine_sparse_ids[own_off : own_off + own_n].copy_(ids)
-        else:
-            combine_sparse_ids = None
+        combine_sparse_ids = (
+            _combine_sparse_ids(counts, core.dp_rank, gathered[2], ids)
+            if use_sparse_combine
+            else None
+        )
         routed_all = _routed_experts(
             core,
             m,
@@ -1829,263 +1669,6 @@ class DecodeTarget:
                 keys_ready = self._keys_ready
             else:
                 kw = self._indexer_keys(step, x, pos, L)
-
-        if L.index in core._offloaded_layers:
-            mgr = step["kv_cache_manager"]
-            offload_state = step["sparse_offload_state"]
-            if offload_state is None:
-                raise RuntimeError(
-                    f"Layer {L.index} is host-offloaded, but attention metadata has no sparse_offload_state"
-                )
-            oscr = s.offload
-            num_seqs, q_len = oscr.num_seqs, oscr.q_len
-            arena_kv = core._arena_kv[L.index]
-            plan = core._offload_plan[L.index]
-
-            # Fast path for shared-indexer follower layers: write reservation, union merge,
-            # sparse resolve, and host->GPU miss copies were already issued by the group owner.
-            if not plan.is_group_owner and plan.can_shift_indices and L.indexer is None:
-                q = cute_dsl_fp8_block_scale_linear(x, L.wq, L.wq_s)
-                q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
-                ssmax_scaling_fused_q(
-                    q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
-                )
-                bmm_out(
-                    torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
-                    torch.transpose(fq[..., : core.kv_lora], 0, 1),
-                )  # fmt: skip
-                if L.owner:
-                    ds_mla_rope_append_arena(
-                        self._latent(x, L, s.nope_lat),
-                        fq,
-                        pos,
-                        core._rope.indexer,
-                        oscr.write_slots_tok,
-                        arena_kv,
-                        L.rope,
-                        plan.offset_from_owner,
-                    )
-                if oscr.group_arena_slots is not None:
-                    follower_slots = oscr.group_arena_slots[plan.group_member_idx]
-                else:
-                    offset_sparse_slots_inplace(oscr.arena_slots, plan.offset_from_prev)
-                    follower_slots = oscr.arena_slots
-                self._fetch_join_events[plan.group_member_idx].wait()
-                lat = flash_mla_sparse_decode(
-                    s.fused_q, arena_kv, follower_slots, s.offload_sched, core.softmax_scale,
-                    None, topk_length=s.topk_len, s_q=s.seq_len_q,
-                )  # fmt: skip
-                return mla_v_up_fp8_block_scale_linear(
-                    lat, L.v_b_t, L.wo, L.wo_s, use_pdl=core._use_pdl
-                )
-
-            # Group-owner path (runs once per shared-indexer group).
-            topk_3d = topk_buf.view(num_seqs, q_len, core.idx_topk)
-            desc = offload_state.layers[L.index]
-            fetch_stream = core._sparse_fetch_stream
-            overlap_indexer_q = capturing and L.indexer is not None
-            async_write = overlap_indexer_q
-
-            # 1. Reserve 1..K+1 in-flight arena cells & gather per-token write slots.
-            #    When async_write is active, run on fetch_stream concurrently with _indexer (main)
-            #    and q_proj/bmm/latent (side), hiding ~0.53ms of sparsePrepareWriteKernel!
-            if async_write:
-                self._write_fork.record()
-                with torch.cuda.stream(fetch_stream):
-                    self._write_fork.wait()
-                    write_idx = mgr.prepare_sparse_write_indices(offload_state, L.index)
-                    data_slot = offload_state.out_slots[L.index][desc.data_buffer_index]
-                    in_flight_data = (
-                        write_idx[:, data_slot, :]
-                        if write_idx.ndim == 3
-                        else write_idx[:, data_slot].unsqueeze(1)
-                    )
-                    gather_sparse_write_slots(
-                        in_flight_data,
-                        offload_state.batch_rows[:num_seqs],
-                        oscr.write_slots_tok,
-                        q_len=q_len,
-                        positions=pos,
-                        history_lengths=offload_state.history_lengths,
-                        unit_tokens=desc.unit_tokens,
-                    )
-                    self._write_ready.record()
-            else:
-                write_idx = mgr.prepare_sparse_write_indices(offload_state, L.index)
-                data_slot = offload_state.out_slots[L.index][desc.data_buffer_index]
-                in_flight_data = (
-                    write_idx[:, data_slot, :]
-                    if write_idx.ndim == 3
-                    else write_idx[:, data_slot].unsqueeze(1)
-                )
-                gather_sparse_write_slots(
-                    in_flight_data,
-                    offload_state.batch_rows[:num_seqs],
-                    oscr.write_slots_tok,
-                    q_len=q_len,
-                    positions=pos,
-                    history_lengths=offload_state.history_lengths,
-                    unit_tokens=desc.unit_tokens,
-                )
-
-            def _run_query_and_append(*, wait_write: bool = False) -> None:
-                q = cute_dsl_fp8_block_scale_linear(x, L.wq, L.wq_s)
-                q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
-                ssmax_scaling_fused_q(
-                    q3, pos, L.ssmax_s, L.ssmax_b, q3, fq[..., core.kv_lora :], L.rope
-                )
-                bmm_out(
-                    torch.transpose(q3[..., : L.nope], 0, 1), L.k_b,
-                    torch.transpose(fq[..., : core.kv_lora], 0, 1),
-                )  # fmt: skip
-                if L.owner:
-                    lat_x = self._latent(x, L, s.nope_lat)
-                    if wait_write:
-                        self._write_ready.wait()
-                    ds_mla_rope_append_arena(
-                        lat_x,
-                        fq,
-                        pos,
-                        core._rope.indexer,
-                        oscr.write_slots_tok,
-                        arena_kv,
-                        L.rope,
-                        0,
-                    )
-
-            if overlap_indexer_q:
-                if not async_write:
-                    self._write_ready.record()
-                with torch.cuda.stream(side):
-                    if async_write:
-                        self._write_fork.wait()
-                    _run_query_and_append(wait_write=True)
-                    self._latent_join.record()
-
-            if L.indexer is not None and not skip_gen:
-                self._indexer(step, x, pos, L, topk_buf, False, kw=kw, keys_ready=keys_ready)
-
-            # 2. Deduplicate [num_seqs, q_len, topk] verify selections into per-request union.
-            merge_verify_selections(
-                topk_3d,
-                step["kv_lens_cuda"][:num_seqs],
-                oscr.union_selected[:, : q_len * core.idx_topk],
-                oscr.union_units,
-                oscr.verify_remap,
-                unit_tokens=desc.unit_tokens,
-            )
-
-            # 3. Launch resolve + host->GPU fetch for this owner layer, immediately followed on
-            #    `_sparse_fetch_stream` by async cross-layer prefetch for all follower layers.
-            self._fetch_fork.record()
-            with torch.cuda.stream(fetch_stream):
-                self._fetch_fork.wait()
-                if (
-                    offload_state.prepared
-                    and offload_state.batch is not None
-                    and offload_state.history_lengths is not None
-                ):
-                    # Single-pass history unit selection and inactive-row clear before fetch.
-                    fused_select_sparse_history_units(
-                        oscr.union_selected,
-                        oscr.req_ids,
-                        offload_state.batch_rows,
-                        offload_state.active_request_count,
-                        oscr.union_units,
-                        offload_state.history_lengths,
-                        offload_state.selected_history_units,
-                        unit_tokens=desc.unit_tokens,
-                        masks=None,
-                        masks_out=offload_state.selected_unit_masks,
-                    )
-                    fetched = offload_state.fetched_indices[len(desc.buffer_ids)]
-                    if L.index not in offload_state.out_slots:
-                        offload_state.out_slots[L.index] = tuple(
-                            offload_state.batch.sparse_out_slots(list(desc.buffer_ids))
-                        )
-                    f_stream = CudaStream(torch.cuda.current_stream().cuda_stream)
-                    mask_kwargs = (
-                        {}
-                        if offload_state.selected_unit_masks is None
-                        else {"unit_masks": offload_state.selected_unit_masks}
-                    )
-                    if desc.selection_owner is None:
-                        offload_state.batch.fetch_sparse_pages(
-                            buffers=desc.buffer_ids,
-                            selected=offload_state.selected_history_units,
-                            out=fetched,
-                            stream=f_stream,
-                            **mask_kwargs,
-                        )
-                    else:
-                        if desc.selection_owner == L.index:
-                            offload_state.batch.resolve_sparse_selection(
-                                buffers=desc.buffer_ids,
-                                selected=offload_state.selected_history_units,
-                                stream=f_stream,
-                                **mask_kwargs,
-                            )
-                        offload_state.batch.fetch_resolved_pages(
-                            buffers=desc.buffer_ids,
-                            selected=offload_state.selected_history_units,
-                            out=fetched,
-                            stream=f_stream,
-                        )
-                else:
-                    fetched = mgr.fetch_sparse_indices(
-                        offload_state,
-                        L.index,
-                        oscr.union_selected,
-                        oscr.req_ids,
-                        oscr.union_units,
-                    )
-                self._fetch_join_events[0].record()
-                for m_idx, follower_layer in enumerate(plan.prefetch_followers, start=1):
-                    mgr.copy_resolved_sparse_pages(offload_state, follower_layer)
-                    self._fetch_join_events[m_idx].record()
-
-            if overlap_indexer_q:
-                self._latent_join.wait()
-            else:
-                _run_query_and_append(wait_write=False)
-
-            self._fetch_join_events[0].wait()
-
-            # 4. Remap union + in-flight arena slots to [rows, topk] and run FlashMLA over arena.
-            fetched_data = fetched[:, data_slot, :]
-            if oscr.group_arena_slots is not None:
-                group_offsets = core._offload_group_offsets.get(L.index, (0,))
-                fused_remap_verify_slots_group(
-                    fetched_data,
-                    in_flight_data,
-                    offload_state.batch_rows[:num_seqs],
-                    offload_state.history_lengths,
-                    topk_3d,
-                    oscr.verify_remap,
-                    oscr.group_arena_slots,
-                    group_offsets,
-                    unit_tokens=desc.unit_tokens,
-                )
-                owner_slots = oscr.group_arena_slots[0]
-            else:
-                remap_verify_slots(
-                    fetched_data,
-                    in_flight_data,
-                    offload_state.batch_rows[:num_seqs],
-                    offload_state.history_lengths,
-                    topk_3d,
-                    oscr.verify_remap,
-                    oscr.arena_slots,
-                    unit_tokens=desc.unit_tokens,
-                )
-                owner_slots = oscr.arena_slots
-            lat = flash_mla_sparse_decode(
-                s.fused_q, arena_kv, owner_slots, s.offload_sched, core.softmax_scale, None,
-                topk_length=s.topk_len, s_q=s.seq_len_q,
-            )  # fmt: skip
-            return mla_v_up_fp8_block_scale_linear(
-                lat, L.v_b_t, L.wo, L.wo_s, use_pdl=core._use_pdl
-            )
 
         latent = None
         latent_on_main = L.owner and L.indexer is None and capturing
@@ -2167,26 +1750,6 @@ class DecodeTarget:
             if skip_gen
             else torch.empty([rows, core.idx_topk], dtype=torch.int32, device=dev)
         )
-        offload_scratch = None
-        if core._offloaded_layers:
-            i32 = dict(dtype=torch.int32, device=dev)
-            q_len = max(1, rows // max(num_seqs, 1))
-            verify_tokens = getattr(core._derived_for, "_ml4_verify_tokens", q_len)
-            fetch_width = verify_tokens * core.idx_topk
-            max_group_size = max(1, int(getattr(core, "_offload_max_group_size", 1)))
-            group_arena_slots = torch.empty([max_group_size, rows, core.idx_topk], **i32)
-            arena_slots = group_arena_slots[0]
-            offload_scratch = SimpleNamespace(
-                num_seqs=num_seqs,
-                q_len=q_len,
-                union_selected=torch.full([num_seqs, fetch_width], -1, **i32),
-                union_units=torch.empty([num_seqs], **i32),
-                verify_remap=torch.empty([num_seqs, q_len, core.idx_topk], **i32),
-                arena_slots=arena_slots,
-                group_arena_slots=group_arena_slots,
-                req_ids=torch.arange(num_seqs, **i32),
-                write_slots_tok=torch.empty([rows], **i32),
-            )
         q_len_dec = rows // num_seqs
         # Use grouped FlashMLA s_q=q_len at high batch (rows >= _FLASHMLA_GROUPED_MIN_ROWS);
         # keep s_q=1 with exact per-token _selection_lengths for smaller batches.
@@ -2200,8 +1763,6 @@ class DecodeTarget:
             fused_q=torch.empty([rows, _FLASH_MLA_HEADS, core.lat_dim], dtype=h.dtype, device=dev),
             nope_lat=torch.zeros([rows, core.lat_dim], dtype=h.dtype, device=dev),
             sched=get_mla_metadata()[0],
-            offload_sched=get_mla_metadata()[0] if core._offloaded_layers else None,
-            offload=offload_scratch,
             seq_len_q=grouped_sq,
             topk_len=topk_len_dec,
         )
@@ -2224,15 +1785,6 @@ class DecodeTarget:
                 x, residual = self._moe(o, L, residual, counts)
             if spec_metadata is not None:
                 spec_metadata.maybe_capture_hidden_states(layer_idx, residual)
-        if not capturing and core._offloaded_layers and dev.type == "cuda":
-            # Release transient eager-warmup slabs before graph capture enters a private pool.
-            del topk_buf, scratch, offload_scratch
-            if (
-                not torch.cuda.is_current_stream_capturing()
-                and (torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev))
-                > _DECODE_WARMUP_FLUSH_THRESHOLD_BYTES
-            ):
-                torch.cuda.empty_cache()
         return x
 
     def dspark_forward(

@@ -22,11 +22,11 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_ds
     cute_dsl_fp8_paged_mqa_logits,
 )
 from tensorrt_llm._utils import mpi_disabled
-from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ._hist_topk import DG_SCHEDULE_BLOCK_KV, load_dsa_native_ops, shard_capacity
+from .paged_mqa_logits_schedule import paged_mqa_logits_schedule
 from .tp4_iss import (
     BYPASS,
     LOCAL_BND_WORDS,
@@ -184,11 +184,8 @@ class Tp4IssWorkspace:
         contexts = self.contexts[:batch]
         table = self.pages[: batch * (_CAPACITY // page_size)].view(batch, -1)
         tp4_iss_prepare(lengths, pages, contexts, table, self.rank, next_n, page_size, self.bypass)
-        self.schedule.copy_(
-            get_paged_mqa_logits_metadata(
-                contexts.view(batch, 1), DG_SCHEDULE_BLOCK_KV, self.schedule.size(0) - 1
-            ),
-            non_blocking=True,
+        paged_mqa_logits_schedule(
+            contexts, DG_SCHEDULE_BLOCK_KV, self.schedule.size(0) - 1, self.schedule
         )
         return dict(
             shard_ctx=contexts,

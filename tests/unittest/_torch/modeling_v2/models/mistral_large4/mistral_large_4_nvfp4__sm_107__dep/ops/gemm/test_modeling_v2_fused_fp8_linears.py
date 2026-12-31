@@ -9,6 +9,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.gemm.cute_dsl_fp8_prequant_linear import (  # noqa: E501
+    cute_dsl_fp8_prequant_linear as prequant_op,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.gemm.layer_norm_fp8_block_scale_linear import (  # noqa: E501
     layer_norm_fp8_block_scale_linear as ln_op,
 )
@@ -35,7 +38,7 @@ from tensorrt_llm.quantization.utils.fp8_utils import get_col_major_tma_aligned_
 __extra_import_path__ = ["../../../../.."]
 from _validating import assert_within_ulp, certifying  # noqa: E402,F401
 
-pytestmark = pytest.mark.skipif(
+_requires_sm107 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
     reason="requires a VR200/SM107 device",
 )
@@ -94,6 +97,7 @@ def _vup_inputs(rows: int, seed: int):
     return lat, v_b_t, weight, weight_scale
 
 
+@_requires_sm107
 @pytest.mark.parametrize("cell", ln_op.CELLS, ids=[c.why[:48] for c in ln_op.CELLS])
 def test_layer_norm_fp8_linear_cells(cell, certifying) -> None:  # noqa: F811
     certifying(ln_op)
@@ -124,6 +128,7 @@ def test_layer_norm_fp8_linear_cells(cell, certifying) -> None:  # noqa: F811
         assert_within_ulp(out, ln_op.reference(*args), 8, 2)
 
 
+@_requires_sm107
 @pytest.mark.parametrize("cell", vup_op.CELLS, ids=[c.why[:48] for c in vup_op.CELLS])
 def test_mla_v_up_fp8_linear_cells(cell, certifying) -> None:  # noqa: F811
     certifying(vup_op)
@@ -155,3 +160,64 @@ def test_mla_v_up_fp8_linear_cells(cell, certifying) -> None:  # noqa: F811
         differ = (a != b) & same_scale
         assert differ.float().mean().item() <= MAX_CODE_MISMATCH
         assert_within_ulp(vup_op(lat, v_b_t, w, ws), vup_op.reference(lat, v_b_t, w, ws), 4, 2)
+
+
+@_requires_sm107
+@pytest.mark.parametrize("cell", prequant_op.CELLS, ids=[c.why[:48] for c in prequant_op.CELLS])
+def test_cute_dsl_fp8_prequant_linear_cells(cell, certifying) -> None:  # noqa: F811
+    certifying(prequant_op)
+    m, n, k = (cell.spec[name] for name in ("m", "n", "k"))
+    g = torch.Generator(device="cuda").manual_seed(cell.seed_base())
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=g)
+    codes, scale = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(x, use_r128c4_layout=True)
+    weight, weight_scale = _fp8_weight(n, k, g)
+    actual = prequant_op(codes, scale, weight, weight_scale)
+    ref = prequant_op.reference(codes, scale, weight, weight_scale)
+    assert_within_ulp(actual, ref, 4, 2)
+
+
+@pytest.mark.cpu_only
+def test_cute_dsl_fp8_prequant_linear_reference_and_is_valid() -> None:
+    m, n, k = 13, 128, 256
+    g = torch.Generator().manual_seed(2026)
+    codes = torch.randn((m, k), generator=g).to(torch.float8_e4m3fn)
+    weight = torch.randn((n, k), generator=g).to(torch.float8_e4m3fn)
+    padded_m = (m + 127) // 128 * 128
+    padded_n = (n + 127) // 128 * 128
+    # R128c4 uint8 UE8M0 scales: exponent 127 encodes 2^0 = 1.0, 126 encodes 0.5.
+    act_exp = torch.full((padded_m, k // 32), 127, dtype=torch.uint8)
+    act_exp[:m, :4] = 126
+    scale = (
+        act_exp.reshape(padded_m // 128, 4, 32, k // 128, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .reshape(-1)
+    )
+    w_exp = torch.full((padded_n, k // 32), 127, dtype=torch.uint8)
+    w_exp[:n, 4:] = 128
+    w_scale = (
+        w_exp.reshape(padded_n // 128, 4, 32, k // 128, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .reshape(-1)
+    )
+    prequant_op.is_valid(codes, scale, weight, w_scale)
+    got = prequant_op.reference(codes, scale, weight, w_scale)
+    act_f = codes.float() * torch.ldexp(
+        torch.ones((m, k), dtype=torch.float32),
+        (act_exp[:m].to(torch.int32) - 127).repeat_interleave(32, dim=1),
+    )
+    w_f = weight.float() * torch.ldexp(
+        torch.ones((n, k), dtype=torch.float32),
+        (w_exp[:n].to(torch.int32) - 127).repeat_interleave(32, dim=1),
+    )
+    want = (act_f @ w_f.t()).to(torch.bfloat16)
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="contiguous 2-D fp8_e4m3fn"):
+        prequant_op.is_valid(codes.to(torch.bfloat16), scale, weight, w_scale)
+    with pytest.raises(ValueError, match="scale"):
+        prequant_op.is_valid(codes, scale[:-1], weight, w_scale)
+    with pytest.raises(ValueError, match="scale"):
+        prequant_op.is_valid(codes, scale.to(torch.int32), weight, w_scale)
+    with pytest.raises(ValueError, match="weight_scale"):
+        prequant_op.is_valid(codes, scale, weight, w_scale[:-1])

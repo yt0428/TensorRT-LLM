@@ -1212,6 +1212,22 @@ class CuteDslDsMlaSparseDecodeVUp(OpWrapper):
             ),
         ),
         Cell(
+            why="SM107 tp4 batch 13 (16 heads, direct req-index) widened fused combine+V-up",
+            spec=dict(
+                rows=13,
+                heads=16,
+                h_q=16,
+                topk=2048,
+                kv_len=32768,
+                page_size=32,
+                owners=63,
+                pages=614,
+                layers=1,
+                direct=True,
+                captured=True,
+            ),
+        ),
+        Cell(
             why="SM103/SM107 tp4 batch 16 (16 heads, global_direct ns=8 + bmm_out fallback)",
             spec=dict(
                 rows=16,

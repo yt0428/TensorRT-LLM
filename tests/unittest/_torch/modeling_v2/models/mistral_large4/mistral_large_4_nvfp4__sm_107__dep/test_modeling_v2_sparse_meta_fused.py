@@ -16,6 +16,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
     fused_select_sparse_history_units,
 )
 
+__extra_import_path__ = ["../../.."]
+from _validating import certifying  # noqa: E402,F401
+
 _IS_SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
 _HAS_SPARSE_OFFLOAD_RUNTIME = (
     hasattr(offload_mod, "SparseOffloadLayerDescriptor")
@@ -28,9 +31,9 @@ _requires_sparse_runtime = pytest.mark.skipif(
     not _HAS_SPARSE_OFFLOAD_RUNTIME,
     reason="requires sparse KV offload runtime helpers",
 )
-_requires_sm107_sparse = pytest.mark.skipif(
-    not _IS_SM107 or not _HAS_SPARSE_OFFLOAD_RUNTIME,
-    reason="requires VR200/SM107 and sparse KV offload runtime helpers",
+_requires_sm107 = pytest.mark.skipif(
+    not _IS_SM107,
+    reason="requires VR200/SM107",
 )
 
 
@@ -128,10 +131,9 @@ def test_sparse_meta_op_wrapper_contracts() -> None:
 
 
 @pytest.mark.cpu_only
-@_requires_sparse_runtime
 @pytest.mark.parametrize("group_size", [1, 2, 3])
 def test_fused_remap_verify_slots_group_cpu_parity(group_size: int) -> None:
-    """CPU reference of fused_remap_verify_slots_group matches sequential remap and offset."""
+    """CPU reference of fused_remap_verify_slots_group matches reference (and runtime helper when installed)."""
     torch.manual_seed(42 + group_size)
     num_rows, batch, q_len, topk, max_inf = 6, 4, 4, 32, 8
     fetched = torch.randint(0, 10000, (num_rows, q_len * topk), dtype=torch.int32)
@@ -151,6 +153,7 @@ def test_fused_remap_verify_slots_group_cpu_parity(group_size: int) -> None:
 
     offsets = (0, 12320, 24640)[:group_size]
     out_group = torch.full((group_size, batch * q_len, topk), -999, dtype=torch.int32)
+    ref_group = out_group.clone()
     fused_remap_verify_slots_group(
         fetched,
         in_flight,
@@ -162,25 +165,42 @@ def test_fused_remap_verify_slots_group_cpu_parity(group_size: int) -> None:
         offsets,
         unit_tokens=1,
     )
-
-    ref_owner = torch.empty((batch * q_len, topk), dtype=torch.int32)
-    offload_kernels_mod.remap_verify_slots(
+    ref_group = fused_remap_verify_slots_group.reference(
         fetched,
         in_flight,
         batch_rows,
         history_lengths,
         topk_indices,
         remap,
-        ref_owner,
+        ref_group,
+        offsets,
         unit_tokens=1,
     )
-    assert torch.equal(out_group[0], ref_owner)
-    running = ref_owner.clone()
-    prev_off = 0
+    assert torch.equal(out_group, ref_group)
+    # Verify offset invariant across followers independently of optional runtime helpers.
     for g_idx in range(1, group_size):
-        offload_kernels_mod.offset_sparse_slots_inplace(running, offsets[g_idx] - prev_off)
-        prev_off = offsets[g_idx]
-        assert torch.equal(out_group[g_idx], running)
+        expected = torch.where(out_group[0] >= 0, out_group[0] + offsets[g_idx], out_group[0])
+        assert torch.equal(out_group[g_idx], expected)
+
+    if _HAS_SPARSE_OFFLOAD_RUNTIME:
+        ref_owner = torch.empty((batch * q_len, topk), dtype=torch.int32)
+        offload_kernels_mod.remap_verify_slots(
+            fetched,
+            in_flight,
+            batch_rows,
+            history_lengths,
+            topk_indices,
+            remap,
+            ref_owner,
+            unit_tokens=1,
+        )
+        assert torch.equal(out_group[0], ref_owner)
+        running = ref_owner.clone()
+        prev_off = 0
+        for g_idx in range(1, group_size):
+            offload_kernels_mod.offset_sparse_slots_inplace(running, offsets[g_idx] - prev_off)
+            prev_off = offsets[g_idx]
+            assert torch.equal(out_group[g_idx], running)
 
 
 @pytest.mark.cpu_only
@@ -253,16 +273,18 @@ def test_group_offsets_match_build_offload_layer_plan() -> None:
     assert group_offsets[21] == (0, 12320)
 
 
-@_requires_sm107_sparse
-@pytest.mark.parametrize("group_size", [1, 2, 3])
-@pytest.mark.parametrize("batch", [1, 16, 32, 64])
-def test_gpu_fused_remap_verify_slots_group_bitwise_parity(group_size: int, batch: int) -> None:
-    """Bitwise parity of fused_remap_verify_slots_group vs remap_verify_slots + offset."""
+def _run_remap_group_parity(
+    group_size: int,
+    batch: int,
+    *,
+    q_len: int = 4,
+    topk: int = 2048,
+    unit_tokens: int = 1,
+    seed: int = 1000,
+) -> None:
     dev = torch.device("cuda")
-    g = torch.Generator(device=dev).manual_seed(1000 + group_size * 100 + batch)
-    num_rows = 64
-    q_len = 4
-    topk = 2048
+    g = torch.Generator(device=dev).manual_seed(seed)
+    num_rows = max(64, batch)
     max_inf = 8
     width = q_len * topk
 
@@ -290,7 +312,7 @@ def test_gpu_fused_remap_verify_slots_group_bitwise_parity(group_size: int, batc
     )
     for b_idx in range(min(live, 4)):
         r = int(batch_rows[b_idx].item())
-        h_u = int(history_lengths[r].item())
+        h_u = int(history_lengths[r].item()) // unit_tokens
         topk_indices[b_idx, :, :max_inf] = torch.arange(
             h_u, h_u + max_inf, dtype=torch.int32, device=dev
         )
@@ -305,6 +327,7 @@ def test_gpu_fused_remap_verify_slots_group_bitwise_parity(group_size: int, batc
 
     offsets = (0, 12320, 24640)[:group_size]
     out_group = torch.full((group_size, batch * q_len, topk), -777, dtype=torch.int32, device=dev)
+    ref_init = out_group.clone()
     fused_remap_verify_slots_group(
         fetched,
         in_flight,
@@ -314,39 +337,53 @@ def test_gpu_fused_remap_verify_slots_group_bitwise_parity(group_size: int, batc
         remap,
         out_group,
         offsets,
-        unit_tokens=1,
+        unit_tokens=unit_tokens,
     )
-
-    ref_owner = torch.empty((batch * q_len, topk), dtype=torch.int32, device=dev)
-    offload_kernels_mod.remap_verify_slots(
+    ref_group = fused_remap_verify_slots_group.reference(
         fetched,
         in_flight,
         batch_rows,
         history_lengths,
         topk_indices,
         remap,
-        ref_owner,
-        unit_tokens=1,
+        ref_init,
+        offsets,
+        unit_tokens=unit_tokens,
     )
-    assert torch.equal(out_group[0], ref_owner)
-    running = ref_owner.clone()
-    prev_off = 0
-    for g_idx in range(1, group_size):
-        offload_kernels_mod.offset_sparse_slots_inplace(running, offsets[g_idx] - prev_off)
-        prev_off = offsets[g_idx]
-        assert torch.equal(out_group[g_idx], running)
+    assert torch.equal(out_group, ref_group)
+
+    if _HAS_SPARSE_OFFLOAD_RUNTIME:
+        ref_owner = torch.empty((batch * q_len, topk), dtype=torch.int32, device=dev)
+        offload_kernels_mod.remap_verify_slots(
+            fetched,
+            in_flight,
+            batch_rows,
+            history_lengths,
+            topk_indices,
+            remap,
+            ref_owner,
+            unit_tokens=unit_tokens,
+        )
+        assert torch.equal(out_group[0], ref_owner)
+        running = ref_owner.clone()
+        prev_off = 0
+        for g_idx in range(1, group_size):
+            offload_kernels_mod.offset_sparse_slots_inplace(running, offsets[g_idx] - prev_off)
+            prev_off = offsets[g_idx]
+            assert torch.equal(out_group[g_idx], running)
 
 
-@_requires_sm107_sparse
-@pytest.mark.parametrize("num_queries,active", [(64, 64), (64, 41), (32, 19), (16, 0), (1, 1)])
-def test_gpu_fused_select_sparse_history_units_bitwise_parity(
-    num_queries: int, active: int
+def _run_select_history_units_parity(
+    num_queries: int,
+    active: int,
+    *,
+    num_rows: int = 64,
+    topk: int = 8192,
+    unit_tokens: int = 1,
+    seed: int = 2000,
 ) -> None:
-    """Bitwise parity of fused_select_sparse_history_units vs select_sparse_history_units."""
     dev = torch.device("cuda")
-    g = torch.Generator(device=dev).manual_seed(2000 + num_queries * 10 + active)
-    num_rows = 64
-    topk = 8192
+    g = torch.Generator(device=dev).manual_seed(seed)
 
     topk_indices = torch.randint(
         -50, 20000, (num_queries, topk), dtype=torch.int32, device=dev, generator=g
@@ -364,19 +401,8 @@ def test_gpu_fused_select_sparse_history_units_bitwise_parity(
         100, 18000, (num_rows,), dtype=torch.int32, device=dev, generator=g
     )
 
-    out_ref = torch.full((num_rows, topk), 12345, dtype=torch.int32, device=dev)
     out_fused = torch.full((num_rows, topk), 54321, dtype=torch.int32, device=dev)
-
-    offload_kernels_mod.select_sparse_history_units(
-        topk_indices,
-        request_indices,
-        batch_rows,
-        active_count,
-        unit_lengths,
-        history_lengths,
-        out_ref,
-        unit_tokens=1,
-    )
+    ref_init = out_fused.clone()
     fused_select_sparse_history_units(
         topk_indices,
         request_indices,
@@ -385,6 +411,87 @@ def test_gpu_fused_select_sparse_history_units_bitwise_parity(
         unit_lengths,
         history_lengths,
         out_fused,
-        unit_tokens=1,
+        unit_tokens=unit_tokens,
     )
-    assert torch.equal(out_fused, out_ref)
+    out_py_ref = fused_select_sparse_history_units.reference(
+        topk_indices,
+        request_indices,
+        batch_rows,
+        active_count,
+        unit_lengths,
+        history_lengths,
+        ref_init,
+        unit_tokens=unit_tokens,
+    )
+    assert torch.equal(out_fused, out_py_ref)
+
+    if _HAS_SPARSE_OFFLOAD_RUNTIME:
+        out_ref = torch.full((num_rows, topk), 12345, dtype=torch.int32, device=dev)
+        offload_kernels_mod.select_sparse_history_units(
+            topk_indices,
+            request_indices,
+            batch_rows,
+            active_count,
+            unit_lengths,
+            history_lengths,
+            out_ref,
+            unit_tokens=unit_tokens,
+        )
+        assert torch.equal(out_fused, out_ref)
+
+
+@_requires_sm107
+@pytest.mark.parametrize(
+    "cell",
+    fused_remap_verify_slots_group.CELLS,
+    ids=[c.why[:48] for c in fused_remap_verify_slots_group.CELLS],
+)
+def test_gpu_fused_remap_verify_slots_group_cells(cell, certifying) -> None:  # noqa: F811
+    """Certify fused_remap_verify_slots_group CELLS vs PyTorch reference without optional helpers."""
+    certifying(fused_remap_verify_slots_group)
+    spec = cell.spec
+    _run_remap_group_parity(
+        spec["group_size"],
+        spec["batch"],
+        q_len=spec["q_len"],
+        topk=spec["topk"],
+        unit_tokens=spec["unit_tokens"],
+        seed=cell.seed_base(),
+    )
+
+
+@_requires_sm107
+@pytest.mark.parametrize(
+    "cell",
+    fused_select_sparse_history_units.CELLS,
+    ids=[c.why[:48] for c in fused_select_sparse_history_units.CELLS],
+)
+def test_gpu_fused_select_sparse_history_units_cells(cell, certifying) -> None:  # noqa: F811
+    """Certify fused_select_sparse_history_units CELLS vs PyTorch reference without optional helpers."""
+    certifying(fused_select_sparse_history_units)
+    spec = cell.spec
+    _run_select_history_units_parity(
+        spec["num_queries"],
+        spec["active"],
+        num_rows=spec["num_rows"],
+        topk=spec["topk"],
+        unit_tokens=spec["unit_tokens"],
+        seed=cell.seed_base(),
+    )
+
+
+@_requires_sm107
+@pytest.mark.parametrize("group_size", [1, 2, 3])
+@pytest.mark.parametrize("batch", [1, 16, 32, 64])
+def test_gpu_fused_remap_verify_slots_group_bitwise_parity(group_size: int, batch: int) -> None:
+    """Bitwise parity of fused_remap_verify_slots_group vs PyTorch reference (and runtime helper when installed)."""
+    _run_remap_group_parity(group_size, batch, seed=1000 + group_size * 100 + batch)
+
+
+@_requires_sm107
+@pytest.mark.parametrize("num_queries,active", [(64, 64), (64, 41), (32, 19), (16, 0), (1, 1)])
+def test_gpu_fused_select_sparse_history_units_bitwise_parity(
+    num_queries: int, active: int
+) -> None:
+    """Bitwise parity of fused_select_sparse_history_units vs PyTorch reference (and runtime helper when installed)."""
+    _run_select_history_units_parity(num_queries, active, seed=2000 + num_queries * 10 + active)

@@ -435,6 +435,12 @@ def test_decode_target_ugpu_gate_reads_model_config(monkeypatch) -> None:
     mc = dc_replace(_model_cfg(mapping, spec_config=dspark3), max_batch_size=2, use_cuda_graph=True)
     core = SimpleNamespace(
         model_config=mc,
+        tp_size=8,
+        heads=16,
+        qk_dim=192,
+        kv_lora=512,
+        rope_dim=64,
+        _rope=None,
         w={
             "embed": SimpleNamespace(device=torch.device("cuda:0")),
             "l0_attn_norm": SimpleNamespace(device=torch.device("cuda:0")),
@@ -641,11 +647,13 @@ def test_build_moe_engines_shares_pretiled_shared_cache(monkeypatch) -> None:
             shared_inter,
             shared,
             locality_mode,
+            use_pdl=False,
             pretiled=None,
         ):
             del dev, inter, shared, locality_mode
             self.m = num_tokens
             self.shared_inter = shared_inter
+            self.use_pdl = use_pdl
             self._pretiled = {} if pretiled is None else pretiled
 
         def layer(
@@ -682,7 +690,12 @@ def test_build_moe_engines_shares_pretiled_shared_cache(monkeypatch) -> None:
 
     monkeypatch.setattr(tp_mod, "Ml4MoeState", _FakeState)
     core = SimpleNamespace(
-        moe_inter=768, local_experts=128, num_experts=128, expert_offset=0, max_num_tokens=16
+        moe_inter=768,
+        local_experts=128,
+        num_experts=128,
+        expert_offset=0,
+        max_num_tokens=16,
+        _use_pdl=True,
     )
 
     def _make_moe_layer(idx: int):
@@ -914,7 +927,9 @@ def test_lamport_moe_dispatch_and_combine_is_valid_guards() -> None:
         lamport_moe_dispatch,
     )
 
-    ws = SimpleNamespace(rank=0, world=4, hidden=6144, max_rows=512, programs=148)
+    ws = SimpleNamespace(
+        rank=0, world=4, hidden=6144, max_rows=512, programs=148, region_words=1024, ack_off=512
+    )
     # Local rank has 0 rows while peer 1 has 4 rows -> valid.
     codes0 = torch.empty((0, 3072), dtype=torch.uint8)
     scales0 = torch.empty((0,), dtype=torch.uint8)
@@ -948,7 +963,9 @@ def test_lamport_moe_dispatch_and_combine_is_valid_guards() -> None:
         )
 
     # Packed row wider than workspace.hidden rejected.
-    small_ws = SimpleNamespace(rank=0, world=4, hidden=128, max_rows=512, programs=148)
+    small_ws = SimpleNamespace(
+        rank=0, world=4, hidden=128, max_rows=512, programs=148, region_words=1024, ack_off=512
+    )
     with pytest.raises(AssertionError, match="exceeds workspace hidden"):
         lamport_moe_dispatch.is_valid(
             torch.empty((1, 3072), dtype=torch.uint8),

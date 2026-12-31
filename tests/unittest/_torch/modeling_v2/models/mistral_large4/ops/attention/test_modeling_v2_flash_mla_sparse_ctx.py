@@ -82,8 +82,7 @@ def test_flash_mla_sparse_ctx_cells(cell, certifying) -> None:  # noqa: F811
     )
     pos = torch.cat([torch.arange(c, c + n, device=dev) for c, n in contexts])
     tc = pos.numel()
-    q_heads = heads if direct_decode else _FLASH_HEADS
-    q = torch.zeros(tc, q_heads, _LAT_DIM, dtype=torch.bfloat16, device=dev)
+    q = torch.zeros(tc, _FLASH_HEADS, _LAT_DIM, dtype=torch.bfloat16, device=dev)
     q[:, :heads] = (torch.randn(tc, heads, _LAT_DIM, generator=g, device=dev) * 0.1).to(
         torch.bfloat16
     )
@@ -103,17 +102,10 @@ def test_flash_mla_sparse_ctx_cells(cell, certifying) -> None:  # noqa: F811
         build_ds_mla_decode(torch.cuda.current_device(), num_heads=heads) if direct_decode else None
     )
     tp_mod = M_SM107 if torch.cuda.get_device_capability() == (10, 7) else M_SM103
-    if direct_decode and tp_mod is M_SM107:
-        ctx = SimpleNamespace(ws_buf=None, sub_batches=[(0, tc)], sched={}, direct_decode=True)
-    else:
-        target = tp_mod.PrefillTarget.__new__(tp_mod.PrefillTarget)
-        target.core = SimpleNamespace(
-            ctx_workspace_rows=held, lat_dim=_LAT_DIM, _mla_decode=mla_decode
-        )
-        target._ws_buf = None
-        ctx = target._ctx_workspace(step, tc, dev)
-    if direct_decode:
-        assert ctx.ws_buf is None
+    target = tp_mod.PrefillTarget.__new__(tp_mod.PrefillTarget)
+    target.core = SimpleNamespace(ctx_workspace_rows=held, lat_dim=_LAT_DIM, _mla_decode=mla_decode)
+    target._ws_buf = None
+    ctx = target._ctx_workspace(step, tc, dev)
 
     got = op(
         q,
@@ -132,8 +124,11 @@ def test_flash_mla_sparse_ctx_cells(cell, certifying) -> None:  # noqa: F811
         stride_factor=_OWNERS * _TPB,
         idx_topk=_TOPK,
         mla_decode=mla_decode,
+        allow_smallq_direct=direct_decode,
     )
     assert got is lat_out
+    if direct_decode and ctx.ws_buf is not None:
+        assert ctx.kv_req is None and not ctx.ws
     sample = torch.randperm(tc, generator=g, device=dev)[:64]
     ref = op.reference(
         q[sample],
@@ -152,6 +147,7 @@ def test_flash_mla_sparse_ctx_cells(cell, certifying) -> None:  # noqa: F811
         stride_factor=_OWNERS * _TPB,
         idx_topk=_TOPK,
         mla_decode=mla_decode,
+        allow_smallq_direct=direct_decode,
     )
     rel = float((got[sample].float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-12))
     assert rel < 1e-2, rel

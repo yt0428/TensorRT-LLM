@@ -68,8 +68,22 @@ class LamportMoeCombine(OpWrapper):
             spec=dict(_ML4_DEP4, counts=(64,) * 4, norm=True, local_experts=32, topk=4),
         ),
         Cell(
+            why="dep4 mixed prefill+decode sparse combine (local_experts=32, topk=4)",
+            spec=dict(_ML4_DEP4, counts=(16, 1, 1, 1), norm=True, local_experts=32, topk=4),
+        ),
+        Cell(
             why="dep8 two-node sparse combine skipping zero-hit peer rows (local_experts=16, topk=4)",
             spec=dict(_ML4_DEP8, counts=(32,) * 8, norm=True, local_experts=16, topk=4),
+        ),
+        Cell(
+            why="dep8 mixed prefill+decode sparse combine (16, 1, ..., 1; local_experts=16, topk=4)",
+            spec=dict(
+                _ML4_DEP8,
+                counts=(16, 1, 1, 1, 1, 1, 1, 1),
+                norm=True,
+                local_experts=16,
+                topk=4,
+            ),
         ),
         Cell(
             why="dep4 multi-round tiled combine past workspace.max_rows=512 with trailing ack sync",

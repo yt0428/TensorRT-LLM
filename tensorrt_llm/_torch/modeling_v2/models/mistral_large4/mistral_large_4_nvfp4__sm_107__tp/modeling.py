@@ -139,7 +139,6 @@ from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModel
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._utils import mpi_disabled, normalize_disagg_role
-from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 from tensorrt_llm.flash_mla import get_mla_metadata
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -190,6 +189,7 @@ from .ops.dsa._hist_topk import (
 from .ops.dsa._tp4_iss import Tp4IssWorkspace, build_tp4_iss, supports_step
 from .ops.dsa.hist_shard_meta import hist_shard_meta
 from .ops.dsa.hist_topk import hist_topk
+from .ops.dsa.paged_mqa_logits_schedule import paged_mqa_logits_schedule
 from .ops.dsa.tp4_iss import tp4_iss_select
 from .ops.gemm.ml4_ix_q_fused import ml4_ix_q_fused
 from .ops.gemm.ml4_ix_q_fused import precompile as precompile_ml4_ix_q_fused
@@ -215,23 +215,6 @@ _CTX_QSPLIT_DEFAULT_ENGINE_THRESHOLD = 8192
 _CTX_QSPLIT_MIN_ROWS = 64
 _CTX_QSPLIT_DEFAULT_MIN_WORK = 60_000_000
 _CTX_QSPLIT_SUPPORTED_TP_SIZES = frozenset((4,))
-# Small-context direct paged-FP8 MLA query-row crossover bounds on SM107 TP4.
-_CTX_SMALLQ_MLA_MAX_Q = 1024
-_CTX_SMALLQ_MLA_BASE_Q = 256
-_CTX_SMALLQ_MLA_KV_DIV = 1024
-
-
-def _ctx_smallq_mla_threshold(
-    total_kv: int,
-    *,
-    max_q: int = _CTX_SMALLQ_MLA_MAX_Q,
-    base_q: int = _CTX_SMALLQ_MLA_BASE_Q,
-    kv_div: int = _CTX_SMALLQ_MLA_KV_DIV,
-) -> int:
-    """Query-row crossover below which direct paged-FP8 decode beats workspace prefill."""
-    if total_kv <= 0 or max_q <= 0 or kv_div <= 0:
-        return 0
-    return min(max_q, base_q + total_kv // kv_div)
 
 
 def _md_q_split_threshold(md) -> int:
@@ -796,11 +779,8 @@ class MistralLarge4TpModelingV2(DecoderModel):
             self.tp_rank,
             tokens_per_block,
         )
-        buffers["schedule"].copy_(
-            get_paged_mqa_logits_metadata(
-                buffers["shard_ctx"].view(-1, 1), DG_SCHEDULE_BLOCK_KV, buffers["sms"]
-            ),
-            non_blocking=True,
+        paged_mqa_logits_schedule(
+            buffers["shard_ctx"], DG_SCHEDULE_BLOCK_KV, buffers["sms"], buffers["schedule"]
         )
         return buffers
 
@@ -1130,6 +1110,12 @@ class PrefillTarget(_TpTargetBase):
         blocks = step.get("indexer_blocks")
         if not blocks or not _blocks_cover_range(blocks, tc):
             return None
+        # MV2-EXCEPTION(target): Q-split selects a different op sequence (adding a TP allgather
+        # collective that must stay visible in Target.forward rather than hidden inside an op).
+        # At identical step token count `tc`, prefix-cached continuations span orders of magnitude
+        # of cached KV length `K`, so comparing total scoring work sum(Q * K) against the
+        # load-fixed `min_work` threshold separates compute-bound cached steps from short fresh
+        # prompts where allgather adds overhead.
         total_work = sum(
             max(0, block.token_end - block.token_start)
             * max(0, block.k_token_end - block.k_token_start)
@@ -1335,6 +1321,7 @@ class PrefillTarget(_TpTargetBase):
             stride_factor=core._stride_factor,
             idx_topk=core.idx_topk,
             mla_decode=getattr(core, "_mla_decode", None),
+            allow_smallq_direct=bool(getattr(self, "_ctx_smallq_mla_supported", False)),
         )
 
     def _mlp(self, o, L):
@@ -1387,25 +1374,12 @@ class PrefillTarget(_TpTargetBase):
             buf[tc:].copy_(step["topk_indices_buffer"][tc:rows])
         return buf
 
-    def _use_ctx_smallq_direct_mla(self, tc: int, total_kv: int) -> bool:
-        """Whether an in-room context step takes direct paged-FP8 MLA decode."""
-        if not getattr(self, "_ctx_smallq_mla_supported", False):
-            return False
-        if tc <= 0 or total_kv <= 0:
-            return False
-        return tc <= _ctx_smallq_mla_threshold(total_kv)
-
-    def _scratch(self, rows: int, dtype, dev, *, pad_heads: bool = True) -> SimpleNamespace:
+    def _scratch(self, rows: int, dtype, dev) -> SimpleNamespace:
         core = self.core
         bf16 = dict(dtype=dtype, device=dev)
-        fused_q = (
-            torch.zeros([rows, _FLASH_MLA_HEADS, core.lat_dim], **bf16)
-            if pad_heads
-            else torch.empty([rows, core.heads, core.lat_dim], **bf16)
-        )
         return SimpleNamespace(
             attn_out=torch.empty([rows, core.heads * core.v_dim], **bf16),
-            fused_q=fused_q,
+            fused_q=torch.zeros([rows, _FLASH_MLA_HEADS, core.lat_dim], **bf16),
             lat_out=torch.empty([rows, core.heads, core.kv_lora], **bf16),
             nope_lat=torch.zeros([rows, core.lat_dim], **bf16),
         )
@@ -1429,28 +1403,16 @@ class PrefillTarget(_TpTargetBase):
                 sub_batches=bounds,
                 sched={rows: get_mla_metadata()[0] for rows in sizes},
             )
-        if self._use_ctx_smallq_direct_mla(tc, total_kv):
-            bounds = [(lo, min(lo + _CTX_DECODE_ROWS, tc)) for lo in range(0, tc, _CTX_DECODE_ROWS)]
-            return SimpleNamespace(
-                ws_buf=None,
-                direct_decode=True,
-                sub_batches=bounds,
-                sched={},
-            )
-        cu = step["cu_ctx_kv"]
-        kv_req = torch.repeat_interleave(
-            torch.arange(n, dtype=torch.int32, device=dev),
-            cu[1:] - cu[:-1],
-            output_size=total_kv,
-        )
-        kv_pos = (torch.arange(total_kv, device=dev) - cu[:-1][kv_req]).to(torch.int32)
         kept = self._ws_buf[total_kv : 2 * total_kv] if 2 * total_kv <= room else None
         return SimpleNamespace(
             ws_buf=self._ws_buf[:total_kv],
             kept=kept,
-            kv_req=kv_req,
-            kv_pos=kv_pos,
-            ws_off=cu[:-1].to(torch.int32),
+            total_kv=total_kv,
+            n=n,
+            cu_ctx_kv=step["cu_ctx_kv"],
+            kv_req=None,
+            kv_pos=None,
+            ws_off=None,
             ws={},
         )
 
@@ -1523,8 +1485,7 @@ class PrefillTarget(_TpTargetBase):
         req_idx = step["req_idx_per_token"][:rows]
         topk_buf = self._topk_buf(step, rows, tc, skip_ctx, skip_gen)
         ctx = self._ctx_workspace(step, tc, dev) if tc else None
-        pad_heads = ctx is not None and not getattr(ctx, "direct_decode", False)
-        scratch = self._scratch(rows, h.dtype, dev, pad_heads=pad_heads)
+        scratch = self._scratch(rows, h.dtype, dev)
 
         x = flashinfer_rmsnorm(h, self._norm0, core.eps)
         residual = h

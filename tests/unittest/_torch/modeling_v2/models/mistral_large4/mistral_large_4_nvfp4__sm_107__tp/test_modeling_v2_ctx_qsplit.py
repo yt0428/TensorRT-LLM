@@ -267,6 +267,7 @@ def _simulate_tp_indexer(
     total_rows = tc if rows is None else rows
     if layers is None:
         layers = [_make_layer(0, has_indexer=True)]
+    effective_min_work = 1 << 60 if ctx_qsplit_enabled is False else ctx_qsplit_min_work
     targets = [
         _make_target(
             tp_rank=r,
@@ -274,8 +275,7 @@ def _simulate_tp_indexer(
             tp_pg=tp_pg,
             idx_topk=idx_topk,
             prefill_logits_budget=prefill_logits_budget,
-            ctx_qsplit_enabled=ctx_qsplit_enabled,
-            ctx_qsplit_min_work=ctx_qsplit_min_work,
+            ctx_qsplit_min_work=effective_min_work,
         )
         for r in range(tp_size)
     ]

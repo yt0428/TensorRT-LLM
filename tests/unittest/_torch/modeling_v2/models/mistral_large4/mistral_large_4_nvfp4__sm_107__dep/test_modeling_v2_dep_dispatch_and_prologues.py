@@ -91,6 +91,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.runtime_hooks import 
     build_tp_runtime_hooks,
 )
 
+__extra_import_path__ = ["../../.."]
+from _validating import certifying  # noqa: E402,F401
+
 _IS_SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
 _requires_sm107 = pytest.mark.skipif(not _IS_SM107, reason="requires VR200/SM107")
 
@@ -103,6 +106,10 @@ class _FakeEvent:
     def record(self, stream=None) -> None:
         sname = getattr(stream, "name", "main") if stream is not None else "main"
         self._log.append(f"{self.name}.record({sname})")
+
+    def wait(self, stream=None) -> None:
+        sname = getattr(stream, "name", "main") if stream is not None else "main"
+        self._log.append(f"{self.name}.wait({sname})")
 
 
 class _FakeStream:
@@ -427,7 +434,7 @@ def test_green_ctx_sm107_calibration_fallback_and_overlap_lifecycle(monkeypatch)
     monkeypatch.setattr(
         M._deep_gemm, "set_num_sms", lambda n: dg_sms_log.append(int(n)), raising=False
     )
-    monkeypatch.setattr(M, "_own_expert_inputs", lambda core, m, o: (o, o, o, o))
+    monkeypatch.setattr(M, "_own_routing", lambda core, m, o: (o, o))
     monkeypatch.setattr(M, "moe_dispatch", lambda *args: args[:4])
     monkeypatch.setattr(M, "moe_combine_payload", lambda counts, comm: None)
     monkeypatch.setattr(
@@ -446,15 +453,31 @@ def test_green_ctx_sm107_calibration_fallback_and_overlap_lifecycle(monkeypatch)
             torch.full((4, 8), 5.0, dtype=torch.bfloat16),
         )[1],
     )
-    target._dense = lambda o, L: (
+    monkeypatch.setattr(
+        M,
+        "moe_combine_epilogue",
+        lambda routed, shared, residual, norm_w, eps, **kw: routed + shared,
+    )
+    target._dense_prequant = lambda fp8, scale, L: (
         events.append("dense"),
         torch.full((4, 8), 3.0, dtype=torch.bfloat16),
     )[1]
 
+    def zero_pack():
+        return [
+            torch.zeros((4, 8), dtype=torch.bfloat16),
+            torch.zeros((4, 8), dtype=torch.float8_e4m3fn),
+            torch.zeros((1,), dtype=torch.uint8),
+            torch.zeros((4, 4), dtype=torch.uint8),
+            torch.zeros((1,), dtype=torch.uint8),
+        ]
+
+    residual = torch.zeros((4, 8), dtype=torch.bfloat16)
     out = target._moe(
-        torch.zeros((4, 8), dtype=torch.bfloat16),
-        SimpleNamespace(moe=SimpleNamespace()),
+        SimpleNamespace(moe=SimpleNamespace(), next_norm=torch.ones(8, dtype=torch.bfloat16)),
         (4096, 4096, 4096, 4096),
+        prequant_pack=zero_pack(),
+        residual=residual,
     )
     assert torch.equal(out, torch.full((4, 8), 8.0, dtype=torch.bfloat16))
     assert routed_flags == [(True, True)]
@@ -479,9 +502,10 @@ def test_green_ctx_sm107_calibration_fallback_and_overlap_lifecycle(monkeypatch)
     dg_sms_log.clear()
     target._shared_green_stream = None
     out2 = target._moe(
-        torch.zeros((4, 8), dtype=torch.bfloat16),
-        SimpleNamespace(moe=SimpleNamespace()),
+        SimpleNamespace(moe=SimpleNamespace(), next_norm=torch.ones(8, dtype=torch.bfloat16)),
         (16384, 4, 4, 4),
+        prequant_pack=zero_pack(),
+        residual=residual,
     )
     assert torch.equal(out2, torch.full((4, 8), 8.0, dtype=torch.bfloat16))
     assert routed_flags == [(False, False)]
@@ -593,7 +617,7 @@ def test_dep_prologues_contracts_and_r128c4_scale_word_bijection(monkeypatch) ->
     monkeypatch.setattr(
         ln_fp8_mod,
         "layer_norm_fp8_quantize_kernel",
-        {(256,): (lambda *a, **kw: ln_backends.append("single_pass"))},
+        {(128,): (lambda *a, **kw: ln_backends.append("single_pass"))},
     )
     x_ln_large = torch.empty((216, 6144), dtype=torch.bfloat16)
     x_ln_small = torch.empty((64, 6144), dtype=torch.bfloat16)
@@ -613,9 +637,13 @@ def test_prefill_single_stream_non_a2a_indexer_order_and_combine_inplace(monkeyp
             raise AssertionError(f"record_stream must not be called: {stream}")
 
     class _NoSideStreamCore:
+        dp_rank = 0
+        local_experts = 32
         eps = 1e-5
         _use_pdl = False
-        moe_comm = SimpleNamespace(one_shot_max_rows=512, a2a=None, tiled_lamport=False)
+        moe_comm = SimpleNamespace(
+            one_shot_max_rows=512, a2a=None, tiled_lamport=False, lamport=None
+        )
 
         @property
         def _side_stream(self):
@@ -635,11 +663,23 @@ def test_prefill_single_stream_non_a2a_indexer_order_and_combine_inplace(monkeyp
     shared_out = torch.full((4, 8), 3.0, dtype=torch.bfloat16).as_subclass(_NoRecordStreamTensor)
     routed_out = torch.full((4, 8), 5.0, dtype=torch.bfloat16)
 
-    target._dense = lambda inp, L: (calls.append("dense"), shared_out)[1]
+    target._dense_prequant = lambda fp8, scale, L: (calls.append("dense"), shared_out)[1]
     monkeypatch.setattr(
-        M, "_own_expert_inputs", lambda core, m, inp: (calls.append("own"), (inp,))[1]
+        M,
+        "_own_routing",
+        lambda core, m, inp: (
+            calls.append("own"),
+            (torch.zeros((4, 4), dtype=torch.int32), torch.ones((4, 4), dtype=torch.bfloat16)),
+        )[1],
     )
-    monkeypatch.setattr(M, "moe_dispatch", lambda *a: (calls.append("dispatch"), ("g",))[1])
+    monkeypatch.setattr(
+        M,
+        "moe_dispatch",
+        lambda *a: (
+            calls.append("dispatch"),
+            (None, None, torch.zeros((16, 4), dtype=torch.int32), None),
+        )[1],
+    )
     monkeypatch.setattr(M, "moe_combine_payload", lambda counts, comm: None)
     monkeypatch.setattr(
         M, "_routed_experts", lambda *a, **kw: (calls.append("routed"), routed_out)[1]
@@ -647,8 +687,24 @@ def test_prefill_single_stream_non_a2a_indexer_order_and_combine_inplace(monkeyp
     monkeypatch.setattr(
         M, "moe_combine", lambda r, sh, *a, **kw: (calls.append("combine"), r + sh)[1]
     )
+    monkeypatch.setattr(
+        M,
+        "flashinfer_fused_add_rmsnorm",
+        lambda mlp, residual, norm, eps: (mlp, residual),
+    )
 
-    out = target._moe(o, SimpleNamespace(moe=object(), next_norm=object()), (4, 4, 4, 4))
+    out = target._moe(
+        SimpleNamespace(moe=object(), next_norm=torch.ones(8, dtype=torch.bfloat16)),
+        (4, 4, 4, 4),
+        prequant_pack=[
+            o,
+            torch.zeros((4, 8), dtype=torch.float8_e4m3fn),
+            torch.zeros((1,), dtype=torch.uint8),
+            torch.zeros((4, 4), dtype=torch.uint8),
+            torch.zeros((1,), dtype=torch.uint8),
+        ],
+        residual=torch.zeros((4, 8), dtype=torch.bfloat16),
+    )
     assert calls == ["dense", "own", "dispatch", "routed", "combine"]
     assert torch.equal(out, torch.full((4, 8), 8.0, dtype=torch.bfloat16))
 
@@ -677,7 +733,10 @@ def test_prefill_single_stream_non_a2a_indexer_order_and_combine_inplace(monkeyp
     attn_target._linear_fp8 = lambda x, w, ws: torch.zeros(
         (x.shape[0], 64 * 128), dtype=torch.bfloat16
     )
-    attn_target._attn_ctx = lambda *a, **kw: attn_events.append("attn_ctx")
+    attn_target._attn_ctx_quant = lambda *a, **kw: attn_events.append("attn_ctx")
+    attn_target._linear_fp8_prequant = lambda c, s, w, ws: torch.zeros(
+        (c.shape[0], 64 * 128), dtype=torch.bfloat16
+    )
     monkeypatch.setattr(torch, "empty", spy_empty)
     monkeypatch.setattr(M, "ssmax_scaling_fused_q", lambda *a, **kw: None)
     monkeypatch.setattr(M, "bmm_out", lambda *a, **kw: None)
@@ -687,6 +746,8 @@ def test_prefill_single_stream_non_a2a_indexer_order_and_combine_inplace(monkeyp
         indexer=object(),
         wq=None,
         wq_s=None,
+        wo=None,
+        wo_s=None,
         ssmax_s=None,
         ssmax_b=None,
         rope=True,
@@ -794,87 +855,138 @@ def test_rope_identity_reclaim_and_markov_softcap_contracts() -> None:
 
 
 @pytest.mark.cpu_only
-def test_decode_warmup_flush_triggers_only_when_not_capturing_and_above_threshold(
-    monkeypatch,
+@pytest.mark.parametrize(
+    "counts,sparse_dispatch",
+    [
+        ((16, 1, 1, 1, 1, 1, 1, 1), False),
+        ((64, 1, 1, 1, 1, 1, 1, 1), True),
+        ((16, 1, 1, 1), False),
+    ],
+)
+def test_mixed_prefill_decode_lamport_combine_protocol_consistent(
+    monkeypatch, counts: tuple[int, ...], sparse_dispatch: bool
 ) -> None:
-    """Eager warmup flush fires iff not capturing, offloaded, and reserved-alloc > 512 MiB."""
-    empty_cache_calls: list[int] = []
-    mem_state = {"reserved": 2 << 30, "allocated": 1 << 30, "capturing": False}
+    """PrefillTarget._moe (rank 0) and DecodeTarget._moe (peers) emit identical sparse Lamport
+    combine protocol arguments on mixed-rank steps, with own rows restored in sparse_ids."""
+    world = len(counts)
+    local_experts = 128 // world
+    total = sum(counts)
+    g = torch.Generator().manual_seed(9100 + total)
+    per_rank_ids = [
+        torch.rand((counts[r], 128), generator=g).topk(4, dim=1).indices.int() for r in range(world)
+    ]
+    global_ids = torch.cat(per_rank_ids, dim=0)
 
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: mem_state["capturing"])
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: mem_state["reserved"])
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: mem_state["allocated"])
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append(1))
-    monkeypatch.setattr(M, "get_mla_metadata", lambda: (None,))
-    monkeypatch.setattr(M, "flashinfer_rmsnorm", lambda x, _w, _e: x)
-    monkeypatch.setattr(M, "_rank_counts", lambda _c, _s, r: (r,))
-    monkeypatch.setattr(M, "_selection_lengths", lambda kl, q, k: kl)
-
-    class _FakeDev:
-        type = "cuda"
-
-    class _FakeTensor:
-        shape = (4, 16)
-        dtype = torch.bfloat16
-        device = _FakeDev()
-
-        def clone(self):
-            return self
-
-    core = SimpleNamespace(
-        _offloaded_layers=frozenset({17}),
-        _offload_max_group_size=3,
-        _derived_for=SimpleNamespace(_ml4_verify_tokens=4),
-        idx_topk=16,
-        lat_dim=16,
-        eps=1e-6,
+    comm = MoeCommHandle(
+        lamport=SimpleNamespace(world=world, max_rows=512),
+        a2a=None,
+        dp_group=list(range(world)),
+        dp_pg=None,
+        hidden=16,
+        one_shot_max_rows=512,
+        local_experts=local_experts,
     )
-    dec = object.__new__(M.DecodeTarget)
-    dec.core = core
-    dec._contract_pending = False
-    dec._layers = []
-    dec._embed = None
-    dec._norm0 = None
-    dec.step_args = lambda _md: {
-        "num_seqs": 1,
-        "num_tokens": 4,
-        "skip_gen": True,
-        "req_idx_per_token": torch.zeros(4, dtype=torch.int32),
-        "topk_indices_buffer": torch.zeros((4, 16), dtype=torch.int32),
-        "kv_lens_cuda": torch.tensor([64], dtype=torch.int32),
-    }
+    fake_log: list[str] = []
+    main_stream = _FakeStream("main", fake_log)
+    side_stream = _FakeStream("side", fake_log)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: main_stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
+    monkeypatch.setattr(M, "moe_combine_payload", lambda _counts, _comm: None)
 
-    real_zeros = torch.zeros
-    real_ones = torch.ones
-    monkeypatch.setattr(
-        torch, "empty", lambda shape, **kw: real_zeros(shape, dtype=kw.get("dtype", torch.int32))
-    )
-    monkeypatch.setattr(
-        torch,
-        "full",
-        lambda shape, val, **kw: real_zeros(shape, dtype=kw.get("dtype", torch.int32)),
-    )
-    monkeypatch.setattr(
-        torch, "arange", lambda n, **kw: real_zeros(n, dtype=kw.get("dtype", torch.int32))
-    )
-    monkeypatch.setattr(
-        torch, "zeros", lambda shape, **kw: real_ones(shape, dtype=kw.get("dtype", torch.bfloat16))
-    )
+    recorded: list[dict] = []
+    for rank in range(world):
+        own_off = sum(counts[:rank])
+        own_n = counts[rank]
+        lo, hi = rank * local_experts, (rank + 1) * local_experts
+        dispatched_ids = global_ids.clone()
+        if sparse_dispatch:
+            hits = ((dispatched_ids >= lo) & (dispatched_ids < hi)).any(dim=1)
+            dispatched_ids[~hits] = -1
 
-    pos = torch.arange(4, dtype=torch.int32)
-    h = _FakeTensor()
+        def _fake_dispatch(codes, scales, ids, weights, _counts, _comm, _d_ids=dispatched_ids):
+            del codes, scales, ids, weights
+            return (
+                torch.zeros((total, 8), dtype=torch.uint8),
+                torch.zeros((total,), dtype=torch.uint8),
+                _d_ids,
+                torch.ones((total, 4), dtype=torch.bfloat16),
+            )
 
-    dec.forward(SimpleNamespace(), inputs_embeds=h, position_ids=pos)
-    assert len(empty_cache_calls) == 1
+        def _fake_routed(_core, _m, _g, _out=None, *_a, **kw):
+            recorded[-1]["skip_zero_rows"] = kw.get("skip_zero_rows")
+            return torch.zeros((total, 16), dtype=torch.bfloat16)
 
-    mem_state["capturing"] = True
-    dec.forward(SimpleNamespace(), inputs_embeds=h, position_ids=pos)
-    assert len(empty_cache_calls) == 1
+        def _fake_combine(routed_all, shared, residual, norm_w, eps, _counts, _comm, **kw):
+            del routed_all, shared, residual, norm_w, eps
+            recorded[-1]["sparse_ids"] = kw.get("sparse_ids")
+            recorded[-1]["local_experts"] = kw.get("local_experts")
+            return torch.zeros((own_n, 16), dtype=torch.bfloat16)
 
-    mem_state["capturing"] = False
-    mem_state["reserved"] = (1 << 30) + (256 << 20)
-    dec.forward(SimpleNamespace(), inputs_embeds=h, position_ids=pos)
-    assert len(empty_cache_calls) == 1
+        monkeypatch.setattr(M, "moe_dispatch", _fake_dispatch)
+        monkeypatch.setattr(M, "_routed_experts", _fake_routed)
+        monkeypatch.setattr(M, "moe_combine", _fake_combine)
+        monkeypatch.setattr(
+            M,
+            "_own_routing",
+            lambda _c, _m, _o, _ids=per_rank_ids[rank]: (
+                _ids,
+                torch.ones((own_n, 4), dtype=torch.bfloat16),
+            ),
+        )
+        monkeypatch.setattr(
+            M,
+            "_own_codes",
+            lambda _m, _o, _n=own_n: (
+                torch.zeros((_n, 8), dtype=torch.uint8),
+                torch.zeros((_n,), dtype=torch.uint8),
+            ),
+        )
+
+        core = SimpleNamespace(
+            dp_rank=rank,
+            dp_group=list(range(world)),
+            local_experts=local_experts,
+            eps=1e-5,
+            moe_comm=comm,
+            _side_stream=side_stream,
+            _use_pdl=False,
+        )
+        layer = SimpleNamespace(moe=object(), next_norm=torch.ones(16, dtype=torch.bfloat16))
+        residual = torch.zeros((own_n, 16), dtype=torch.bfloat16)
+        shared = torch.zeros((own_n, 16), dtype=torch.bfloat16)
+        recorded.append({"rank": rank})
+        if rank == 0:
+            prefill = object.__new__(M.PrefillTarget)
+            prefill.core = core
+            prefill._dense_prequant = lambda _fp8, _s, _L, _sh=shared: _sh
+            pack = [
+                torch.zeros((own_n, 16), dtype=torch.bfloat16),
+                None,
+                None,
+                torch.zeros((own_n, 8), dtype=torch.uint8),
+                torch.zeros((own_n,), dtype=torch.uint8),
+            ]
+            prefill._moe(layer, counts, prequant_pack=pack, residual=residual, emit_fp8=False)
+        else:
+            decode = object.__new__(M.DecodeTarget)
+            decode.core = core
+            decode._codes_ready = _FakeEvent("codes_ready", fake_log)
+            decode._dense = lambda _o, _L, _sh=shared: _sh
+            decode._moe(torch.zeros((own_n, 16), dtype=torch.bfloat16), layer, residual, counts)
+
+        rec = recorded[-1]
+        assert rec["local_experts"] == local_experts
+        assert rec["skip_zero_rows"] is True
+        assert rec["sparse_ids"] is not None
+        assert torch.equal(rec["sparse_ids"][own_off : own_off + own_n], per_rank_ids[rank])
+        if sparse_dispatch:
+            # Remote rows keep the rank's own hit mask from sparse dispatch.
+            if own_off > 0:
+                assert torch.equal(rec["sparse_ids"][:own_off], dispatched_ids[:own_off])
+            if own_off + own_n < total:
+                assert torch.equal(
+                    rec["sparse_ids"][own_off + own_n :], dispatched_ids[own_off + own_n :]
+                )
 
 
 def _assert_fp32_topk_index_set_matches(
@@ -1011,6 +1123,66 @@ def test_sm107_gpu_green_ctx_split_and_skip_empty_finalize() -> None:
     assert bool(empty.any()) and bool((out[empty] == sentinel_val).all())
 
 
+def _logical_r128c4_scale(scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
+    padded = (rows + 127) // 128 * 128
+    return (
+        scale[: padded * k // 32]
+        .reshape(padded // 128, k // 128, 32, 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .reshape(padded, k // 32)
+    )
+
+
+@_requires_sm107
+@pytest.mark.parametrize(
+    "cell",
+    vup_fp8_mod.v_up_fp8_quantize_into.CELLS,
+    ids=[c.why[:48] for c in vup_fp8_mod.v_up_fp8_quantize_into.CELLS],
+)
+def test_sm107_gpu_vup_fp8_quantize_into_cells(cell, certifying) -> None:  # noqa: F811
+    """Certify MlaVUpFp8QuantizeInto on its own CELLS against its PyTorch reference."""
+    op = vup_fp8_mod.v_up_fp8_quantize_into
+    certifying(op)
+    spec = cell.spec
+    rows, slice_rows, row_offset = spec["rows"], spec["slice_rows"], spec["row_offset"]
+    heads, kv, v_dim = spec["heads"], spec["kv"], spec["v"]
+    k = heads * v_dim
+    padded = (rows + 127) // 128 * 128
+    scale_end = padded
+    g = torch.Generator(device="cuda").manual_seed(cell.seed_base())
+    lat = (torch.randn(slice_rows, heads, kv, device="cuda", generator=g) * 0.5).to(torch.bfloat16)
+    v_b_t = torch.transpose(
+        (torch.randn(heads, v_dim, kv, device="cuda", generator=g) * 0.05).to(torch.bfloat16),
+        1,
+        2,
+    )
+    # Seed buffers with non-zero sentinels to verify untouched rows and trailing zeroing.
+    codes = torch.full((rows, k), 3.0, dtype=torch.float8_e4m3fn, device="cuda")
+    scale_u8 = torch.full((padded * k // 32,), 0x5A, dtype=torch.uint8, device="cuda")
+    codes_init = codes.clone()
+    scale_init = scale_u8.clone()
+
+    op(lat, v_b_t, codes, scale_u8, row_offset, scale_end)
+    ref_codes, ref_scale = op.reference(lat, v_b_t, codes_init, scale_init, row_offset, scale_end)
+
+    ours_s = _logical_r128c4_scale(scale_u8, rows, k)
+    refs_s = _logical_r128c4_scale(ref_scale, rows, k)
+    if row_offset > 0:
+        assert torch.equal(
+            codes[:row_offset].view(torch.uint8), codes_init[:row_offset].view(torch.uint8)
+        )
+        assert torch.equal(ours_s[:row_offset], refs_s[:row_offset])
+    end_row = row_offset + slice_rows
+    assert (ours_s[row_offset:end_row] != refs_s[row_offset:end_row]).float().mean().item() <= 1e-3
+    assert not bool(ours_s[end_row:scale_end].any()), "trailing scale rows not zeroed"
+    same_scale = (ours_s[row_offset:end_row] == refs_s[row_offset:end_row]).repeat_interleave(
+        32, dim=1
+    )
+    a = codes[row_offset:end_row].view(torch.uint8).to(torch.int32)
+    b = ref_codes[row_offset:end_row].view(torch.uint8).to(torch.int32)
+    assert ((a != b) & same_scale).float().mean().item() <= 1e-3
+
+
 @_requires_sm107
 def test_sm107_gpu_prologues_and_markov_softcap_parity() -> None:
     """SM107 GPU parity for R128c4 LayerNorm/V-up prologues and Markov BF16 softcap."""
@@ -1031,6 +1203,7 @@ def test_sm107_gpu_prologues_and_markov_softcap_parity() -> None:
         assert (c_got.view(torch.uint8) != c_ref.view(torch.uint8)).float().mean().item() < 1e-3
 
     rows, heads, kv, v_dim = 160, 64, 512, 128
+    k = heads * v_dim
     lat = (torch.randn(rows, heads, kv, device="cuda", generator=gen) * 0.5).to(torch.bfloat16)
     v_b_t = torch.transpose(
         (torch.randn(heads, v_dim, kv, device="cuda", generator=gen) * 0.05).to(torch.bfloat16),
@@ -1038,13 +1211,20 @@ def test_sm107_gpu_prologues_and_markov_softcap_parity() -> None:
         2,
     )
     padded = (rows + 127) // 128 * 128
-    codes_split = torch.empty((rows, heads * v_dim), dtype=torch.float8_e4m3fn, device="cuda")
-    scale_split = torch.empty((padded * heads * v_dim // 32,), dtype=torch.uint8, device="cuda")
+    codes_split = torch.empty((rows, k), dtype=torch.float8_e4m3fn, device="cuda")
+    scale_split = torch.empty((padded * k // 32,), dtype=torch.uint8, device="cuda")
     vup_fp8_mod.v_up_fp8_quantize_into(lat[:64], v_b_t, codes_split, scale_split, 0, 64)
     vup_fp8_mod.v_up_fp8_quantize_into(lat[64:], v_b_t, codes_split, scale_split, 64, padded)
-    codes_whole, scale_whole = dg_k.v_up_fp8_quantize_r128c4(lat, v_b_t)
-    assert torch.equal(codes_split.view(torch.uint8), codes_whole.view(torch.uint8))
-    assert torch.equal(scale_split, scale_whole)
+    ref_codes, ref_scale = vup_fp8_mod.v_up_fp8_quantize_into.reference(
+        lat, v_b_t, torch.empty_like(codes_split), torch.empty_like(scale_split), 0, padded
+    )
+    ours_s = _logical_r128c4_scale(scale_split, rows, k)
+    refs_s = _logical_r128c4_scale(ref_scale, rows, k)
+    assert (ours_s[:rows] != refs_s[:rows]).float().mean().item() <= 1e-3
+    assert not bool(ours_s[rows:].any())
+    same_scale = (ours_s[:rows] == refs_s[:rows]).repeat_interleave(32, dim=1)
+    diff = (codes_split.view(torch.uint8) != ref_codes.view(torch.uint8)) & same_scale
+    assert diff.float().mean().item() <= 1e-3
 
     base_bf16 = (torch.randn(4, 204800, device="cuda", generator=gen) * 8.0).to(torch.bfloat16)
     bias_bf16 = (torch.randn(4, 204800, device="cuda", generator=gen) * 0.5).to(torch.bfloat16)
